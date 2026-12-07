@@ -1,0 +1,123 @@
+//! Phase 4's switches: clean-ups that change the output (`bitcode::opt`'s
+//! passes outside its [`ALL`](super::bitcode::opt::ALL)), each off unless its
+//! own `LARP_SHADER_*` variable turns it on, so that each can be measured
+//! alone. Each is part of the translation: the shader cache keys on it
+//! ([`crate::SWITCHES`]).
+//!
+//! A switch's value is its level: unset, `0` or not a number is off; a
+//! number above the switch's last level is that level.
+
+use super::bitcode::opt::{DEAD, EDGE_BLOCKS, Extra, FOLD};
+
+/// The phase-4 switches, read once from the environment ([`Phase4::get`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Phase4 {
+    /// `LARP_SHADER_EDGE_BLOCKS` ([`EDGE_BLOCKS`]): 1 drops the blocks
+    /// that only forward a branch's side to its join, 2 also joins a block
+    /// to the one before it when that one leads only to it. Off by default.
+    pub edge_blocks: u8,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`Phase4::get`] for the tests on this thread, in place of the
+    /// environment's.
+    pub(crate) static PHASE4_FOR_TEST: std::cell::Cell<Option<Phase4>> = const { std::cell::Cell::new(None) };
+}
+
+impl Phase4 {
+    /// The switches as the environment sets them (read on first use).
+    pub(crate) fn get() -> Phase4 {
+        #[cfg(test)]
+        if let Some(p) = PHASE4_FOR_TEST.with(std::cell::Cell::get) {
+            return p;
+        }
+        static SWITCHES: std::sync::OnceLock<Phase4> = std::sync::OnceLock::new();
+        *SWITCHES.get_or_init(|| Phase4::read(|name| std::env::var(name).ok()))
+    }
+
+    /// The switches as `var` gives the variables.
+    fn read(var: impl Fn(&str) -> Option<String>) -> Phase4 {
+        Phase4 {
+            edge_blocks: level(var("LARP_SHADER_EDGE_BLOCKS").as_deref(), 2) as u8,
+        }
+    }
+
+    /// The module passes these switches add to `passes` (the module's
+    /// [`emit::shader_opt`](super::shader_opt) passes): none unless those
+    /// hold [`DEAD`] and [`FOLD`], which drop what the phase-4 passes leave
+    /// unread and fold what they leave constant.
+    pub(crate) fn extra(self, passes: u32) -> Extra {
+        let mut extra = Extra::default();
+        if passes & (DEAD | FOLD) != DEAD | FOLD {
+            return extra;
+        }
+        if self.edge_blocks > 0 {
+            extra.passes |= EDGE_BLOCKS;
+            extra.edge_level = self.edge_blocks;
+        }
+        extra
+    }
+}
+
+/// A switch's level from its variable's value: 0 (off) when there is none,
+/// it is 0 or it is not a number; at most `last`.
+fn level(value: Option<&str>, last: u32) -> u32 {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(0, |n| n.min(last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::opt::{ALL, MODULE};
+
+    #[test]
+    fn a_level_is_off_unless_a_number() {
+        assert_eq!(level(None, 2), 0);
+        assert_eq!(level(Some(""), 2), 0);
+        assert_eq!(level(Some("0"), 2), 0);
+        assert_eq!(level(Some("on"), 2), 0);
+        assert_eq!(level(Some("-1"), 2), 0);
+        assert_eq!(level(Some(" 1 "), 2), 1);
+        assert_eq!(level(Some("2"), 2), 2);
+        assert_eq!(level(Some("7"), 2), 2);
+    }
+
+    #[test]
+    fn the_switches_read_their_variables() {
+        assert_eq!(Phase4::read(|_| None), Phase4::default());
+        let on = Phase4::read(|name| (name == "LARP_SHADER_EDGE_BLOCKS").then(|| "2".to_owned()));
+        assert_eq!(on.edge_blocks, 2);
+    }
+
+    /// A switch adds its pass only to module passes that drop dead code
+    /// and fold constants; none are added with every switch off.
+    #[test]
+    fn the_passes_need_dead_and_fold() {
+        let on = Phase4 { edge_blocks: 1 };
+        assert_eq!(
+            on.extra(MODULE),
+            Extra {
+                passes: EDGE_BLOCKS,
+                edge_level: 1
+            }
+        );
+        assert_eq!(Phase4 { edge_blocks: 2 }.extra(MODULE).edge_level, 2);
+        assert_eq!(on.extra(ALL & MODULE).passes, EDGE_BLOCKS);
+        assert_eq!(on.extra(DEAD).passes, 0);
+        assert_eq!(on.extra(FOLD).passes, 0);
+        assert_eq!(on.extra(0).passes, 0);
+        assert_eq!(Phase4::default().extra(MODULE), Extra::default());
+    }
+
+    #[test]
+    fn a_test_sets_the_switches_for_its_thread() {
+        let on = Phase4 { edge_blocks: 2 };
+        PHASE4_FOR_TEST.with(|p| p.set(Some(on)));
+        assert_eq!(Phase4::get(), on);
+        PHASE4_FOR_TEST.with(|p| p.set(None));
+    }
+}

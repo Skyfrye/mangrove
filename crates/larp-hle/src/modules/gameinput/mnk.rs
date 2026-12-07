@@ -1,0 +1,1277 @@
+//! Mouse and keyboard as a pad, from `bindings.ini` (`LARP_MNK_BINDINGS`,
+//! the file's path; unset or a file that does not read: off). Ported from
+//! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
+//! pad's buttons, triggers and left stick as the file binds them; the
+//! mouse's motion is the right stick (the cursor kept at the window's
+//! centre and hidden while the game window has the focus) where the native
+//! look (`crate::mouselook`) is not in; each wheel notch is a short press of
+//! `WheelUp` or `WheelDown`.
+//!
+//! The file is `larp_pc_icons::bindings`' (one model for this poll, the PC
+//! key icons and the keybinding page): GTA V's PC keys on the title's
+//! Default control scheme, a line per button or stick way, and sections
+//! that change lines where the player is ([`Context`]: on foot, aiming, in
+//! a vehicle, flying, on a menu). The context is told at every poll from
+//! the title's state: its menus, pause, map and loading screens
+//! (`mouselook::title_paused`, `map_active`, the menus' cursor), the seat
+//! (`mouselook::vehicle::seat`) and, on foot, an aim key held. A key held
+//! across a change of context whose button differs there is ignored until
+//! let go: Esc pauses on foot and goes back on a menu, so held it does not
+//! close the menu it opened; Shift runs on foot and sounds the horn in a
+//! car, so held into the car it does not. A former stock file of larp's
+//! (CNF's, or the icons' first) reads as the new defaults with its settings.
+//!
+//! The keybinding page's side: [`actions`], [`set_binding`],
+//! [`set_setting`] and [`reload`] (a changed file applied while the game
+//! runs).
+//!
+//! Keys are read from the keyboard state the poll already has, so the F10
+//! menu, which takes the keys while open, takes these too; the mouse's look
+//! rests while it is open. For tests, `LARP_MNK_SCRIPT=<file>` holds keys
+//! on a timetable ([`KeyScript`]).
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use larp_pc_icons::bindings::{self as model, SprintMode};
+pub use larp_pc_icons::bindings::{ActionKeys, Context, SettingInfo};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+use super::menumouse::UiMode;
+use super::{
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
+    VIEW, X, Y,
+};
+use crate::mouselook::vehicle::{AutoCenter, Seat};
+
+/// The settings menu (F10) takes the input: the mouse rests and the cursor
+/// is left free. Set by the poll (`menu_input`).
+pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The mouse buttons the window's message loop has seen down, a bit per
+/// virtual key: a press the 8 ms poll races with is still seen, and a
+/// release is the real button-up.
+static LATCHED: AtomicU32 = AtomicU32::new(0);
+
+fn latched(vk: u8) -> bool {
+    LATCHED.load(Relaxed) & (1 << vk) != 0
+}
+
+/// Forgets every button: the focus is gone, so no button-up is coming.
+pub(crate) fn forget_buttons() {
+    LATCHED.store(0, Relaxed);
+}
+
+/// A mouse message from the window's loop. Returns whether it was a button's.
+pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
+    let (vk, held) = match message {
+        wm::WM_LBUTTONDOWN => (1u8, true),
+        wm::WM_LBUTTONUP => (1u8, false),
+        wm::WM_RBUTTONDOWN => (2, true),
+        wm::WM_RBUTTONUP => (2, false),
+        wm::WM_MBUTTONDOWN => (4, true),
+        wm::WM_MBUTTONUP => (4, false),
+        // The high word of `wparam`: XBUTTON1 is Mouse4, XBUTTON2 Mouse5.
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let which = ((wparam >> 16) & 0xffff) as u16;
+            (if which == 2 { 6 } else { 5 }, message == wm::WM_XBUTTONDOWN)
+        }
+        _ => return false,
+    };
+    if held {
+        LATCHED.fetch_or(1 << vk, Relaxed);
+    } else {
+        LATCHED.fetch_and(!(1 << vk), Relaxed);
+    }
+    true
+}
+
+const BUTTONS: &[(&str, u32)] = &[
+    ("A", A),
+    ("B", B),
+    ("X", X),
+    ("Y", Y),
+    ("LB", LEFT_SHOULDER),
+    ("RB", RIGHT_SHOULDER),
+    ("LS", LEFT_STICK),
+    ("RS", RIGHT_STICK),
+    ("Menu", MENU),
+    ("View", VIEW),
+    ("DpadUp", UP),
+    ("DpadDown", DOWN),
+    ("DpadLeft", LEFT),
+    ("DpadRight", RIGHT),
+];
+/// The triggers, the left stick's four ways and the right stick's (look,
+/// beside the mouse).
+const AXES: [&str; 10] =
+    ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
+
+/// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
+const WHEEL_UP: u8 = 0x0E;
+const WHEEL_DOWN: u8 = 0x0F;
+/// One notch, as `WM_MOUSEWHEEL` counts.
+const WHEEL_DELTA: i32 = 120;
+/// A notch presses its key this long, then lets go this long.
+const WHEEL_PULSE_MS: u64 = 70;
+const WHEEL_GAP_MS: u64 = 40;
+/// Notches waiting, at most.
+const WHEEL_QUEUE_MAX: usize = 16;
+
+/// Wheel deltas as presses: each whole notch one short press, one after
+/// another.
+#[derive(Default)]
+struct Wheel {
+    /// Delta short of a whole notch.
+    rest: i32,
+    queue: VecDeque<u8>,
+    /// The key being pressed, and until when (ms).
+    now: Option<(u8, u64)>,
+    /// No new press before this (ms).
+    free_at: u64,
+}
+
+impl Wheel {
+    /// A delta (positive: up); a turn the other way drops what was left.
+    fn scroll(&mut self, delta: i32) {
+        if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
+            self.rest = 0;
+        }
+        self.rest = self.rest.saturating_add(delta);
+        let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
+        let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
+        self.rest %= WHEEL_DELTA;
+        for _ in 0..n {
+            if self.queue.len() < WHEEL_QUEUE_MAX {
+                self.queue.push_back(key);
+            }
+        }
+    }
+
+    /// The pseudo key pressed at `ms`, if any.
+    fn poll(&mut self, ms: u64) -> Option<u8> {
+        if let Some((key, until)) = self.now {
+            if ms < until {
+                return Some(key);
+            }
+            self.now = None;
+            self.free_at = until + WHEEL_GAP_MS;
+        }
+        if ms >= self.free_at
+            && let Some(key) = self.queue.pop_front()
+        {
+            self.now = Some((key, ms + WHEEL_PULSE_MS));
+            return Some(key);
+        }
+        None
+    }
+}
+
+fn wheel() -> MutexGuard<'static, Wheel> {
+    static WHEEL: OnceLock<Mutex<Wheel>> = OnceLock::new();
+    WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
+/// and keyboard is on, the window has the focus and F10 is closed.
+pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
+    if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+        wheel().scroll(delta);
+    }
+}
+
+/// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
+/// for the right stick only), `AimSensitivity` (radians per mouse count,
+/// unset: 0.0015), `InvertY` (0 or 1), `MenuMouse` (1, or 0 for the pad's
+/// way on menus and the map) and `VehicleCamera` (auto, on or off: the
+/// driving camera's centring, `mouselook::vehicle`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AimSettings {
+    pub native: bool,
+    pub sensitivity: Option<f32>,
+    pub invert_y: bool,
+    pub menus: bool,
+    pub vehicle_camera: AutoCenter,
+}
+
+impl Default for AimSettings {
+    fn default() -> Self {
+        Self { native: true, sensitivity: None, invert_y: false, menus: true, vehicle_camera: AutoCenter::Auto }
+    }
+}
+
+/// The native look's settings; `None` while mouse and keyboard is off.
+pub(crate) fn aim_settings() -> Option<AimSettings> {
+    config().map(|b| b.aim)
+}
+
+fn flag(input: &str) -> Option<bool> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn positive(input: &str) -> Option<f32> {
+    input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0)
+}
+
+/// What a key does in a context: the buttons it presses, the axes it
+/// pushes (a bit per [`AXES`] entry) and whether it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Outputs {
+    buttons: u32,
+    axes: u16,
+    sprint: bool,
+}
+
+/// One context's keys, as the poll uses them.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Table {
+    buttons: Vec<(u8, u32)>,
+    axes: [Vec<u8>; 10],
+    /// Keys that run: the left stick clicked as the player starts moving
+    /// with one held (`SprintMode`); on foot only.
+    sprint: Vec<u8>,
+    /// Keys that switch the game's own first-person view (`FirstPerson`,
+    /// larp's: no pad button; `crate::settings::firstperson::toggle`).
+    first_person: Vec<u8>,
+}
+
+impl Table {
+    fn of(b: &model::Bindings, ctx: Context) -> Self {
+        let mut t = Table::default();
+        for (name, bit) in BUTTONS {
+            t.buttons.extend(b.keys(ctx, name).into_iter().map(|k| (k, *bit)));
+        }
+        for (i, name) in AXES.iter().enumerate() {
+            t.axes[i] = b.keys(ctx, name);
+        }
+        t.sprint = b.keys(ctx, "Sprint");
+        t.first_person = b.keys(ctx, "FirstPerson");
+        t
+    }
+
+    /// What `vk`, a key as held (Shift, Ctrl and Alt by side or not), does here.
+    fn outputs(&self, vk: u8) -> Outputs {
+        let hits = |keys: &[u8]| keys.iter().any(|k| model::overlaps(*k, vk));
+        Outputs {
+            buttons: self.buttons.iter().filter(|(k, _)| model::overlaps(*k, vk)).fold(0, |v, (_, bit)| v | bit),
+            axes: self.axes.iter().enumerate().filter(|(_, keys)| hits(keys)).fold(0, |v, (i, _)| v | 1 << i),
+            sprint: hits(&self.sprint),
+        }
+    }
+}
+
+/// `bindings.ini` read: its text, a table per context and the settings.
+struct Config {
+    /// As read ([`actions`]).
+    #[allow(dead_code)]
+    text: String,
+    tables: [Table; 5],
+    sensitivity: f32,
+    sprint_mode: SprintMode,
+    aim: AimSettings,
+    /// A former stock file read as the new defaults.
+    upgraded: bool,
+}
+
+impl Config {
+    /// The file's text as larp reads it: a bad line, name, key, setting or
+    /// setting's value refuses the whole file.
+    fn parse(text: String) -> Result<Config, String> {
+        let (text, upgraded) = match model::upgrade_stock(&text) {
+            Some(new) => (new, true),
+            None => (text, false),
+        };
+        let b = model::read(&text)?;
+        let mut aim = AimSettings::default();
+        let mut sensitivity = 0.045;
+        for (n, v) in &b.settings {
+            let bad = || format!("{n} = {v}: not a value it takes");
+            match *n {
+                "Sensitivity" => sensitivity = positive(v).ok_or_else(bad)?,
+                "AimSensitivity" => aim.sensitivity = Some(positive(v).ok_or_else(bad)?),
+                "NativeAim" => aim.native = flag(v).ok_or_else(bad)?,
+                "InvertY" => aim.invert_y = flag(v).ok_or_else(bad)?,
+                "MenuMouse" => aim.menus = flag(v).ok_or_else(bad)?,
+                "VehicleCamera" => aim.vehicle_camera = AutoCenter::parse(v).ok_or_else(bad)?,
+                "SprintMode" => {
+                    SprintMode::parse(v).ok_or_else(bad)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(Config {
+            tables: Context::ALL.map(|c| Table::of(&b, c)),
+            sensitivity,
+            sprint_mode: b.sprint_mode(),
+            aim,
+            upgraded,
+            text,
+        })
+    }
+
+    fn table(&self, ctx: Context) -> &Table {
+        &self.tables[ctx as usize]
+    }
+}
+
+/// The bindings now; `None`: off. Read at the first use, again at [`reload`].
+static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static LOADED: OnceLock<Option<AimSettings>> = OnceLock::new();
+/// Keys held at a reload: ignored until let go.
+static RELOADED: AtomicBool = AtomicBool::new(false);
+
+/// The file larp reads (`LARP_MNK_BINDINGS`).
+fn active_path() -> Option<PathBuf> {
+    std::env::var_os("LARP_MNK_BINDINGS").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn read_config(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Config::parse(text)
+}
+
+fn config() -> Option<Arc<Config>> {
+    LOADED.get_or_init(|| {
+        let path = active_path()?;
+        match read_config(&path) {
+            Ok(c) => {
+                tracing::info!(
+                    file = %path.display(),
+                    sensitivity = c.sensitivity,
+                    sprint = ?c.sprint_mode,
+                    vehicle_camera = c.aim.vehicle_camera.as_str(),
+                    "mouse and keyboard: on, as bindings.ini binds them (GTA V's keys; on foot, aiming, vehicle, \
+                     aircraft and menu contexts)"
+                );
+                if c.upgraded {
+                    tracing::info!("mouse and keyboard: the file is a former stock one: the new defaults, its settings kept");
+                }
+                let aim = c.aim;
+                *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(c));
+                Some(aim)
+            }
+            Err(e) => {
+                tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
+                None
+            }
+        }
+    });
+    CONFIG.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn enabled() -> bool {
+    config().is_some()
+}
+
+/// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
+/// at the window's centre for the look.
+pub(crate) fn hides_cursor() -> bool {
+    enabled() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
+}
+
+#[derive(Default)]
+struct Mouse {
+    window: usize,
+    velocity: [f32; 2],
+    stick: [f32; 2],
+    last: Option<Instant>,
+    last_motion: Option<Instant>,
+    centered: bool,
+}
+
+fn mouse() -> MutexGuard<'static, Mouse> {
+    static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The cursor's displacement from the client area's centre, and the cursor
+/// put back there; `None` without the focus, or with the cursor outside
+/// the client area before the look has it.
+fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut cursor = POINT { x: 0, y: 0 };
+    // SAFETY: plain Win32 queries on a window of this process.
+    unsafe {
+        if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
+            return None;
+        }
+        let mut top_left = POINT { x: 0, y: 0 };
+        let mut bottom_right = POINT { x: rect.right, y: rect.bottom };
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut top_left) == 0
+            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut bottom_right) == 0
+            || wm::GetCursorPos(&mut cursor) == 0
+            || wm::GetForegroundWindow() != hwnd
+        {
+            return None;
+        }
+        // Not pulled from the title bar or outside before the look has it.
+        if !centered
+            && (cursor.x < top_left.x || cursor.x >= bottom_right.x || cursor.y < top_left.y || cursor.y >= bottom_right.y)
+        {
+            return None;
+        }
+        let center = POINT {
+            x: top_left.x + (bottom_right.x - top_left.x) / 2,
+            y: top_left.y + (bottom_right.y - top_left.y) / 2,
+        };
+        let delta = [cursor.x - center.x, cursor.y - center.y];
+        if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
+            return None;
+        }
+        Some(delta)
+    }
+}
+
+impl Mouse {
+    fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
+        if delta != [0, 0] {
+            self.last_motion = Some(now);
+            crate::mouselook::vehicle::note_mouse_motion();
+        }
+        if self.last_motion.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(40)) {
+            self.velocity = [0.0; 2];
+            self.stick = [0.0; 2];
+            return;
+        }
+        let seconds = elapsed.as_secs_f32().max(0.001);
+        let weight = 1.0 - (-seconds / 0.020).exp();
+        // Velocity filtered before it is limited: clamping bursts first
+        // loses motion at low frame rates.
+        for (v, d) in self.velocity.iter_mut().zip([delta[0] as f32, -(delta[1] as f32)]) {
+            let target = d * sensitivity * 0.008 / seconds;
+            *v += weight * (target - *v);
+        }
+        let length = self.velocity[0].hypot(self.velocity[1]);
+        if length <= 0.001 {
+            self.stick = [0.0; 2];
+        } else {
+            // Small movements past the controller's dead zone, direction kept.
+            let gain = (0.24 + 0.76 * length.min(1.0)) / length;
+            self.stick = self.velocity.map(|v| v * gain);
+        }
+    }
+}
+
+/// Where the player is, from the title's state: on a menu (its menus, map,
+/// pause and loading screens), else by the seat, else on foot (aiming with
+/// `aiming`).
+fn context_of(menu: bool, seat: Seat, aiming: bool) -> Context {
+    if menu {
+        return Context::Menu;
+    }
+    match seat {
+        Seat::AircraftPilot => Context::Aircraft,
+        Seat::Driver | Seat::Passenger => Context::Vehicle,
+        Seat::None if aiming => Context::Aiming,
+        Seat::None => Context::OnFoot,
+    }
+}
+
+/// The keys of `held` to ignore from a change of context (`from` to `to`)
+/// until let go: those that press a button there, or run, that they did not
+/// before. A stick way or trigger carries over (W held into a car drives).
+fn swallowed_at_change(from: &Table, to: &Table, held: &[u8]) -> Vec<u8> {
+    held.iter()
+        .copied()
+        .filter(|&k| {
+            let (a, b) = (from.outputs(k), to.outputs(k));
+            (b.buttons != 0 || b.sprint) && (a.buttons, a.sprint) != (b.buttons, b.sprint)
+        })
+        .collect()
+}
+
+/// The poll's own state: the context of the last poll and the keys it
+/// ignores until let go.
+#[derive(Default)]
+struct Poll {
+    context: Option<Context>,
+    swallowed: Vec<u8>,
+}
+
+fn poll_state() -> MutexGuard<'static, Poll> {
+    static POLL: OnceLock<Mutex<Poll>> = OnceLock::new();
+    POLL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The context of the last poll (`None`: off, or none yet).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn context() -> Option<Context> {
+    poll_state().context
+}
+
+/// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
+/// the poll has them; `None` while off.
+pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
+    let b = config()?;
+    let now = Instant::now();
+    let scripted = key_script_held(now);
+    let mut m = mouse();
+    // SAFETY: plain Win32 queries.
+    let hwnd = unsafe { wm::GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+    let live = !MENU_OPEN.load(Relaxed) && !hwnd.is_null() && pid == std::process::id();
+    if !live {
+        crate::mouselook::set_captured(hwnd, false);
+        *m = Mouse::default();
+        *wheel() = Wheel::default();
+        // A test's scripted keys go on without the focus (not with F10 open).
+        if MENU_OPEN.load(Relaxed) || scripted.is_empty() {
+            return Some(PadState::default());
+        }
+    }
+    let ui = crate::mouselook::ui_mode();
+    let mut ui_pad = PadState::default();
+    // The keys and mouse buttons held now, as virtual keys.
+    let mut pressed: Vec<u8> = Vec::new();
+    if live {
+        if m.window != hwnd as usize {
+            *m = Mouse { window: hwnd as usize, ..Default::default() };
+        }
+        // The title's look takes the mouse 1:1 in the world; on its menus the
+        // cursor is free, and on the weapon wheel the mouse is the stick.
+        let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
+        crate::mouselook::set_captured(hwnd, native);
+        let native = native && !crate::mouselook::radial_wheel_active();
+        let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
+        if native {
+            m.velocity = [0.0; 2];
+            m.stick = [0.0; 2];
+            m.centered = false;
+            m.last = Some(now);
+        } else if crate::mouselook::installed() && !crate::mouselook::captured() {
+            // A menu: the cursor is the title's and the player's, not the look's.
+            *m = Mouse { window: hwnd as usize, ..Default::default() };
+        } else if elapsed >= Duration::from_millis(8) {
+            let displacement = recenter(hwnd, m.centered);
+            let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
+            m.centered = displacement.is_some();
+            m.update_look(delta, now, elapsed, b.sensitivity);
+            m.last = Some(now);
+        }
+        // The mouse buttons held now, a bit per virtual key.
+        // SAFETY: plain Win32 queries.
+        let physical = [1u8, 2, 4, 5, 6]
+            .into_iter()
+            .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
+            .fold(0u32, |v, vk| v | 1 << vk);
+        // On the title's menus and map the mouse is theirs (`menumouse`): its
+        // buttons and wheel are not the bindings'. Back in the world, a button
+        // still held from a menu's click does nothing until let go.
+        let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
+        if ui != UiMode::None && !was_ui {
+            forget_buttons();
+            *wheel() = Wheel::default();
+        } else if ui == UiMode::None && was_ui {
+            SWALLOWED.store(physical, Relaxed);
+            forget_buttons();
+        }
+        let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
+        ui_pad = super::menumouse::pad(ui, physical);
+        static START: OnceLock<Instant> = OnceLock::new();
+        let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
+        let wheel_key = wheel().poll(ms);
+        pressed.extend(keys.iter().map(|k| k.virtual_key));
+        if ui == UiMode::None {
+            pressed.extend([1u8, 2, 4, 5, 6].into_iter().filter(|&vk| {
+                swallowed & (1 << vk) == 0 && (latched(vk) || physical & (1 << vk) != 0)
+            }));
+            pressed.extend(wheel_key);
+        }
+    }
+    for k in scripted {
+        if !pressed.contains(&k) {
+            pressed.push(k);
+        }
+    }
+    // Where the player is, and the keys held across a change of it that now
+    // press another button: ignored until let go.
+    let menu = ui != UiMode::None || crate::mouselook::title_paused().is_some() || crate::mouselook::map_active();
+    let seat = if menu { Seat::None } else { crate::mouselook::vehicle::seat() };
+    let mut poll = poll_state();
+    if RELOADED.swap(false, Relaxed) {
+        poll.swallowed = pressed.clone();
+    }
+    poll.swallowed.retain(|k| pressed.contains(k));
+    let held_keys: Vec<u8> = pressed.iter().copied().filter(|k| !poll.swallowed.contains(k)).collect();
+    let aim_keys = &b.table(Context::OnFoot).axes[0];
+    let aiming = held_keys.iter().any(|p| aim_keys.iter().any(|k| model::overlaps(*k, *p)));
+    let ctx = context_of(menu, seat, aiming);
+    let held_keys = match poll.context {
+        Some(prev) if prev != ctx => {
+            let new = swallowed_at_change(b.table(prev), b.table(ctx), &held_keys);
+            if matches!((prev, ctx), (Context::OnFoot, Context::Aiming) | (Context::Aiming, Context::OnFoot)) {
+                tracing::debug!(from = ?prev, to = ?ctx, "mouse and keyboard: context");
+            } else {
+                tracing::info!(
+                    from = ?prev,
+                    to = ?ctx,
+                    ?seat,
+                    held_ignored = ?new.iter().map(|k| model::key_name(*k)).collect::<Vec<_>>(),
+                    "mouse and keyboard: context"
+                );
+            }
+            poll.swallowed.extend(&new);
+            held_keys.into_iter().filter(|k| !new.contains(k)).collect()
+        }
+        _ => held_keys,
+    };
+    if poll.context.is_none() {
+        tracing::info!(context = ?ctx, ?seat, "mouse and keyboard: first context");
+    }
+    poll.context = Some(ctx);
+    drop(poll);
+    let held = |vk: u8| held_keys.iter().any(|p| model::overlaps(vk, *p));
+    let t = b.table(ctx);
+    let axes = t.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let moving = axes[2..6].iter().any(|a| *a != 0.0);
+    let sprint_wanted = ctx.on_foot() && moving && t.sprint.iter().copied().any(held);
+    // The first-person key: each press switches the view (not on the
+    // title's menus, where no context binds it by default).
+    static FIRST_PERSON_HELD: AtomicBool = AtomicBool::new(false);
+    let first_person = ctx != Context::Menu && t.first_person.iter().copied().any(held);
+    if FIRST_PERSON_HELD.swap(first_person, Relaxed) != first_person && first_person {
+        crate::settings::firstperson::toggle();
+    }
+    let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
+    Some(PadState {
+        buttons: t.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
+            | sprint_buttons,
+        left_trigger: axes[0].max(ui_pad.left_trigger),
+        right_trigger: axes[1].max(ui_pad.right_trigger),
+        left_x: axes[3] - axes[2],
+        left_y: axes[5] - axes[4],
+        // The look keys over the mouse while one is held.
+        right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
+        right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
+    })
+}
+
+/// A sprint click starts this long after the player starts moving (the
+/// stick already pushed when the game sees it in), and holds this long.
+const SPRINT_DELAY: Duration = Duration::from_millis(60);
+const SPRINT_CLICK: Duration = Duration::from_millis(120);
+/// `tap`: A pressed this long, then let go this long, over and over.
+const SPRINT_TAP_ON: Duration = Duration::from_millis(70);
+const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
+
+/// Sprint as the pad does it, while the player moves with a sprint key held
+/// (never standing still, where the stick's click is another action).
+#[derive(Default)]
+struct Sprint {
+    /// Since when sprint has been wanted.
+    since: Option<Instant>,
+}
+
+impl Sprint {
+    /// The pad buttons sprint presses now.
+    fn step(&mut self, wanted: bool, now: Instant, mode: SprintMode) -> u32 {
+        if !wanted {
+            self.since = None;
+            return 0;
+        }
+        let since = *self.since.get_or_insert(now);
+        let t = now.duration_since(since);
+        match mode {
+            SprintMode::Click => {
+                if t >= SPRINT_DELAY && t < SPRINT_DELAY + SPRINT_CLICK {
+                    LEFT_STICK
+                } else {
+                    0
+                }
+            }
+            SprintMode::HoldLs => LEFT_STICK,
+            SprintMode::HoldA => A,
+            SprintMode::TapA => {
+                let period = (SPRINT_TAP_ON + SPRINT_TAP_OFF).as_micros();
+                if t.as_micros() % period < SPRINT_TAP_ON.as_micros() { A } else { 0 }
+            }
+        }
+    }
+}
+
+fn lock_sprint() -> MutexGuard<'static, Sprint> {
+    static SPRINT: OnceLock<Mutex<Sprint>> = OnceLock::new();
+    SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The mouse was the menus' at the last poll.
+static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
+/// Mouse buttons held since a menu let the mouse go: ignored until let go.
+static SWALLOWED: AtomicU32 = AtomicU32::new(0);
+
+/// The windows' message handler (`larp_gpu::on_window_input`): mouse
+/// buttons and the wheel noted, the buttons forgotten with the focus, and
+/// the cursor hidden over the client area while the look holds it. Every
+/// message but a hidden cursor's goes on to the window as before.
+pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if !enabled() {
+        return None;
+    }
+    crate::mouselook::window_message(hwnd, message, lparam);
+    // The title's menus and map: the cursor shows and is theirs.
+    let ui = crate::mouselook::ui_mode();
+    if ui != UiMode::None {
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_KILLFOCUS => forget_buttons(),
+            _ => {
+                super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
+            }
+        }
+        return None;
+    }
+    match message {
+        wm::WM_MOUSEWHEEL => wheel_scroll(hwnd, i32::from((wparam >> 16) as u16 as i16)),
+        wm::WM_KILLFOCUS => forget_buttons(),
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
+            // SAFETY: a plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return Some(1);
+        }
+        _ => {
+            note_button(message, wparam);
+        }
+    }
+    None
+}
+
+// ---- The keybinding page's side ----
+
+/// Every action the keybinding page lists (by context, with the title's
+/// Default-scheme labels), with its default keys, the keys bound now (the
+/// file larp reads) and the key its PC icon shows ([`icons_on`]: then kept
+/// on it). Empty while mouse and keyboard is off.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn actions() -> Vec<ActionKeys> {
+    let Some(cfg) = config() else { return Vec::new() };
+    model::actions_in(&cfg.text).unwrap_or_default()
+}
+
+/// Whether the PC key icons are on (`LARP_PC_ICONS`): the file larp reads
+/// is then made from the player's, each icon's key kept on its button.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn icons_on() -> bool {
+    std::env::var_os("LARP_PC_ICONS").is_some_and(|v| !v.is_empty())
+}
+
+/// The player's own file, where a change is written: `LARP_MNK_BINDINGS_USER`
+/// (the launcher's, beside the exe), else the one a made file names (`#
+/// source:`, `larp pc-icons`), else the file larp reads (`LARP_MNK_BINDINGS`).
+/// `None` while no file is given.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn bindings_file() -> Option<PathBuf> {
+    if let Some(user) = std::env::var_os("LARP_MNK_BINDINGS_USER").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(user));
+    }
+    let active = active_path()?;
+    if let Ok(text) = std::fs::read_to_string(&active)
+        && let Some(source) = model::made_from(&text)
+    {
+        return Some(PathBuf::from(source));
+    }
+    Some(active)
+}
+
+/// A key's name as `bindings.ini` writes it (`Space`, `Mouse1`, `W`).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn key_name(vk: u8) -> String {
+    model::key_name(vk)
+}
+
+/// The virtual key a name stands for (any case; `0x..` codes too).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn key_from_name(name: &str) -> Option<u8> {
+    model::vk(name)
+}
+
+/// Binds the action `id` ([`ActionKeys::id`]: `<context>.<name>`, as
+/// `OnFoot.A` or `Vehicle.RT`) to `keys` (key names; none: nothing there),
+/// in its context's section of the player's file ([`bindings_file`]; made
+/// from the defaults when missing), and applies it now ([`reload`]). With
+/// the PC key icons on, the file larp reads is made again from the player's,
+/// the icons shown now kept (they show the player's keys from the next
+/// start, [`restart_needed`]); a key another button's icon shows there is
+/// refused (it would not hold), saying which. Nothing is written when the
+/// result would not read.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn set_binding(id: &str, keys: &[&str]) -> Result<(), String> {
+    let action = model::action(id).ok_or_else(|| format!("no action {id}"))?;
+    let keys = keys
+        .iter()
+        .map(|k| model::vk(k).map(model::key_name).ok_or_else(|| format!("{k} is no key")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some((layout, mode)) = icons_shown() {
+        for k in &keys {
+            if let Some((button, shown)) = model::icon_holding(&layout, action.context, action.name, k, mode) {
+                return Err(icon_refusal(&layout, action.context, button, shown));
+            }
+        }
+    }
+    edit(|text| model::set_keys(text, Some(action.context), action.name, &keys))
+}
+
+/// The icons the file larp reads keeps keys for (a made one: `Some`), and
+/// its run mode.
+fn icons_shown() -> Option<(model::Layout, SprintMode)> {
+    let text = std::fs::read_to_string(active_path()?).ok()?;
+    let layout = model::Layout::from_made(&text)?;
+    let mode = model::read(&text).map(|b| b.sprint_mode()).unwrap_or_default();
+    Some((layout, mode))
+}
+
+/// Why a key `shown` on the icon of `button` cannot go to another action in
+/// `ctx`, for the player.
+fn icon_refusal(layout: &model::Layout, ctx: Context, button: &str, shown: &str) -> String {
+    let theirs = model::ACTIONS
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(button) && ctx.chain().contains(&Some(a.context)))
+        .or_else(|| model::ACTIONS.iter().find(|a| a.name.eq_ignore_ascii_case(button)))
+        .map_or(button, |a| a.label);
+    let player = bindings_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|t| model::Layout::of(Some(&t)));
+    if player.is_some_and(|p| p.key(button) != layout.key(button)) {
+        format!("{shown} is on the PC icon of {theirs} until the next start, so it stays there until then")
+    } else {
+        format!("{shown} is the PC icon key of {theirs}: give {theirs} another key first")
+    }
+}
+
+/// Every setting of the bindings file with its value (the file larp
+/// reads), the values it takes and what they do, for a page. Change one
+/// with [`set_setting`]. Empty while mouse and keyboard is off.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn settings() -> Vec<SettingInfo> {
+    let Some(cfg) = config() else { return Vec::new() };
+    model::settings_in(&cfg.text).unwrap_or_default()
+}
+
+/// Sets a setting of the player's file (`Sensitivity`, `AimSensitivity`,
+/// `InvertY`, `NativeAim`, `MenuMouse`, `SprintMode`, `VehicleCamera`) and
+/// applies it now ([`reload`]; [`restart_needed`] says what waits for the
+/// next start).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn set_setting(name: &str, value: &str) -> Result<(), String> {
+    let name = model::SETTINGS
+        .into_iter()
+        .find(|s| s.eq_ignore_ascii_case(name.trim()))
+        .ok_or_else(|| format!("no setting {name}"))?;
+    edit(|text| model::set_setting(text, name, value.trim()))
+}
+
+/// The player's file changed by `change`, written, the file larp reads made
+/// again from it when it is a made one, and both applied.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+fn edit(change: impl FnOnce(&str) -> String) -> Result<(), String> {
+    let file = bindings_file().ok_or("mouse and keyboard is off (no LARP_MNK_BINDINGS)")?;
+    let old = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => model::DEFAULTS.to_string(),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    let new = change(&model::upgrade_stock(&old).unwrap_or(old));
+    Config::parse(new.clone()).map_err(|e| format!("not written, it would not read: {e}"))?;
+    std::fs::write(&file, &new).map_err(|e| format!("{}: {e}", file.display()))?;
+    if let Some(active) = active_path().filter(|a| *a != file) {
+        // The icons shown now (made at the start) keep their keys until the next.
+        let shown = std::fs::read_to_string(&active).ok().and_then(|t| model::Layout::from_made(&t));
+        if let Some(layout) = shown {
+            let name = file.display().to_string();
+            let remade = model::with_layout_keys(Some(&new), &name, Some(&name), &layout);
+            std::fs::write(&active, &remade.text).map_err(|e| format!("{}: {e}", active.display()))?;
+        } else {
+            tracing::warn!(
+                written = %file.display(),
+                read = %active.display(),
+                "mouse and keyboard: the file written is not the one larp reads; the change waits"
+            );
+        }
+    }
+    reload()
+}
+
+/// Reads the bindings file again (`LARP_MNK_BINDINGS`) and applies it now:
+/// the keys of every context, `Sensitivity`, `SprintMode`,
+/// `AimSensitivity`, `InvertY` and `VehicleCamera` (`auto` and `off` only
+/// when the driving camera's hook is in: it was not `on` at the start).
+/// `NativeAim` and `MenuMouse` wait for the next start ([`restart_needed`]).
+/// Keys held now are ignored until let go. A file that does not read
+/// changes nothing (`Err`: why).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn reload() -> Result<(), String> {
+    let path = active_path().ok_or("mouse and keyboard is off (no LARP_MNK_BINDINGS)")?;
+    let new = read_config(&path)?;
+    let _ = config();
+    crate::mouselook::set_aim(new.aim.sensitivity, new.aim.invert_y);
+    crate::mouselook::vehicle::set_mode(new.aim.vehicle_camera);
+    tracing::info!(
+        file = %path.display(),
+        sensitivity = new.sensitivity,
+        sprint = ?new.sprint_mode,
+        vehicle_camera = new.aim.vehicle_camera.as_str(),
+        "mouse and keyboard: bindings.ini read again, applied"
+    );
+    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(new));
+    RELOADED.store(true, Relaxed);
+    Ok(())
+}
+
+/// What of the file now waits for the next start: `NativeAim` and
+/// `MenuMouse` changed since it, `VehicleCamera` other than `on` without the
+/// hook, the PC key icons when the player's keys are no longer the ones they
+/// show, or mouse and keyboard off at the start.
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn restart_needed() -> Vec<&'static str> {
+    let Some(now) = config() else { return Vec::new() };
+    let Some(Some(start)) = LOADED.get() else { return vec!["mouse and keyboard (off at the start)"] };
+    let mut out = Vec::new();
+    if icons_on()
+        && let Some(made) = std::env::var_os("LARP_PC_ICONS").and_then(|d| larp_pc_icons::Made::read(Path::new(&d)))
+        && let Some(player) = bindings_file().and_then(|f| std::fs::read_to_string(f).ok())
+        && !made.shows(&larp_pc_icons::Shown::of(Some(&player)))
+    {
+        out.push("PC key icons");
+    }
+    if now.aim.native != start.native {
+        out.push("NativeAim");
+    }
+    if now.aim.menus != start.menus {
+        out.push("MenuMouse");
+    }
+    if now.aim.vehicle_camera != AutoCenter::On && !crate::mouselook::vehicle::hooked() {
+        out.push("VehicleCamera");
+    }
+    out
+}
+
+// ---- Scripted keys for tests ----
+
+/// Keys held on a timetable, `LARP_MNK_SCRIPT=<file>`, for runs nobody
+/// plays: as if typed, through the bindings and their contexts, whether the
+/// game window has the focus or not. One step a line, `#` starts a comment:
+///
+/// ```text
+/// <when> <what>
+/// <when>: <seconds>s since the process started
+///         | d<draws>: once the host draws <draws> a frame or more over a
+///           second (the world, not a loading screen)
+///         | +<seconds>s: that long after the step above happened
+/// <what>: down <key> | up <key>
+///         | press <key> [<ms>]   down, held <ms> (150), up
+/// ```
+///
+/// Keys are `bindings.ini`'s names (`W`, `Space`, `Esc`, `Mouse1`). Steps
+/// happen in file order, each at the first poll at or after its moment. A
+/// bad line refuses the whole script.
+struct KeyScript {
+    started: Instant,
+    steps: Vec<KeyStep>,
+    next: usize,
+    /// When the last step happened.
+    last: Option<Instant>,
+    held: Vec<u8>,
+    releases: Vec<(Instant, u8)>,
+    /// The host's draws a frame over the last second or more, and when, with
+    /// the draws and frames then, it was last measured.
+    draw_rate: (f64, Instant, u64, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyWhen {
+    Seconds(Duration),
+    Draws(u64),
+    After(Duration),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyWhat {
+    Down(u8),
+    Up(u8),
+    Press(u8, Duration),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeyStep {
+    when: KeyWhen,
+    what: KeyWhat,
+}
+
+fn seconds(word: &str) -> Option<Duration> {
+    word.strip_suffix('s')?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
+/// The steps of a key script, or the first bad line (from 1) and what is
+/// wrong.
+fn parse_key_script(text: &str) -> Result<Vec<KeyStep>, (usize, String)> {
+    let mut steps = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let words: Vec<&str> = line.split('#').next().unwrap_or_default().split_whitespace().collect();
+        let Some((first, rest)) = words.split_first() else { continue };
+        let bad = |why: String| (i + 1, why);
+        let when = if let Some(after) = first.strip_prefix('+') {
+            KeyWhen::After(seconds(after).ok_or_else(|| bad(format!("bad time `{first}`")))?)
+        } else if let Some(draws) = first.strip_prefix('d') {
+            KeyWhen::Draws(draws.parse().map_err(|_| bad(format!("bad draw count `{first}`")))?)
+        } else {
+            KeyWhen::Seconds(seconds(first).ok_or_else(|| bad(format!("`{first}` is no time")))?)
+        };
+        let key = |k: &str| model::vk(k).ok_or_else(|| bad(format!("`{k}` is no key")));
+        let what = match rest {
+            ["down", k] => KeyWhat::Down(key(*k)?),
+            ["up", k] => KeyWhat::Up(key(*k)?),
+            ["press", k] => KeyWhat::Press(key(*k)?, Duration::from_millis(150)),
+            ["press", k, ms] => {
+                let ms = ms.parse::<u64>().ok().filter(|ms| *ms > 0).ok_or_else(|| bad(format!("`{ms}` is no hold")))?;
+                KeyWhat::Press(key(*k)?, Duration::from_millis(ms))
+            }
+            _ => return Err(bad("not a step (down, up, press)".into())),
+        };
+        steps.push(KeyStep { when, what });
+    }
+    Ok(steps)
+}
+
+impl KeyScript {
+    fn new(steps: Vec<KeyStep>, started: Instant) -> Self {
+        Self {
+            started,
+            steps,
+            next: 0,
+            last: None,
+            held: Vec::new(),
+            releases: Vec::new(),
+            draw_rate: (0.0, started, 0, 0),
+        }
+    }
+
+    /// Brings the script up to `now` (`frame` frames begun, `draws` draws
+    /// run): releases first, then every step due, in order. Returns the keys
+    /// held.
+    fn advance(&mut self, now: Instant, frame: u64, draws: u64) -> Vec<u8> {
+        let held = &mut self.held;
+        self.releases.retain(|&(at, k)| {
+            let due = at <= now;
+            if due {
+                held.retain(|h| *h != k);
+            }
+            !due
+        });
+        let (_, since, drawn, frames) = self.draw_rate;
+        if now.saturating_duration_since(since) >= Duration::from_secs(1) {
+            let rate = draws.saturating_sub(drawn) as f64 / frame.saturating_sub(frames).max(1) as f64;
+            self.draw_rate = (rate, now, draws, frame);
+        }
+        while let Some(&step) = self.steps.get(self.next) {
+            let due = match step.when {
+                KeyWhen::Seconds(at) => now.saturating_duration_since(self.started) >= at,
+                KeyWhen::Draws(at) => self.draw_rate.0 >= at as f64,
+                KeyWhen::After(after) => now >= self.last.unwrap_or(self.started) + after,
+            };
+            if !due {
+                break;
+            }
+            self.next += 1;
+            self.last = Some(now);
+            tracing::info!(
+                "key script: {:.1} s, frame {frame}: {:?}",
+                now.saturating_duration_since(self.started).as_secs_f64(),
+                step.what
+            );
+            match step.what {
+                KeyWhat::Down(k) => {
+                    if !self.held.contains(&k) {
+                        self.held.push(k);
+                    }
+                }
+                KeyWhat::Up(k) => self.held.retain(|h| *h != k),
+                KeyWhat::Press(k, hold) => {
+                    if !self.held.contains(&k) {
+                        self.held.push(k);
+                    }
+                    self.releases.push((now + hold, k));
+                }
+            }
+        }
+        self.held.clone()
+    }
+}
+
+/// When the process was created; the script's seconds count from it (as
+/// `LARP_INPUT_SCRIPT`'s).
+fn process_start() -> Instant {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own process and four valid out pointers.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let now = Instant::now();
+    // FILETIME: 100 ns units since 1601, 11,644,473,600 s before 1970.
+    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    let created = Duration::from_nanos(created.saturating_mul(100));
+    let since_1601 =
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + Duration::from_secs(11_644_473_600);
+    since_1601
+        .checked_sub(created)
+        .filter(|_| ok != 0 && created != Duration::ZERO)
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
+}
+
+/// The keys the test script (`LARP_MNK_SCRIPT`) holds now; none without one.
+fn key_script_held(now: Instant) -> Vec<u8> {
+    static SCRIPT: OnceLock<Option<Mutex<KeyScript>>> = OnceLock::new();
+    let script = SCRIPT.get_or_init(|| {
+        let path = PathBuf::from(std::env::var_os("LARP_MNK_SCRIPT").filter(|p| !p.is_empty())?);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| tracing::warn!(path = %path.display(), %e, "key script: not read, none is played"))
+            .ok()?;
+        match parse_key_script(&text) {
+            Ok(steps) => {
+                tracing::info!(path = %path.display(), steps = steps.len(), "key script: played through the bindings");
+                Some(Mutex::new(KeyScript::new(steps, process_start())))
+            }
+            Err((line, e)) => {
+                tracing::warn!(path = %path.display(), line, "key script: refused, none is played: {e}");
+                None
+            }
+        }
+    });
+    let Some(script) = script else { return Vec::new() };
+    let mut s = script.lock().unwrap_or_else(|e| e.into_inner());
+    s.advance(now, larp_gpu::frame::current(), larp_gpu::frame::draws())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Config {
+        Config::parse(model::DEFAULTS.to_string()).unwrap()
+    }
+
+    #[test]
+    fn the_defaults_bind_gta_v_keys_per_context() {
+        let c = defaults();
+        let w = model::vk("W").unwrap();
+        let on_foot = c.table(Context::OnFoot).outputs(w);
+        assert_eq!(on_foot.axes, 1 << 5, "W: forward on foot");
+        let driving = c.table(Context::Vehicle).outputs(w);
+        assert_eq!((driving.axes, driving.buttons), (1 << 1, 0), "W: the gas (RT) in a car");
+        assert_eq!(c.table(Context::Aircraft).outputs(w).axes, 1 << 1, "W: throttle in the air");
+        let space = model::vk("Space").unwrap();
+        assert_eq!(c.table(Context::OnFoot).outputs(space).buttons, A, "Space jumps");
+        assert_eq!(c.table(Context::Vehicle).outputs(space).buttons, A, "Space: the handbrake");
+        let esc = model::vk("Esc").unwrap();
+        assert_eq!(c.table(Context::OnFoot).outputs(esc).buttons, MENU, "Esc pauses");
+        assert_eq!(c.table(Context::Menu).outputs(esc).buttons, B, "Esc goes back on menus");
+        // The left Shift (as the poll reports it) runs on foot and sounds the horn in a car.
+        assert!(c.table(Context::OnFoot).outputs(0xA0).sprint);
+        assert_eq!(c.table(Context::OnFoot).outputs(0xA0).buttons, 0);
+        assert_eq!(c.table(Context::Vehicle).outputs(0xA0).buttons, LEFT_STICK);
+        assert!(!c.table(Context::Vehicle).outputs(0xA0).sprint);
+        // The left mouse button shoots: RT on foot, RB (drive-by) in a car.
+        assert_eq!(c.table(Context::OnFoot).outputs(1).axes, 1 << 1);
+        assert_eq!(c.table(Context::Vehicle).outputs(1).buttons, RIGHT_SHOULDER);
+        // The wheel zooms the scope while aiming only.
+        assert_eq!(c.table(Context::Aiming).outputs(WHEEL_UP).buttons, UP);
+        assert_eq!(c.table(Context::OnFoot).outputs(WHEEL_UP), Outputs::default());
+        assert_eq!(c.aim, AimSettings { sensitivity: Some(0.0015), ..AimSettings::default() });
+        assert_eq!(c.sprint_mode, SprintMode::Click);
+        assert!(!c.upgraded);
+    }
+
+    #[test]
+    fn the_tables_are_in_context_order() {
+        for (i, c) in Context::ALL.into_iter().enumerate() {
+            assert_eq!(c as usize, i);
+        }
+    }
+
+    #[test]
+    fn a_bad_value_refuses_the_file_and_a_former_stock_one_reads_as_the_defaults() {
+        assert!(Config::parse("VehicleCamera = sometimes\n".into()).err().unwrap().contains("VehicleCamera"));
+        assert!(Config::parse("Sensitivity = -1\n".into()).is_err());
+        assert!(Config::parse("Jump = Space\n".into()).is_err());
+        let cnf = "Sensitivity = 0.2\nMoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nSprint = Shift\n\
+                   RT = Mouse1\nLT = Mouse2\nA = Enter\nB = R, Backspace\nX = Space\nY = F\nLB = Tab\nRB = Q\n\
+                   LS = Ctrl\nRS = Mouse3\nMenu = Esc\nView = V\nDpadUp = Up\nDpadDown = Down\nDpadLeft = Left\n\
+                   DpadRight = Right\n";
+        let c = Config::parse(cnf.into()).unwrap();
+        assert!(c.upgraded);
+        assert_eq!(c.sensitivity, 0.2, "its settings kept");
+        assert_eq!(c.tables, defaults().tables);
+    }
+
+    #[test]
+    fn the_context_follows_the_title() {
+        assert_eq!(context_of(true, Seat::Driver, true), Context::Menu);
+        assert_eq!(context_of(false, Seat::Driver, false), Context::Vehicle);
+        assert_eq!(context_of(false, Seat::Passenger, true), Context::Vehicle);
+        assert_eq!(context_of(false, Seat::AircraftPilot, false), Context::Aircraft);
+        assert_eq!(context_of(false, Seat::None, false), Context::OnFoot);
+        assert_eq!(context_of(false, Seat::None, true), Context::Aiming);
+    }
+
+    #[test]
+    fn keys_held_into_another_context_wait_to_be_let_go_where_they_would_press_anew() {
+        let c = defaults();
+        let t = |ctx| c.table(ctx);
+        let k = |n| model::vk(n).unwrap();
+        // Esc paused: held into the menu it does not go back.
+        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Menu), &[k("Esc")]), [k("Esc")]);
+        // W held into a car drives on; F (interact, then exit) is Y in both.
+        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[k("W"), k("F")]).is_empty());
+        // Running with Shift into a car does not sound the horn; firing does not drive-by.
+        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[0xA0, 1]), [0xA0, 1]);
+        // Aiming keeps everything.
+        let held = [k("W"), 0xA0, 2, k("Up")];
+        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Aiming), &held).is_empty());
+        assert!(swallowed_at_change(t(Context::Aiming), t(Context::OnFoot), &held).is_empty());
+        // Back from the menu, Esc (B there) held does not pause again.
+        assert_eq!(swallowed_at_change(t(Context::Menu), t(Context::OnFoot), &[k("Esc")]), [k("Esc")]);
+    }
+
+    #[test]
+    fn a_key_script_holds_keys_on_its_timetable() {
+        let steps = parse_key_script(
+            "# a walk\n10s down W\n+2s press Space 200\nd1000 press Esc\n+0.5s up W # stop\n",
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[1], KeyStep { when: KeyWhen::After(Duration::from_secs(2)), what: KeyWhat::Press(0x20, Duration::from_millis(200)) });
+        assert_eq!(parse_key_script("5s jump Space").unwrap_err().0, 1);
+        assert_eq!(parse_key_script("\n5s down Banana").unwrap_err().0, 2);
+        let t0 = Instant::now();
+        let mut s = KeyScript::new(steps, t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(s.advance(at(9_000), 100, 1_000).is_empty());
+        assert_eq!(s.advance(at(10_000), 110, 2_000), [b'W']);
+        assert_eq!(s.advance(at(12_000), 130, 3_000), [b'W', 0x20]);
+        assert_eq!(s.advance(at(12_250), 132, 3_200), [b'W'], "Space let go after 200 ms");
+        // Loading screens: a few draws a frame; the world thousands.
+        assert_eq!(s.advance(at(14_000), 150, 3_400), [b'W']);
+        assert_eq!(s.advance(at(15_500), 160, 23_400), [b'W', 0x1B]);
+        assert_eq!(s.advance(at(15_700), 162, 23_800), [b'W']);
+        assert!(s.advance(at(16_000), 165, 30_000).is_empty());
+    }
+}

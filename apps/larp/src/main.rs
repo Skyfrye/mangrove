@@ -1,0 +1,407 @@
+//! `larp`: the command-line front end.
+//!
+//! Every command reads the user's own files and writes only to stdout or to
+//! the user's cache directory (outside the repository).
+
+mod agility;
+mod census;
+mod copyback;
+mod corpus;
+mod heap_events;
+mod hooks;
+mod inspect;
+mod mips;
+mod pc_icons;
+mod pieces;
+mod play;
+mod run;
+mod shader;
+mod subrender;
+mod translate;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "larp",
+    version,
+    about = "Run an Xbox Series title natively on Windows"
+)]
+struct Cli {
+    /// No command (a double-click): `play`.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The player's launcher (also with no command, a double-click): asks whether the game runs
+    /// as an Xbox Series X or S (remembered on request; Shift at the start asks again), finds the
+    /// game, sets the layer up from options.ini beside the program and starts `run` (`play.rs`).
+    Play {
+        /// As an Xbox Series S, without asking.
+        #[arg(long, conflicts_with = "series_x")]
+        series_s: bool,
+        /// As an Xbox Series X, without asking.
+        #[arg(long)]
+        series_x: bool,
+        /// Ask which console even when options.ini names one.
+        #[arg(long)]
+        ask: bool,
+        /// Keep the title's intro video.
+        #[arg(long)]
+        intro: bool,
+    },
+    /// Summarise one PE image: headers, sections, imports, TLS, build id.
+    Inspect {
+        file: PathBuf,
+        /// List every imported function.
+        #[arg(long)]
+        imports: bool,
+        /// List every exported function.
+        #[arg(long)]
+        exports: bool,
+    },
+    /// Aggregate the imports of every PE image under the given paths and
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`LARP_GAME_DIR`).
+    Census {
+        paths: Vec<PathBuf>,
+        /// Do not count host pass-through as covered.
+        #[arg(long)]
+        strict: bool,
+        /// List every missing `dll!function`, most used first.
+        #[arg(long)]
+        missing: bool,
+    },
+    /// List the `dll!export` pairs an import library describes.
+    LibExports {
+        lib: PathBuf,
+        /// List every export, not just per-DLL counts.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Find shader containers in files or directories (also inside engine
+    /// archives, if uncompressed) and report their layout.
+    ShaderInfo {
+        paths: Vec<PathBuf>,
+        /// Print one line per container found.
+        #[arg(long)]
+        verbose: bool,
+        /// Also list the decoded native instructions (implies --verbose).
+        #[arg(long)]
+        disasm: bool,
+    },
+    /// Run every shader found (containers, SGD5 files) through the
+    /// translator and report what it cannot handle yet.
+    Translate {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
+        /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// The translator's corpus: extract containers, translate them all
+    /// recording each result and its time, compare a run with a golden one.
+    Corpus {
+        #[command(subcommand)]
+        op: corpus::Op,
+    },
+    /// Prepare, map and bind a title executable; with --execute, run it.
+    Run {
+        exe: PathBuf,
+        /// What unimplemented imports do when called.
+        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
+        unimplemented: Unimplemented,
+        /// Disable host pass-through (everything must be implemented by us).
+        #[arg(long)]
+        strict: bool,
+        /// Actually start the title. Without it, stop after binding.
+        #[arg(long)]
+        execute: bool,
+        /// The console model the title sees (device type, memory).
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB")]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
+        /// Arguments for the title, after `--` (it reads the whole command
+        /// line; a title that relaunches itself passes some).
+        #[arg(last = true)]
+        title_args: Vec<String>,
+    },
+    /// Show the paths the environment gives (`LARP_GAME_DIR`,
+    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
+    Config,
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
+    Nvprofile,
+    /// Make the PC key icons (keyboard and mouse art in place of the
+    /// controller's, neverresetbr/iconicpink-blue's design) from the game's
+    /// own files, only read, into a folder of the cache, and beside them the
+    /// mouse and keyboard bindings whose keys are the icons'. `run` takes
+    /// them with `LARP_PC_ICONS=<folder>` and `LARP_MNK_BINDINGS=<the
+    /// folder's bindings.ini>` (both printed at the end).
+    PcIcons {
+        /// The game's folder (the one with data.rpf); default `LARP_GAME_DIR`.
+        #[arg(long, value_name = "DIR")]
+        game_dir: Option<PathBuf>,
+        /// The icons' folder; default `<LARP_CACHE_DIR>\pc-icons`. The
+        /// icons are made again only when the game's files changed.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// The player's bindings.ini, which the icons' bindings are made
+        /// from (made again at every call); default: larp's defaults.
+        #[arg(long, value_name = "FILE")]
+        bindings: Option<PathBuf>,
+        /// Make the icons again even when they are there.
+        #[arg(long)]
+        force: bool,
+        /// Also write every step's output into this folder, for checks
+        /// (the drawings hold the game's letter shapes: keep them local).
+        #[arg(long, value_name = "DIR")]
+        dump: Option<PathBuf>,
+    },
+    /// Time the host driver's creation of pipelines a run listed, in the
+    /// order a plan gives, on a device of its own: no title, no window, no
+    /// draw (`larp-gpu` `pipeline/host/variant_bench.rs`). For whether the
+    /// second to Nth graphics state of one shader set is compiled again.
+    /// Reads the lists, writes only its output files.
+    VariantBench {
+        /// The folder of created-pipelines.bin and created-shaders.bin (only read).
+        #[arg(long, value_name = "DIR")]
+        pipelines: PathBuf,
+        /// Lines of: step, record number, key or -, label, and optionally
+        /// changes to the state (`cull=1;bias=100,0,1.5`), tab-separated.
+        #[arg(long, value_name = "FILE")]
+        plan: PathBuf,
+        /// The rows (beside it: .load.tsv, .translate.tsv).
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// 0: the plan's steps in turn, the lines of one step at the same
+        /// moment on a thread each. n: n threads take the lines in order.
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+        /// Keep every pipeline until the end (the game releases one made
+        /// only for its blob at once).
+        #[arg(long)]
+        keep: bool,
+        /// Do not ask each pipeline's cached blob (the game does).
+        #[arg(long)]
+        no_blob: bool,
+        /// Turn Direct3D's and the driver's shader caches off first (needs
+        /// developer mode).
+        #[arg(long)]
+        no_driver_cache: bool,
+        /// The driver's background work: 0 allowed, 1 with intrusive
+        /// measurements, 2 none, 3 no profiling by the system (2 and 3 need
+        /// developer mode). Not given: nothing is set.
+        #[arg(long, value_name = "MODE")]
+        background_mode: Option<i32>,
+        /// Write every blob into this folder (the driver's compiled code of
+        /// the title's shaders: keep it local).
+        #[arg(long, value_name = "DIR")]
+        blobs: Option<PathBuf>,
+        /// Pipelines with a depth bias made without it and with the flag
+        /// for a bias the draws set, if the device has it.
+        #[arg(long)]
+        dynamic_bias: bool,
+        /// The process's CPU time is watched this long after the last creation.
+        #[arg(long, value_name = "MS", default_value_t = 3000)]
+        settle_ms: u64,
+        /// Written when the shaders are translated, before D3D12 is touched.
+        #[arg(long, value_name = "FILE")]
+        ready: Option<PathBuf>,
+        /// Waited for, after `--ready`, before D3D12 is touched.
+        #[arg(long, value_name = "FILE")]
+        go: Option<PathBuf>,
+        /// The host's widest wave, which the translation follows (checked).
+        #[arg(long, default_value_t = 32)]
+        wave: u32,
+        /// The null slot of the game's view heap on this host (checked).
+        #[arg(long, default_value_t = 999_999)]
+        view_null_slot: u32,
+        /// Threads translating.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+        /// Stop before the device: read the plan and translate only.
+        #[arg(long)]
+        dry: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Unimplemented {
+    Trap,
+    Zero,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Console {
+    SeriesX,
+    SeriesS,
+}
+
+fn main() -> Result<()> {
+    larp_core::logging::init();
+    larp_tracy::thread_name("larp-main");
+    larp_tracy::wait_for_profiler();
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return play::run(play::Args::default());
+    };
+    match command {
+        Command::Play {
+            series_s,
+            series_x,
+            ask,
+            intro,
+        } => play::run(play::Args {
+            console: if series_s {
+                Some(Console::SeriesS)
+            } else if series_x {
+                Some(Console::SeriesX)
+            } else {
+                None
+            },
+            ask,
+            intro,
+        }),
+        Command::Inspect {
+            file,
+            imports,
+            exports,
+        } => inspect::run(&file, imports, exports),
+        Command::Census {
+            paths,
+            strict,
+            missing,
+        } => census::run(paths, strict, missing),
+        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
+        Command::ShaderInfo {
+            paths,
+            verbose,
+            disasm,
+        } => shader::run(paths, verbose || disasm, disasm),
+        Command::Translate {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
+            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                larp_hle::translate_as_host(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::Corpus { op } => corpus::command(op),
+        Command::Run {
+            exe,
+            unimplemented,
+            strict,
+            execute,
+            console,
+            stream_budget,
+            card_budget,
+            title_args,
+        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        Command::Config => show_config(),
+        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::PcIcons {
+            game_dir,
+            out,
+            bindings,
+            force,
+            dump,
+        } => pc_icons::command(game_dir, out, bindings, force, dump),
+        Command::VariantBench {
+            pipelines,
+            plan,
+            out,
+            workers,
+            keep,
+            no_blob,
+            no_driver_cache,
+            background_mode,
+            blobs,
+            dynamic_bias,
+            settle_ms,
+            ready,
+            go,
+            wave,
+            view_null_slot,
+            jobs,
+            dry,
+        } => larp_gpu::pipeline::variant_bench::run(larp_gpu::pipeline::variant_bench::Args {
+            pipelines,
+            plan,
+            out,
+            workers,
+            keep,
+            no_blob,
+            no_driver_cache,
+            background_mode,
+            blobs,
+            dynamic_bias,
+            settle_ms,
+            ready,
+            go,
+            wave,
+            view_null_slot,
+            jobs,
+            dry,
+        }),
+    }
+}
+
+fn show_config() -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let game = match &cfg.game_dir {
+        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    };
+    println!("game_dir    : {game}");
+    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("data_dir    : {}", cfg.data_dir.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+        if let Err(e) = larp_core::ensure_outside_repo(p) {
+            println!("POLICY VIOLATION: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let game = larp_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
+}

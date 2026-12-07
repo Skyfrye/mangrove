@@ -1,0 +1,19 @@
+# The translator's output versions (`larp_shader::output_version`; `larp-gpu` `shader_cache`).
+#
+# One line per translator a full run of the corpus checked:
+#   <version> nv=<digest> amd=<digest> sources=<digest>
+# nv, amd: `larp corpus digest` of a whole-corpus run with that host's settings (`larp corpus run
+#   --host nv`, `--host amd`), every LARP_ translation switch unset (`larp_shader::SWITCHES`);
+# sources: the translator's `larp_shader::sources_digest` (the BLAKE3 of its sources' text).
+# Lines with the same digests have the same version (every translation the same bytes); an output
+# not seen before gets the next number.
+#
+# A build whose translator is named here keeps its cached translations by its line's digests: a
+# rebuild that changes no translation keeps every player's shader cache. Any other build keeps
+# them by its sources, as before (a change of the translator's text translates everything again),
+# and so does any build run with a translation switch set.
+#
+# Written by `larp corpus check-version <run-nv> <run-amd> --containers <dir> --write <this file>`
+# from runs of the build that is to ship (its translator as merged). Hashes of hashes: no game
+# bytes.
+1 nv=08128d3509012e5a8d8b0bf0e946bac7 amd=facb6f9b62bec91c8b26a8263811fccf sources=02d16664c74fbeda42fb769df37182c4c35671c2bac62d363fdfd3892f6d3f46
