@@ -42,8 +42,8 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -53,7 +53,7 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -184,7 +184,10 @@ fn stands_at_value(stands: bool) {
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("larp-value-wait".into()).spawn(watch_values) {
+            if let Err(e) = std::thread::Builder::new().name("larp-value-wait".into()).spawn(|| {
+                crate::host::set_thread_priority(2);
+                watch_values();
+            }) {
                 tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
             }
         });
@@ -256,8 +259,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -347,8 +351,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -452,8 +456,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.as_this(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -490,19 +494,21 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
-            }
+            Some(Held::Wait(fence, value)) => format!(
+                "a wait for the fence {:#x} to reach {value} (now {})",
+                fence.addr(),
+                crate::fence::value(fence.as_this())
+            ),
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{:#x} to {value} (now {})", fence.addr(), crate::fence::value(fence.as_this())))
                 }
                 _ => None,
             })
@@ -622,6 +628,27 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+/// Diagnostic `LARP_SUBMIT_DELAY_US`: a spin of that long in the title's
+/// first ExecuteCommandLists of each frame (does the submit thread pace
+/// the frame?).
+fn submit_delay() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let us = *US.get_or_init(|| std::env::var("LARP_SUBMIT_DELAY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if us == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    while std::time::Instant::now() < end {
+        std::hint::spin_loop();
+    }
+}
+
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
@@ -632,6 +659,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        submit_delay();
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
@@ -724,12 +752,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -763,7 +791,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };

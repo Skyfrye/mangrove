@@ -15,12 +15,18 @@
 //! `names-<identity>.bin` beside the blobs: [`TAG`], the identity (32
 //! bytes), then records of the key's 16 bytes and the name's 16. The
 //! identity ([`identity`]) is everything the name follows from that the key
-//! does not hold: our executable's bytes, the translator's identity
+//! does not hold: this crate's sources (`build.rs`: the code that makes the
+//! host description and hashes it), the translator's identity
 //! (`shader_cache`: its sources, settings and switches), the replacement
 //! shaders and the switches of the translation and of the host's debugging.
-//! Another build, a changed replacement or a translator switch has a file
-//! of its own, and checks every pipeline again the old way; the newest few
-//! files are kept, so switching between two set-ups stays quick.
+//! A build that changed any of them, a changed replacement or a translator
+//! switch has a file of its own, and checks every pipeline again the old
+//! way; a build that changed only other crates (input, settings, the
+//! title's hooks) keeps the file, so a tester's first start of a new build
+//! does not check the ~120,000 pipelines again. The newest few files are
+//! kept, so switching between two set-ups stays quick. A name the file has
+//! wrong is no worse than before: the pipeline's first draw names it anew
+//! (`blob_names_changed` counts those) and makes it.
 //!
 //! At the start ([`load`], on the thread that queues the listed pipelines,
 //! and on the workers, which wait for it) the file is read and the blobs'
@@ -112,15 +118,24 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What a pipeline's name follows from besides its key: our executable's
-/// bytes, the translator's identity (`shader_cache`), the replacement
-/// shaders (`shader_replace`), the switches of the translation and of the
-/// host's debugging, and the blobs' folder. `None` if the executable cannot
-/// be read.
+/// What a pipeline's name follows from besides its key: this crate's
+/// sources (`LARP_GPU_SOURCES_DIGEST`, from `build.rs`), the translator's
+/// identity (`shader_cache`), the replacement shaders (`shader_replace`, by
+/// their contents, not where they are read from),
+/// the switches of the translation and of the host's debugging, and the
+/// blobs' folder. `LARP_PIPELINE_NAMES_BY_EXE=1` takes our executable's
+/// bytes in place of the sources, as before. `None` if that executable
+/// cannot be read.
 fn identity(entries: &Path) -> Option<[u8; 32]> {
-    let exe = std::env::current_exe().ok()?;
-    let bytes = std::fs::read(&exe).ok()?;
-    let exe = blake3::hash(&bytes);
+    let exe = if std::env::var("LARP_PIPELINE_NAMES_BY_EXE").is_ok_and(|v| v.trim() == "1") {
+        let exe = std::env::current_exe().ok()?;
+        blake3::hash(&std::fs::read(&exe).ok()?)
+    } else {
+        let mut h = blake3::Hasher::new();
+        h.update(b"larp-gpu sources ");
+        h.update(env!("LARP_GPU_SOURCES_DIGEST").as_bytes());
+        h.finalize()
+    };
     let translator = crate::shader_cache::identity();
     let replacements = crate::shader_replace::digest();
     let mut switches: Vec<(String, String)> = std::env::vars_os()
@@ -130,6 +145,9 @@ fn identity(entries: &Path) -> Option<[u8; 32]> {
                 .iter()
                 .any(|p| k.starts_with(p))
         })
+        // Where the replacements come from is not what they are: their digest is
+        // (`shader_replace::digest`, the same for a folder and the program's own set).
+        .filter(|(k, _)| k != "LARP_SHADER_REPLACE")
         .collect();
     switches.sort();
     Some(identity_of(

@@ -127,6 +127,12 @@ pub(crate) struct Pending {
     /// The rules of `LARP_PIPELINE_FILL_FIRST` it meets (0: none, or no rule
     /// is set): queued in [`C_FIRST`] then, unless it is likely.
     fill: AtomicU8,
+    /// For a compute pipeline: whether it is in the known-dispatched set
+    /// (built-in seed, local `drawn-pipelines.bin`, or all compute when
+    /// `LARP_PIPELINE_COMPUTE_DISPATCHED=0`). Dispatched compute pipelines go
+    /// to [`C_COMPUTE`] (needed before the world); others go to
+    /// [`C_COMPUTE_BG`] (first of the background work).
+    dispatched_compute: bool,
 }
 
 /// [`Pending::origin`]: listed by an earlier run (`super::created`); created
@@ -183,6 +189,8 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+        let dispatched_compute = is_compute && is_dispatched_compute(&key);
         Pending {
             shaders,
             graphics,
@@ -192,6 +200,7 @@ impl Pending {
             drawn_any: drawn_any(&key),
             likely: AtomicU8::new(0),
             fill: AtomicU8::new(0),
+            dispatched_compute,
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -228,6 +237,7 @@ impl Pending {
             drawn_any: drawn_any(&key),
             likely: AtomicU8::new(0),
             fill: AtomicU8::new(0),
+            dispatched_compute: false,
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -317,8 +327,13 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One of the drawn list ([`admit`]) is made from its blob and kept
         // below.
-        let unasked = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let admitted = unasked && self.rank.is_some() && admit();
+        // A compute pipeline is made and kept: every one by default
+        // ([`keep_all_computes`]), else those the title dispatched before
+        // (brief E) while the others only warm their blob, as unasked graphics.
+        let keep_compute = self.keeps_compute();
+        let unasked = !keep_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let keep_quad = unasked && !self.computes() && self.base.is_some() && admit_quad();
+        let admitted = unasked && !self.computes() && (keep_quad || (self.rank.is_some() && admit()));
         let warming = unasked && !admitted;
         super::blobs::set_asked(self.asked.load(Ordering::Relaxed) != u64::MAX);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -380,7 +395,7 @@ impl Pending {
                 NOT_PREWARMED_ASKED_US.fetch_add(us, Ordering::Relaxed);
             }
         }
-        let compute = made.is_some() && self.computes();
+        let compute = made.is_some() && (self.keeps_compute() || (self.computes() && self.asked.load(Ordering::Relaxed) != u64::MAX));
         let keep = made.is_none() || compute || admitted || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -398,7 +413,7 @@ impl Pending {
                 (false, false) => &KEPT_FOR_DRAWS,
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if unasked && made.is_some() {
+            if unasked && made.is_some() && !keep_quad {
                 KEPT_BLOB_BYTES.fetch_add(blob_bytes, Ordering::Relaxed);
             }
             let _ = self.made.set(made);
@@ -476,6 +491,12 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether it is a compute pipeline kept once made, asked for or not: every compute
+    /// ([`keep_all_computes`]), or with that off those the title dispatched in an earlier run.
+    fn keeps_compute(&self) -> bool {
+        self.computes() && (self.dispatched_compute || keep_all_computes())
+    }
+
     /// What kind of pipeline it is, for the slow pipelines' lines.
     fn kind(&self) -> &'static str {
         match (self.computes(), self.base.is_some(), self.shaders.iter().any(|s| s.stage == "mesh")) {
@@ -536,17 +557,34 @@ impl Pending {
     /// while its pipeline is made can stay out of a shadow map the title
     /// does not draw again every frame.
     fn lasting(&self) -> bool {
+        self.lasting_besides_depth() || (self.depth_only() && depth_wait_on())
+    }
+
+    /// [`Self::lasting`] for a reason other than writing depth alone.
+    fn lasting_besides_depth(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
             || (self.shaders.iter().any(|s| s.cull) && crate::cullfirst::on())
             || (self.shaders.iter().any(|s| s.once) && crate::onetime::on())
-            || (self.depth_only() && depth_wait_on())
+    }
+
+    /// Lasting for writing depth alone ([`depth_wait_on`]), in the world: its draws take
+    /// the bounded depth wait ([`wait_depth`]), not the wait for every pipeline
+    /// ([`waits_for_all`]).
+    fn depth_bounded(&self) -> bool {
+        IN_WORLD.load(Ordering::Relaxed) && self.depth_only() && depth_wait_on() && !self.lasting_besides_depth()
     }
 
     /// Whether it is a graphics pipeline writing depth alone (shadow maps,
     /// depth pre-passes).
+    /// Writes depth only; a quad mask variant (no state of its own) is what
+    /// its base is, so a dithered shadow caster's variant waits as one.
     fn depth_only(&self) -> bool {
-        self.graphics.as_ref().is_some_and(|g| g.depth_only())
+        match (&self.graphics, &self.base) {
+            (Some(g), _) => g.depth_only(),
+            (None, Some(base)) => base.depth_only(),
+            (None, None) => false,
+        }
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -647,6 +685,21 @@ fn ms_of(d: Duration) -> u32 {
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+
+/// Every compute pipeline made is kept, not only those the title dispatched in an earlier run
+/// (`LARP_KEEP_ALL_COMPUTE=0`: those only, the others made for their blobs and released, as
+/// before). A tester's run of build 15b (RTX 4070 Ti 12 GB, 12-08): three computes made at the
+/// start for their blobs and released were asked for in the world and created again from their
+/// blobs on the draw path, 8.4, 2.2 and 2.6 s of a frozen picture each; 2,689 computes in all,
+/// 1,183 kept. Computes are small beside graphics pipelines.
+fn keep_all_computes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_ALL_COMPUTE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "pipelines: every compute pipeline made is kept (LARP_KEEP_ALL_COMPUTE=0: only those the title dispatched before)");
+        on
+    })
+}
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Graphics pipelines of the drawn list kept with nothing asking for them
 /// ([`admit`]), and the bytes of the blobs they were made from (what a
@@ -780,20 +833,65 @@ fn drawn_rank(key: &str) -> Option<u32> {
 ///   rule the firsts come before the other states. Not for quad mask
 ///   variants (their pixel stage is another translation), and not one of
 ///   `all`.
+/// Parses an on-by-default boolean switch: enabled unless set to `0` or `off`
+/// (case-insensitive).
+fn parse_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
+/// `LARP_PIPELINE_COMPUTE_DISPATCHED` (on by default when the built-in seed has
+/// a compute list; `0` or `off` disables): only compute pipelines seen
+/// dispatched in earlier runs (built-in seed or local `drawn-pipelines.bin`)
+/// stand in [`C_COMPUTE`] as needed before the world. The remaining ~1,398
+/// never-dispatched compute pipelines stand in [`C_COMPUTE_BG`] (the first of
+/// the background work once the world opens), saving ~170 s on a cold first
+/// start without dropping any dispatch (an unlisted dispatch still waits and
+/// compiles on demand, and [`records_compute`] records it for the next start).
+fn compute_dispatched_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_default_on(std::env::var("LARP_PIPELINE_COMPUTE_DISPATCHED").ok().as_deref())
+            && super::seed::has_compute_list();
+        tracing::info!(
+            on,
+            seed_drawn = super::seed::counts().0,
+            seed_compute = super::seed::counts().1,
+            "LARP_PIPELINE_COMPUTE_DISPATCHED: only known-dispatched compute pipelines are needed on the loading \
+             screen; others go to the front of the background work (default on when seed present; =0 to wait for all compute)"
+        );
+        on
+    })
+}
+
+/// Whether a compute pipeline with `key` is counted as dispatched (needed on
+/// the loading screen and kept resident): always true when
+/// [`compute_dispatched_only`] is off, otherwise when present in the built-in
+/// compute seed or recorded locally in `drawn-pipelines.bin`.
+fn is_dispatched_compute(key: &str) -> bool {
+    !compute_dispatched_only()
+        || super::seed::is_dispatched_compute(key)
+        || super::drawn::has_local_key(key)
+}
+
 const LIKELY_DRAWN: u8 = 1;
 const LIKELY_SHADERS: u8 = 2;
 const LIKELY_MESH: u8 = 4;
 const LIKELY_LASTING: u8 = 8;
 const LIKELY_FEW: u8 = 16;
 const LIKELY_FIRST: u8 = 32;
+/// Depth-only graphics/mesh pipelines (shadow maps, depth pre-passes): kept
+/// separate from [`LIKELY_LASTING`] so `lasting` only pulls in true one-shot
+/// lasting pipelines (~20: skin bake, cullfirst, onetime) rather than all ~7,979
+/// depth-only pipelines. Not part of `all`.
+const LIKELY_DEPTH: u8 = 64;
 /// What `all` names: each of them names pipelines likely to be drawn
-/// (`first` does not).
+/// (`first` and `depth` do not).
 const LIKELY_ALL: u8 = LIKELY_DRAWN | LIKELY_SHADERS | LIKELY_MESH | LIKELY_LASTING | LIKELY_FEW;
 
 /// The rules a value of `LARP_PIPELINE_LIKELY` names (`drawn`, `shaders`,
-/// `mesh`, `lasting`, `few`, `first`, separated by commas; `all` or `1`:
-/// every one but `first`; `0`, `off` or nothing: none), and the words it
-/// holds that name none.
+/// `mesh`, `lasting`, `few`, `first`, `depth`, separated by commas; `all` or
+/// `1`: every one but `first` and `depth`; `0`, `off` or nothing: none), and
+/// the words it holds that name none.
 fn parse_likely(value: &str) -> (u8, Vec<String>) {
     let mut rules = 0;
     let mut unknown = Vec::new();
@@ -805,6 +903,7 @@ fn parse_likely(value: &str) -> (u8, Vec<String>) {
             "lasting" => rules |= LIKELY_LASTING,
             "few" => rules |= LIKELY_FEW,
             "first" => rules |= LIKELY_FIRST,
+            "depth" => rules |= LIKELY_DEPTH,
             "all" | "1" => rules |= LIKELY_ALL,
             "0" | "off" => {}
             _ => unknown.push(word),
@@ -813,25 +912,33 @@ fn parse_likely(value: &str) -> (u8, Vec<String>) {
     (rules, unknown)
 }
 
+/// Parses a rules switch (`LARP_PIPELINE_LIKELY`, `LARP_PIPELINE_FILL_FIRST`)
+/// with a `default` bitmask used only when the env var is unset; setting the
+/// var to `0`, `off`, or empty explicitly disables all rules.
+fn parse_rules_or_default(value: Option<&str>, default: u8) -> (u8, Vec<String>) {
+    match value {
+        Some(v) => parse_likely(v),
+        None => (default, Vec::new()),
+    }
+}
+
 /// `LARP_PIPELINE_LIKELY=<rules>` ([`parse_likely`]): the pipelines its
 /// rules name ([`LIKELY_DRAWN`] and the others) are queued in a class of
 /// their own, [`C_LIKELY`], made after the drawn list's and before the
-/// title's other creations, the listed and the quad mask variants made
-/// ahead, and counted as needed by the loading screen's needed-only wait
-/// (`LARP_PIPELINE_WAIT_NEEDED=1`, [`waits_for_needed_only`]): with both, a
-/// first start makes the compute pipelines, the drawn list's and the likely
-/// ones before the world and the rest in the background behind it. Alone it
-/// only changes the order they are made in. None by default: nothing is
-/// likely, the class stays empty.
+/// background work, and counted as needed by the loading screen's needed-only
+/// wait (`LARP_PIPELINE_WAIT_NEEDED`). Defaults to `lasting` (decoration bake,
+/// culling chain, one-time passes — not all ~7,979 depth-only pipelines, which
+/// are covered by the drawn seed and bounded `wait_depth`); `=0` or `=off`
+/// disables it.
 fn likely_rules() -> u8 {
     static RULES: OnceLock<u8> = OnceLock::new();
     *RULES.get_or_init(|| {
-        let Ok(value) = std::env::var("LARP_PIPELINE_LIKELY") else { return 0 };
-        let (rules, unknown) = parse_likely(&value);
+        let env = std::env::var("LARP_PIPELINE_LIKELY").ok();
+        let (rules, unknown) = parse_rules_or_default(env.as_deref(), LIKELY_LASTING);
         if !unknown.is_empty() {
             tracing::warn!(
                 ?unknown,
-                "LARP_PIPELINE_LIKELY: expects drawn, shaders, mesh, lasting, few, first, all; these words are ignored"
+                "LARP_PIPELINE_LIKELY: expects drawn, shaders, mesh, lasting, few, first, depth, all; these words are ignored"
             );
         }
         if rules != 0 {
@@ -842,10 +949,11 @@ fn likely_rules() -> u8 {
                 lasting = rules & LIKELY_LASTING != 0,
                 few = rules & LIKELY_FEW != 0,
                 first = rules & LIKELY_FIRST != 0,
+                depth = rules & LIKELY_DEPTH != 0,
                 few_max = few_max(),
                 needed_only_wait = waits_for_needed_only(),
                 "LARP_PIPELINE_LIKELY: the pipelines these rules name are made after the drawn list's and before the \
-                 rest, and are needed by the loading screen's needed-only wait (LARP_PIPELINE_WAIT_NEEDED=1)"
+                 rest, and are needed by the loading screen's needed-only wait (default: lasting; =0 to disable)"
             );
         }
         rules
@@ -855,28 +963,20 @@ fn likely_rules() -> u8 {
 /// `LARP_PIPELINE_FILL_FIRST=<rules>` (the rules and words of
 /// `LARP_PIPELINE_LIKELY`, [`parse_likely`]): the pipelines its rules name
 /// that are not likely ([`likely_rules`]) are background work still, made
-/// once the world is up on the background's workers at its priority, but
-/// the first of it ([`C_FIRST`]): before the title's other creations, the
-/// listed and the quad mask variants made ahead, those of the `drawn`,
-/// `shaders`, `lasting`, `few` and `first` rules before those of the `mesh`
-/// rule alone ([`fill_tier`]). Not needed by the loading screen's wait. So a pipeline
-/// a draw asks for in a place no recorded run went to is more often made
-/// already, or has its blob.
-///
-/// Of the 446 title pipelines the 39 runs after a cache's first drew with
-/// for the first time, 109 were made of shaders its first run had drawn
-/// with (3,726 pipelines not drawn by it are: 2.9% of them were drawn
-/// later), 340 had a mesh stage (33,844: 1.0%), and 78 neither (some 54,000:
-/// 0.14%). None by default: the class stays empty.
+/// once the world is up on the background's workers at its priority, right
+/// after [`C_COMPUTE_BG`] and before the title's other creations, the listed
+/// and the quad mask variants made ahead. Defaults to `few,first` (order-only:
+/// small graphics shader sets and the first state of every remaining shader set
+/// compile ahead of duplicate state variants); `=0` or `=off` disables it.
 fn fill_rules() -> u8 {
     static RULES: OnceLock<u8> = OnceLock::new();
     *RULES.get_or_init(|| {
-        let Ok(value) = std::env::var("LARP_PIPELINE_FILL_FIRST") else { return 0 };
-        let (rules, unknown) = parse_likely(&value);
+        let env = std::env::var("LARP_PIPELINE_FILL_FIRST").ok();
+        let (rules, unknown) = parse_rules_or_default(env.as_deref(), LIKELY_FEW | LIKELY_FIRST);
         if !unknown.is_empty() {
             tracing::warn!(
                 ?unknown,
-                "LARP_PIPELINE_FILL_FIRST: expects drawn, shaders, mesh, lasting, few, first, all; these words are ignored"
+                "LARP_PIPELINE_FILL_FIRST: expects drawn, shaders, mesh, lasting, few, first, depth, all; these words are ignored"
             );
         }
         if rules != 0 {
@@ -887,8 +987,9 @@ fn fill_rules() -> u8 {
                 lasting = rules & LIKELY_LASTING != 0,
                 few = rules & LIKELY_FEW != 0,
                 first = rules & LIKELY_FIRST != 0,
+                depth = rules & LIKELY_DEPTH != 0,
                 few_max = few_max(),
-                "LARP_PIPELINE_FILL_FIRST: the pipelines these rules name are the first of the background work"
+                "LARP_PIPELINE_FILL_FIRST: the pipelines these rules name are the first of the graphics/mesh background work (default: few,first; =0 to disable)"
             );
         }
         rules
@@ -904,7 +1005,7 @@ fn rules_read() -> u8 {
 /// Where a pipeline that meets the rules `met` stands in [`C_FIRST`]: 0
 /// before 1.
 fn fill_tier(met: u8) -> u32 {
-    u32::from(met & (LIKELY_DRAWN | LIKELY_SHADERS | LIKELY_LASTING | LIKELY_FEW | LIKELY_FIRST) == 0)
+    u32::from(met & (LIKELY_DRAWN | LIKELY_SHADERS | LIKELY_LASTING | LIKELY_FEW | LIKELY_FIRST | LIKELY_DEPTH) == 0)
 }
 
 /// `LARP_PIPELINE_FEW_MAX=<n>` (8): the most pipelines that may have a
@@ -984,12 +1085,15 @@ struct Facts {
     shaders_drawn: bool,
     /// It has a mesh stage.
     mesh: bool,
-    /// [`Pending::lasting`].
+    /// [`Pending::lasting_besides_depth`] (skin bake, cullfirst, onetime —
+    /// excluding general depth-only pipelines).
     lasting: bool,
     /// Few pipelines have its shaders ([`few`]).
     few: bool,
     /// The first seen with its shaders ([`first_of_set`]).
     first: bool,
+    /// [`Pending::depth_only`] (shadow maps, depth pre-passes).
+    depth: bool,
 }
 
 /// The rules of `rules` a pipeline of these facts meets (0: none, it is not
@@ -1016,6 +1120,9 @@ fn likely(rules: u8, f: Facts) -> u8 {
     }
     if f.first && !f.variant {
         met |= LIKELY_FIRST;
+    }
+    if f.depth && !f.variant {
+        met |= LIKELY_DEPTH;
     }
     met & rules
 }
@@ -1055,9 +1162,10 @@ fn judge(p: &Pending, counted: bool) -> u8 {
             drawn: p.drawn_any,
             shaders_drawn,
             mesh: p.shaders.iter().any(|s| s.stage == "mesh"),
-            lasting: p.lasting(),
+            lasting: p.lasting_besides_depth(),
             few,
             first,
+            depth: p.depth_only(),
         },
     )
 }
@@ -1256,6 +1364,29 @@ fn admit() -> bool {
     false
 }
 
+/// Default commit-headroom floor (4 GiB) below which quad mask variant
+/// retention pauses (upstream #1640).
+const QUAD_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Whether a quad mask variant is kept resident once made when nothing has
+/// asked for it yet (upstream #1640): yes, unless opted out
+/// (`LARP_KEEP_QUAD_VARIANTS=0`) or Windows commit headroom falls below 4 GiB.
+fn admit_quad() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_KEEP_QUAD_VARIANTS").ok().as_deref() != Some("0")
+    });
+    if !on || KEEP_FULL.load(Ordering::Relaxed) {
+        return false;
+    }
+    let now = memory();
+    keeps_quad_variant(true, commit_low(now.commit_available, QUAD_LOW_COMMIT_HEADROOM_BYTES))
+}
+
+fn keeps_quad_variant(is_quad_variant: bool, commit_is_low: bool) -> bool {
+    is_quad_variant && !commit_is_low
+}
+
 /// The host refused a creation made only to keep its pipeline: at the
 /// eighth, keeping stops, said once (one the host refuses whatever its
 /// memory is not reason enough).
@@ -1318,22 +1449,18 @@ static DRAWN_FOUND: AtomicU64 = AtomicU64::new(0);
 static DRAWN: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static DRAWN_NEW: AtomicBool = AtomicBool::new(false);
 
-/// `LARP_PIPELINE_RECORD_COMPUTE=1`: the drawn list also records the
-/// compute pipelines dispatches ask for, with the frames they are
-/// dispatched in. By default it holds graphics and mesh pipelines only, and
-/// no file says which of the title's compute pipelines (2,682 in one cache,
-/// every one made before the world and kept) a run dispatched: with this, a
-/// run's list does, for counting them. A list recorded with it gives its
-/// compute pipelines a place among the drawn ([`drawn_rank`]), which
-/// changes nothing for them (a compute pipeline is of [`C_COMPUTE`], and
-/// kept, in any case) but counts them among the [`keep_max`] most drawn.
+/// `LARP_PIPELINE_RECORD_COMPUTE` (on by default; `=0` or `=off` disables):
+/// the drawn list also records the compute pipelines dispatches ask for, so any
+/// newly-encountered compute pipeline becomes needed on the next start
+/// ([`is_dispatched_compute`]).
 fn records_compute() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_RECORD_COMPUTE").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("LARP_PIPELINE_RECORD_COMPUTE=1: the drawn list also records the compute pipelines dispatched");
-        }
+        let on = parse_default_on(std::env::var("LARP_PIPELINE_RECORD_COMPUTE").ok().as_deref());
+        tracing::info!(
+            on,
+            "LARP_PIPELINE_RECORD_COMPUTE: the drawn list also records the compute pipelines dispatched (default on; =0 to disable)"
+        );
         on
     })
 }
@@ -1393,14 +1520,28 @@ pub(crate) fn report_draw_path() {
     let now = memory();
     tracing::info!(
         "pipelines made on the draw path since the last line: {graphics} graphics, {compute} compute, {ms} ms of \
-         waits for them (all threads), {} since the start; kept with nothing asking: {} of the drawn list; private {} \
-         MB, working set {} MB, PC in use {} MB",
+         waits for them (all threads), {} since the start; kept with nothing asking: {} of the drawn list; depth-only \
+         waits since the start: {} made, {} cut short; private {} MB, working set {} MB, PC in use {} MB",
         ON_DRAW_PATH_ALL.load(Ordering::Relaxed),
         KEPT_DRAWN.load(Ordering::Relaxed),
+        DEPTH_WAITS[0].load(Ordering::Relaxed),
+        DEPTH_WAITS[1].load(Ordering::Relaxed),
         mb(now.private),
         mb(now.working_set),
         mb(now.system_in_use),
     );
+    if IN_WORLD.load(Ordering::Relaxed) {
+        static MADE_AT_LINE: AtomicU64 = AtomicU64::new(u64::MAX);
+        let made = FINISHED.load(Ordering::Relaxed);
+        let before = MADE_AT_LINE.swap(made, Ordering::Relaxed);
+        tracing::info!(
+            "pipelines in the world since the last line: {} made, {} queued or being made ({} being made now); {}",
+            if before == u64::MAX { 0 } else { made.saturating_sub(before) },
+            WAITING.load(Ordering::Relaxed),
+            BUSY.load(Ordering::Relaxed),
+            background_note()
+        );
+    }
     say_every_minute();
 }
 
@@ -1477,8 +1618,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if skips(p) {
             // Made by a worker (`URGENT`), waited for briefly in the frame
             // of its first ask only; its draws are skipped until it is made
-            // (a quad mask variant's are drawn with its base meanwhile, and
-            // with `LARP_PIPELINE_VARIANT_NO_WAIT` it takes none of the wait).
+            // (a non-lasting quad mask variant never waits by default and
+            // draws with its base meanwhile; `LARP_QUAD_VARIANT_WAIT=1` or
+            // `LARP_PIPELINE_VARIANT_NO_WAIT=0` restores the brief wait).
             if waits_briefly(p.asked.load(Ordering::Relaxed) == frame, p.base.is_some(), variant_no_wait_on()) {
                 wait_briefly(p, frame);
             }
@@ -1486,6 +1628,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.flags.fetch_or(SKIPPED, Ordering::Relaxed);
                 SKIPS.fetch_add(1, Ordering::Relaxed);
             }
+        } else if p.depth_bounded() {
+            // Depth-only in the world: waited for by a worker in the frame of its first ask,
+            // bounded ([`wait_depth`]), then skipped until made. The wait for every
+            // pipeline held a tester's frame 4.7 s on one made from its blob, and would make
+            // a slow one on the title's thread (one took a driver over 3 minutes).
+            if p.asked.load(Ordering::Relaxed) == frame {
+                wait_depth(p, frame);
+            }
+            if first && p.made.get().is_none() {
+                p.flags.fetch_or(SKIPPED, Ordering::Relaxed);
+                SKIPS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if p.base.is_some() && !p.lasting() && IN_WORLD.load(Ordering::Relaxed) && variant_no_wait_on() {
+            // Non-lasting quad mask variant in the world: draw with its base
+            // pipeline while workers finish making the variant (upstream
+            // #1640). Before the world it waits as any other: what the
+            // loading screen and opening sets up once stays.
         } else if waits_for_all() {
             here = wait_for(p, frame);
         } else {
@@ -2130,11 +2289,16 @@ fn queue(p: &Arc<Pending>) {
 }
 
 /// Whether `p` would only be made for its blob, and so passed over if its
-/// blob is on disk (`Pending::make`'s `warming`): a graphics or mesh
-/// pipeline nothing has asked for that is not one of the drawn list's to
-/// keep (or keeping has stopped).
+/// blob is on disk (`Pending::make`'s `warming`): a graphics/mesh pipeline (or
+/// an undispatched background compute pipeline when not every compute is
+/// kept, [`keep_all_computes`]) nothing has asked for that is not one of the
+/// drawn list's to keep (or keeping has stopped). With every compute kept, an
+/// undispatched one is queued as background work, not left out: left out at
+/// a second start (blob on disk), its first dispatch made it on the draw path
+/// from its blob, 5.0, 6.9 and 7.0 s freezes in a tester's build 15b log
+/// (12-08 20:59, RTX 4070 Ti).
 fn for_blob_only(p: &Pending) -> bool {
-    !p.computes()
+    !p.keeps_compute()
         && p.asked.load(Ordering::Relaxed) == u64::MAX
         && (p.rank.is_none() || KEEP_FULL.load(Ordering::Relaxed))
 }
@@ -2211,32 +2375,20 @@ fn variants_ahead() -> bool {
     })
 }
 
-/// `LARP_PIPELINE_VARIANTS_EXACT=1`: quad mask variants are queued at the
-/// start only for the pipelines a draw of an earlier run asked a variant of
-/// (the list's file, `super::created::quads`) and for those whose variant
-/// is in the drawn list ([`drawn_variant`]), not for every pipeline that
-/// draws to the same targets as one of them ([`listed`]); and none are
-/// queued for a target set a draw first asks a variant of in this run
-/// ([`variants_of_set`], as `LARP_QUAD_VARIANTS_AHEAD=0`). Any other variant
-/// is made when a draw first asks for it, its draws skipped meanwhile
-/// ([`skip_on`]), and is listed then.
-///
-/// By target set, one build's starts made 8,191 variants beside the 93,514
-/// pipelines listed (its names file); the draws of all the runs of that
-/// cache asked for a variant of 261 of them (its quad list). Off by
-/// default: a fading object whose variant no earlier run drew with shows a
-/// moment later.
+/// `LARP_PIPELINE_VARIANTS_EXACT` (on by default; `=0` or `=off` disables):
+/// quad mask variants are queued at the start only for the pipelines a draw of
+/// an earlier run asked a variant of (`super::created::quads`) and for those
+/// whose variant is in the drawn list or seed ([`drawn_variant`]), not for
+/// every pipeline that draws to the same targets as one of them ([`listed`]).
 fn variants_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_VARIANTS_EXACT").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!(
-                "LARP_PIPELINE_VARIANTS_EXACT=1: quad mask variants are queued at the start only for the pipelines a \
-                 draw of an earlier run asked one of and for the drawn list's, not by target set; the others are made \
-                 when a draw asks"
-            );
-        }
+        let on = parse_default_on(std::env::var("LARP_PIPELINE_VARIANTS_EXACT").ok().as_deref());
+        tracing::info!(
+            on,
+            "LARP_PIPELINE_VARIANTS_EXACT: quad mask variants are queued at the start only for asked/drawn variants, \
+             not by target set (default on; =0 to queue by target set)"
+        );
         on
     })
 }
@@ -2716,15 +2868,15 @@ pub(crate) fn made_share() -> f32 {
     if of == 0 { 1.0 } else { (made as f64 / of as f64) as f32 }
 }
 
-/// `LARP_PIPELINE_PROGRESS_NEEDED=1`, with the needed-only wait
-/// ([`waits_for_needed_only`]): the loading screen's progress and the
-/// caption show the share made of the pipelines that wait lasts for
-/// ([`NEEDED`]), not of all queued. With the needed-only wait alone the
-/// world opens at the share the needed are of all: a few in a hundred at a
-/// first start. Off by default.
+/// `LARP_PIPELINE_PROGRESS_NEEDED` (on by default when needed-only wait is on;
+/// `=0` or `=off` disables): the loading screen's progress and the caption show
+/// the share made of the needed pipelines ([`NEEDED`]), not of all queued.
 fn progress_of_needed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| waits_for_needed_only() && std::env::var("LARP_PIPELINE_PROGRESS_NEEDED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        waits_for_needed_only()
+            && parse_default_on(std::env::var("LARP_PIPELINE_PROGRESS_NEEDED").ok().as_deref())
+    })
 }
 
 /// The most needed pipelines [`made_share`] has seen left at once.
@@ -2774,19 +2926,22 @@ fn mark_needed(p: &Pending) {
     }
 }
 
-/// `LARP_PIPELINE_WAIT_NEEDED=1`, with the skipped draws on ([`skip_on`]):
-/// the loading screen's wait ([`wait_until_all_made`]) lasts only until the
-/// needed pipelines are made ([`NEEDED`]): those draws and dispatches ask
-/// for, compute pipelines and the drawn list's. The rest (the title's
-/// other creations, the listed, quad mask variants made ahead) is made on
-/// in the background once the world is up, and a draw that asks for one is
-/// skipped until a worker made it. At a first start every pipeline is
-/// compiled (minutes); at a warm start the rest is passed over in seconds.
-/// Off by default: the world can show objects drawn late for a while at a
-/// first start.
+/// `LARP_PIPELINE_WAIT_NEEDED` (on by default when skipped draws are on; `=0`
+/// or `=off` waits for all queued pipelines): the loading screen's wait
+/// ([`wait_until_all_made`]) lasts until the needed pipelines are made
+/// ([`NEEDED`]): asked pipelines, dispatched compute, drawn list (including
+/// built-in seed), and `LARP_PIPELINE_LIKELY` (`lasting`). Background pipelines
+/// compile once the world is up.
 fn waits_for_needed_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| skip_on() && std::env::var("LARP_PIPELINE_WAIT_NEEDED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let on = skip_on() && parse_default_on(std::env::var("LARP_PIPELINE_WAIT_NEEDED").ok().as_deref());
+        tracing::info!(
+            on,
+            "LARP_PIPELINE_WAIT_NEEDED: the loading screen waits for needed pipelines only (default on; =0 to wait for all)"
+        );
+        on
+    })
 }
 
 /// One left the queue made.
@@ -2890,8 +3045,9 @@ fn skip_on() -> bool {
 }
 
 /// Depth-only draws (shadow maps, depth pre-passes) are not skipped in the
-/// world while their pipeline is made: they wait as lasting draws do
-/// ([`wait_lasting`], bounded per frame). A tester's first run after the
+/// world while their pipeline is made: they wait for it in the frame of their
+/// first ask, bounded ([`wait_depth`]), then are skipped until a worker made it.
+/// A tester's first run after the
 /// translator changed (every blob made again, 8 min) had shadows missing
 /// until close to them; the second run, warm, had them.
 /// `LARP_PIPELINE_DEPTH_WAIT=0`: skipped like other draws.
@@ -2908,22 +3064,84 @@ fn depth_wait_on() -> bool {
     })
 }
 
-/// `LARP_PIPELINE_VARIANT_NO_WAIT=1` (upstream #1277; off by default): in the world, a quad
-/// mask variant not made takes none of the frame's brief wait ([`wait_briefly`],
-/// [`skip_budget`]), left to the pipelines whose draws are skipped meanwhile: a draw with it
-/// is drawn with its base pipeline until it is made (`crate::draw` `quad_pipeline`: whole,
-/// as without the mask). Lasting ones (depth-only among them) still wait, and before the
-/// world nothing changes ([`waits_for_all`]).
+/// What a frame's depth-only first asks in the world may wait in all, over the title's
+/// threads ([`wait_depth`]): `LARP_PIPELINE_DEPTH_WAIT_MS`, 1000 by default. One made from
+/// its blob takes a driver about a tenth of a second; past this its draws are skipped until
+/// made (a caster can then be missing from a cached shadow map for a while, not the frame
+/// held for seconds).
+fn depth_wait_budget() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        let ms = std::env::var("LARP_PIPELINE_DEPTH_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000);
+        tracing::info!(
+            ms,
+            "pipelines in the world: a depth-only draw waits for its pipeline in the frame of its first ask, up to \
+             this much a frame over all of them (LARP_PIPELINE_DEPTH_WAIT_MS), then is skipped until a worker made it"
+        );
+        ms
+    }))
+}
+
+/// The bounded wait of a depth-only draw in the world ([`Pending::depth_bounded`]): put at
+/// the front of the workers' queue, waited for until made or the frame's share of
+/// [`depth_wait_budget`] is gone. Never made on the title's thread.
+fn wait_depth(p: &Arc<Pending>, frame: u64) {
+    let _zone = larp_tracy::zone!("pipeline: depth-only wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let left = depth_wait_budget().saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    };
+    if left.is_zero() {
+        return;
+    }
+    bump(p);
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed().min(left);
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - waited);
+        }
+    }
+    let made = p.made.get().is_some();
+    DEPTH_WAITS[usize::from(!made)].fetch_add(1, Ordering::Relaxed);
+    if !made {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                key = %p.key,
+                frame,
+                waited_ms = waited.as_millis() as u64,
+                "pipeline: a depth-only draw's wait ended before its pipeline was made; skipped until made (the first)"
+            );
+        });
+    }
+}
+
+/// Depth-only waits in the world ([`wait_depth`]) that ended with the pipeline made, and
+/// those that did not.
+static DEPTH_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a draw skips waiting for a non-lasting quad mask variant
+/// (`Pending::quad_of`), drawing with its base pipeline meanwhile (upstream
+/// #1640: on by default). Set `LARP_QUAD_VARIANT_WAIT=1` (or
+/// `LARP_PIPELINE_VARIANT_NO_WAIT=0`) to restore waiting.
 fn variant_no_wait_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_VARIANT_NO_WAIT").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!(
-                "pipelines in the world: quad mask variants are not waited for, their base draws meanwhile                  (LARP_PIPELINE_VARIANT_NO_WAIT)"
-            );
+        let wait = std::env::var("LARP_QUAD_VARIANT_WAIT").ok().is_some_and(|v| v.trim() == "1")
+            || std::env::var("LARP_PIPELINE_VARIANT_NO_WAIT").ok().is_some_and(|v| v.trim() == "0");
+        if wait {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
-        on
+        !wait
     })
 }
 
@@ -3479,19 +3697,23 @@ const C_SOON: u8 = 0;
 const C_COMPUTE: u8 = 1;
 const C_DRAWN: u8 = 2;
 const C_LIKELY: u8 = 3;
-const C_FIRST: u8 = 4;
-const C_TITLE: u8 = 5;
-const C_LIST: u8 = 6;
-const C_VARIANT: u8 = 7;
-const C_BACKGROUND: u8 = C_FIRST;
+/// Undispatched compute pipelines (`LARP_PIPELINE_COMPUTE_DISPATCHED`): first
+/// of the background work once the world opens, ahead of graphics/mesh fill,
+/// without blocking the loading screen.
+const C_COMPUTE_BG: u8 = 4;
+const C_FIRST: u8 = 5;
+const C_TITLE: u8 = 6;
+const C_LIST: u8 = 7;
+const C_VARIANT: u8 = 8;
+const C_BACKGROUND: u8 = C_COMPUTE_BG;
 /// Not queued yet.
 const C_NONE: u8 = u8::MAX;
-const CLASSES: usize = 8;
+const CLASSES: usize = 9;
 
 /// `p`'s class ([`C_SOON`] and the others).
 fn class_of(p: &Pending) -> u8 {
     if p.computes() {
-        return C_COMPUTE;
+        return if p.dispatched_compute { C_COMPUTE } else { C_COMPUTE_BG };
     }
     if p.rank.is_some() {
         return C_DRAWN;
@@ -3668,7 +3890,10 @@ impl Drop for BackgroundSlot {
 /// Whether a worker may take background work now ([`background_limit`],
 /// and [`fill_held`] with one of its switches set).
 fn background_open() -> bool {
-    !IN_WORLD.load(Ordering::Relaxed) || (BACKGROUND_NOW.load(Ordering::Relaxed) < background_limit() && !fill_held())
+    if !IN_WORLD.load(Ordering::Relaxed) {
+        return true;
+    }
+    BACKGROUND_NOW.load(Ordering::Relaxed) < background_limit() && !fill_held()
 }
 
 /// What holds the background work back in the world, besides its count of
@@ -3690,13 +3915,15 @@ fn background_open() -> bool {
 fn fill_holds() -> (bool, u64) {
     static HOLDS: OnceLock<(bool, u64)> = OnceLock::new();
     *HOLDS.get_or_init(|| {
-        let yields = std::env::var("LARP_PIPELINE_FILL_YIELDS").is_ok_and(|v| v.trim() == "1");
+        let yields = parse_default_on(std::env::var("LARP_PIPELINE_FILL_YIELDS").ok().as_deref());
         let floor_mb = std::env::var("LARP_PIPELINE_FILL_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
         if yields || floor_mb != 0 {
             tracing::info!(
                 yields_to_needed = yields,
                 floor_mb,
-                "LARP_PIPELINE_FILL_YIELDS, LARP_PIPELINE_FILL_FREE_MB: in the world no background pipeline is begun                  while a needed one is queued or being made, or with less physical memory available than the floor"
+                "LARP_PIPELINE_FILL_YIELDS, LARP_PIPELINE_FILL_FREE_MB: in the world no background pipeline is begun \
+                 while a needed one is queued or being made, or with less physical memory available than the floor \
+                 (yields default on; LARP_PIPELINE_FILL_YIELDS=0 to disable)"
             );
         }
         (yields, floor_mb)
@@ -3775,17 +4002,22 @@ fn next(urgent: bool) -> (Arc<Pending>, bool, usize, u8, Option<BackgroundSlot>)
     // stages being compiled ([`stage_once`]).
     let mut looking = stage_once::Looking::default();
     loop {
+        // In the world the undispatched computes go ahead of the background
+        // on every worker, outside its count and its holds ([`compute_ahead`]).
+        let ahead = IN_WORLD.load(Ordering::Relaxed) && compute_ahead();
         let upto = if urgent {
             C_SOON
         } else if background_open() {
             C_VARIANT
+        } else if ahead {
+            C_COMPUTE_BG
         } else {
             // The last class before the background's ([`C_LIKELY`], which
             // is empty with no rule set: [`C_DRAWN`] then, as it was).
             C_BACKGROUND - 1
         };
         if let Some((p, asked, class)) = looking.pop(&mut queue, upto) {
-            let slot = (!asked && class >= C_BACKGROUND).then(|| {
+            let slot = (!asked && class >= C_BACKGROUND && !(ahead && class == C_COMPUTE_BG)).then(|| {
                 BACKGROUND_NOW.fetch_add(1, Ordering::Relaxed);
                 BackgroundSlot
             });
@@ -3934,10 +4166,31 @@ fn work(urgent: bool) {
         let priority = if urgent || requested || class == C_SOON || AT_PHASES.load(Ordering::Relaxed) {
             THREAD_NORMAL
         } else if class < C_BACKGROUND {
-            if LEFT.load(Ordering::Relaxed) > 0 && left_normal() { THREAD_NORMAL } else { THREAD_BELOW_NORMAL }
+            if LEFT.load(Ordering::Relaxed) > 0 && left_normal() {
+                THREAD_NORMAL
+            } else if !IN_WORLD.load(Ordering::Relaxed) && !boot_below_normal() {
+                // Before the render-phase loading wait begins (`AT_PHASES`), keep
+                // unasked compiles below the title's `lowest` (-2) boot/loading
+                // threads so they reach `frame_render_phases_create` in ~45 s
+                // instead of starving for 150-260 s while still saturating idle cores.
+                background_priority().0
+            } else {
+                THREAD_BELOW_NORMAL
+            }
+        } else if class == C_COMPUTE_BG && IN_WORLD.load(Ordering::Relaxed) && compute_ahead() {
+            // The title's compute programs no run dispatched: one it
+            // dispatches in the world first waits for its whole compile
+            // (2-7 s each), so they go ahead of the fill at the floor of
+            // the title's own priorities, not below it ([`compute_ahead`]).
+            COMPUTE_AHEAD_MADE.fetch_add(1, Ordering::Relaxed);
+            THREAD_LOWEST
         } else {
             background_priority().0
         };
+        // Background work in the world (the computes ahead of it too) on the
+        // processors apart from the title's, if it has its own
+        // ([`free_processors`]); everything else where the process may run.
+        place_worker(if IN_WORLD.load(Ordering::Relaxed) && !requested && class >= C_BACKGROUND { free_processors() } else { 0 });
         // Every time: a [`boost`] may have raised it since.
         // SAFETY: a plain call on our own thread.
         unsafe {
@@ -4000,6 +4253,56 @@ fn work(urgent: bool) {
 /// Thread priorities ([`work`]).
 const THREAD_NORMAL: i32 = 0;
 const THREAD_BELOW_NORMAL: i32 = -1;
+const THREAD_LOWEST: i32 = -2;
+
+/// In the world, the compute programs no list names as dispatched
+/// ([`C_COMPUTE_BG`]) are taken by every worker, not only by the
+/// background's few ([`background_limit`]), and whatever holds the
+/// background ([`fill_held`]); at the lowest priority, the floor of the
+/// title's own, where the background's is idle ([`work`]); and on the
+/// processors apart from the title's where it has its own
+/// ([`free_processors`]). A dispatch never is skipped: one that finds its
+/// pipeline not made waits for the whole compile, made on its own thread.
+/// A tester's first start of build 15 (32 processors, 24 workers): 28 of
+/// its 29 waits of 100 ms or more in the world were computes (2 to 4.7 s
+/// each, 6-7.5 s frames), 1.5 to 3 minutes into the world, while the
+/// background's 8 workers at idle priority were still making the
+/// undispatched computes ahead of them.
+///
+/// `LARP_PIPELINE_COMPUTE_AHEAD=0`: they are background work as the rest.
+fn compute_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PIPELINE_COMPUTE_AHEAD").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Undispatched computes ([`compute_ahead`]) made in the world.
+static COMPUTE_AHEAD_MADE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The processors a worker is bound to by [`place_worker`] (0: the
+    /// process's).
+    static PLACED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Binds the calling worker to `mask`, or to the process's processors for
+/// 0, if it is not bound so already.
+fn place_worker(mask: u64) {
+    if PLACED.get() == mask {
+        return;
+    }
+    let to = if mask == 0 { process_processors() } else { mask };
+    if to == 0 {
+        return;
+    }
+    // SAFETY: our own thread; a mask inside the process's.
+    let ok = unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        SetThreadAffinityMask(GetCurrentThread(), to as usize)
+    } != 0;
+    if ok {
+        PLACED.set(mask);
+    }
+}
 
 /// The urgent workers ([`workers`]): `LARP_PIPELINE_URGENT_WORKERS`, 2 by
 /// default (0: none, the workers alone take what draws ask for first).
@@ -4011,7 +4314,13 @@ fn urgent_count() -> usize {
 /// ([`C_BACKGROUND`]): `LARP_PIPELINE_BACKGROUND_WORKERS`, a quarter of
 /// the logical processors by default (1 at least): background compiles
 /// beside the title's threads share their cores (two threads on one core
-/// each run slower) and the PC's power.
+/// each run slower) and the PC's power. Where the title's threads have
+/// processors of their own, the background runs on the others
+/// ([`free_processors`]). Not raised while the PC has processors to spare:
+/// a tester's first start of build 15, GPU-bound at 30-33 ms a frame, went
+/// to 42-48 ms (11-16 ms preparing its frames, from 4-9) while the
+/// background's 8 workers at idle priority made some 60,000 quick graphics
+/// pipelines in 40 s.
 fn background_limit() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -4021,6 +4330,69 @@ fn background_limit() -> u64 {
             .unwrap_or((LOGICAL.load(Ordering::Relaxed) / 4) as u64)
             .max(1)
     })
+}
+
+/// The processors the title's threads are bound to (`larp_hle`'s thread
+/// placement, [`set_title_processors`]); 0: nothing is bound.
+static TITLE_PROCESSORS: AtomicU64 = AtomicU64::new(0);
+
+/// `larp_hle`'s thread placement binds the title's threads (and the
+/// layer's frame threads) to `mask`, the host's better cores: in the world
+/// the background's pipeline work runs on the process's other processors
+/// ([`free_processors`]).
+pub(crate) fn set_title_processors(mask: u64) {
+    TITLE_PROCESSORS.store(mask, Ordering::Relaxed);
+}
+
+/// The processors the process may run on (its affinity), read once.
+fn process_processors() -> u64 {
+    static MASK: OnceLock<u64> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let (mut allowed, mut system) = (0usize, 0usize);
+        // SAFETY: our own process; two sized outputs.
+        let got = unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+            GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system)
+        };
+        if got != 0 { allowed as u64 } else { 0 }
+    })
+}
+
+/// The process's processors none of the title's threads is bound to: where
+/// background pipeline work runs in the world ([`work`]); 0 when the
+/// title's threads are not bound, or that leaves fewer than 2.
+///
+/// `LARP_PIPELINE_BACKGROUND_APART=0`: background work in the world runs on
+/// all of the process's processors, as before.
+fn free_processors() -> u64 {
+    static APART: OnceLock<bool> = OnceLock::new();
+    if !*APART.get_or_init(|| !std::env::var("LARP_PIPELINE_BACKGROUND_APART").is_ok_and(|v| v.trim() == "0")) {
+        return 0;
+    }
+    let title = TITLE_PROCESSORS.load(Ordering::Relaxed);
+    let free = process_processors() & !title;
+    if title == 0 || free.count_ones() < 2 { 0 } else { free }
+}
+
+/// The background's workers in the world for the frame line: busy now and
+/// allowed, and the undispatched computes ahead of it ([`compute_ahead`]):
+/// taken so far and still queued.
+pub(crate) fn background_note() -> String {
+    let computes_queued = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).fifo[usize::from(C_COMPUTE_BG)]
+        .iter()
+        .filter(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+        .count();
+    format!(
+        "background workers {} busy of {} allowed; undispatched computes ahead of it: {} taken in the world, {} queued{}",
+        BACKGROUND_NOW.load(Ordering::Relaxed),
+        background_limit(),
+        COMPUTE_AHEAD_MADE.load(Ordering::Relaxed),
+        computes_queued,
+        match free_processors() {
+            0 => String::new(),
+            f => format!(", on processors {f:#x} apart from the title's"),
+        }
+    )
 }
 
 /// The priority of background work ([`work`]) and its name:
@@ -4061,28 +4433,29 @@ fn boost(p: &Arc<Pending>) {
 /// Workers raised by [`boost`].
 static BOOSTS: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_PIPELINE_BOOST_SHARED=1`: a draw's or dispatch's first ask for a
-/// pipeline not made also raises to normal priority, until its next
-/// pipeline, every worker that holds another pipeline with a shader of the
-/// asked one whose translation is not made yet ([`boost_sharing`]). A
-/// translation is made once per shader, by whichever maker comes first, and
-/// every other maker of a pipeline with that shader waits for it
-/// (`Shader::translated`): the asked pipeline's maker, at normal priority,
-/// then waits for a background worker at idle priority, below every thread
-/// of the title, which [`boost`] does not raise (it holds another pipeline).
-/// With the background's work made while the world runs
-/// (`LARP_PIPELINE_WAIT_NEEDED=1`) such a wait can last as long as the
-/// title keeps every processor busy. Off by default.
+/// `LARP_PIPELINE_BOOT_BELOW_NORMAL=1`: restores the previous below-normal (-1)
+/// worker priority for needed pipelines before the loading screen's wait
+/// (`AT_PHASES`). Off by default so the title's `lowest`-priority boot threads
+/// are not starved by 12 compiling workers.
+fn boot_below_normal() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIPELINE_BOOT_BELOW_NORMAL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_PIPELINE_BOOST_SHARED` (on by default; `=0` or `=off` disables): a
+/// draw's or dispatch's first ask for a pipeline not made also raises to normal
+/// priority, until its next pipeline, every worker that holds another pipeline
+/// with a shader of the asked one whose translation is not made yet
+/// ([`boost_sharing`]).
 fn boost_shared_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_BOOST_SHARED").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!(
-                "LARP_PIPELINE_BOOST_SHARED=1: a draw's first ask for a pipeline not made raises the workers that \
-                 hold a pipeline with one of its shaders not translated yet"
-            );
-        }
+        let on = parse_default_on(std::env::var("LARP_PIPELINE_BOOST_SHARED").ok().as_deref());
+        tracing::info!(
+            on,
+            "LARP_PIPELINE_BOOST_SHARED: a draw's first ask for a pipeline not made raises the workers that \
+             hold a pipeline with one of its shaders not translated yet (default on; =0 to disable)"
+        );
         on
     })
 }
@@ -4269,6 +4642,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
+        assert!(keeps_quad_variant(true, false));
+        assert!(!keeps_quad_variant(true, true));
+        assert!(!keeps_quad_variant(false, false));
+        assert!(!keeps_quad_variant(false, true));
+    }
+
     /// The commit guard of the drawn list's keeping (`LARP_KEEP_DRAWN_COMMIT_MB`): off unless
     /// asked, then under the floor stops it.
     #[test]
@@ -4283,9 +4664,23 @@ mod tests {
     }
 
     /// A pipeline of one shader of `stage` with `bytes` for its container,
-    /// from `origin`.
+    /// from `origin`. Compute pipelines created by this helper stand as
+    /// dispatched (`C_COMPUTE`); use [`pending_undispatched_compute`] to test
+    /// undispatched background compute (`C_COMPUTE_BG`).
     fn pending(stage: &'static str, bytes: &[u8], origin: u8) -> Arc<Pending> {
-        let p = Arc::new(Pending::new(vec![super::super::shader(stage, bytes)], None));
+        let mut p = Pending::new(vec![super::super::shader(stage, bytes)], None);
+        if stage == "compute" {
+            p.dispatched_compute = true;
+        }
+        let p = Arc::new(p);
+        p.origin.store(origin, Ordering::Relaxed);
+        p
+    }
+
+    fn pending_undispatched_compute(bytes: &[u8], origin: u8) -> Arc<Pending> {
+        let mut p = Pending::new(vec![super::super::shader("compute", bytes)], None);
+        p.dispatched_compute = false;
+        let p = Arc::new(p);
         p.origin.store(origin, Ordering::Relaxed);
         p
     }
@@ -4596,8 +4991,8 @@ mod tests {
         assert!(!shares_untranslated(&a, &qb));
         assert!(shared_shader.quad.set(None).is_ok());
         assert!(!shares_untranslated(&qa, &qb));
-        // The tests' environment does not set the switch.
-        assert!(!boost_shared_on());
+        // The tests' environment leaves the cold-start default on.
+        assert!(boost_shared_on());
     }
 
     #[test]
@@ -4613,9 +5008,8 @@ mod tests {
         // Both: the needed are said first.
         assert_eq!(held(true, 2, 4096, 100), Some(Held::ForNeeded));
         assert_eq!(held(true, 0, 4096, 100), Some(Held::ForMemory));
-        // The tests' environment sets neither: the background is as open as it was.
-        assert_eq!(fill_holds(), (false, 0));
-        assert!(!fill_held());
+        // Default: yields to needed is on, memory floor is off (0).
+        assert_eq!(fill_holds(), (true, 0));
     }
 
     #[test]
@@ -4626,26 +5020,27 @@ mod tests {
         assert_eq!(needed_share(0, 4000), 1.0);
         // More left than the most seen (a reading between two of them): none made.
         assert_eq!(needed_share(5000, 4000), 0.0);
-        // The tests' environment does not set the switch: the share of all queued.
-        assert!(!progress_of_needed());
+        // Default cold-start set enables needed-only wait and progress.
+        assert!(waits_for_needed_only());
+        assert!(progress_of_needed());
     }
 
     #[test]
     fn the_drawn_list_takes_compute_pipelines_only_as_set() {
-        // As it was: graphics and mesh pipelines, when the list is recorded.
+        // Graphics and mesh pipelines, when the list is recorded.
         assert!(for_the_drawn_list(true, false, false));
         assert!(!for_the_drawn_list(true, true, false));
         assert!(!for_the_drawn_list(false, false, false));
-        // With the switch: compute pipelines too, never with the list off.
+        // With compute recording on: compute pipelines too, never with the list off.
         assert!(for_the_drawn_list(true, true, true));
         assert!(!for_the_drawn_list(false, true, true));
-        // The tests' environment does not set the switch.
-        assert!(!records_compute());
+        // Default cold-start set records dispatched compute pipelines.
+        assert!(records_compute());
     }
 
     #[test]
     fn a_listed_variant_is_queued_by_its_target_set_or_only_as_asked_for() {
-        // By default: every pipeline of a target set a variant was drawn
+        // Non-exact: every pipeline of a target set a variant was drawn
         // with, whether a draw asked for its own variant or not.
         assert!(variant_listed(false, false, true));
         assert!(variant_listed(false, true, true));
@@ -4656,8 +5051,8 @@ mod tests {
         assert!(variant_listed(true, true, false));
         assert!(!variant_listed(true, false, true));
         assert!(!variant_listed(true, false, false));
-        // The tests' environment does not set the switch.
-        assert!(!variants_exact());
+        // Default cold-start set enables exact quad mask variants.
+        assert!(variants_exact());
     }
 
     #[test]
@@ -4690,29 +5085,84 @@ mod tests {
         *sizes.entry(one.clone()).or_default() += 1;
         assert!(few(sizes[&one], 8));
         assert!(!few(sizes[&many], 8));
-        // The tests' environment sets no rule and no other maximum.
-        assert_eq!(rules_read() & LIKELY_FEW, 0);
+        // Default fill rules include `few` with max 8.
+        assert_eq!(rules_read() & LIKELY_FEW, LIKELY_FEW);
         assert_eq!(few_max(), 8);
     }
 
     #[test]
-    fn with_no_rule_set_no_pipeline_is_likely() {
-        // The tests' environment sets no rule: every pipeline keeps the
-        // class it had before there was one for the likely.
-        assert_eq!(likely_rules(), 0);
-        assert_eq!(fill_rules(), 0);
-        assert_eq!(rules_read(), 0);
-        let mesh = pending("mesh", b"no rule: mesh", FROM_TITLE);
-        assert_eq!(judge(&mesh, false), 0);
-        assert_eq!(judge(&mesh, true), 0);
-        // Nothing is counted for the `few` rule.
-        let pixel = pending("pixel", b"no rule: pixel", FROM_TITLE);
-        assert_eq!(counted_set(&pixel), None);
-        assert_eq!(judge(&pixel, true), 0);
+    fn cold_start_defaults_and_opt_out_parsing() {
+        assert!(parse_default_on(None));
+        assert!(parse_default_on(Some("1")));
+        assert!(parse_default_on(Some("on")));
+        assert!(!parse_default_on(Some("0")));
+        assert!(!parse_default_on(Some("off")));
+        assert!(!parse_default_on(Some(" OFF ")));
+
+        // Rules default only when unset; explicit 0/off/empty clears them.
+        assert_eq!(parse_rules_or_default(None, LIKELY_LASTING), (LIKELY_LASTING, vec![]));
+        assert_eq!(parse_rules_or_default(Some("0"), LIKELY_LASTING), (0, vec![]));
+        assert_eq!(parse_rules_or_default(Some("off"), LIKELY_LASTING), (0, vec![]));
+        assert_eq!(parse_rules_or_default(Some(""), LIKELY_LASTING), (0, vec![]));
+        assert_eq!(parse_rules_or_default(Some("depth"), LIKELY_LASTING), (LIKELY_DEPTH, vec![]));
+        assert_eq!(LIKELY_ALL & LIKELY_DEPTH, 0);
+
+        // Live defaults match the safe cold-start set.
+        assert_eq!(likely_rules(), LIKELY_LASTING);
+        assert_eq!(fill_rules(), LIKELY_FEW | LIKELY_FIRST);
+        assert!(compute_dispatched_only());
+        assert!(!boot_below_normal());
+
+        // `lasting` does NOT match general depth-only pipelines; `depth` is separate.
+        let depth_only_facts = Facts { depth: true, ..Facts::default() };
+        assert_eq!(likely(LIKELY_LASTING, depth_only_facts), 0);
+        assert_eq!(likely(LIKELY_ALL, depth_only_facts), 0);
+        assert_eq!(likely(LIKELY_DEPTH, depth_only_facts), LIKELY_DEPTH);
+        assert_eq!(likely(LIKELY_DEPTH, Facts { variant: true, depth: true, ..Facts::default() }), 0);
+
+        // Unranked non-lasting graphics/mesh pipelines keep their normal classes when unflagged.
+        let mesh = pending("mesh", b"default rule: mesh", FROM_TITLE);
         assert!(!mesh.drawn_any);
         assert_eq!(mesh.likely.load(Ordering::Relaxed), 0);
         assert_eq!(mesh.fill.load(Ordering::Relaxed), 0);
         assert_eq!(class_of(&mesh), C_TITLE);
-        assert_eq!(class_of(&pending("mesh", b"no rule: listed mesh", FROM_LIST)), C_LIST);
+        assert_eq!(class_of(&pending("mesh", b"default rule: listed mesh", FROM_LIST)), C_LIST);
+    }
+
+    #[test]
+    fn undispatched_compute_is_background_first_and_promotes_on_ask() {
+        let mut q = Queue::new();
+        let disp = pending("compute", b"disp: compute dispatched", FROM_LIST);
+        let undisp = pending_undispatched_compute(b"disp: compute undispatched", FROM_LIST);
+        let first = pending("pixel", b"disp: fill first", FROM_LIST);
+        first.fill.store(LIKELY_FIRST, Ordering::Relaxed);
+        let title = pending("pixel", b"disp: title", FROM_TITLE);
+        for p in [&title, &first, &undisp, &disp] {
+            assert_eq!(q.push(p, QUEUED), Some(true));
+        }
+        // Dispatched compute is needed and never blob-only; undispatched is background, and
+        // blob-only (left out at a start with its blob on disk) only when not every compute
+        // is kept.
+        assert_eq!(class_of(&disp), C_COMPUTE);
+        assert_eq!(class_of(&undisp), C_COMPUTE_BG);
+        assert!(disp.needed.load(Ordering::Relaxed));
+        assert!(!undisp.needed.load(Ordering::Relaxed));
+        assert!(!for_blob_only(&disp));
+        assert_eq!(for_blob_only(&undisp), !keep_all_computes());
+        // Workers held back from background take only dispatched compute.
+        assert_eq!(drain(&mut q, C_BACKGROUND - 1), vec![(disp.key.clone(), false)]);
+        // Background drains undispatched compute BEFORE `C_FIRST` and `C_TITLE`.
+        assert_eq!(
+            drain(&mut q, C_VARIANT),
+            vec![(undisp.key.clone(), false), (first.key.clone(), false), (title.key.clone(), false)]
+        );
+        // Asking for an undispatched compute promotes it to needed immediately.
+        let mut q2 = Queue::new();
+        let undisp2 = pending_undispatched_compute(b"disp: compute asked later", FROM_LIST);
+        assert_eq!(q2.push(&undisp2, QUEUED), Some(true));
+        assert!(!undisp2.needed.load(Ordering::Relaxed));
+        assert_eq!(q2.push(&undisp2, REQUESTED), Some(false));
+        assert!(undisp2.needed.load(Ordering::Relaxed));
+        assert_eq!(drain(&mut q2, C_SOON), vec![(undisp2.key.clone(), true)]);
     }
 }

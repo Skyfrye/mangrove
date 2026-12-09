@@ -30,6 +30,15 @@
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
+//!
+//! The program carries the files it compiled: `shader_replace_embedded.rs`
+//! in `OUT_DIR` lists each output of a source in `shaders/replace/` (the
+//! `.dxil` of each `.hlsl`, each `.views` and `.interface`) by name with
+//! `include_bytes!` of it, and `src/main.rs` gives that set to the layer
+//! (`larp_gpu::shader_replace::set_embedded`). So the program needs no
+//! folder beside it, and runs no other build's. A file left in the output
+//! folder whose source is gone is not in the set. Without sources (a tree
+//! without `shaders/replace`) the set is empty.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,7 +55,25 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
         );
     }
-    replacements();
+    let made = replacements();
+    write_embedded(&made);
+}
+
+/// `shader_replace_embedded.rs` in `OUT_DIR`: `&[("<file name>", include_bytes!(<its path>) as &[u8]), ..]`
+/// for each file `made`, by name (the order the layer digests them in); empty without sources.
+/// Written only when it changes.
+fn write_embedded(made: &[(String, PathBuf)]) {
+    let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let out = dir.join("shader_replace_embedded.rs");
+    let mut text = String::from("&[\n");
+    for (name, path) in made {
+        let path = path.to_str().unwrap_or_else(|| panic!("{}: not a UTF-8 path", path.display()));
+        text.push_str(&format!("    ({name:?}, include_bytes!({path:?}) as &[u8]),\n"));
+    }
+    text.push_str("]\n");
+    if std::fs::read_to_string(&out).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&out, text).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -125,7 +152,9 @@ fn defines() -> Vec<&'static str> {
     if asked || std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() { vec!["-DLARP_RT_COUNTS"] } else { Vec::new() }
 }
 
-fn replacements() {
+/// Compiles the replacements (the module's comment). The files made from
+/// the sources, by name, and where each is: what the program carries.
+fn replacements() -> Vec<(String, PathBuf)> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -135,7 +164,7 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_RT_COUNTS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
+        return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
@@ -150,6 +179,7 @@ fn replacements() {
     let same_defines = std::fs::read_to_string(&stamp).is_ok_and(|s| s == stamped);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
+    let mut made: Vec<(String, PathBuf)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -171,10 +201,12 @@ fn replacements() {
             {
                 failed.push(format!("{}: {e}", to.display()));
             }
+            made.push((format!("{name}.{kind}"), to));
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        made.push((format!("{name}.dxil"), to.clone()));
+        if same_defines && modified(&to).is_some_and(|built| Some(built) >= from && Some(built) >= include) {
             continue;
         }
         if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &defines) {
@@ -185,4 +217,6 @@ fn replacements() {
     if !same_defines {
         std::fs::write(&stamp, &stamped).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
     }
+    made.sort();
+    made
 }

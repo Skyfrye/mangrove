@@ -409,6 +409,7 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    crate::cardzones::title_op(list, || "title query begin".to_owned());
     count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -450,6 +451,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    crate::cardzones::title_op(list, || "title query end".to_owned());
     count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;

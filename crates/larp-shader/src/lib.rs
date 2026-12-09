@@ -101,7 +101,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SHADER_PAGE_SPLIT",
+    "LARP_SHADER_RAW_OPT",
     "LARP_SHADER_SLOW_MASK",
+    "LARP_TABLE_CBV",
+    "LARP_TABLE_SRV_CBV",
+    "LARP_HANDLE_HOIST",
+    "LARP_USER_ZERO",
+    "LARP_WAVE_WIDE_RULES",
 ];
 
 /// Which translator this is: the BLAKE3 of [`sources`] (each text's length,

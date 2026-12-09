@@ -89,8 +89,12 @@ const KEYBOARD: usize = 1;
 const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+const HISTORY: usize = 256;
+/// The poll thread's period: a press waits at most this long for the title to see it (it was
+/// 8 ms, 4 ms on average; SDL's pads are read each millisecond too, `sdl::TICK`).
+const POLL: Duration = Duration::from_millis(1);
+/// The rumble thread's period.
+const RUMBLE_POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -639,7 +643,7 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(RUMBLE_POLL);
                 hub.rumble();
             }
         });

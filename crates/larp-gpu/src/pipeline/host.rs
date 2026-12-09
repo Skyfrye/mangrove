@@ -676,6 +676,14 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Its tables' constant views read as root constant buffers
+    /// (`HostShader::table_cbvs`): title root parameter of the table, dword
+    /// of the view in it, end of the bytes read, and ours.
+    pub(crate) table_cbvs: Vec<(u8, u32, u32, u32)>,
+    /// Whether those are one-view tables (a dword each) rather than root
+    /// views (two): where root views would take the signature past its 64
+    /// dwords.
+    pub(crate) table_cbvs_tabled: bool,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -961,6 +969,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -968,6 +978,8 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_cbvs_tabled: false,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
@@ -1068,6 +1080,23 @@ impl HostPipeline {
                     });
                 }
             }
+            // The tables' constant views read as root constant buffers:
+            // `b<n>` in their space, bound at their bytes (`crate::draw`).
+            for (n, &(slot, dword, end)) in t.table_cbvs.iter().enumerate() {
+                stage.table_cbvs.push((slot, dword, end, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: n as u32,
+                            RegisterSpace: larp_shader::emit::TABLE_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -1087,13 +1116,64 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        // The root signature's size: 64 dwords at most (a root view takes
+        // two, a table one, root constants one each).
+        let size = |params: &[D3D12_ROOT_PARAMETER1]| -> u32 {
+            params
+                .iter()
+                .map(|p| match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                    _ => 2,
+                })
+                .sum()
+        };
+        let mut dwords = size(&params);
+        // Past it, the tables' constant views go through one-view tables
+        // (`crate::draw` writes their views): a dword each. Some of the
+        // title's vertex and pixel pairs take 58 dwords without them.
+        if dwords > 64 {
+            for stage in &mut bound {
+                if stage.table_cbvs.is_empty() {
+                    continue;
+                }
+                stage.table_cbvs_tabled = true;
+                for (n, &(_, _, _, param)) in stage.table_cbvs.iter().enumerate() {
+                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: n as u32,
+                        RegisterSpace: larp_shader::emit::TABLE_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                    let p = &mut params[param as usize];
+                    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    p.Anonymous = D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    };
+                }
+            }
+            dwords = size(&params);
+        }
+        let table_cbvs: usize = bound.iter().map(|s| s.table_cbvs.len()).sum();
+        if bound.iter().any(|s| s.table_cbvs_tabled) {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                tracing::info!(?shaders, dwords, table_cbvs, "host root signature: tables' constant views as one-view tables (64 dwords at most)");
+            }
+        }
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                tracing::warn!(error = %e, ?shaders, dwords, table_cbvs, "host root signature: refused");
                 return None;
             }
         };
+        // Only names the cached blobs from here on.
+        root_blob.extend(places);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),

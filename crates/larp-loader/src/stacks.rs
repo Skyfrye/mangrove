@@ -7,15 +7,12 @@ use std::ffi::c_void;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcess, GetCurrentThreadId, GetThreadDescription, GetThreadId, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
@@ -57,49 +54,63 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The next thread of `process` after `thread` (null: the first), opened
+    /// with `access` into `next`: an NTSTATUS, nonzero once there is none.
+    /// It walks the process's own thread list, not the system's: on
+    /// 12-08 (sweep sw3) the system-wide list (`CreateToolhelp32Snapshot`,
+    /// tasklist, Get-Process) hung while a game process could not be torn
+    /// down, and the stall's dump printed nothing.
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
+}
+
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
-    // SAFETY: plain queries and a snapshot of this process's threads.
-    let (me, process, snapshot) = unsafe {
-        (
-            GetCurrentThreadId(),
-            GetCurrentProcessId(),
-            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
-        )
-    };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let mut ids = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
-            ids.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: we opened it.
-    unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
-    for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
+    // SAFETY: plain queries.
+    let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcess()) };
+    eprintln!("larp: stacks of this process's threads follow");
+    let mut threads = Vec::new();
+    let mut last: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: our own process's pseudo handle, the handle the last call
+        // gave (or null for the first), and an out pointer.
+        let status = unsafe {
+            NtGetNextThread(
+                process,
+                last,
                 THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                 0,
-                id,
+                0,
+                &mut next,
             )
         };
-        if thread.is_null() {
-            continue;
+        if !last.is_null() && !threads.iter().any(|&(_, h)| h == last) {
+            // SAFETY: a handle the last call opened and nothing keeps.
+            unsafe { CloseHandle(last) };
         }
+        if status != 0 || next.is_null() {
+            break;
+        }
+        // SAFETY: a thread handle just opened.
+        let id = unsafe { GetThreadId(next) };
+        if id != me {
+            threads.push((id, next));
+        }
+        last = next;
+    }
+    eprintln!("larp: stacks of {} threads", threads.len());
+    for (id, thread) in threads {
         let (frames, (priority, base)) = frames_of(thread);
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
@@ -109,7 +120,7 @@ pub fn dump_stacks() {
         for (i, pc) in frames.into_iter().enumerate() {
             eprintln!("    #{i:<2} {}", locate(pc as usize));
         }
-        // SAFETY: we opened it.
+        // SAFETY: opened by `NtGetNextThread` above, kept until here.
         unsafe { CloseHandle(thread) };
     }
 }

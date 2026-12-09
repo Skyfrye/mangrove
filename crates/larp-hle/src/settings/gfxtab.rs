@@ -124,12 +124,14 @@ mod tests {
 
     #[test]
     fn a_restart_list_row_says_it_waits_for_the_next_start() {
-        // taa and soft shadows: on the restart list; decals: not.
-        for (at, waits) in [(0x4CC, true), (0x5AC, true), (0x494, true), (0x588, true), (0x500, false), (0x5B0, false)] {
+        // soft shadows: on the restart list; decals: not.
+        for (at, waits) in [(0x5AC, true), (0x494, true), (0x588, true), (0x500, false), (0x5B0, false)] {
             let (_, about) = row_text(at).expect("text");
             assert_eq!(about.contains("Restart required"), waits, "{at:#x}: {about}");
             assert_eq!(about.contains("Takes effect at once"), !waits, "{at:#x}: {about}");
         }
-        assert!(!shown(0x498) && !shown(0x664) && shown(0x4CC));
+        assert!(!shown(0x498) && !shown(0x664) && shown(0x5AC));
+        // Kept at the console's since build 17: no row, no option.
+        assert!(!shown(0x4CC) && !shown(0x591) && row_text(0x4CC).is_none() && row_text(0x591).is_none());
     }
 }

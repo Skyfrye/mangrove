@@ -27,9 +27,12 @@ mod keytab;
 mod menu;
 pub mod gfxtab;
 pub mod gfxtext;
+pub mod steppers;
 pub mod titlemenu;
 pub mod firstperson;
 pub mod hidden;
+pub(crate) mod sweep;
+mod reads;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -75,7 +78,7 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
-        match self.def.when {
+        match self.def.when_running() {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -137,6 +140,76 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Output size accepted by the title's own upscaler on each console profile:
+/// `3840x2160` on Series X (TAA2) and `1920x1080` on Series S (shipping FSR 4,
+/// which asserts `maxUpscaleSize must be 1920x1080`).
+pub const fn console_output_size(console: crate::console::Console) -> (u32, u32) {
+    match console {
+        crate::console::Console::SeriesX => (3840, 2160),
+        crate::console::Console::SeriesS => (1920, 1080),
+    }
+}
+
+/// Decision for the title's output size at its first settings apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputSizeDecision {
+    /// Leave the title's block value untouched.
+    KeepTitle,
+    /// Write `size` into the title's settings block (DLSS or FSR answers).
+    Write((u32, u32)),
+    /// Neither DLSS nor FSR answers: keep the title's block value, which already
+    /// matches the console's own output size, instead of writing `requested`.
+    KeptConsoleOwn { console: (u32, u32), requested: (u32, u32) },
+    /// Neither DLSS nor FSR answers and the title's block held a different size
+    /// (e.g. saved by an earlier DLSS/FSR run or the other console profile):
+    /// force the console's own output size so the title's own upscaler accepts it.
+    ForcedConsoleOwn { console: (u32, u32), was: (u32, u32) },
+}
+
+/// Decides what output size goes into the title's settings block at its first apply.
+fn decide_first_output_size(
+    console: crate::console::Console,
+    upscaler_answers: bool,
+    title_was: (u32, u32),
+    requested: Option<(u32, u32)>,
+) -> OutputSizeDecision {
+    if upscaler_answers {
+        return match requested {
+            Some(req) => OutputSizeDecision::Write(req),
+            None => OutputSizeDecision::KeepTitle,
+        };
+    }
+    let native = console_output_size(console);
+    if title_was == native {
+        match requested {
+            Some(req) if req != native => OutputSizeDecision::KeptConsoleOwn { console: native, requested: req },
+            _ => OutputSizeDecision::KeepTitle,
+        }
+    } else {
+        OutputSizeDecision::ForcedConsoleOwn { console: native, was: title_was }
+    }
+}
+
+/// The output size was kept at the console's own at the title's first apply:
+/// neither DLSS nor FSR answers, and the title's own upscaler takes only its
+/// console's output size ([`applying`]).
+static OWN_SIZE_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// The output size this run is not the title's console size (ours was put in): the title's
+/// own upscaler cannot be chosen then (the menu refuses it, `menu::change`).
+fn output_is_ours(s: &State) -> bool {
+    let native = console_output_size(crate::console::current());
+    let run = *RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    if run != (0, 0) {
+        return run != native;
+    }
+    !OWN_SIZE_KEPT.load(Ordering::Relaxed)
+        && s.opts.iter().any(|o| {
+            matches!(o.def.target, Target::OutputSize { .. })
+                && o.written().is_some_and(|v| size_of(v) != native)
+        })
+}
+
 thread_local! {
     /// This thread is in [`asking`]'s call of the manager's set: the set is
     /// the layer's, not the title's Settings screen's ([`screen_set`]).
@@ -167,16 +240,61 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// The primary screen's mode in its own pixels (the display's mode, which
+/// Windows' scaling of text and windows does not change).
+fn screen_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: DEVMODEW is plain data; its size is set as the call asks.
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: a query of the current mode of the primary display into `mode`.
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (ok != 0 && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// The largest of the title's output sizes (`choices`) that fits a
+/// `width` x `height` screen: the screen's own size where the title lists
+/// it. Its text and value.
+fn native_output(choices: &[larp_game::settings::Choice], width: u32, height: u32) -> Option<(&'static str, f64)> {
+    choices
+        .iter()
+        .filter(|c| {
+            let (w, h) = size_of(c.value);
+            w <= width && h <= height
+        })
+        .max_by_key(|c| {
+            let (w, h) = size_of(c.value);
+            u64::from(w) * u64::from(h)
+        })
+        .map(|c| (c.text, c.value))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    // The output size: unset, `default` or `native` is the screen's own
+    // size (`native_output`), so the picture reaches it pixel for pixel;
+    // `title` keeps the title's saved one (3840x2160 on a Series X).
+    if let Target::OutputSize { .. } = s.target {
+        let text = std::env::var(var).unwrap_or_default();
+        let t = text.trim();
+        if t.eq_ignore_ascii_case("title") {
+            return None;
+        }
+        if t.is_empty() || t.eq_ignore_ascii_case("native") || t.eq_ignore_ascii_case("default") {
+            let (w, h) = screen_size()?;
+            let (text, value) = native_output(s.choices, w, h)?;
+            return Some((format!("native {text} (screen {w}x{h})"), value));
+        }
+    }
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        // The console's render size (0, `console`), or a part of the
+        // output's.
+        Target::UpscalerScale => match text.trim() {
+            t if t.eq_ignore_ascii_case("console") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)),
+        },
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -213,6 +331,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Preset { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // auto, a preset's letter, or its number.
+        Target::DlssPreset => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => match t.parse::<u32>() {
+                Ok(n) if (1..=15).contains(&n) => Some(f64::from(n)),
+                _ => match t.to_ascii_uppercase().as_bytes() {
+                    [c @ b'A'..=b'O'] => Some(f64::from(c - b'A' + 1)),
+                    _ => None,
+                },
+            },
+        },
         // On or off, or 1 / 0.
         Target::DepthOfField => match text.trim() {
             "0" => Some(0.0),
@@ -242,19 +371,20 @@ fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
+            Some(1.0) => Mode::On,
             Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            _ => Mode::Off,
         }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.0)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::DepthOfField => larp_gpu::pipeline::set_depth_of_field(value == Some(1.0)),
+        Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => {}
     }
 }
@@ -270,8 +400,156 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DepthOfField => larp_gpu::pipeline::depth_of_field_status(),
+        Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => String::new(),
     }
+}
+
+/// Option `o` runs with `to` from now on, as far as this run can take it:
+/// one of the layer's own options at once ([`ours`]), a field of the
+/// title's at the settings manager's next update ([`asking`]), nothing for
+/// one that waits for the next start. The menu's change (after the file is
+/// written) and the settings sweep's ([`sweep`]). When it takes effect.
+fn give(s: &mut State, o: usize, to: Pick) -> When {
+    let live = s.live;
+    let opt = &mut s.opts[o];
+    let when = opt.when(live);
+    match when {
+        When::Now | When::Reset if !opt.def.target.in_block() => {
+            opt.running = to;
+            ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
+        }
+        When::Now | When::Reset => {
+            opt.queued = Some(to);
+            QUEUED.store(true, Ordering::Release);
+        }
+        When::Start(_) => {}
+    }
+    when
+}
+
+/// The title's settings manager, as its update's condition was last asked
+/// for ([`asking`]); 0 before.
+static MANAGER_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's frame reset request (`g_frame_reset_request`, a byte its
+/// settings set to 1 to have the render thread run the frame reset's
+/// callbacks, which make the targets, pools and passes again from the
+/// current settings; the render thread sets it back to 0 after them), as
+/// an address; 0 where the frame reset is not hooked.
+static RESET_REQUEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's frame reset is hooked and its request is the byte at
+/// `request` (the hooks, with the upscaler's own: `larp_gpu::dlss`).
+pub fn reset_request_at(request: usize) {
+    RESET_REQUEST.store(request, Ordering::Release);
+}
+
+/// A frame reset was asked for ([`ask_frame_reset`]) and its request is
+/// not raised yet ([`render_frame_begins`]).
+static RESET_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the title run its frame reset from the settings it holds now: its
+/// request is raised on the render thread as that begins its next frame
+/// ([`render_frame_begins`]). False where the reset is not hooked.
+///
+/// Raised from any other thread at any other moment, the render thread can
+/// find the request only at the second of its two tests at a frame's end,
+/// and the reset then runs while the update thread builds the next frame
+/// with pointers the reset frees (`larp_gpu::dlss`' module comment): run
+/// sw2 of the settings sweep (2026-12-08), which raised it from the sweep's
+/// thread, crashed so at its second option, title+0x5387667 (a null table
+/// in the cascade shadows' jobs), the crash of the tester log of
+/// 2026-12-06 20:33.
+fn ask_frame_reset() -> bool {
+    if RESET_REQUEST.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    RESET_WANTED.store(true, Ordering::Release);
+    true
+}
+
+/// The render thread's frame begins were seen ([`render_frame_begins`]).
+static RENDER_BEGINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_FRAME_RESET_DEFER=1`: the title's own raises of its frame reset's
+/// request are held for the render thread's next frame begin
+/// ([`defer_frame_reset`]). Off by default: no run has tried it yet.
+pub fn frame_reset_defer_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FRAME_RESET_DEFER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The title raises its frame reset's request (`frame_reset_raise`, which
+/// the settings manager's set calls for a change of the title's restart
+/// list, on the thread that hands the change over): true when the layer
+/// raises it instead, on the render thread as it begins its next frame
+/// ([`render_frame_begins`]); false, and the title raises it as it does,
+/// before that thread's frame begins were seen, where the reset is not
+/// hooked, or without `LARP_FRAME_RESET_DEFER=1` ([`frame_reset_defer_wanted`]).
+///
+/// Raised elsewhere, the reset can run while the update thread builds the
+/// next frame (`larp_gpu::dlss`' module comment). Run sw2 of the settings
+/// sweep (2026-12-08), which raised the request from the sweep's own
+/// thread, crashed at its 6th reset at title+0x5387667, a null table in
+/// the cascade shadows' jobs: the crash of the tester log of 2026-12-06
+/// 20:33, after a change in the title's own Settings screen. Run sw3, the
+/// sweep's raises on the render thread (9d4d7da), took 244 resets so, then
+/// froze at the 48th of the title's own raise (a restart list change,
+/// `ambient_lighting_quality` low -> medium): no frame began after that
+/// reset, the DLSS feature it makes again was never made, and 20 s later
+/// the title's watchdog wrote to address 0 (title+0x2215c35).
+pub fn defer_frame_reset() -> bool {
+    frame_reset_defer_wanted() && RENDER_BEGINS.load(Ordering::Acquire) && ask_frame_reset()
+}
+
+/// A frame reset's request waits for the render thread's next frame begin.
+pub fn frame_reset_deferred() -> bool {
+    RESET_WANTED.load(Ordering::Acquire)
+}
+
+/// The title's render thread begins a frame: a frame reset asked for
+/// ([`ask_frame_reset`], [`defer_frame_reset`]) has its request raised,
+/// here and on this thread, so that the frame's end finds it at its first
+/// test (as the upscaler's change: `larp_gpu::dlss::render_frame_begins`).
+pub fn render_frame_begins() {
+    RENDER_BEGINS.store(true, Ordering::Release);
+    let request = RESET_REQUEST.load(Ordering::Acquire);
+    if request != 0 && RESET_WANTED.load(Ordering::Acquire) {
+        // SAFETY: the title's global in its mapped image, a byte its own
+        // code sets to 1 and its render thread reads and sets back to 0.
+        unsafe { (request as *mut u8).write_volatile(1) };
+        // After the byte, so that the request is never seen as neither
+        // (`frame_reset_deferred`); one asked between the two is taken by
+        // this reset, which reads the settings as they are when it runs.
+        RESET_WANTED.store(false, Ordering::Release);
+    }
+}
+
+/// Whether the title's frame reset was asked for and has not run yet.
+fn frame_reset_asked() -> bool {
+    let request = RESET_REQUEST.load(Ordering::Acquire);
+    // SAFETY: as in `render_frame_begins`.
+    request != 0
+        && (RESET_WANTED.load(Ordering::Acquire) || unsafe { (request as *const u8).read_volatile() } != 0)
+}
+
+/// Whether the title's settings manager holds a change it has not made
+/// current yet: a pending block (until its next update) or a
+/// restart-pending one (until its frame reset). `None` before its update's
+/// condition was first asked, or with no hooks.
+fn manager_busy() -> Option<bool> {
+    let manager = MANAGER_AT.load(Ordering::Acquire);
+    if manager == 0 {
+        return None;
+    }
+    let m = state().as_ref()?.manager?;
+    // SAFETY: the manager's flag bytes (offsets of the table); the manager
+    // lives as long as the title.
+    Some(unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read_volatile() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read_volatile() != 0
+    })
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -281,11 +559,41 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// Decodes a settings file's bytes: UTF-16 LE/BE by its byte order mark,
+/// else UTF-8 with invalid bytes replaced, and without a leading BOM
+/// (larpcity/larp #1730). Avoids silently falling back to defaults and wiping
+/// `settings.ini` when saved in UTF-16 or an ANSI code page.
+fn decode_text(bytes: &[u8]) -> String {
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(decode_text(&std::fs::read(path)?))
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -415,6 +723,7 @@ pub fn load(path: PathBuf) {
         applied: false,
         last_block: None,
     });
+    sweep::start();
 }
 
 /// The output size this run asks for (the environment's); `None` where the
@@ -583,7 +892,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::DepthOfField => None,
+            | Target::DepthOfField
+            | Target::DlssPreset => None,
         }
     }
 }
@@ -617,7 +927,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::DepthOfField => {}
+            | Target::DepthOfField
+            | Target::DlssPreset => {}
         }
     }
 }
@@ -652,7 +963,51 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match floor(o.def.key, o.written(), was) {
+        // Neither DLSS nor FSR answers: the title's own upscaler takes only its console's output
+        // size (Series X: 3840x2160, Series S: 1920x1080; a tester's crash at 2560x1440 on a
+        // Series S, 2026-12-08).
+        let written = if matches!(o.def.target, Target::OutputSize { .. }) {
+            let console = crate::console::current();
+            let title_size = size_of(was);
+            if first {
+                let upscaler_answers = larp_gpu::dlss::would_answer();
+                let requested = o.written().map(size_of);
+                match decide_first_output_size(console, upscaler_answers, title_size, requested) {
+                    OutputSizeDecision::KeepTitle => {
+                        if !upscaler_answers {
+                            OWN_SIZE_KEPT.store(true, Ordering::Relaxed);
+                        }
+                        None
+                    }
+                    OutputSizeDecision::Write((w, h)) => Some(size(w, h)),
+                    OutputSizeDecision::KeptConsoleOwn { console: (cw, ch), requested: (rw, rh) } => {
+                        OWN_SIZE_KEPT.store(true, Ordering::Relaxed);
+                        println!(
+                            "resolution     kept at the title's own {cw}x{ch}: neither DLSS nor FSR answers, and the title's own upscaler takes only its console's output size (requested {rw}x{rh})"
+                        );
+                        None
+                    }
+                    OutputSizeDecision::ForcedConsoleOwn { console: (cw, ch), was: (ww, wh) } => {
+                        OWN_SIZE_KEPT.store(true, Ordering::Relaxed);
+                        println!(
+                            "resolution     forced to the console's {cw}x{ch} (the title's saved {ww}x{wh}): neither DLSS nor FSR answers, and the title's own upscaler takes only its console's output size"
+                        );
+                        Some(size(cw, ch))
+                    }
+                }
+            } else if OWN_SIZE_KEPT.load(Ordering::Relaxed) {
+                let native = console_output_size(console);
+                if title_size == native { None } else { Some(size(native.0, native.1)) }
+            } else {
+                o.written()
+            }
+        } else {
+            o.written()
+        };
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::set_rate_cap(floor(o.def.key, written, was).unwrap_or(was) as u32);
+        }
+        match floor(o.def.key, written, was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -986,6 +1341,13 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    MANAGER_AT.store(manager, Ordering::Release);
+    if reads::wanted() && !reads::armed() {
+        let current_at = state().as_ref().and_then(|s| s.manager).map(|m| m.current_at);
+        if let Some(current_at) = current_at {
+            reads::arm(manager, current_at);
+        }
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1096,20 +1458,60 @@ pub unsafe fn screen_set(manager: usize, block: *const u8) -> Option<Vec<u128>> 
     // SAFETY: our copy, BLOCK_SIZE bytes at least.
     let out = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast::<u8>(), BLOCK_SIZE) };
     out.copy_from_slice(new);
+    // Defense-in-depth: if any changed graphics-tab numeric field arrives with
+    // an off-choice value (e.g. when `LARP_GRAPHICS_STEPPERS=0` or changed via
+    // another path), snap it directionally to the next real choice and write
+    // the snapped value back into the screen's block so UI and applied values
+    // stay in sync.
+    let menu_block = titlemenu::menu_block_mut();
+    let mut snapped_live = Vec::new();
+    for o in &s.opts {
+        let Target::Field { at, kind } = o.def.target else { continue };
+        if at < 0x460 || !matches!(kind, Kind::U32 | Kind::I32 | Kind::F32) || o.def.choices.len() < 2 {
+            continue;
+        }
+        let width = 4;
+        if new[at..at + width] == now[at..at + width] {
+            continue;
+        }
+        // SAFETY: inside `now` and `block` (`BLOCK_SIZE` bytes).
+        let (old_v, new_v) = unsafe { (read(now.as_ptr(), at, kind), read(block, at, kind)) };
+        if o.def.choices.iter().any(|c| (c.value - new_v).abs() < 1e-4) {
+            continue;
+        }
+        let snapped = steppers::step_choice(o.def.choices, old_v, new_v);
+        // SAFETY: `out` is `BLOCK_SIZE` bytes.
+        unsafe { write(out.as_mut_ptr(), at, kind, snapped) };
+        if let Some(mb) = menu_block {
+            // SAFETY: checked readable `BLOCK_SIZE` bytes in the screen's writable copy.
+            unsafe { write(mb, at, kind, snapped) };
+        }
+        if !larp_game::settings::waits_for_start(at) {
+            snapped_live.push(format!("{} {} -> {}", o.def.key, o.number(new_v), o.number(snapped)));
+        }
+    }
     let (mut held, mut kept, mut dropped) = (Vec::new(), false, Vec::new());
     for &(at, width) in RESTART_LIST.iter().chain(TAB_AT_START) {
         // The display tab's fields before the graphics tab's are the title's own.
         if at < 0x494 || new[at..at + width] == now[at..at + width] {
             continue;
         }
+        // Read the (possibly snapped) requested value before restoring `out` to `now`.
+        let req_bytes = out[at..at + width].to_vec();
         out[at..at + width].copy_from_slice(&now[at..at + width]);
         let Some(o) = s.opts.iter_mut().find(|o| matches!(o.def.target, Target::Field { at: a, .. } if a == at)) else {
             dropped.push(format!("+{at:#x}"));
             continue;
         };
         let Target::Field { kind, .. } = o.def.target else { continue };
-        // SAFETY: the caller's block; the table's offset.
-        let v = unsafe { read(block, at, kind) };
+        let mut tmp = [0u8; 4];
+        tmp[..width].copy_from_slice(&req_bytes);
+        let v = match kind {
+            Kind::Bool => f64::from(tmp[0]),
+            Kind::U32 => f64::from(u32::from_le_bytes(tmp)),
+            Kind::I32 => f64::from(i32::from_le_bytes(tmp)),
+            Kind::F32 => f64::from(f32::from_le_bytes(tmp)),
+        };
         let Some(pick) = o.def.choices.iter().position(|c| (c.value - v).abs() < 1e-4) else {
             dropped.push(format!("{} {}", o.def.key, o.number(v)));
             continue;
@@ -1126,6 +1528,10 @@ pub unsafe fn screen_set(manager: usize, block: *const u8) -> Option<Vec<u128>> 
         held.push(format!("{} {}", o.def.key, o.def.choices[pick].text));
     }
     if held.is_empty() && dropped.is_empty() {
+        if !snapped_live.is_empty() {
+            println!("settings       the title's Settings screen snapped numeric choices: {}", snapped_live.join(", "));
+            return Some(copy);
+        }
         return None;
     }
     let saved = if !kept {
@@ -1158,30 +1564,123 @@ fn thread() -> String {
     format!("thread {id}")
 }
 
+/// Minimum value enforced on `rt_directional_shadows` (`LARP_RT_SUN_SHADOW_FLOOR`).
+/// Default `0` since 12-08: no floor, the title's own value as on the console (shf0, and a
+/// 1000 s soak shlo, showed no tile staircases); `=1` raises it to Medium again.
+fn rt_sun_shadow_floor() -> f64 {
+    static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = parse_rt_sun_shadow_floor(std::env::var("LARP_RT_SUN_SHADOW_FLOOR").ok().as_deref());
+        if min > 0.0 {
+            tracing::info!(
+                floor = min,
+                "settings: ray-traced sun-shadow floor raised (LARP_RT_SUN_SHADOW_FLOOR)"
+            );
+        }
+        min
+    })
+}
+
+fn parse_rt_sun_shadow_floor(env: Option<&str>) -> f64 {
+    match env.map(str::trim) {
+        Some("0") | Some("off") | Some("OFF") | Some("low") | Some("LOW") => 0.0,
+        Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at
-/// least: at Low they left 16 x 16 tile staircases on people and surfaces that grew over a
-/// run (players' report there, 2026-12-05); Medium and High did not. Ported from GIMZZY larp
+/// to a floor for the settings that have one. Ray-traced sun shadows could be held at Medium (1)
+/// at least (`LARP_RT_SUN_SHADOW_FLOOR=1`): at Low they once left 16 x 16 tile staircases that
+/// grew over a run (players' report there, 2026-12-05). Off by default since 12-08 (the
+/// console's value; no staircases in shf0 or the 1000 s soak shlo). Ported from GIMZZY larp
 /// 2.0.0 (GPL-3.0-or-later).
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
-    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
-        return Some(RT_SUN_SHADOWS_MIN);
+    floor_with(key, written, title, rt_sun_shadow_floor())
+}
+
+fn floor_with(key: &str, written: Option<f64>, title: f64, rt_sun_min: f64) -> Option<f64> {
+    if key == "rt_directional_shadows" && rt_sun_min > 0.0 && written.unwrap_or(title) < rt_sun_min {
+        return Some(rt_sun_min);
     }
     written
 }
 
 #[cfg(test)]
 mod floor_tests {
-    use super::floor;
+    use crate::console::Console;
+
+    use super::{
+        OutputSizeDecision, console_output_size, decide_first_output_size, floor_with,
+        parse_rt_sun_shadow_floor,
+    };
 
     #[test]
-    fn rt_sun_shadows_never_below_medium() {
-        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
-        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
-        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
-        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
-        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
-        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+    fn rt_sun_shadows_follow_the_title_by_default_and_allow_a_medium_floor() {
+        assert_eq!(parse_rt_sun_shadow_floor(None), 0.0);
+        assert_eq!(parse_rt_sun_shadow_floor(Some("1")), 1.0);
+        assert_eq!(parse_rt_sun_shadow_floor(Some("0")), 0.0);
+        assert_eq!(parse_rt_sun_shadow_floor(Some("low")), 0.0);
+        assert_eq!(parse_rt_sun_shadow_floor(Some("2")), 2.0);
+        assert_eq!(floor_with("rt_directional_shadows", None, 0.0, 1.0), Some(1.0));
+        assert_eq!(floor_with("rt_directional_shadows", None, 1.0, 1.0), None);
+        assert_eq!(floor_with("rt_directional_shadows", None, 2.0, 1.0), None);
+        assert_eq!(floor_with("rt_directional_shadows", Some(0.0), 3.0, 1.0), Some(1.0));
+        assert_eq!(floor_with("rt_directional_shadows", Some(3.0), 0.0, 1.0), Some(3.0));
+        assert_eq!(floor_with("rt_directional_shadows", None, 0.0, 0.0), None);
+        assert_eq!(floor_with("rt_directional_shadows", Some(0.0), 1.0, 0.0), Some(0.0));
+        assert_eq!(floor_with("rt_local_shadows", None, 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn no_upscaler_keeps_or_forces_console_native_output_for_all_requests() {
+        let requests = [
+            None,
+            Some((1280, 720)),
+            Some((1664, 936)),
+            Some((1920, 1080)),
+            Some((2560, 1440)),
+            Some((3440, 1440)),
+            Some((3840, 2160)),
+        ];
+        for console in [Console::SeriesX, Console::SeriesS] {
+            let native = console_output_size(console);
+            // Title comes in at its console's own output size.
+            for req in requests {
+                let d = decide_first_output_size(console, false, native, req);
+                match req {
+                    Some(r) if r != native => {
+                        assert_eq!(d, OutputSizeDecision::KeptConsoleOwn { console: native, requested: r });
+                    }
+                    _ => assert_eq!(d, OutputSizeDecision::KeepTitle),
+                }
+            }
+            // Title comes in with a stale saved resolution from another run or console profile.
+            for stale in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                if stale == native {
+                    continue;
+                }
+                for req in requests {
+                    assert_eq!(
+                        decide_first_output_size(console, false, stale, req),
+                        OutputSizeDecision::ForcedConsoleOwn { console: native, was: stale }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_upscaler_any_requested_output_size_is_applied() {
+        for console in [Console::SeriesX, Console::SeriesS] {
+            let native = console_output_size(console);
+            assert_eq!(decide_first_output_size(console, true, native, None), OutputSizeDecision::KeepTitle);
+            for req in [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+                assert_eq!(
+                    decide_first_output_size(console, true, native, Some(req)),
+                    OutputSizeDecision::Write(req)
+                );
+            }
+        }
     }
 }

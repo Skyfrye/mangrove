@@ -145,7 +145,14 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+const LOG: usize = 1 << 18;
+/// [`LOG`], or `LARP_CHANGE_LOG` entries: a stretch with no heap pass (a cut's
+/// loading frames) told more changes than 4096, and the next pass looked at
+/// every slot of the heap (~120 ms).
+fn log_len() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_CHANGE_LOG").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(LOG))
+}
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -580,7 +587,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        if log.len() >= log_len() {
             log.pop_front();
         }
         log.push_back((seq, start, end));
@@ -751,6 +758,9 @@ impl Hasher for KeyHasher {
 pub(crate) struct Kept {
     staged: Staged,
     view: View,
+    /// Whether `view` names a buffer resource object, captured while its
+    /// resource is live so [`Drop`] never dereferences freed pointers.
+    is_buffer: bool,
     /// The record's words (generation above, `i` below).
     key: u64,
     /// The addresses whose changes the view is made again for ([`range`]).
@@ -779,6 +789,21 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    /// Overwrites the staged descriptor with a matching null view before
+    /// `Staged::drop` returns the slot to `heap.free` and drops its host
+    /// resource, so a retired staging slot never retains a dangling
+    /// descriptor to a destroyed resource.
+    fn drop(&mut self) {
+        if self.staged.resource.is_some()
+            && let Some(heap) = heap()
+        {
+            super::host::null_for_detached(&self.view, self.is_buffer, cpu(heap, self.staged.slot));
+            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -1722,6 +1747,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
+    let is_buffer = matches!(
+        &view,
+        View::Shader(r, _) | View::Unordered(r, _, _)
+            if crate::resource::buffer_bytes(*r as This).is_some()
+    );
     #[cfg(feature = "diagnostics")]
     {
         crate::nullviews::clear();
@@ -1806,6 +1836,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     Ok(Arc::new(Kept {
         staged,
         view,
+        is_buffer,
         key,
         range,
         stamp,

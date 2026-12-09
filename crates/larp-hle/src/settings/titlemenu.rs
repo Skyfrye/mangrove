@@ -70,6 +70,13 @@ pub fn menu_block() -> Option<*const u8> {
     (block != 0 && readable(block, larp_game::settings::BLOCK_SIZE)).then_some(block as *const u8)
 }
 
+/// Mutable pointer to the Settings screen's copy of the settings block, while
+/// it is live and readable (for syncing snapped stepper choices back to the UI).
+pub fn menu_block_mut() -> Option<*mut u8> {
+    let block = MENU_BLOCK.load(Ordering::Acquire);
+    (block != 0 && readable(block, larp_game::settings::BLOCK_SIZE)).then_some(block as *mut u8)
+}
+
 /// Whether rows are logged (`LARP_MENU_DUMP`).
 pub fn dumping() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -132,14 +139,27 @@ pub fn screen_seen() -> bool {
     SCREEN_SEEN.load(Ordering::Acquire)
 }
 
-/// The image's base, for offsets in the log; the stepper word the words
-/// table lacks (Ultra, a graphics row's fourth value); the label getters'
-/// trace if asked for (`LARP_GFX_TEXT_TRACE=1`).
+/// The image's base, for offsets in the log; the quality stepper words missing
+/// from the shipped text tables (`Ultra`, `Custom`, `Special` for converter
+/// `0xFF1C2A78`, plus `ULTRA` for the five-word table); numeric stepper hooks;
+/// and the label getters' trace if asked for (`LARP_GFX_TEXT_TRACE=1`).
 pub fn hooked(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     if graphics_tab() {
         gfxtext::add_to(gfxtext::Table::Words, gfxtext::ULTRA, "Ultra");
+        for (key, word) in [
+            (gfxtext::QUALITY_ULTRA, "Ultra"),
+            (gfxtext::QUALITY_CUSTOM, "Custom"),
+            (gfxtext::QUALITY_SPECIAL, "Special"),
+        ] {
+            gfxtext::add_to(gfxtext::Table::Global, key, word);
+            gfxtext::add(key, word);
+        }
         gfxtext::add(gfxtab::TAB, "Graphics");
+        // SAFETY: called from hook placement (`apps/larp` `settings_menu`) before
+        // title code runs; `steppers::install` verifies all six vtable slots and
+        // the notifier prologue before patching.
+        unsafe { super::steppers::install(base) };
     }
     gfxtext::trace(base);
     // SAFETY: called from the hook placement (`apps/larp` `settings_menu`), for the build of
@@ -184,7 +204,7 @@ fn hex(p: usize, n: usize) -> String {
         .join(" ")
 }
 
-fn qword(p: usize) -> usize {
+pub(super) fn qword(p: usize) -> usize {
     if readable(p, 8) {
         // SAFETY: checked readable.
         unsafe { (p as *const usize).read_unaligned() }
@@ -366,7 +386,7 @@ fn dword(p: usize) -> u32 {
 /// [`gfxtab::PARTS`]) and the field's offset in the block, by the row's
 /// member (its data's +0x10 is the field's offset in its part) and the
 /// field's address: the part's vtable is at the address less the offset.
-fn field_of(member: usize, instance: usize) -> Option<(usize, usize)> {
+pub(super) fn field_of(member: usize, instance: usize) -> Option<(usize, usize)> {
     let data = if member != 0 { qword(member + 8) } else { 0 };
     if data == 0 || instance == 0 {
         return None;

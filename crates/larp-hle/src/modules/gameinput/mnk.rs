@@ -25,6 +25,18 @@
 //! [`set_setting`] and [`reload`] (a changed file applied while the game
 //! runs).
 //!
+//! Getting into a vehicle (a carjack, a break-in at a locked door, a
+//! hotwire: `mouselook::vehicle::entry`, read as the title's own natives
+//! read it) asks for the right stick on a pad. On the keyboard, holding
+//! `MoveRight` (D) while getting in gives the mouse to the right stick and
+//! holds the camera (user 12-09: "when d is clicked camera is blocked and
+//! instead of moving it move the carjacking"); let go, the mouse looks
+//! again. Nothing holds the camera without D held. While `RightStickDrag` / `LeftStickDrag` is held (the game's stick
+//! puzzles) the mouse moves a stick and the camera holds: the
+//! stick stays where the mouse leaves it, inside its rim, and centres when
+//! that ends ([`Drag`]). The look keys (`LookLeft`.., I J K L) are the right
+//! stick from the keyboard, a diagonal on its rim.
+//!
 //! Keys are read from the keyboard state the poll already has, so the F10
 //! menu, which takes the keys while open, takes these too; the mouse's look
 //! rests while it is open. For tests, `LARP_MNK_SCRIPT=<file>` holds keys
@@ -188,8 +200,11 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 /// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
 /// for the right stick only), `AimSensitivity` (radians per mouse count,
 /// unset: 0.0015), `InvertY` (0 or 1), `MenuMouse` (1, or 0 for the pad's
-/// way on menus and the map) and `VehicleCamera` (auto, on or off: the
-/// driving camera's centring, `mouselook::vehicle`).
+/// way on menus and the map), `VehicleCamera` (auto, on or off: the
+/// driving camera's centring, `mouselook::vehicle`), `EntryMouse` (off,
+/// mouse or jack: the mouse as the right stick while getting into a vehicle)
+/// and `StickDragRange` (mouse counts from a dragged stick's centre to its
+/// rim, 400).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AimSettings {
     pub native: bool,
@@ -197,13 +212,59 @@ pub(crate) struct AimSettings {
     pub invert_y: bool,
     pub menus: bool,
     pub vehicle_camera: AutoCenter,
+    pub entry_mouse: EntryMouse,
+    pub drag_range: f32,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true, vehicle_camera: AutoCenter::Auto }
+        Self {
+            native: true,
+            sensitivity: None,
+            invert_y: false,
+            menus: true,
+            vehicle_camera: AutoCenter::Auto,
+            entry_mouse: EntryMouse::Off,
+            drag_range: DRAG_RANGE,
+        }
     }
 }
+
+/// When getting into a vehicle gave the mouse to the right stick and held
+/// the camera (`EntryMouse`). Read from a bindings file and no longer used since
+/// build 17 (user 12-08: "remove the car jacking part"; testers' camera stayed
+/// locked after carjacks): getting in holds the camera only while `MoveRight`
+/// (D) is held (user 12-09).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EntryMouse {
+    /// The whole of getting in: walking to the door, a carjack, a break-in, a
+    /// hotwire (the title's enter-vehicle task). `mouse` in the file.
+    Entry,
+    /// Only while pulling a driver out (`IS_PED_JACKING`).
+    Jack,
+    /// Never: the mouse looks around as elsewhere.
+    #[default]
+    Off,
+}
+
+impl EntryMouse {
+    /// `entry` (and `auto`, `on`, `1`), the default every player's file was
+    /// given before build 16, reads as off: no file keeps the old lock but
+    /// one that names `mouse`.
+    fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "mouse" => Some(Self::Entry),
+            "jack" => Some(Self::Jack),
+            "off" | "0" | "no" | "entry" | "1" | "on" | "auto" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// `StickDragRange`'s default, its least and most.
+const DRAG_RANGE: f32 = 400.0;
+const DRAG_RANGE_MIN: f32 = 100.0;
+const DRAG_RANGE_MAX: f32 = 2000.0;
 
 /// The native look's settings; `None` while mouse and keyboard is off.
 pub(crate) fn aim_settings() -> Option<AimSettings> {
@@ -242,6 +303,10 @@ struct Table {
     /// Keys that switch the game's own first-person view (`FirstPerson`,
     /// larp's: no pad button; `crate::settings::firstperson::toggle`).
     first_person: Vec<u8>,
+    /// Keys that, held, give the mouse to the right or the left stick
+    /// (`RightStickDrag`, `LeftStickDrag`; larp's, no pad button).
+    right_drag: Vec<u8>,
+    left_drag: Vec<u8>,
 }
 
 impl Table {
@@ -255,6 +320,8 @@ impl Table {
         }
         t.sprint = b.keys(ctx, "Sprint");
         t.first_person = b.keys(ctx, "FirstPerson");
+        t.right_drag = b.keys(ctx, "RightStickDrag");
+        t.left_drag = b.keys(ctx, "LeftStickDrag");
         t
     }
 
@@ -302,6 +369,10 @@ impl Config {
                 "InvertY" => aim.invert_y = flag(v).ok_or_else(bad)?,
                 "MenuMouse" => aim.menus = flag(v).ok_or_else(bad)?,
                 "VehicleCamera" => aim.vehicle_camera = AutoCenter::parse(v).ok_or_else(bad)?,
+                "EntryMouse" => aim.entry_mouse = EntryMouse::parse(v).ok_or_else(bad)?,
+                "StickDragRange" => {
+                    aim.drag_range = positive(v).ok_or_else(bad)?.clamp(DRAG_RANGE_MIN, DRAG_RANGE_MAX)
+                }
                 "SprintMode" => {
                     SprintMode::parse(v).ok_or_else(bad)?;
                 }
@@ -461,6 +532,177 @@ impl Mouse {
     }
 }
 
+/// A dragged stick's output is lifted past the pad's dead zone (as the
+/// mouse look's is); nearer the centre than `DRAG_REST` it rests.
+const DRAG_DEAD_ZONE: f32 = 0.24;
+const DRAG_REST: f32 = 0.02;
+/// Getting in (a break-in and its hotwire, a carjack) holds the mouse at
+/// most this long; past it the mouse looks again until that ends (a task the
+/// log says ran on, never a camera stuck).
+const ENTRY_MOUSE_MAX: Duration = Duration::from_secs(60);
+
+/// A stick the mouse moves and leaves where it is (upstream larp's puzzle
+/// drag, larpcity/larp 83cf82f): its position inside the rim, the mouse's
+/// counts over `StickDragRange` from the centre to the rim.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Drag {
+    position: [f32; 2],
+    /// The furthest from the centre since it was centred, for the log.
+    reach: f32,
+}
+
+impl Drag {
+    /// The mouse moved `dx` right and `dy` down (counts); up is the stick's up.
+    fn add(&mut self, dx: i32, dy: i32, range: f32) {
+        let range = range.max(1.0);
+        let p = [self.position[0] + dx as f32 / range, self.position[1] - dy as f32 / range];
+        let length = p[0].hypot(p[1]);
+        self.position = if length > 1.0 { p.map(|v| v / length) } else { p };
+        self.reach = self.reach.max(length.min(1.0));
+    }
+
+    /// The stick as the pad gives it.
+    fn stick(&self) -> [f32; 2] {
+        let length = self.position[0].hypot(self.position[1]);
+        if length < DRAG_REST {
+            return [0.0; 2];
+        }
+        let lifted = DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * length.min(1.0);
+        self.position.map(|v| v / length * lifted)
+    }
+}
+
+/// What the mouse moves at a poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MouseOn {
+    /// The camera (the look, or the right stick with `NativeAim = 0`).
+    #[default]
+    Look,
+    /// The right stick, getting into a vehicle (`EntryMouse`).
+    Entry,
+    /// The right stick, `RightStickDrag` held.
+    RightStick,
+    /// The left stick, `LeftStickDrag` held.
+    LeftStick,
+}
+
+impl MouseOn {
+    /// What the mouse moves: a drag key held over getting in, the left's
+    /// over the right's (getting in, held for a stick of each hand).
+    fn of(entry: bool, right_key: bool, left_key: bool) -> Self {
+        if left_key {
+            Self::LeftStick
+        } else if right_key {
+            Self::RightStick
+        } else if entry {
+            Self::Entry
+        } else {
+            Self::Look
+        }
+    }
+}
+
+/// How long gas or brake is held during the hotwire before it counts as driving off.
+const HOTWIRE_DRIVE_HOLD: Duration = Duration::from_millis(300);
+
+/// The dragged sticks and getting in, between polls.
+#[derive(Default)]
+struct Drags {
+    right: Drag,
+    left: Drag,
+    /// Since when getting in has held the mouse, and whether it ran past
+    /// [`ENTRY_MOUSE_MAX`].
+    entry_since: Option<Instant>,
+    entry_spent: bool,
+    /// The hotwire at the last poll (its sticks start at the centre).
+    hotwiring: bool,
+    on: MouseOn,
+}
+
+fn drags() -> MutexGuard<'static, Drags> {
+    static DRAGS: OnceLock<Mutex<Drags>> = OnceLock::new();
+    DRAGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Drags {
+    /// The hotwire at this poll: where it starts, both dragged sticks start
+    /// at the centre (not where the mouse left them on the way to the door).
+    fn hotwire(&mut self, hotwiring: bool) {
+        if hotwiring && !self.hotwiring {
+            tracing::info!(
+                right = format_args!("{:.2}", self.right.reach),
+                "mouse and keyboard: the hotwire: the mouse moves the right stick from the centre, the camera holds"
+            );
+            self.right = Drag::default();
+            self.left = Drag::default();
+        }
+        self.hotwiring = hotwiring;
+    }
+
+    /// Getting in now (`entering`, as `EntryMouse` takes it), held to
+    /// [`ENTRY_MOUSE_MAX`].
+    fn entry(&mut self, entering: bool, now: Instant) -> bool {
+        match (entering, self.entry_since) {
+            (false, _) => {
+                self.entry_since = None;
+                self.entry_spent = false;
+            }
+            (true, None) => self.entry_since = Some(now),
+            (true, Some(since)) => {
+                if !self.entry_spent && now.saturating_duration_since(since) >= ENTRY_MOUSE_MAX {
+                    self.entry_spent = true;
+                    tracing::warn!(
+                        "mouse and keyboard: getting in has held the mouse {} s: it looks again until that ends",
+                        ENTRY_MOUSE_MAX.as_secs()
+                    );
+                }
+            }
+        }
+        entering && !self.entry_spent
+    }
+
+    /// One poll: the mouse's `counts` to the stick `on` names; each stick
+    /// held while getting in (`entry`) or its key is, else centred. Returns
+    /// the right and the left stick where dragged (`None`: not).
+    fn step(
+        &mut self,
+        on: MouseOn,
+        entry: bool,
+        keys: [bool; 2],
+        counts: (i32, i32),
+        range: f32,
+    ) -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+        match on {
+            MouseOn::Entry | MouseOn::RightStick => self.right.add(counts.0, counts.1, range),
+            MouseOn::LeftStick => self.left.add(counts.0, counts.1, range),
+            MouseOn::Look => {}
+        }
+        if on != self.on {
+            tracing::info!(from = ?self.on, to = ?on, "mouse and keyboard: the mouse moves {}", match on {
+                MouseOn::Look => "the camera again",
+                MouseOn::Entry => "the right stick while getting in with D held (a break-in, its hotwire, a carjack), the camera holds",
+                MouseOn::RightStick => "the right stick (RightStickDrag), the camera holds",
+                MouseOn::LeftStick => "the left stick (LeftStickDrag), the camera holds",
+            });
+            self.on = on;
+        }
+        let held = [entry || keys[0], entry || keys[1]];
+        for (drag, held, name) in [(&mut self.right, held[0], "right"), (&mut self.left, held[1], "left")] {
+            if !held && *drag != Drag::default() {
+                tracing::info!(stick = name, reached = format_args!("{:.2}", drag.reach), "mouse and keyboard: a dragged stick centred");
+                *drag = Drag::default();
+            }
+        }
+        (held[0].then(|| self.right.stick()), held[1].then(|| self.left.stick()))
+    }
+}
+
+/// Keys' stick ways (-1, 0 or 1 each) inside the rim: a diagonal on it.
+fn on_rim(v: [f32; 2]) -> [f32; 2] {
+    let length = v[0].hypot(v[1]);
+    if length > 1.0 { v.map(|x| x / length) } else { v }
+}
+
 /// Where the player is, from the title's state: on a menu (its menus, map,
 /// pause and loading screens), else by the seat, else on foot (aiming with
 /// `aiming`).
@@ -513,7 +755,7 @@ pub fn context() -> Option<Context> {
 pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let b = config()?;
     let now = Instant::now();
-    let scripted = key_script_held(now);
+    let script = key_script_held(now);
     let mut m = mouse();
     // SAFETY: plain Win32 queries.
     let hwnd = unsafe { wm::GetForegroundWindow() };
@@ -524,11 +766,18 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
-        // A test's scripted keys go on without the focus (not with F10 open).
-        if MENU_OPEN.load(Relaxed) || scripted.is_empty() {
+        // A test's script goes on without the focus (not with F10 open).
+        if MENU_OPEN.load(Relaxed) || script.is_none() {
+            crate::mouselook::set_mouse_on_stick(false);
+            *drags() = Drags::default();
             return Some(PadState::default());
         }
     }
+    // The title's look takes the mouse 1:1 in the world.
+    let look_hooked = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
+    // The cursor's displacement and the time since the last (the mouse as
+    // the right stick: `NativeAim = 0`, the weapon wheel).
+    let mut cursor: Option<([i32; 2], Duration)> = None;
     let ui = crate::mouselook::ui_mode();
     let mut ui_pad = PadState::default();
     // The keys and mouse buttons held now, as virtual keys.
@@ -539,7 +788,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         }
         // The title's look takes the mouse 1:1 in the world; on its menus the
         // cursor is free, and on the weapon wheel the mouse is the stick.
-        let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
+        let native = look_hooked;
         crate::mouselook::set_captured(hwnd, native);
         let native = native && !crate::mouselook::radial_wheel_active();
         let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
@@ -555,7 +804,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             let displacement = recenter(hwnd, m.centered);
             let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
             m.centered = displacement.is_some();
-            m.update_look(delta, now, elapsed, b.sensitivity);
+            cursor = Some((delta, elapsed));
             m.last = Some(now);
         }
         // The mouse buttons held now, a bit per virtual key.
@@ -588,7 +837,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             pressed.extend(wheel_key);
         }
     }
-    for k in scripted {
+    for k in script.unwrap_or_default() {
         if !pressed.contains(&k) {
             pressed.push(k);
         }
@@ -643,16 +892,85 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::settings::firstperson::toggle();
     }
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
+    // Getting into a vehicle, and the drag keys: the mouse moves a stick and
+    // the camera holds (the look takes none of the mouse and holds the
+    // title's own look still).
+    // Read for D's hold of the mouse while getting in.
+    let mut vehicle_entry = if menu {
+        crate::mouselook::vehicle::Entry::default()
+    } else {
+        crate::mouselook::vehicle::entry()
+    };
+    // Gas or brake held a moment while getting in is still read (a hotwire's task stays all
+    // drive long in a hotwired car; a carjack's flag can too): the player drives, so this
+    // seating's hold is over and the mouse moves the camera.
+    {
+        static PEDALS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut since = PEDALS_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        if vehicle_entry.active() && ctx == Context::Vehicle && (axes[0] != 0.0 || axes[1] != 0.0) {
+            if now.saturating_duration_since(*since.get_or_insert(now)) >= HOTWIRE_DRIVE_HOLD {
+                crate::mouselook::vehicle::hotwire_over();
+                vehicle_entry.hotwiring = false;
+                vehicle_entry.entering = false;
+                vehicle_entry.jacking = false;
+            }
+        } else {
+            *since = None;
+        }
+    }
+    // Getting in (a carjack, a break-in, its hotwire) holds the camera and gives the mouse
+    // to the right stick only while `MoveRight` (D) is held (user 12-09: "when d is clicked
+    // camera is blocked and instead of moving it move the carjacking"). D still pushes the
+    // left stick as ever (the hotwire's left gauge: pl1 "mouse + D"). An `EntryMouse` left in
+    // a bindings file by an older build is read, not used.
+    let entry_key = axes[3] != 0.0;
+    let entering = !menu && vehicle_entry.active() && entry_key;
+    let drag_keys = [!menu && t.right_drag.iter().copied().any(held), !menu && t.left_drag.iter().copied().any(held)];
+    let mut d = drags();
+    d.hotwire(entering && vehicle_entry.hotwiring);
+    let entry = d.entry(entering, now);
+    let on = if crate::mouselook::radial_wheel_active() {
+        MouseOn::Look
+    } else {
+        MouseOn::of(entry, drag_keys[0], drag_keys[1])
+    };
+    let counts = if look_hooked {
+        crate::mouselook::set_mouse_on_stick(on != MouseOn::Look);
+        if on != MouseOn::Look { crate::mouselook::take_stick_counts() } else { (0, 0) }
+    } else {
+        crate::mouselook::set_mouse_on_stick(false);
+        match cursor {
+            Some((delta, _)) if on != MouseOn::Look => (delta[0], delta[1]),
+            _ => (0, 0),
+        }
+    };
+    if let Some((delta, elapsed)) = cursor {
+        m.update_look(if on == MouseOn::Look { delta } else { [0, 0] }, now, elapsed, b.sensitivity);
+    }
+    let (right_drag, left_drag) = d.step(on, entry, drag_keys, counts, b.aim.drag_range);
+    drop(d);
+    // Keys over the mouse while one is held.
+    let move_keys = [axes[3] - axes[2], axes[5] - axes[4]];
+    let left = if move_keys != [0.0; 2] { move_keys } else { left_drag.unwrap_or_default() };
+    let look_keys = [axes[7] - axes[6], axes[9] - axes[8]];
+    let right = if look_keys != [0.0; 2] {
+        on_rim(look_keys)
+    } else {
+        right_drag.unwrap_or(m.stick)
+    };
     Some(PadState {
-        buttons: t.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
+        buttons: t
+            .buttons
+            .iter()
+            .filter(|(vk, _)| held(*vk))
+            .fold(ui_pad.buttons, |v, (_, bit)| v | bit)
             | sprint_buttons,
         left_trigger: axes[0].max(ui_pad.left_trigger),
         right_trigger: axes[1].max(ui_pad.right_trigger),
-        left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
-        // The look keys over the mouse while one is held.
-        right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
-        right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
+        left_x: left[0],
+        left_y: left[1],
+        right_x: right[0],
+        right_y: right[1],
     })
 }
 
@@ -933,7 +1251,8 @@ pub fn reload() -> Result<(), String> {
 /// What of the file now waits for the next start: `NativeAim` and
 /// `MenuMouse` changed since it, `VehicleCamera` other than `on` without the
 /// hook, the PC key icons when the player's keys are no longer the ones they
-/// show, or mouse and keyboard off at the start.
+/// show, `ButtonPrompts` asking for other buttons than shown, or mouse and
+/// keyboard off at the start.
 #[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
 pub fn restart_needed() -> Vec<&'static str> {
     let Some(now) = config() else { return Vec::new() };
@@ -955,6 +1274,19 @@ pub fn restart_needed() -> Vec<&'static str> {
     if now.aim.vehicle_camera != AutoCenter::On && !crate::mouselook::vehicle::hooked() {
         out.push("VehicleCamera");
     }
+    // The launcher reads `ButtonPrompts` at the start (keyboard: the PC key icons made,
+    // controller: the game's own buttons); a choice this run's icons do not show waits.
+    if let Some(player) = bindings_file().and_then(|f| std::fs::read_to_string(f).ok())
+        && let Ok(b) = model::read(&player)
+        && let Some(prompts) = b.setting("ButtonPrompts")
+        && match prompts.trim().to_ascii_lowercase().as_str() {
+            "keyboard" => !icons_on(),
+            "controller" => icons_on(),
+            _ => false,
+        }
+    {
+        out.push("ButtonPrompts");
+    }
     out
 }
 
@@ -972,6 +1304,8 @@ pub fn restart_needed() -> Vec<&'static str> {
 ///         | +<seconds>s: that long after the step above happened
 /// <what>: down <key> | up <key>
 ///         | press <key> [<ms>]   down, held <ms> (150), up
+///         | move <dx> <dy>       the mouse moved (counts, as raw input's:
+///                                right and down positive)
 /// ```
 ///
 /// Keys are `bindings.ini`'s names (`W`, `Space`, `Esc`, `Mouse1`). Steps
@@ -1002,6 +1336,7 @@ enum KeyWhat {
     Down(u8),
     Up(u8),
     Press(u8, Duration),
+    Move(i32, i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1042,7 +1377,14 @@ fn parse_key_script(text: &str) -> Result<Vec<KeyStep>, (usize, String)> {
                 let ms = ms.parse::<u64>().ok().filter(|ms| *ms > 0).ok_or_else(|| bad(format!("`{ms}` is no hold")))?;
                 KeyWhat::Press(key(*k)?, Duration::from_millis(ms))
             }
-            _ => return Err(bad("not a step (down, up, press)".into())),
+            ["move", dx, dy] => {
+                let count = |c: &str| c.parse::<i32>().ok().filter(|c| c.unsigned_abs() <= 100_000);
+                match (count(dx), count(dy)) {
+                    (Some(dx), Some(dy)) => KeyWhat::Move(dx, dy),
+                    _ => return Err(bad(format!("`{dx} {dy}` is no mouse motion"))),
+                }
+            }
+            _ => return Err(bad("not a step (down, up, press, move)".into())),
         };
         steps.push(KeyStep { when, what });
     }
@@ -1108,6 +1450,7 @@ impl KeyScript {
                     }
                     self.releases.push((now + hold, k));
                 }
+                KeyWhat::Move(dx, dy) => crate::mouselook::add_script_counts(dx, dy),
             }
         }
         self.held.clone()
@@ -1137,8 +1480,66 @@ fn process_start() -> Instant {
         .unwrap_or(now)
 }
 
-/// The keys the test script (`LARP_MNK_SCRIPT`) holds now; none without one.
-fn key_script_held(now: Instant) -> Vec<u8> {
+/// The keys the test scripts (`LARP_MNK_SCRIPT`, `LARP_MNK_LIVE`) hold now;
+/// `None` without either.
+fn key_script_held(now: Instant) -> Option<Vec<u8>> {
+    match (fixed_script_held(now), live_script_held(now)) {
+        (None, None) => None,
+        (fixed, live) => {
+            let mut held = fixed.unwrap_or_default();
+            for k in live.unwrap_or_default() {
+                if !held.contains(&k) {
+                    held.push(k);
+                }
+            }
+            Some(held)
+        }
+    }
+}
+
+/// `LARP_MNK_LIVE=<file>`: a key script read again each time the file
+/// changes (looked at every quarter second), its seconds counted from that
+/// read, the steps of the one before dropped and its keys let go: a test
+/// played step by step from outside while the game runs without the focus.
+fn live_script_held(now: Instant) -> Option<Vec<u8>> {
+    struct Live {
+        path: PathBuf,
+        seen: Option<std::time::SystemTime>,
+        looked: Option<Instant>,
+        script: Option<KeyScript>,
+    }
+    static LIVE: OnceLock<Option<Mutex<Live>>> = OnceLock::new();
+    let live = LIVE
+        .get_or_init(|| {
+            let path = PathBuf::from(std::env::var_os("LARP_MNK_LIVE").filter(|p| !p.is_empty())?);
+            tracing::info!(path = %path.display(), "key script: live, read again each time the file changes");
+            Some(Mutex::new(Live { path, seen: None, looked: None, script: None }))
+        })
+        .as_ref()?;
+    let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+    if l.looked.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(250)) {
+        l.looked = Some(now);
+        let modified = std::fs::metadata(&l.path).and_then(|m| m.modified()).ok();
+        if modified.is_some() && modified != l.seen {
+            l.seen = modified;
+            let read = std::fs::read_to_string(&l.path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| parse_key_script(&text).map_err(|(line, e)| format!("line {line}: {e}")));
+            match read {
+                Ok(steps) => {
+                    tracing::info!(steps = steps.len(), "key script: live file read, played from now");
+                    l.script = Some(KeyScript::new(steps, now));
+                }
+                Err(e) => tracing::warn!("key script: live file refused, the last one goes on: {e}"),
+            }
+        }
+    }
+    let (frame, draws) = (larp_gpu::frame::current(), larp_gpu::frame::draws());
+    Some(l.script.as_mut().map(|s| s.advance(now, frame, draws)).unwrap_or_default())
+}
+
+/// The keys `LARP_MNK_SCRIPT`'s script holds now; `None` without one.
+fn fixed_script_held(now: Instant) -> Option<Vec<u8>> {
     static SCRIPT: OnceLock<Option<Mutex<KeyScript>>> = OnceLock::new();
     let script = SCRIPT.get_or_init(|| {
         let path = PathBuf::from(std::env::var_os("LARP_MNK_SCRIPT").filter(|p| !p.is_empty())?);
@@ -1156,9 +1557,9 @@ fn key_script_held(now: Instant) -> Vec<u8> {
             }
         }
     });
-    let Some(script) = script else { return Vec::new() };
+    let script = script.as_ref()?;
     let mut s = script.lock().unwrap_or_else(|e| e.into_inner());
-    s.advance(now, larp_gpu::frame::current(), larp_gpu::frame::draws())
+    Some(s.advance(now, larp_gpu::frame::current(), larp_gpu::frame::draws()))
 }
 
 #[cfg(test)]
@@ -1273,5 +1674,109 @@ mod tests {
         assert_eq!(s.advance(at(15_500), 160, 23_400), [b'W', 0x1B]);
         assert_eq!(s.advance(at(15_700), 162, 23_800), [b'W']);
         assert!(s.advance(at(16_000), 165, 30_000).is_empty());
+        let moves = parse_key_script("1s move 400 -20\n+0.1s move -5 0 # back\n").unwrap();
+        assert_eq!(moves[0].what, KeyWhat::Move(400, -20));
+        assert_eq!(moves[1].what, KeyWhat::Move(-5, 0));
+        assert_eq!(parse_key_script("1s move 4").unwrap_err().0, 1);
+        assert_eq!(parse_key_script("1s move left 0").unwrap_err().0, 1);
+    }
+
+    #[test]
+    fn the_defaults_put_the_right_stick_on_keys_and_mouse_drags() {
+        let c = defaults();
+        let k = |n| model::vk(n).unwrap();
+        for ctx in Context::ALL {
+            let t = c.table(ctx);
+            assert_eq!(t.axes[6..10], [vec![k("J")], vec![k("L")], vec![k("K")], vec![k("I")]], "{ctx:?}");
+            assert_eq!(t.right_drag, [k("Mouse5")], "{ctx:?}");
+            assert_eq!(t.left_drag, [k("Mouse4")], "{ctx:?}");
+        }
+        assert_eq!((c.aim.entry_mouse, c.aim.drag_range), (EntryMouse::Off, 400.0));
+        let set = |line: &str| Config::parse(format!("{line}\n")).map(|c| c.aim);
+        assert_eq!(set("EntryMouse = jack").unwrap().entry_mouse, EntryMouse::Jack);
+        // The old default every player's file holds reads as off; `mouse` keeps the old lock.
+        assert_eq!(set("EntryMouse = entry").unwrap().entry_mouse, EntryMouse::Off);
+        assert_eq!(set("EntryMouse = mouse").unwrap().entry_mouse, EntryMouse::Entry);
+        assert_eq!(set("EntryMouse = off").unwrap().entry_mouse, EntryMouse::Off);
+        assert!(set("EntryMouse = sometimes").is_err());
+        assert_eq!(set("StickDragRange = 10").unwrap().drag_range, DRAG_RANGE_MIN);
+        assert!(set("StickDragRange = -3").is_err());
+        // A file of its own from before these lines: theirs, on keys it leaves free.
+        let old = "MoveUp = W\nLookLeft =\nY = J, F\nRB = Mouse5\n";
+        let c = Config::parse(old.into()).unwrap();
+        let t = c.table(Context::OnFoot);
+        assert!(t.axes[6].is_empty(), "its own empty line kept");
+        assert_eq!(t.axes[7], [k("L")]);
+        assert_eq!(t.right_drag, Vec::<u8>::new(), "Mouse5 is its RB");
+        assert_eq!(t.left_drag, [k("Mouse4")]);
+    }
+
+    #[test]
+    fn a_dragged_stick_stays_inside_its_rim_and_past_the_dead_zone() {
+        let mut d = Drag::default();
+        d.add(1, 0, 400.0);
+        assert_eq!(d.stick(), [0.0; 2], "a twitch rests");
+        d.add(199, 0, 400.0);
+        let s = d.stick();
+        assert!((s[0] - (0.24 + 0.76 * 0.5)).abs() < 1e-5 && s[1] == 0.0, "{s:?}");
+        // Up the screen is the stick's up; far out it stays on the rim.
+        d.add(0, -4000, 400.0);
+        let s = d.stick();
+        assert!((s[0].hypot(s[1]) - 1.0).abs() < 1e-5 && s[1] > 0.99, "{s:?}");
+        assert_eq!(d.reach, 1.0);
+        // Round the rim: left.
+        d.add(-4000, 0, 400.0);
+        assert!(d.stick()[0] < -0.99, "{:?}", d.stick());
+        assert!(on_rim([1.0, 1.0]).iter().all(|v| (v - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6));
+        assert_eq!(on_rim([0.0, -1.0]), [0.0, -1.0]);
+    }
+
+    fn near(a: Option<[f32; 2]>, b: [f32; 2]) -> bool {
+        a.is_some_and(|a| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5)
+    }
+
+    #[test]
+    fn getting_in_drags_the_right_stick_and_lets_go_after_it_or_its_time() {
+        assert_eq!(MouseOn::of(false, false, false), MouseOn::Look);
+        assert_eq!(MouseOn::of(true, false, false), MouseOn::Entry);
+        assert_eq!(MouseOn::of(true, true, false), MouseOn::RightStick);
+        assert_eq!(MouseOn::of(true, true, true), MouseOn::LeftStick);
+        let t0 = Instant::now();
+        let mut d = Drags::default();
+        assert!(d.entry(true, t0));
+        let (right, left) = d.step(MouseOn::Entry, true, [false; 2], (400, 0), 400.0);
+        assert!(near(right, [1.0, 0.0]) && left == Some([0.0; 2]), "{right:?} {left:?}");
+        // The left stick's key held while getting in: the right one stays.
+        let (right, left) = d.step(MouseOn::LeftStick, true, [false, true], (-200, 0), 400.0);
+        assert!(near(right, [1.0, 0.0]) && near(left, [-0.62, 0.0]), "{right:?} {left:?}");
+        // Let go of the key, still getting in: both stay where they are.
+        let (right, left) = d.step(MouseOn::Entry, true, [false; 2], (0, 0), 400.0);
+        assert!(near(right, [1.0, 0.0]) && near(left, [-0.62, 0.0]), "{right:?} {left:?}");
+        // In: both centre, the mouse looks.
+        assert!(!d.entry(false, t0 + Duration::from_secs(3)));
+        assert_eq!(d.step(MouseOn::Look, false, [false; 2], (0, 0), 400.0), (None, None));
+        assert_eq!((d.right, d.left), (Drag::default(), Drag::default()));
+        // Getting in that runs on past its time gives the mouse back until it ends.
+        assert!(d.entry(true, t0 + Duration::from_secs(10)));
+        assert!(d.entry(true, t0 + Duration::from_secs(69)));
+        assert!(!d.entry(true, t0 + Duration::from_secs(70)));
+        assert!(!d.entry(true, t0 + Duration::from_secs(90)));
+        assert!(!d.entry(false, t0 + Duration::from_secs(91)));
+        assert!(d.entry(true, t0 + Duration::from_secs(92)), "the next one holds it again");
+        // The hotwire after a break-in: the sticks start at the centre, and
+        // stay where the mouse leaves them while it lasts.
+        let mut d = Drags::default();
+        d.step(MouseOn::Entry, true, [false; 2], (400, 0), 400.0);
+        d.hotwire(true);
+        let (right, _) = d.step(MouseOn::Entry, true, [false; 2], (-200, 0), 400.0);
+        assert!(near(right, [-0.62, 0.0]), "{right:?}");
+        d.hotwire(true);
+        let (right, _) = d.step(MouseOn::Entry, true, [false; 2], (0, 0), 400.0);
+        assert!(near(right, [-0.62, 0.0]), "{right:?}");
+        // A drag key alone: its stick only while held.
+        let mut d = Drags::default();
+        let (right, left) = d.step(MouseOn::RightStick, false, [true, false], (0, -400), 400.0);
+        assert!(near(right, [0.0, 1.0]) && left.is_none(), "{right:?} {left:?}");
+        assert_eq!(d.step(MouseOn::Look, false, [false; 2], (5, 5), 400.0), (None, None));
     }
 }

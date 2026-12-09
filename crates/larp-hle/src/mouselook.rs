@@ -16,6 +16,12 @@
 //! globals, as Darner reads them). The weapon wheel gives the mouse back to
 //! the right stick (`gameinput::mnk`).
 //!
+//! While the mouse moves a stick instead ([`set_mouse_on_stick`]: getting
+//! into a vehicle, a stick-drag key held; `gameinput::mnk`) the look takes
+//! none of its counts ([`take_stick_counts`] has them) and holds the title's
+//! own heading and pitch deltas at zero, so the camera stays still under the
+//! stick the game's prompt reads.
+//!
 //! On the title's menus and map the cursor shows and points (Darner's map
 //! and fwui hooks, below; the input side is `gameinput::menumouse`): the
 //! menu item under it is selected, and the map's cursor follows it, a drag
@@ -70,12 +76,28 @@ static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
-/// When the look last ran (µs since start), and the block and counts it
-/// took: a second camera blending in within 1.5 ms gets the same counts.
+/// When the look last ran (µs since start), and the block, counts and engine
+/// clock (ms) it took them at: a second camera running its look in the same
+/// frame of the title (the same engine clock), or within 1.5 ms, gets the
+/// same counts. Under load the two cameras' looks of one frame can lie more
+/// than 1.5 ms apart; by the window alone the second (often the camera shown)
+/// then took only the counts since the first, and the turn came out uneven
+/// (user, 2026-12-08: "the mouse camera feels weird").
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+static LATCH: std::sync::Mutex<(usize, u64, i32, i32, Option<u32>)> = std::sync::Mutex::new((0, 0, 0, 0, None));
+/// Second-camera looks since the last count line: within 1.5 ms; later but in
+/// the same frame (shared by the engine clock, split by the window alone).
+static SHARED_IN_WINDOW: AtomicU32 = AtomicU32::new(0);
+static SHARED_BY_FRAME: AtomicU32 = AtomicU32::new(0);
 /// The window raw input was registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// The mouse moves a stick now (`gameinput::mnk`: getting into a vehicle, a stick-drag key
+/// held): the look takes none of its counts ([`take_stick_counts`] does) and the title's own
+/// look deltas are held at zero, so the camera stays still.
+static ON_STICK: AtomicBool = AtomicBool::new(false);
+/// A test script's mouse counts (`LARP_MNK_SCRIPT`'s `move`), focus or not.
+static SCRIPT_DX: AtomicI32 = AtomicI32::new(0);
+static SCRIPT_DY: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     /// Active `look_pull` calls on this thread: (real return, block).
@@ -168,6 +190,38 @@ pub fn set_aim(sensitivity: Option<f32>, invert_y: bool) -> f32 {
     sens
 }
 
+/// The mouse's scale from one of the look block's zoom fields (`+0x30`, `+0x34`). A field of
+/// view ratio (0.02 to 2) as it is; a value above 2 is a magnification (scopes, binoculars:
+/// larpcity/larp PR #1290 saw 2 to 4 there), whose look was left at hip-fire speed before, so
+/// its inverse; anything else 1. The first few values above 1 are logged, to see what the title
+/// keeps there.
+fn zoom_scale(z: f32) -> f32 {
+    if !z.is_finite() {
+        return 1.0;
+    }
+    if z > 1.0 + 1e-3 {
+        static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+        let key = (z * 100.0).round() as i32;
+        if let Ok(mut seen) = SEEN.lock() {
+            if seen.len() < 12 && !seen.contains(&key) {
+                seen.push(key);
+                println!("mouselook      look zoom field {z:.3}: mouse scale {:.3}", zoom_scale_of(z));
+            }
+        }
+    }
+    zoom_scale_of(z)
+}
+
+fn zoom_scale_of(z: f32) -> f32 {
+    if (0.02..=2.0).contains(&z) {
+        z
+    } else if z > 2.0 && z <= 50.0 {
+        1.0 / z
+    } else {
+        1.0
+    }
+}
+
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers and return slot.
     let regs = unsafe { &mut *regs };
@@ -185,6 +239,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    if ON_STICK.load(Ordering::Relaxed) {
+        // The camera holds: no mouse, and none of the stick the mouse moves now.
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        // SAFETY: `block` is the live `LookInputBlock` the look just filled.
+        unsafe {
+            (block as *mut u8).cast::<f32>().write_unaligned(0.0);
+            (block as *mut u8).add(0x04).cast::<f32>().write_unaligned(0.0);
+        }
+        return;
+    }
     let (dx, dy) = take_delta(block as usize);
     if dx == 0 && dy == 0 {
         return;
@@ -195,10 +259,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled;
         // the engine clock lies in the image's data.
         unsafe {
-            let zoom = |at: usize| {
-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-            };
+            let zoom = |at: usize| zoom_scale((block as *const u8).add(at).cast::<f32>().read_unaligned());
             let (sx, sy) = (zoom(0x30), zoom(0x34));
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
@@ -222,20 +283,91 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+    let scripted = SCRIPT_DX.load(Ordering::Relaxed) != 0 || SCRIPT_DY.load(Ordering::Relaxed) != 0;
+    if (!CAPTURED.load(Ordering::Relaxed) && !scripted) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
+        drop_counts();
         return (0, 0);
     }
+    let frame_ms = engine_ms();
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
-        return (last_dx, last_dy);
+    let (last_block, last_us, last_dx, last_dy, last_ms) = *latch;
+    if last_block != 0 && block != last_block {
+        let in_window = now.saturating_sub(last_us) < 1_500;
+        let same_frame = frame_ms.is_some() && frame_ms == last_ms;
+        if in_window || same_frame {
+            (if in_window { &SHARED_IN_WINDOW } else { &SHARED_BY_FRAME }).fetch_add(1, Ordering::Relaxed);
+            count_line(now);
+            return (last_dx, last_dy);
+        }
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block, now, dx, dy);
+    let dx = RAW_DX.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DX.swap(0, Ordering::AcqRel));
+    let dy = RAW_DY.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DY.swap(0, Ordering::AcqRel));
+    *latch = (block, now, dx, dy, frame_ms);
     (dx, dy)
+}
+
+/// The title's engine clock (ms), the same through one frame's update; None
+/// before the hook is in (tests).
+fn engine_ms() -> Option<u32> {
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the engine clock lies in the image's data (as `look_returned` reads it).
+    (base != 0).then(|| unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() })
+}
+
+/// Every 30 s at most (and only when some were shared by the frame): how
+/// many second-camera looks shared a frame's counts, by the 1.5 ms window and
+/// by the engine clock alone.
+fn count_line(now: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 30_000_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let (window, frame) = (SHARED_IN_WINDOW.swap(0, Ordering::Relaxed), SHARED_BY_FRAME.swap(0, Ordering::Relaxed));
+    if frame > 0 {
+        tracing::info!(
+            within_1_5_ms = window,
+            same_frame_later = frame,
+            "mouse aiming: a second camera's look shared the frame's mouse counts (same_frame_later: split by the old 1.5 ms window alone)"
+        );
+    }
+}
+
+fn drop_counts() {
+    for c in [&RAW_DX, &RAW_DY, &SCRIPT_DX, &SCRIPT_DY] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Gives the mouse to a stick (`on`: the camera holds, [`take_stick_counts`] has the counts) or
+/// back to the look. Called every poll; a change drops the counts not yet taken.
+pub fn set_mouse_on_stick(on: bool) {
+    if ON_STICK.swap(on, Ordering::Relaxed) != on {
+        drop_counts();
+        tracing::debug!(on, "mouse aiming: the mouse moves a stick, the camera holds");
+    }
+}
+
+/// Whether the mouse moves a stick now ([`set_mouse_on_stick`]).
+pub fn mouse_on_stick() -> bool {
+    ON_STICK.load(Ordering::Relaxed)
+}
+
+/// The mouse counts since the last call (raw input while captured, and a test script's), for the
+/// stick the mouse moves now.
+pub fn take_stick_counts() -> (i32, i32) {
+    let dx = RAW_DX.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DX.swap(0, Ordering::AcqRel));
+    let dy = RAW_DY.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DY.swap(0, Ordering::AcqRel));
+    (dx, dy)
+}
+
+/// A test script's mouse motion (`LARP_MNK_SCRIPT`'s `move`): counts as raw input's, focus or not.
+pub fn add_script_counts(dx: i32, dy: i32) {
+    SCRIPT_DX.fetch_add(dx, Ordering::Relaxed);
+    SCRIPT_DY.fetch_add(dy, Ordering::Relaxed);
+    if (dx != 0 || dy != 0) && !ON_STICK.load(Ordering::Relaxed) {
+        vehicle::note_mouse_motion();
+    }
 }
 
 /// Whether the mouse is captured for the look now.
@@ -332,7 +464,8 @@ fn raw_input(lparam: isize) {
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+        // A stick's motion is not the camera's (the driving camera's auto-centre).
+        if (mouse.lLastX != 0 || mouse.lLastY != 0) && !ON_STICK.load(Ordering::Relaxed) {
             vehicle::note_mouse_motion();
         }
     }

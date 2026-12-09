@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 pub mod nvprofile;
+mod perf_flags;
 mod pix;
 mod made;
 mod heaps;
@@ -33,6 +34,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -97,6 +99,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

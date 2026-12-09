@@ -59,12 +59,18 @@ pub(crate) enum Mode {
     Once,
 }
 
+/// The switch, read once:
+/// - unset, or `1`: equal sets are left out (and counted);
+/// - `0` (or `off` / `false`): every set is passed, nothing is compared or counted;
+/// - `count`: every set is passed; those equal to what the host list has are counted.
+
 impl Mode {
     fn of(value: Option<&str>) -> Mode {
-        match value {
-            Some("1") => Mode::Once,
+        match value.map(str::trim) {
+            None | Some("1") => Mode::Once,
             Some("count") => Mode::Counted,
-            _ => Mode::Passed,
+            Some("0" | "off" | "false") => Mode::Passed,
+            _ => Mode::Once,
         }
     }
 }
@@ -345,13 +351,14 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_it_says_one_or_count() {
-        assert_eq!(Mode::of(None), Mode::Passed);
-        for off in ["", "0", "true", "on", " 1", "1 ", "COUNT", "Count", "2"] {
+    fn the_switch_defaults_on_and_honors_zero_and_count() {
+        assert_eq!(Mode::of(None), Mode::Once);
+        assert_eq!(Mode::of(Some("1")), Mode::Once);
+        assert_eq!(Mode::of(Some(" 1 ")), Mode::Once);
+        assert_eq!(Mode::of(Some("count")), Mode::Counted);
+        for off in ["0", " 0 ", "off", "false"] {
             assert_eq!(Mode::of(Some(off)), Mode::Passed, "{off:?}");
         }
-        assert_eq!(Mode::of(Some("1")), Mode::Once);
-        assert_eq!(Mode::of(Some("count")), Mode::Counted);
     }
 
     #[test]

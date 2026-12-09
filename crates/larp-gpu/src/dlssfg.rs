@@ -251,6 +251,13 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Whether frames are asked for with DLSS as the generator (or the
+/// default), as the settings stand: at the start, whether Streamline is
+/// set up (`crate::streamline::init`).
+pub(crate) fn dlss_asked_at_start() -> bool {
+    ASKED.load(Relaxed) > 0 && ASKED_GENERATOR.load(Relaxed) != 2
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -504,7 +511,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -634,6 +644,7 @@ pub(crate) fn submitted(lists: &[This]) {
 
 type M4 = [[f64; 4]; 4];
 
+#[cfg(test)]
 fn mul(a: &M4, b: &M4) -> M4 {
     let mut out = [[0.0; 4]; 4];
     for (i, row) in out.iter_mut().enumerate() {
@@ -723,16 +734,42 @@ impl View {
         Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
     }
 
-    /// This camera's clip space to `other`'s.
-    fn clip_to_clip_of(&self, other: &View) -> M4 {
-        mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
-    }
-
     /// The camera in the world: its right, up and forward axes and its
     /// position.
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+
+    /// A cut from `before` to this view, where the title did not say one
+    /// (its idle camera and some cutscenes cut without the upscaler's reset):
+    /// in one frame of the title the camera turned more than CUT_DEGREES,
+    /// moved more than CUT_METRES, or its field of view changed by more than
+    /// a quarter; more than a player turns or a car drives in a frame. A
+    /// frame generated across a cut shows half of one shot and half of the
+    /// other, so it is taken as a reset (`LARP_FG_CUTS=0`: only the title's).
+    fn cut_from(&self, before: &View) -> bool {
+        const CUT_DEGREES: f32 = 40.0;
+        const CUT_METRES: f32 = 6.0;
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_FG_CUTS").is_ok_and(|v| v.trim() == "0");
+            tracing::info!(
+                on,
+                "frame generation: a camera that turns more than {CUT_DEGREES} degrees or moves more than \
+                 {CUT_METRES} m in a frame is a cut, generated as after a reset (LARP_FG_CUTS=0: only the title's)"
+            );
+            on
+        });
+        if !on {
+            return false;
+        }
+        let [_, _, forward, position] = self.axes();
+        let [_, _, forward_before, position_before] = before.axes();
+        let facing: f32 = (0..3).map(|i| forward[i] * forward_before[i]).sum();
+        let moved = (0..3).map(|i| (position[i] - position_before[i]).powi(2)).sum::<f32>().sqrt();
+        let zoomed = (self.fov - before.fov).abs() > 0.25 * before.fov.abs().max(1e-3);
+        facing < CUT_DEGREES.to_radians().cos() || moved > CUT_METRES || zoomed
     }
 }
 
@@ -1186,7 +1223,10 @@ fn switch(
             *presenting = Some(made);
             static PACER: Once = Once::new();
             PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(|| {
+                    crate::host::set_thread_priority(2);
+                    pacer();
+                });
             });
         }
     }
@@ -1326,7 +1366,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let reset = p.anew || inputs.reset || p.earlier.as_ref().is_none_or(|before| view.cut_from(before));
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -1480,7 +1520,96 @@ pub(crate) fn present(
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+/// The sizes (render, motion vectors, back buffer) of the last frame given
+/// tags; none after a frame without them (so the next one resets history).
+static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+/// The last frame given to Streamline was tagged and DLSS-G on (the HUD-less
+/// capture is then wanted: `crate::hudless`).
+static SL_TAGGED: AtomicBool = AtomicBool::new(false);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// Whether the last frame given to Streamline was tagged with DLSS-G on.
+pub(crate) fn streamline_presenting() -> bool {
+    SL_TAGGED.load(Relaxed)
+}
+
+/// Streamline's projection of a frame's planes, field of view and render
+/// size (as larpcity/larp #590): left-handed, in its row-vector layout,
+/// depth 0 at the near plane and 1 at the far one (reversed when the depth
+/// is inverted); a far plane past 1e30 is at infinity. Its inverse is by the
+/// matrix's shape.
+struct StreamlineProjection {
+    to_clip: M4,
+    from_clip: M4,
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+fn streamline_projection(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<StreamlineProjection> {
+    const FAR_LIMIT: f32 = 1e30;
+    // The title can list the two planes in reverse order.
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    if planes.iter().any(|plane| plane.is_nan())
+        || !(0.0 < near && near < far.min(FAR_LIMIT) && 0.01 < fov && fov < 3.1)
+        || render.contains(&0)
+    {
+        return None;
+    }
+    let aspect = f64::from(render[0]) / f64::from(render[1]);
+    let y = 1.0 / (f64::from(fov) * 0.5).tan();
+    let x = y / aspect;
+    let (n, f) = (f64::from(near), f64::from(far));
+    let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+        (false, false) => (f / (f - n), -n * f / (f - n)),
+        (false, true) => (-n / (f - n), n * f / (f - n)),
+        (true, false) => (1.0, -n),
+        (true, true) => (0.0, n),
+    };
+    let to_clip = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+    let from_clip = [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]];
+    if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(StreamlineProjection { to_clip, from_clip, near, far: far.min(FAR_LIMIT), fov, aspect: aspect as f32 })
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_maps_depth_and_inverts_clip_space() {
+    let near = 0.2;
+    for far in [900.0, f32::INFINITY, f32::MAX] {
+        for inverted in [false, true] {
+            let planes = if inverted { [far, near] } else { [near, far] };
+            let p = streamline_projection(planes, 1.0, [2560, 1080], inverted).unwrap();
+            let m = p.to_clip;
+            let depth = |z: f64| m[2][2] + m[3][2] / z;
+            let near_depth = if inverted { 1.0 } else { 0.0 };
+            assert!((depth(f64::from(near)) - near_depth).abs() < 1e-6);
+            assert!((depth(f64::from(far.min(1e30))) - (1.0 - near_depth)).abs() < 1e-6);
+            assert!((m[1][1] / m[0][0] - 2560.0 / 1080.0).abs() < 1e-6);
+            assert!(p.far.is_finite());
+            let round_trip = mul(&m, &p.from_clip);
+            for (i, row) in round_trip.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    assert!((value - f64::from(i == j)).abs() < 1e-6, "{i},{j}: {value}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_rejects_invalid_inputs() {
+    for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
+        assert!(streamline_projection(planes, 1.0, [1280, 720], true).is_none());
+    }
+    assert!(streamline_projection([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
+    assert!(streamline_projection([1.0, 20.0], 1.0, [0, 720], true).is_none());
+}
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
@@ -1490,6 +1619,8 @@ fn streamline_off() {
     RUNNING.store(0, Relaxed);
     forget_inputs();
     *held(&SL_EARLIER) = None;
+    *held(&SL_SIZES) = None;
+    SL_TAGGED.store(false, Relaxed);
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
@@ -1571,6 +1702,12 @@ fn streamline_frame(
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
+        *held(&SL_SIZES) = None;
+        if SL_TAGGED.swap(false, Relaxed) {
+            // What was tagged for the last frame given must not stand for
+            // this one (larpcity/larp #590): the tags are cleared.
+            crate::streamline::untag(frame);
+        }
         crate::streamline::dlssg(false, count);
         false
     };
@@ -1578,9 +1715,21 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)) else {
+    // The inputs must describe the frame: the sizes within the copies
+    // (Streamline rejects an extent past a resource), finite jitter and
+    // motion-vector scale, and a projection of the dispatch's planes. The
+    // title's camera is not needed for the projection, only for the cut.
+    let fits = |s: [u32; 2], (w, h, _): (u64, u32, i32)| s.iter().all(|&v| v > 0) && u64::from(s[0]) <= w && u64::from(s[1]) <= u64::from(h);
+    let made = inputs.copies.made_for;
+    let projection = (fits(inputs.render, made[0])
+        && fits(inputs.vectors_size, made[1])
+        && inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()))
+    .then(|| streamline_projection(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted))
+    .flatten();
+    let Some(projection) = projection else {
         return off(&mut earlier, &NO_CAMERA);
     };
+    let camera = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted));
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
         // match none.
@@ -1590,15 +1739,26 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    let reset = inputs.reset || earlier.is_none();
-    let before = earlier.unwrap_or(view);
-    let [right, up, forward, position] = view.axes();
+    // A reset of the history: the title's, the sizes changed since the last
+    // frame given tags (or none was given), a cut of the title's camera, or
+    // the camera has come back after none.
+    let sizes = [inputs.render, inputs.vectors_size, size];
+    let changed = held(&SL_SIZES).as_ref().is_none_or(|last| *last != sizes);
+    let cut = match (&camera, earlier.as_ref()) {
+        (Some(view), Some(before)) => view.cut_from(before),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let reset = inputs.reset || changed || cut;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
-    constants.view_to_clip = single(&view.to_clip);
-    constants.clip_to_view = single(&view.from_clip);
-    constants.clip_to_prev_clip = single(&view.clip_to_clip_of(&before));
-    constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
+    // Camera motion is left to the motion vectors, which carry it
+    // (`camera_motion_included`): the clip-to-clip matrices stay the
+    // identity and the camera stands at the origin (larpcity/larp #554, #590:
+    // the title's camera motion taken twice ghosted every object's edge).
+    // Those are the defaults of `Constants`.
+    constants.view_to_clip = single(&projection.to_clip);
+    constants.clip_to_view = single(&projection.from_clip);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -1607,14 +1767,10 @@ fn streamline_frame(
         scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
         scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
     ];
-    constants.position = position;
-    constants.up = up;
-    constants.right = right;
-    constants.forward = forward;
-    constants.near = view.near;
-    constants.far = view.far;
-    constants.fov = view.fov;
-    constants.aspect = view.aspect;
+    constants.near = projection.near;
+    constants.far = projection.far;
+    constants.fov = projection.fov;
+    constants.aspect = projection.aspect;
     constants.depth_inverted = u8::from(inputs.depth_inverted);
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
@@ -1721,7 +1877,9 @@ fn streamline_frame(
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     crate::streamline::dlssg(true, count);
-    *earlier = Some(view);
+    *earlier = camera;
+    *held(&SL_SIZES) = Some(sizes);
+    SL_TAGGED.store(true, Relaxed);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of

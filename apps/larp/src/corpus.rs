@@ -544,6 +544,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = if r.0.is_empty() { 0 } else { r.word()? as usize };
+    let mut table_cbvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -551,6 +556,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        table_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
@@ -2071,6 +2077,16 @@ pub(crate) fn encode(s: &HostShader) -> Vec<u8> {
     for &(slot, entry) in &s.slot_views {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
+    }
+    // (left out when there are none: the layout of every program without
+    // them is the one before them)
+    if !s.table_cbvs.is_empty() {
+        word(&mut out, s.table_cbvs.len() as u32);
+    }
+    for &(slot, dword, end) in &s.table_cbvs {
+        for value in [u32::from(slot), dword, end] {
+            word(&mut out, value);
+        }
     }
     out
 }

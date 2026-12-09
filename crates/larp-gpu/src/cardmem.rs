@@ -166,11 +166,17 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    if let Some(f) = l.figures {
+        SMALL.store(f.system < SMALL_CARD, Relaxed);
+    }
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
+    }
+    if let Some(f) = l.figures {
+        pressure(f);
     }
     (l.figures, l.heaps)
 }
@@ -205,11 +211,91 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+/// Levels taken off because the card stayed over its budget
+/// ([`pressure`]), 0 to [`MOST_PRESSURE_DROP`].
+static PRESSURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// The most [`PRESSURE_DROP`] and the levels in all go: band 0 (the
+/// coarsest of four) stays.
+const MOST_PRESSURE_DROP: u32 = 3;
+/// How long the use stays over the budget before a level more is taken.
+const PRESSURE_AFTER: Duration = Duration::from_secs(4);
+/// When the use went over the budget, while it stays there.
+static OVER_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The card stayed over its budget for [`PRESSURE_AFTER`]: the system
+/// moves resources out to the PC's memory, every frame reads them over the
+/// bus, and the title stays slow for the rest of the scene. A tester's
+/// 8 GB laptop went to 5 fps entering the club and stayed there (12-09).
+/// The streamed textures are asked a level lower, up to three in all;
+/// `LARP_PRESSURE_DROP=0` leaves them.
+fn pressure(f: Figures) {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_PRESSURE_DROP").is_ok_and(|v| v.trim() == "0"));
+    if *OFF {
+        return;
+    }
+    let mut since = OVER_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if f.used <= f.budget {
+        *since = None;
+        return;
+    }
+    let at = *since.get_or_insert_with(Instant::now);
+    if at.elapsed() < PRESSURE_AFTER || texture_drop() >= MOST_PRESSURE_DROP {
+        return;
+    }
+    let level = PRESSURE_DROP.fetch_add(1, Relaxed) + 1;
+    *since = Some(Instant::now());
+    tracing::warn!(
+        used_mb = f.used >> 20,
+        budget_mb = f.budget >> 20,
+        "card memory: over the budget for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them)",
+        PRESSURE_AFTER.as_secs()
+    );
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let pressure = PRESSURE_DROP.load(Relaxed) as u32;
+    (texture_drop_asked() + pressure).min(MOST_PRESSURE_DROP)
 }
+
+/// [`texture_drop`] without what [`pressure`] took.
+fn texture_drop_asked() -> u32 {
+    let asked = TEXTURE_DROP.load(Relaxed) as u32;
+    // Frame generation's own textures (DLSS's about 1 GB at 1080p) on a
+    // card under [`SMALL_CARD`]: a level more, so the title's streamed
+    // textures make room. A tester's RTX 5050 laptop (8 GB, a level down
+    // already) at 95 % of its memory went from 30 to 16 fps with DLSS
+    // frame generation on, with freezes of 1.7 and 6 s (12-08).
+    if asked < MOST_TEXTURE_DROP && crate::dlssfg::generated_each() > 0 && (SMALL.load(Relaxed) || NO_ROOM.load(Relaxed)) {
+        if !FG_DROP_SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "card memory: streamed textures a level more below while frames are generated on a card under {} MB",
+                SMALL_CARD >> 20
+            );
+        }
+        return asked + 1;
+    }
+    asked
+}
+
+/// The system's budget under which frame generation takes a texture level
+/// more ([`texture_drop`]): 8 GB cards and laptops' (a 12 GB card's budget
+/// is about 11.5 GB).
+const SMALL_CARD: u64 = 10 << 30;
+/// Whether the system's budget at the last look was under [`SMALL_CARD`].
+static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether Streamline said frame generation had no room on the card.
+static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Streamline said frame generation had no room on the card
+/// (eWarnOutOfVRAM): it takes a texture level more from now on.
+pub(crate) fn out_of_card_memory() {
+    NO_ROOM.store(true, Relaxed);
+}
+
+static FG_DROP_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {

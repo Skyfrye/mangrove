@@ -43,7 +43,9 @@ pub const DATA_RPF: &str = "data.rpf";
 /// The controls screen's pack, relative to the game folder.
 pub const PLATFORM_TTPF: &str = "data/ttdb/ui/platform.ttpf";
 /// Bumped when what [`generate`] writes changes, so older folders are made again.
-pub const VERSION: u32 = 2;
+/// v3: updates RDS5 trailing-padding counts in `platform.ttpf` so DirectStorage does not truncate
+/// the recompressed zlib stream.
+pub const VERSION: u32 = 3;
 
 /// The file names [`generate`] writes in its folder.
 pub const OVERLAY_FILE: &str = "data.rpf.overlay";
@@ -621,6 +623,44 @@ mod tests {
             }
             std::fs::write(&path, png(cell * cols, cell * rows, &rgba)).unwrap();
         }
+    }
+
+    /// Generates the real `platform.ttpf` from the player's game for stock and custom keys and
+    /// checks that the title's RDS5 `source_size = ((next.lo - cur.lo) << 8) - (cur.hi >> 20)`
+    /// slices the exact zlib stream without truncation. Run by hand with
+    /// `LARP_PC_ICONS_CHECK=<game folder>`.
+    #[test]
+    #[ignore = "needs the game's files"]
+    fn the_real_platform_ttpf_inflates_by_the_titles_rds5_size() {
+        let spec = std::env::var("LARP_PC_ICONS_CHECK").expect("LARP_PC_ICONS_CHECK");
+        let game = Path::new(spec.split(';').next().unwrap());
+        let out = std::env::temp_dir().join(format!("larp-pc-icons-ttpf-check-{}", std::process::id()));
+        for (label, shown) in [
+            ("stock", Shown::stock()),
+            ("custom", Shown::of(Some("A = E\nB = Backspace\nX = Mouse3\n"))),
+        ] {
+            let _ = std::fs::remove_dir_all(&out);
+            let made = generate_for(game, &out, &shown, |_| {}).unwrap();
+            let patched = std::fs::read(made.ttpf.expect("platform.ttpf")).unwrap();
+            let u32_at = |p: usize| u32::from_le_bytes(patched[p..p + 4].try_into().unwrap());
+            let (lo0, hi0) = (u32_at(0x18), u32_at(0x1c));
+            let (lo1, hi1) = (u32_at(0x20), u32_at(0x24));
+            assert_eq!(hi0 >> 20, hi1 >> 20, "{label}: sentinel pad mismatch");
+            let off = ((lo0 & 0x3F_FFFF) as usize) * 256;
+            let pad = (hi0 >> 20) as usize;
+            let source_size = (((lo1.wrapping_sub(lo0)) << 8) as usize) - pad;
+            let mut dec = flate2::read::ZlibDecoder::new(&patched[off..off + source_size]);
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut dec, &mut raw).unwrap();
+            assert_eq!(raw.len(), 1024 * 512, "{label}: uncompressed texture size");
+            assert_eq!(dec.total_in() as usize, source_size, "{label}: exact zlib bytes");
+            eprintln!(
+                "{label}: file={} B, off={off:#x}, source_size={source_size} B, pad={pad} B -> inflated {} B cleanly",
+                patched.len(),
+                raw.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

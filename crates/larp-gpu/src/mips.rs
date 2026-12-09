@@ -815,6 +815,27 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // When a validated change has no pending storage reads (e.g. a mip-level
+    // drop that only copies kept levels on the GPU), speculatively pre-create
+    // its host texture off the submit thread before `advance` queues `Op::Copy`,
+    // so `Host::mips_send` does not stall on D3D12MA / CreateHeap.
+    // `try_precreate` does not cache transient allocation failures, so the
+    // submit/drain path can still retry authoritatively if VRAM is tight.
+    let precreate = crate::texevents::precreate_on().then(|| with_mips(|m| {
+        if mip_record(m, handle).is_err() {
+            return None;
+        }
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    })).flatten();
+    if let Some(hosted) = precreate {
+        hosted.try_precreate();
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1101,6 +1122,14 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Speculatively pre-create the host texture here on the IO
+            // completion thread (outside `MIPS` and `Host::submit`) so
+            // `Host::mips_send` never stalls the submit thread on D3D12MA /
+            // CreateHeap for streamed mip upgrades. Transient failures are
+            // not cached (`try_precreate`).
+            if hosted.made().is_none() {
+                hosted.try_precreate();
+            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -1762,9 +1791,11 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB` (upstream #889 and #1256; unset by default): `auto`, the most kept is
-/// the card's target over 24, from 128 to 512 MiB (upstream's default); `<n>`, n MiB. Held
-/// at every keep. Unset (or unreadable): no limit but the card's budget ([`Store::trim`]).
+/// `LARP_KEPT_MIPS_MB` (upstream #889 and #1256; defaults to `auto`): `auto` (the default),
+/// the most kept is the card's target over 24, clamped to 128..=512 MiB (~280–320 MiB on
+/// 8 GB cards, 512 MiB on large cards); `<n>`, n MiB; `none`/`off`/`unlimited`, no limit
+/// beyond the card's budget ([`Store::trim`]). Held at every keep so moving through the
+/// world cannot grow kept mip textures without bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ceiling {
     Auto,
@@ -1772,19 +1803,29 @@ enum Ceiling {
 }
 
 fn parse_kept_ceiling(value: Option<&str>) -> Option<Ceiling> {
-    let v = value?.trim();
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some(Ceiling::Auto);
+    };
+    if v.eq_ignore_ascii_case("none")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("unlimited")
+    {
+        return None;
+    }
     if v.eq_ignore_ascii_case("auto") {
         return Some(Ceiling::Auto);
     }
-    v.parse().ok().map(Ceiling::Mb)
+    Some(v.parse().ok().map_or(Ceiling::Auto, Ceiling::Mb))
 }
 
 fn kept_ceiling() -> Option<Ceiling> {
     static CEILING: std::sync::OnceLock<Option<Ceiling>> = std::sync::OnceLock::new();
     *CEILING.get_or_init(|| {
-        let c = parse_kept_ceiling(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(c) = c {
-            tracing::info!(ceiling = ?c, "mip textures: no more kept than this (LARP_KEPT_MIPS_MB)");
+        let raw = std::env::var("LARP_KEPT_MIPS_MB").ok();
+        let c = parse_kept_ceiling(raw.as_deref());
+        match c {
+            Some(c) => tracing::info!(ceiling = ?c, "mip textures: kept ceiling active (LARP_KEPT_MIPS_MB; set 'none' to disable)"),
+            None => tracing::info!("mip textures: kept ceiling disabled (LARP_KEPT_MIPS_MB=none)"),
         }
         c
     })
@@ -1803,10 +1844,13 @@ mod kept_ceiling_tests {
     use super::{Ceiling, kept_limit, parse_kept_ceiling};
 
     #[test]
-    fn the_kept_ceiling_is_off_unless_asked_and_auto_scales_with_the_target() {
-        assert_eq!(parse_kept_ceiling(None), None);
-        assert_eq!(parse_kept_ceiling(Some("lots")), None);
+    fn the_kept_ceiling_defaults_to_auto_and_scales_with_the_target() {
+        assert_eq!(parse_kept_ceiling(None), Some(Ceiling::Auto));
+        assert_eq!(parse_kept_ceiling(Some("lots")), Some(Ceiling::Auto));
         assert_eq!(parse_kept_ceiling(Some(" AUTO ")), Some(Ceiling::Auto));
+        assert_eq!(parse_kept_ceiling(Some("none")), None);
+        assert_eq!(parse_kept_ceiling(Some(" OFF ")), None);
+        assert_eq!(parse_kept_ceiling(Some("unlimited")), None);
         assert_eq!(parse_kept_ceiling(Some("256")), Some(Ceiling::Mb(256)));
         assert_eq!(kept_limit(7680 << 20, None), None);
         assert_eq!(kept_limit(0, Some(Ceiling::Auto)), Some(128 << 20));

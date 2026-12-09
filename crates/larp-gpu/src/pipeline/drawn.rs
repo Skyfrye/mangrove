@@ -112,25 +112,49 @@ struct Set {
 
 static SET: OnceLock<Set> = OnceLock::new();
 
-/// The set from the file; empty with no cache folder (then not kept, so a
-/// later call with one reads it).
+/// Builds the ranked table from local `sums` (most drawn first) followed by any
+/// `seed` keys not already present in `sums` (with zero local counts so callers
+/// can distinguish local history from built-in seed entries).
+fn merge_ranked(sums: HashMap<[u8; 16], Counts>, seed: &[[u8; 16]]) -> HashMap<String, (u32, Counts)> {
+    let mut ranks: HashMap<String, (u32, Counts)> = HashMap::with_capacity(sums.len() + seed.len());
+    let mut next_rank = 0u32;
+    for (key, counts) in ranked(sums) {
+        ranks.insert(key_text(&key), (next_rank, counts));
+        next_rank += 1;
+    }
+    for key in seed {
+        let text = key_text(key);
+        ranks.entry(text).or_insert_with(|| {
+            let r = next_rank;
+            next_rank += 1;
+            (r, Counts::default())
+        });
+    }
+    ranks
+}
+
+/// The set from the file (merged with any built-in seed keys); empty with no
+/// cache folder (then not kept, so a later call with one reads it).
 fn set() -> Option<&'static Set> {
     let dir = super::blobs::dir()?;
     Some(SET.get_or_init(|| {
         let (sums, _, _) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let ranks = ranked(sums)
-            .into_iter()
-            .enumerate()
-            .map(|(i, (key, counts))| (key_text(&key), (i as u32, counts)))
-            .collect();
+        let ranks = merge_ranked(sums, super::seed::drawn_keys());
         Set { ranks }
     }))
 }
 
 /// The place of the pipeline with `key` among those earlier runs drew
-/// with (0: the most drawn), if it is one of them.
+/// with (0: the most drawn), if it is one of them (local file or built-in seed).
 pub(crate) fn rank_of(key: &str) -> Option<u32> {
     set()?.ranks.get(key).map(|&(rank, _)| rank)
+}
+
+/// Whether `key` was recorded in this PC's local `drawn-pipelines.bin` (with
+/// `runs > 0`, as opposed to seed-only entries): used to recognise compute
+/// pipelines dispatched in earlier local runs (`LARP_PIPELINE_RECORD_COMPUTE`).
+pub(crate) fn has_local_key(key: &str) -> bool {
+    set().is_some_and(|s| s.ranks.get(key).is_some_and(|&(_, c)| c.runs > 0))
 }
 
 /// The place of the pipeline with `key` in the list as the start read it,
@@ -343,5 +367,19 @@ mod tests {
         assert_eq!(disk.as_ref().unwrap().records, 2);
         assert!(!path.with_extension("tmp").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_ranked_places_local_entries_before_seed_and_deduplicates() {
+        let mut sums = HashMap::new();
+        let k1 = key_bytes(&key(1)).unwrap();
+        let k2 = key_bytes(&key(2)).unwrap();
+        let k3 = key_bytes(&key(3)).unwrap();
+        sums.insert(k1, Counts { runs: 2, frames: 10 });
+        let merged = merge_ranked(sums, &[k2, k1, k3]);
+        // Local k1 ranks 0 with its local counts; seed k2 and k3 follow with runs=0.
+        assert_eq!(merged.get(&key(1)), Some(&(0, Counts { runs: 2, frames: 10 })));
+        assert_eq!(merged.get(&key(2)), Some(&(1, Counts { runs: 0, frames: 0 })));
+        assert_eq!(merged.get(&key(3)), Some(&(2, Counts { runs: 0, frames: 0 })));
     }
 }

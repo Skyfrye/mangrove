@@ -101,8 +101,11 @@ pub(crate) enum N {
     SameFamilyOther,
     /// The title's committed resources (device 0x3f8) with a castable list.
     TitleLists,
+    /// Slots of cast views made of a texture that is not the newest the
+    /// host writes at the view's address ([`older`]).
+    Older,
 }
-const COUNTS: usize = 14;
+const COUNTS: usize = 15;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
@@ -111,6 +114,33 @@ pub(crate) fn add(n: N, by: u64) {
 
 pub(crate) fn sub(n: N, by: u64) {
     COUNT[n as usize].fetch_sub(by, Relaxed);
+}
+
+/// A slot's cast view placed at `address` in `format` (resource
+/// description words `desc`) was made of a texture the host writes there
+/// that is not the newest there (`crate::resource` `TARGETS_AT`, which kept
+/// one texture an address before 2026-12-08: such a view then found none
+/// of its shape, or none at all, and read title memory). Counted
+/// ([`N::Older`]), and the first said (release too): a run's log shows
+/// whether the title placed textures so.
+pub(crate) fn older(address: u64, format: u32, desc: &[u32; 14]) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    add(N::Older, 1);
+    SAID.call_once(|| {
+        let (width, height, layers, levels, own) = crate::resource::ResourceDesc::brief_of(desc);
+        tracing::info!(
+            at = format_args!("{address:#x}"),
+            format,
+            width,
+            height,
+            layers,
+            levels,
+            own,
+            "format views: a view placed in another format is a view of a texture the host writes at its address \
+             that a newer texture there (of another format or size) would have hidden (said once; counted in the \
+             format views' line)"
+        );
+    });
 }
 
 /// The programs of [`N::Both`] commands, the first 16, with their counts.
@@ -171,9 +201,10 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
          not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
-         castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
-         {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
-         texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
+         castable {}; of a texture not the newest at the address {}; per frame: alias copies {:.1}, commands \
+         writing a texture and reading its cast view {:.1} (since the start, by program: {}); views of another \
+         family refused {}; same-family views given the texture's format, by pair (texture->view): {}, other \
+         pairs {}; title castable lists {}",
         at(N::Made),
         at(N::Alive),
         at(N::AliveBytes) as f64 / 1e6,
@@ -183,6 +214,7 @@ pub(crate) fn report(frames: f64) {
         at(N::Views),
         at(N::LeftShape),
         at(N::LeftNotCastable),
+        at(N::Older),
         copies,
         both,
         if programs.is_empty() { "none".into() } else { programs.join(", ") },

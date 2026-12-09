@@ -70,9 +70,15 @@ pub const DLSS_RR: u32 = 3;
 const DEFAULT: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, and the render size as a part of the
-/// output size (an `f32`'s bits).
+/// output size (an `f32`'s bits; 0, the default, the console's render
+/// size: [`CONSOLE_RENDER_HEIGHT`]).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
+
+/// The render height of the title's own upscaler on its consoles: 0.6667
+/// of its 2160-line output. A scale of 0 asks for this many lines, or the
+/// whole output where it has fewer (DLSS then only anti-aliases, DLAA).
+pub const CONSOLE_RENDER_HEIGHT: i32 = 1440;
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -299,17 +305,49 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
+/// Whether DLSS or FSR would answer the title's upscaler were it made now, with nothing
+/// taken (unlike [`answers`]). Without one the title's own FSR 4 runs, and its console build
+/// takes only its console's output size: on a Series S, an output of 2560x1440 stopped it
+/// ("Shipping FSR4 configuration mismatch: maxUpscaleSize must be 1920x1080", then a divide
+/// by zero; a tester's crash, 2026-12-08, with the DLSS and FSR files missing).
+pub fn would_answer() -> bool {
+    wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let scale = scale_for(f64::from(f32::from_bits(taken() as u32)), height);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
 }
+
+/// The part of an output `height` lines high that `scale` asks for: the
+/// scale itself, or for 0 the console mode: on a Series S two thirds of
+/// each side ([`SERIES_S_SCALE`]), on a Series X the console's render
+/// height's part, at most all.
+fn scale_for(scale: f64, height: i32) -> f64 {
+    if scale > 0.0 {
+        return scale;
+    }
+    if crate::console::current() == crate::console::Console::SeriesS {
+        return SERIES_S_SCALE;
+    }
+    (f64::from(CONSOLE_RENDER_HEIGHT) / f64::from(height.max(1))).min(1.0)
+}
+
+/// The Series S's render size in the console mode as a part of its output's,
+/// each side: two thirds (1280x720 at a 1920x1080 output, DLSS's quality).
+/// Its title's own FidelityFX context asks for half (960x544 at 1080p, a
+/// tester's log of 12-07: 40-50 fps, a soft picture); the console mode took
+/// 1440 lines for both consoles from 12-08 (cd5bde3): a Series S at 1080p
+/// rendered 1920x1072, four times the pixels, and that tester's fps fell to
+/// 24-34. The user chose two thirds (12-08).
+const SERIES_S_SCALE: f64 = 2.0 / 3.0;
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
@@ -516,7 +554,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
     negate_jitter: bool,
 }
 
@@ -647,20 +684,106 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<(Layout, bool)> 
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The DLSS model asked for (the settings' "DLSS model", `LARP_DLSS_PRESET`):
+/// a preset's number (A 1 .. O 15), or 0 for [`auto_preset`]. Taken by the next
+/// dispatch: a feature of another preset is made again ([`preset_for`]).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a DLSS preset: its number (E 5, J 10, K 11, L 12, M 13), 0 for the
+/// card's own choice ([`auto_preset`]). From any thread.
+pub fn ask_preset(preset: u32) {
+    ASKED_PRESET.store(if preset <= 15 { preset } else { 0 }, Relaxed);
+}
+
+/// The preset asked, 0 for auto (for the start's line).
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+    ASKED_PRESET.load(Relaxed)
+}
+
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
+
+/// The card's RTX generation from its name: 20, 30, 40 or 50 (0: not known).
+/// "GeForce RTX 4070 Ti" 40, "RTX 3070 Laptop GPU" 30, "RTX A4000" (Ampere) 30,
+/// "Quadro RTX 5000" (Turing) 20, "RTX 4000 Ada Generation" 40, "RTX PRO 6000
+/// Blackwell" 50.
+fn rtx_generation(name: &str) -> u32 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("blackwell") {
+        return 50;
+    }
+    if lower.contains(" ada") {
+        return 40;
+    }
+    if lower.contains("quadro rtx") {
+        return 20;
+    }
+    let Some(at) = lower.find("rtx") else { return 0 };
+    let rest = lower[at + 3..].trim_start();
+    let token: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    if let Some(digits) = token.strip_prefix('a')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return 30;
+    }
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match (digits.len(), digits.get(..2).and_then(|d| d.parse::<u32>().ok())) {
+        (4, Some(g @ (20 | 30 | 40 | 50))) => g,
+        _ => 0,
+    }
+}
+
+/// This card's RTX generation ([`rtx_generation`] of the host's adapter).
+fn card_generation() -> u32 {
+    static GEN: OnceLock<u32> = OnceLock::new();
+    *GEN.get_or_init(|| {
+        let name = crate::host::host().and_then(|h| h.adapter_name()).unwrap_or_default();
+        let generation = rtx_generation(&name);
+        tracing::info!(card = %name, generation, "DLSS model: the card's RTX generation for the auto choice");
+        generation
+    })
+}
+
+/// The preset auto picks for a render `scale` of the output (each side):
+/// NVIDIA's "Recommended" on RTX 40 and 50 cards (their tensor cores run the
+/// second transformer generation's FP8): K at quality, balanced and native, M at
+/// performance, L at ultra performance; K on RTX 20 and 30 cards (without FP8 the
+/// second generation costs them 17-25 % or more: reviews of DLSS 4.5, 2026-01)
+/// and on cards of no known generation.
+fn auto_preset(scale: f64) -> u32 {
+    match card_generation() {
+        40 | 50 if scale < 0.4 => PRESET_L,
+        40 | 50 if scale < 0.55 => PRESET_M,
+        _ => PRESET_K,
+    }
+}
+
+/// The preset a feature of `render` for `output` is made with: the one asked,
+/// or auto's ([`auto_preset`]).
+fn preset_for(render: [u32; 2], output: [u32; 2]) -> u32 {
+    match ASKED_PRESET.load(Relaxed) {
+        0 => auto_preset(f64::from(render[1]) / f64::from(output[1].max(1))),
+        asked => asked,
+    }
+}
+
+/// For the settings menu: the preset the last feature was made with.
+static MADE_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// For the settings menu: the DLSS model in use and why.
+pub fn preset_status() -> String {
+    let made = MADE_PRESET.load(Relaxed);
+    let asked = ASKED_PRESET.load(Relaxed);
+    let card = match card_generation() {
+        0 => "a card of no known RTX generation".to_owned(),
+        g => format!("an RTX {g} card"),
+    };
+    match (made, asked) {
+        (0, _) => String::new(),
+        (m, 0) => format!("Preset {} in use (auto for {card} at this render size).", preset_name(m)),
+        (m, a) if m == a => format!("Preset {} in use.", preset_name(m)),
+        (_, a) => format!("Preset {} from the next frame.", preset_name(a)),
     }
 }
 
@@ -796,13 +919,12 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}{rr_line}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        if preset == 0 { "auto (by card)".to_owned() } else { preset_name(preset) },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -843,6 +965,8 @@ struct Feature {
     auto_exposure: bool,
     /// Ray Reconstruction's (`crate::rr`), not super resolution's.
     rr: bool,
+    /// Super resolution's preset ([`preset_for`]; 0 for Ray Reconstruction's).
+    preset: u32,
     /// Ray Reconstruction's matrices, world to view then view to clip:
     /// NGX is given pointers into them and reads them in the evaluation.
     matrices: Mutex<[f32; 32]>,
@@ -1174,6 +1298,7 @@ fn make_feature(
     output: [u32; 2],
     auto_exposure: bool,
     rr: bool,
+    preset: u32,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1236,7 +1361,7 @@ fn make_feature(
             c"DLSS.Hint.Render.Preset.UltraPerformance",
             c"DLSS.Hint.Render.Preset.UltraQuality",
         ] {
-            map.set_u32(hint, ngx.preset);
+            map.set_u32(hint, preset);
         }
     }
     let mut handle = std::ptr::null_mut();
@@ -1262,11 +1387,14 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if !rr {
+        MADE_PRESET.store(preset, Relaxed);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = if rr { crate::rr::preset_name(crate::rr::preset()) } else { preset_name(ngx.preset) },
+        preset = if rr { crate::rr::preset_name(crate::rr::preset()) } else { preset_name(preset) },
         flags = format_args!("{flags:#x}"),
         "{}",
         if rr { "DLSS: Ray Reconstruction feature made" } else { "DLSS: feature made" }
@@ -1278,6 +1406,7 @@ fn make_feature(
         output,
         auto_exposure,
         rr,
+        preset: if rr { 0 } else { preset },
         matrices: Mutex::new([0.0; 32]),
     })
 }
@@ -1325,6 +1454,25 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+/// Which of the title's FidelityFX masks DLSS takes as its bias-current-colour mask
+/// (`LARP_DLSS_BIAS_MASK`: `reactive` or `composition`; unset, none): where it is set, DLSS leans on
+/// the frame's own colour over its history, as FSR does with the title's reactive mask. Off by
+/// default until a picture A/B (12-08: moving shadows said to ghost under DLSS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiasMask {
+    Reactive,
+    Composition,
+}
+
+fn bias_mask() -> Option<BiasMask> {
+    static ON: std::sync::OnceLock<Option<BiasMask>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_DLSS_BIAS_MASK").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "reactive" | "1" => Some(BiasMask::Reactive),
+        "composition" => Some(BiasMask::Composition),
+        _ => None,
+    })
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1349,6 +1497,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // FidelityFX's two masks: reactive (where the history should count less: particles, blended
+    // surfaces) and transparency-and-composition. DLSS has one such input, its bias-current-colour
+    // mask ([`bias_mask`]); without it the title's masks go unread under DLSS.
+    let (reactive, composition) = (resource(0xD8), resource(0x108));
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                reactive = !reactive.is_null(),
+                composition = !composition.is_null(),
+                bias_mask = ?bias_mask(),
+                "upscaler: the title's FidelityFX masks at its first dispatch (DLSS reads one as its bias-current-colour                  mask only with LARP_DLSS_BIAS_MASK=reactive or composition)"
+            );
+        }
+    }
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1428,6 +1591,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
+        let bias = match bias_mask() {
+            Some(BiasMask::Reactive) => input(list, reactive),
+            Some(BiasMask::Composition) => input(list, composition),
+            None => None,
+        };
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1445,12 +1613,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // With no exposure texture the feature finds the exposure (Ray
             // Reconstruction takes none: NVIDIA's guide, 3.7).
             let auto_exposure = !wants_rr && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
+            let preset = if wants_rr { 0 } else { preset_for(wanted_render, upscale) };
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
                     && f.rr == wants_rr
+                    && f.preset == preset
             });
             let asked = (wanted_render, upscale, auto_exposure, wants_rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -1462,7 +1632,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 made_here = true;
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, wants_rr)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, wants_rr, preset)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1511,6 +1681,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias.unwrap_or(std::ptr::null_mut()));
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
             map.set_resource(
                 c"ExposureTexture",
                 if feature.rr { std::ptr::null_mut() } else { exposure.unwrap_or(std::ptr::null_mut()) },
@@ -1547,17 +1720,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                 }
             }
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map; the
             // matrices it points at are held through the call.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -1664,4 +1840,66 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 };
+    (pre, delta)
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::{rtx_generation, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
+
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
+    }
+
+    #[test]
+    fn cards_by_generation() {
+        for (name, generation) in [
+            ("NVIDIA GeForce RTX 4070 Ti", 40),
+            ("NVIDIA GeForce RTX 5080", 50),
+            ("NVIDIA GeForce RTX 3070 Laptop GPU", 30),
+            ("NVIDIA GeForce RTX 2060 SUPER", 20),
+            ("NVIDIA GeForce RTX 5050 Laptop GPU", 50),
+            ("NVIDIA RTX A4000", 30),
+            ("Quadro RTX 5000", 20),
+            ("NVIDIA RTX 4000 Ada Generation", 40),
+            ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 50),
+            ("AMD Radeon RX 7900 XTX", 0),
+            ("NVIDIA GeForce GTX 1080 Ti", 0),
+        ] {
+            assert_eq!(rtx_generation(name), generation, "{name}");
+        }
+    }
 }

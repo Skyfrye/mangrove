@@ -850,6 +850,16 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
+                    if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
+                        // SAFETY: plain current-thread scheduling hint; keep XMA audio
+                        // decoding responsive above normal priority (#2733 pair).
+                        unsafe {
+                            windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                            );
+                        }
+                    }
                     // Voices fading out decode towards denormal floats
                     // (`LARP_DENORMALS=flush` flushes them, as on title threads).
                     super::placement::console_float_mode();

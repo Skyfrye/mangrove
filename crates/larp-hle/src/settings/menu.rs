@@ -7,10 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::{Pick, QUEUED, State, file, keytab, save, state};
+use super::{Pick, State, file, keytab, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -60,6 +60,8 @@ pub(super) struct Menu {
     note: Option<String>,
     /// The Keys page (mouse and keyboard bindings).
     keys: keytab::Page,
+    /// The reset row was confirmed once: the next confirm resets ([`reset_all`]).
+    confirm_reset: bool,
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
@@ -74,6 +76,36 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
         .collect()
+}
+
+/// The last row of each options page: every option back to default ([`reset_all`]).
+const RESET_ROW: usize = usize::MAX;
+const RESET_LABEL: &str = "Reset all to defaults";
+const RESET_ABOUT: &str = "Every option of the Picture and Untested pages back to default (the console's own values; the key bindings stay). Press A/Enter twice.";
+
+/// The rows of page `page`: its options, then the reset row.
+fn rows_of(s: &State, page: usize) -> Vec<usize> {
+    let mut list = on_page(s, page);
+    list.push(RESET_ROW);
+    list
+}
+
+/// Every option set in the file (not fixed by the environment) back to default, as one
+/// change each ([`change`]): the title's own fields are queued and given together at the
+/// manager's next update, the layer's at once.
+fn reset_all(s: &mut State) {
+    let all: Vec<usize> = (0..s.opts.len())
+        .filter(|&i| !s.opts[i].def.at_launch() && s.opts[i].env.is_none() && s.opts[i].wanted.is_some())
+        .collect();
+    for &o in &all {
+        change(s, o, None);
+    }
+    println!("settings       menu: reset to defaults: {} options set back to default", all.len());
+    s.menu.note = Some(if all.is_empty() {
+        "Every option was already at default.".to_owned()
+    } else {
+        format!("{} options set back to default (those marked next start: when the game starts again).", all.len())
+    });
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -193,10 +225,20 @@ fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
-    let list = on_page(s, page);
+    let list = rows_of(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
+    let confirmed_once = std::mem::take(&mut s.menu.confirm_reset);
+    if o == RESET_ROW && act & CONFIRM != 0 {
+        if confirmed_once {
+            reset_all(s);
+        } else {
+            s.menu.confirm_reset = true;
+            s.menu.note = Some("Press A/Enter again to set every option back to default.".to_owned());
+        }
+        return;
+    }
     if let Some(e) = s.menu.edit {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -254,6 +296,16 @@ fn act_on(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
+    // The title's own upscaler takes only its console's output size: refused while this run's
+    // size is ours (a tester's crash at 2560x1440 on a Series S, 2026-12-08).
+    if matches!(s.opts[o].def.target, Target::Upscaler)
+        && to.is_some_and(|i| s.opts[o].def.choices[i].value == 0.0)
+        && super::output_is_ours(s)
+    {
+        s.menu.note = Some("The game's own upscaler takes only the console's output size: kept as it is.".to_owned());
+        println!("settings       menu: {} off refused: the output size is not the console's", s.opts[o].def.key);
+        return;
+    }
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -266,21 +318,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = match super::give(s, o, to) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
-        }
+        When::Now => "at once".to_owned(),
+        When::Reset => "at once, by the title's frame reset".to_owned(),
         When::Start(why) => format!("at the next start ({why})"),
     };
+    let opt = &s.opts[o];
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
@@ -353,7 +400,7 @@ fn show(s: &State) {
         overlay::show(Panel { columns: COLUMNS, rows });
         return;
     }
-    let list = on_page(s, page);
+    let list = rows_of(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let about_page = match PAGES[page] {
@@ -373,8 +420,16 @@ fn show(s: &State) {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
+        if o == RESET_ROW {
+            let mut spans = vec![span(LABEL_AT, RESET_LABEL, if selected { Tone::Heading } else { Tone::Text })];
+            if selected && s.menu.confirm_reset {
+                spans.push(span(VALUE_AT, "A/Enter again", Tone::Later));
+            }
+            rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+            continue;
+        }
+        let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
@@ -407,8 +462,13 @@ fn show(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let on_reset = list.get(at) == Some(&RESET_ROW);
+    let selected = list.get(at).filter(|&&o| o != RESET_ROW).map(|&o| &s.opts[o]);
+    let mut about = if on_reset {
+        wrap(RESET_ABOUT, (COLUMNS - 2) as usize)
+    } else {
+        selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize))
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));

@@ -257,7 +257,40 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
 }
 
+/// `LARP_WAVE_WIDE_RULES=1` (OFF by default; GPU-hang risk — requires explicit
+/// user approval before running): enables larpcity/larp #1691's 9 WaveWide /
+/// WaveWideMade rules, 4 IDLE_LDS_READS entries, and maker-aware widening in
+/// `alike::branches_around`.
+pub(super) fn wave_wide_rules_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WAVE_WIDE_RULES").ok().as_deref() == Some("1"))
+}
+
+/// The 9 hashes added by larpcity/larp #1691 (`3782be1`) in `WHOLE`.
+const WHOLE_1691: &[u64] = &[
+    0xbc76_c37f_9fa3_672b, // CS_GenerateShadowMasks
+    0x12b0_005a_30bc_18a9, // CS_GenerateShadowMasks_Raytraced
+    0x40bc_5fd0_52ac_fdf4, // CS_DeferredFallback_Fallback
+    0xf8f7_1293_0c60_6707, // CS_DeferredFallback_BVH
+    0x294e_7cdd_91eb_d1f1, // CS_DeferredFallback_Voxels
+    0xb271_1644_ca55_66cc, // CS_Gather
+    0x0903_8027_4598_5664, // CS_Gather_Reference
+    0xa893_b565_f109_94b2, // CS_ResolveVBuffer_Voxels
+    0x55d2_bce9_1ec9_abcc, // CS_ClusterLightsWorldSpaceIntensityBased
+];
+
+/// The 4 hashes added by larpcity/larp #1691 (`3782be1`) in `IDLE_LDS_READS`.
+const IDLE_LDS_READS_1691: &[u64] = &[
+    0xbc76_c37f_9fa3_672b, // CS_GenerateShadowMasks
+    0x12b0_005a_30bc_18a9, // CS_GenerateShadowMasks_Raytraced
+    0x5dc3_b259_8662_2949, // CS_TV_Tiled
+    0x6f22_5b64_1c5b_0708, // TV_Tiled_LocalLights
+];
+
 fn idle_lds_reads_of(h: u64) -> bool {
+    if !wave_wide_rules_on() && IDLE_LDS_READS_1691.contains(&h) {
+        return false;
+    }
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -430,7 +463,27 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
+/// `LARP_CLASSIFIER_WAVE_WIDE=0`: leaves out the [`WHOLE`] entry of
+/// CS_RTConstantCostShadowsTileClassificationNormalCones ([`CLASSIFIER`]), which is in by default,
+/// so the program falls back to the approximate local-waves form it took before (16 px bands in
+/// local-light shadows at `rt_local_shadows` high and ultra). For a GPU that hangs in that pass.
+/// Not one of [`crate::SWITCHES`]: the entry, in or out, is in the program's own key
+/// ([`rules_for`]), and no other program's translation reads it.
+fn classifier_wave_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CLASSIFIER_WAVE_WIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// CS_RTConstantCostShadowsTileClassificationNormalCones, of [`classifier_wave_wide`].
+const CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+
 fn rule_of(h: u64) -> Option<Rule> {
+    if !wave_wide_rules_on() && WHOLE_1691.contains(&h) {
+        return None;
+    }
+    if h == CLASSIFIER && !classifier_wave_wide() {
+        return None;
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -592,6 +645,57 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 12] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    #[test]
+    fn wave_wide_1691_rules_are_off_by_default() {
+        assert!(!wave_wide_rules_on());
+        for &h in WHOLE_1691 {
+            assert_eq!(rule_of(h), None, "1691 WHOLE entry {h:016x} must be off by default");
+        }
+        for &h in IDLE_LDS_READS_1691 {
+            assert!(
+                !idle_lds_reads_of(h),
+                "1691 IDLE_LDS_READS entry {h:016x} must be off by default"
+            );
         }
     }
 }

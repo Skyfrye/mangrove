@@ -50,6 +50,9 @@ pub enum Target {
     /// The title's depth of field (`larp_gpu::pipeline`
     /// `set_depth_of_field`): 0 left out, 1 drawn.
     DepthOfField,
+    /// DLSS's model (`larp_gpu::dlss` `ask_preset`): 0 by card, else a
+    /// preset's number (E 5, J 10, K 11, L 12, M 13).
+    DlssPreset,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -69,13 +72,14 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::UpscalerScale => Some("console"),
             Target::Sharpening => Some("off"),
-            Target::Reflex => Some("on"),
+            Target::Reflex => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::DepthOfField => Some("off"),
+            Target::DlssPreset => Some("auto"),
         }
     }
 
@@ -91,7 +95,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::DepthOfField => false,
+            | Target::DepthOfField
+            | Target::DlssPreset => false,
         }
     }
 }
@@ -189,11 +194,17 @@ pub fn on_restart_list(at: usize) -> bool {
 /// Fields off the restart list whose change made in the title's Settings
 /// screen waits for the next start as well: the ray-tracing ones (the
 /// lighting quality is one of the ray-tracing quality's fields) and the
-/// asynchronous compute queue's switch. A change of the ray-tracing
+/// asynchronous compute queue's switch (and the transfer queues' switch,
+/// for the same reason). A change of the ray-tracing
 /// structures or of the queues while the game runs was never tried on this
 /// host, and the card hung before on an acceleration structure freed
 /// while in use (2026-12-05); at the start they are read before anything
-/// is made from them.
+/// is made from them. The tinted see-through shadows' switch too: turned
+/// on while the game runs, the shadow pass reads its tinted-shadow texture
+/// at once (0x1407B5790) while the title makes that texture only at a
+/// start or a frame reset (0x140CC3B28): a null read in the render jobs,
+/// every time (runs sb3, sb5, sb6 on 2026-12-07). Particle shadows'
+/// switch the same (run sb11).
 pub const TAB_AT_START: &[(usize, usize)] = &[
     (0x4B4, 4), // lighting_quality
     (0x4F0, 1), // async_compute_enabled
@@ -202,6 +213,9 @@ pub const TAB_AT_START: &[(usize, usize)] = &[
     (0x58C, 4), // rt_local_shadows
     (0x590, 1), // rt_lod_light_shadows
     (0x591, 1), // rt_dynamic_shadows
+    (0x5A0, 1), // shadow_alpha_tinted_shadows
+    (0x5A9, 1), // shadow_particle_shadows
+    (0x5C4, 1), // transfer_queues_enabled: a queue switch, as the asynchronous compute one
 ];
 
 /// Whether a change of the field at `at` made in the title's Settings
@@ -213,13 +227,23 @@ pub fn waits_for_start(at: usize) -> bool {
 
 /// The fields whose rows the graphics tab of the title's Settings screen
 /// leaves out: whole-number steppers the title gives no range (their row
-/// shows the value plus one over 0, "1 / 0"), and the console's adapter,
-/// output and triple buffering, which do nothing on PC. Their options of
-/// ours, where they have one, stay in the F10 menu.
+/// shows the value plus one over 0, "1 / 0"), the console's adapter,
+/// output and triple buffering (which do nothing on PC), and fields with
+/// no reader in the title (`desired_fps`, `graphics_quality_preset`,
+/// `texture_quality`, `sharpen_intensity`), and two kept at the console's
+/// values since build 17 (`taa`, `rt_dynamic_shadows`: user 12-08, a tester's
+/// flickering shadows). Their options of ours, where they have one, stay in
+/// the F10 menu.
 pub const TAB_LEFT_OUT: &[usize] = &[
     0x498, // anisotropic filtering
+    0x49C, // desired_fps (no reader found in the title)
     0x4A4, // the title's FSR quality
+    0x4AC, // graphics_quality_preset (no reader found in the title)
+    0x4CC, // taa: kept at the console's (build 17: off, dithered shadows and fades flicker)
+    0x4D4, // texture_quality (no reader found in the title)
     0x568, // lens_flares_screen_res_div_exponent
+    0x591, // rt_dynamic_shadows: kept at the console's (build 17: off, cars lose their shadows)
+    0x5B4, // sharpen_intensity (no reader found in the title)
     0x5F0, // water_reflection_res_x
     0x5F4, // water_reflection_res_y
     0x644, // the console's adapter
@@ -274,6 +298,40 @@ impl Setting {
     pub const fn at_launch(&self) -> bool {
         matches!(self.when, When::Start(_))
     }
+
+    /// Why a change made while the game runs waits for the next start
+    /// though the title would take it at once or by its frame reset: the
+    /// option sets a field of [`TAB_AT_START`] (alone, or as one of a mode's
+    /// fields). The title's Settings screen holds such a change for the
+    /// next start (`larp_hle::settings::screen_set`); the menu over the game
+    /// (F10) does the same, so neither turns on the tinted or the particle
+    /// shadows into a null read, nor changes the ray-tracing structures or
+    /// the queues while the game runs. `None` for the others.
+    pub fn held_for_start(&self) -> Option<&'static str> {
+        let held = |at: usize| TAB_AT_START.iter().any(|&(a, _)| a == at);
+        match self.target {
+            Target::Field { at, .. } if held(at) => Some(match at {
+                // The see-through and particle shadows' switches.
+                0x5A0 | 0x5A9 => "turned on while the game runs, the title reads a texture it makes only at a start and crashes",
+                0x4F0 | 0x5C4 => "a queue switch: changing the title's queues while it runs was never tried on this host",
+                _ => "the ray-tracing structures and lights are made only at a start",
+            }),
+            Target::Preset { fields, .. } if fields.iter().any(|&(at, _)| held(at)) => {
+                Some("it sets ray-tracing fields, which are made only at a start")
+            }
+            _ => None,
+        }
+    }
+
+    /// When a change made while the game runs reaches the picture:
+    /// [`Setting::when`], or the next start for an option
+    /// [`Setting::held_for_start`] names.
+    pub fn when_running(&self) -> When {
+        match self.held_for_start() {
+            Some(why) => When::Start(why),
+            None => self.when,
+        }
+    }
 }
 
 /// An option given at the launch alone has a variable to be given by.
@@ -307,8 +365,11 @@ const fn c(text: &'static str, value: f64) -> Choice {
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
-/// Custom 4 and Special 5, which are not offered).
+/// Custom 4 and Special 5, which are not offered on most rows).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Water quality allows up to Custom (4) in the title's own Settings screen
+/// (metadata max = 4, values 0..=4).
+const WATER_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("custom", 4.0)];
 
 /// The fields [`SETTINGS`]' ray-tracing quality sets, and its rows:
 /// console, high, ultra.
@@ -386,7 +447,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). By default (or native) the screen's own size where the title lists it, else the largest listed size that fits; title keeps the title's saved size (3840x2160).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -409,12 +470,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. 90 and 120 for fast cards and for frame generation on a high refresh display (120 with 2x frame generation: 240 shown).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("90", 90.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -432,9 +493,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales: console (Series S: two thirds of each side; Series X, the console's own: 1440 lines, all of a 1440p or smaller output, DLAA, 0.667 of 4K); or each side as a part of the output's: native 1 (DLSS as anti-aliasing alone, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
+            c("console", 0.0),
+            c("native", 1.0),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -442,6 +505,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlss_model",
+        page: Page::Picture,
+        label: "DLSS model",
+        about: "The model DLSS upscales with. auto picks by card: on RTX 40 and 50 cards NVIDIA's recommended (K at quality, balanced and native; M at performance; L at ultra performance); on RTX 20 and 30 cards K, as the newer models M and L cost them 17-25 % or more of their frame rate. K: transformer (DLSS 4), sharp and light. M: second transformer (DLSS 4.5), sharpest at low render sizes, heavier. L: second transformer for ultra performance. J: early transformer. E: the older CNN model (DLSS 3), fastest, softest.",
+        target: Target::DlssPreset,
+        choices: &[c("auto", 0.0), c("K", 11.0), c("M", 13.0), c("L", 12.0), c("J", 10.0), c("E", 5.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -538,17 +611,10 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
-    Setting {
-        key: "taa",
-        page: Page::Picture,
-        label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
-        // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
-        target: field(0x4CC, Kind::I32),
-        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
-        when: When::Reset,
-        env: None,
-    },
+    // No `taa` (graphics.taa at 0x4CC, the console's 2) since build 17: off, the title's
+    // dithered fades and soft shadows are left unresolved and flicker, and a tester's file
+    // kept it off over every reset in the title's own menu (user 12-08). A `taa` line left in
+    // a file is an unknown key, ignored.
     Setting {
         key: "motion_blur",
         page: Page::Picture,
@@ -656,7 +722,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, WATER_QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
     untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
@@ -693,7 +759,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
+    // No `rt_dynamic_shadows` (0x591, the console's on) since build 17: off, cars and
+    // people lose their shadows (a tester's screenshots, 12-08).
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
@@ -738,3 +805,23 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_refraction_quality", "Water refraction quality", "Quality of what is seen through water.", 0x600, Kind::I32, QUALITY, When::Reset),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("an option")
+    }
+
+    #[test]
+    fn fields_the_screen_holds_wait_for_the_next_start_in_the_menu_too() {
+        for key in ["shadow_alpha_tinted_shadows", "shadow_particle_shadows", "lighting_quality", "bvh_quality", "async_compute_enabled", "transfer_queues_enabled", "rt_local_shadows", "graphics_preset", "rt_quality"] {
+            assert!(matches!(named(key).when_running(), When::Start(_)), "{key}");
+            assert!(!named(key).at_launch(), "{key} stays in the file and the menu");
+        }
+        assert_eq!(named("shadow_soft_shadows").when_running(), When::Reset);
+        assert_eq!(named("tessellation").when_running(), When::Now);
+        assert!(matches!(named("resolution").when_running(), When::Start(_)));
+    }
+}

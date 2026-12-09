@@ -104,6 +104,8 @@ pub fn rows_shown() -> bool {
 pub unsafe fn install(base: usize) {
     // SAFETY: the caller's promise.
     unsafe { view::install(base) };
+    // SAFETY: the caller's promise.
+    unsafe { blink::install(base) };
     if rows_wanted() {
         // SAFETY: the caller's promise.
         match unsafe { show_rows(base) } {
@@ -117,6 +119,134 @@ pub unsafe fn install(base: usize) {
     if std::env::var("LARP_FP_PROBE").is_ok_and(|v| v == "1") {
         // SAFETY: the caller's promise.
         unsafe { probe::install(base) };
+    }
+}
+
+/// No first-person blink when the phone or a handheld tool comes out while already in first
+/// person (larpcity/larp PR #2767, its third part).
+///
+/// The camera behaviours' update (`camAnimPostFXBehavior::Update`, +0x4238A40) starts the
+/// gameplay director's first-person transition blink (`AnimPostFX::Start(hash, layer, ...)` at
+/// +0xB2CB00, layer 0x11, the hash in the director's metadata +0x190) whenever a camera sub-state
+/// (phone, handheld tool) asks for it, also when the view is in first person already: a black
+/// blink each time the phone comes out. The call at +0x4238A7D is pointed at [`start`], which
+/// leaves out only that blink while the gameplay director is the one drawn, is in first person
+/// (+0xBEC) and is not switching (+0xBF1 to third, +0xBF2 to first person). Every other effect,
+/// the real 3P <-> 1P switches' blinks and third person's phone blinks start as before.
+/// `LARP_FP_BLINK=1` keeps the blink.
+mod blink {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use larp_loader::callhook;
+
+    /// The call (`mov byte [rsp+20h], 0; call Start; mov rcx, [rsi+48h]`).
+    const CALL: usize = 0x423_8A7D;
+    const CALL_AROUND: (usize, [u8; 9]) = (0x423_8A78, [0xC6, 0x44, 0x24, 0x20, 0x00, 0xE8, 0x7E, 0x40, 0x8F]);
+    /// `AnimPostFX::Start`: its first bytes (`push r15; push r14; push r13; push r12; push rsi;
+    /// push rdi; push rbp; push rbx; sub rsp, 78h`).
+    const START: usize = 0xB2_CB00;
+    const START_BYTES: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78];
+    const GAMEPLAY_DIRECTOR: usize = 0x99F_ECE8;
+    const DOMINANT_DIRECTOR: usize = 0x98C_14E8;
+    /// The director's metadata, and the first-person blink's hash in it.
+    const META: usize = 0x270;
+    const META_BLINK: usize = 0x190;
+    const FIRST_PERSON: usize = 0xBEC;
+    const SWITCHING_TO_THIRD: usize = 0xBF1;
+    const SWITCHING_TO_FIRST: usize = 0xBF2;
+    const BLINK_LAYER: u32 = 0x11;
+
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+    type Start = unsafe extern "win64" fn(u32, u32, u32, f32, u8) -> u64;
+
+    fn ptr_ok(p: u64) -> bool {
+        (0x10000..0x7FFF_FFFF_0000).contains(&p)
+    }
+
+    /// Whether to leave this start out: the first-person blink while settled in first person.
+    pub(super) fn leave_out(layer: u32, hash: u32, blink: u32, drawn: bool, first: bool, to_third: bool, to_first: bool) -> bool {
+        layer == BLINK_LAYER && blink != 0 && hash == blink && drawn && first && !to_third && !to_first
+    }
+
+    /// In place of `AnimPostFX::Start` at the camera behaviours' call.
+    unsafe extern "win64" fn start(hash: u32, layer: u32, a: u32, b: f32, c: u8) -> u64 {
+        let base = BASE.load(Ordering::Relaxed);
+        if layer == BLINK_LAYER {
+            // SAFETY: the title's globals and the director they point at (checked for a sane
+            // address); the director lives as long as the game.
+            let skip = unsafe {
+                let gp = ((base + GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+                let dom = ((base + DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+                ptr_ok(gp) && {
+                    let p = gp as *const u8;
+                    let meta = p.add(META).cast::<u64>().read_unaligned();
+                    ptr_ok(meta)
+                        && leave_out(
+                            layer,
+                            hash,
+                            (meta as *const u8).add(META_BLINK).cast::<u32>().read_unaligned(),
+                            dom == gp,
+                            p.add(FIRST_PERSON).read() != 0,
+                            p.add(SWITCHING_TO_THIRD).read() != 0,
+                            p.add(SWITCHING_TO_FIRST).read() != 0,
+                        )
+                }
+            };
+            if skip {
+                if LEFT_OUT.fetch_add(1, Ordering::Relaxed) == 0 {
+                    println!("firstperson    left out a first-person blink (phone or tool out while in first person; more not logged)");
+                }
+                return 0;
+            }
+        }
+        // SAFETY: the title's function, with the arguments its caller gave.
+        unsafe { std::mem::transmute::<usize, Start>(base + START)(hash, layer, a, b, c) }
+    }
+
+    /// # Safety
+    /// `base` is the mapped title image of [`super::BUILD`], and no title thread runs.
+    pub(super) unsafe fn install(base: usize) {
+        if std::env::var("LARP_FP_BLINK").is_ok_and(|v| v.trim() == "1") {
+            return;
+        }
+        // SAFETY: the caller's mapped image; both ranges lie inside it.
+        let (around, entry) = unsafe {
+            (
+                std::slice::from_raw_parts((base + CALL_AROUND.0) as *const u8, CALL_AROUND.1.len()),
+                std::slice::from_raw_parts((base + START) as *const u8, START_BYTES.len()),
+            )
+        };
+        if around != CALL_AROUND.1 || entry != START_BYTES {
+            println!("firstperson    the first-person blink stays: the camera effect call is not as expected ({around:02x?} / {entry:02x?})");
+            return;
+        }
+        BASE.store(base, Ordering::Relaxed);
+        // SAFETY: the caller's promise; `start` takes Start's arguments, win64.
+        match unsafe { callhook::replace_call(base + CALL, base + START, start as Start as usize) } {
+            Ok(()) => println!("firstperson    no first-person blink when the phone or a tool comes out in first person (larpcity/larp #2767)"),
+            Err(e) => println!("firstperson    the first-person blink stays: {e}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::leave_out;
+
+        #[test]
+        fn only_the_blink_while_settled_in_first_person() {
+            const B: u32 = 0xB3BB_5C45;
+            assert!(leave_out(0x11, B, B, true, true, false, false));
+            // Third person's phone, a real switch either way, another director, another effect.
+            assert!(!leave_out(0x11, B, B, true, false, false, false));
+            assert!(!leave_out(0x11, B, B, true, true, true, false));
+            assert!(!leave_out(0x11, B, B, true, true, false, true));
+            assert!(!leave_out(0x11, B, B, false, true, false, false));
+            assert!(!leave_out(0x11, 0x1234_5678, B, true, true, false, false));
+            assert!(!leave_out(0x0C, B, B, true, true, false, false));
+            assert!(!leave_out(0x11, 0, 0, true, true, false, false));
+        }
     }
 }
 

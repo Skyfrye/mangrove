@@ -296,9 +296,13 @@ impl Scripted {
 
     /// The host pad with the script's state on top.
     fn over(&self, pad: PadState) -> PadState {
+        // The settings sweep's camera nudge, over everything
+        // (`crate::settings::sweep`).
         let [(left_x, left_y), (right_x, right_y)] = [
             self.sticks[0].unwrap_or((pad.left_x, pad.left_y)),
-            self.sticks[1].unwrap_or((pad.right_x, pad.right_y)),
+            crate::settings::sweep::right_stick()
+                .or(self.sticks[1])
+                .unwrap_or((pad.right_x, pad.right_y)),
         ];
         PadState {
             buttons: pad.buttons | self.buttons,

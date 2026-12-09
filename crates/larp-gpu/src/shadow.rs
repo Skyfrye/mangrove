@@ -136,6 +136,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -372,12 +374,13 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
+    let most = window_mapped_most();
+    if !room || most == 0 || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        if room && most > 0 {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
@@ -390,6 +393,49 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
+}
+
+/// Cap on loose windows mapped in the card's memory (`LARP_WINDOW_MAPPED_MB` or
+/// tiered by VRAM budget: 1024 MiB on `<= 8.5 GB` cards, 2048 MiB on `<= 12.5 GB`
+/// cards, 4096 MiB on larger cards).
+fn window_mapped_most() -> u64 {
+    static EXPLICIT: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        let mb = std::env::var("LARP_WINDOW_MAPPED_MB").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(mb, "mapped windows: capped in VRAM (LARP_WINDOW_MAPPED_MB)");
+        Some(mb.saturating_mul(1 << 20))
+    });
+    if let Some(bytes) = *EXPLICIT {
+        return bytes;
+    }
+    static BY_BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    match BY_BUDGET.get() {
+        Some(&limit) => limit,
+        None => match crate::cardmem::figures() {
+            Some(f) => *BY_BUDGET.get_or_init(|| {
+                let limit = window_mapped_limit(None, Some(f.budget));
+                if limit < WINDOW_MAPPED_MOST {
+                    tracing::info!(
+                        mb = limit >> 20,
+                        budget_mb = f.budget >> 20,
+                        "mapped windows: VRAM-tiered cap active (override with LARP_WINDOW_MAPPED_MB)"
+                    );
+                }
+                limit
+            }),
+            None => WINDOW_MAPPED_MOST,
+        },
+    }
+}
+
+fn window_mapped_limit(env: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(mb) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.saturating_mul(1 << 20);
+    }
+    match budget {
+        Some(b) if b <= 8704 << 20 => 1024 << 20,
+        Some(b) if b <= 12800 << 20 => 2048 << 20,
+        _ => WINDOW_MAPPED_MOST,
+    }
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -715,15 +761,38 @@ fn pooled(n: usize) -> Vec<u8> {
 }
 
 /// `LARP_SNAPSHOT_POOL_MB=<n>` (upstream #1434 used 64): the snapshot pool keeps at most
-/// `n` MiB in all, and a single buffer larger than that is let go, not kept. Unset (or 0):
-/// the old rule, the largest buffer always kept and the next ones up to 512 MiB in all.
+/// `n` MiB in all, and a single buffer larger than that is let go, not kept. When unset:
+/// defaults to 128 MiB on tight-memory machines (`<= 32 GiB` RAM or `<= 8 GB` VRAM), or
+/// the old rule (largest buffer always kept plus up to 512 MiB) on larger machines. Set
+/// `=0` or `=none` to force the old rule explicitly.
 fn snapshot_pool_cap() -> Option<usize> {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let mb = std::env::var("LARP_SNAPSHOT_POOL_MB").ok()?.trim().parse::<usize>().ok().filter(|&mb| mb > 0)?;
-        tracing::info!(mb, "shadow snapshots: the pool keeps at most this many MiB (LARP_SNAPSHOT_POOL_MB)");
-        Some(mb << 20)
+        let cap = parse_snapshot_pool_cap(
+            std::env::var("LARP_SNAPSHOT_POOL_MB").ok().as_deref(),
+            crate::host::tight_memory(),
+        );
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "shadow snapshots: the pool keeps at most this many MiB (LARP_SNAPSHOT_POOL_MB)");
+        }
+        cap
     })
+}
+
+fn parse_snapshot_pool_cap(env: Option<&str>, tight: bool) -> Option<usize> {
+    const TIGHT_DEFAULT_MB: usize = 128;
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("unlimited") =>
+        {
+            None
+        }
+        Some(v) => v.parse::<usize>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20),
+        None => tight.then_some(TIGHT_DEFAULT_MB << 20),
+    }
 }
 
 /// Returns a snapshot buffer to the pool ([`keep_in`]); the buffers let go are freed after
@@ -894,6 +963,7 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
+                crate::host::set_thread_priority(1);
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
@@ -1531,7 +1601,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::host::cache_idle_ms(
+            crate::host::available_physical_ram(),
+            crate::cardmem::figures(),
+        );
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -1559,6 +1632,84 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// Evicts cached `Shadow` buffers whose title memory range falls inside a
+/// released alias pool reservation `[from, to)`, so their `poolheap::hold`
+/// references do not pin the old ~600 MB alias pool heap in VRAM across a
+/// renderer reset.
+pub(crate) fn evict_pool_range(from: usize, to: usize) {
+    let (from_u64, to_u64) = (from as u64, to as u64);
+    let mut retired: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.iter_mut() {
+            if entry.end > from_u64 && start < to_u64 {
+                if let Some(shadow) = entry.shadow.take() {
+                    crate::descriptor::stage::changed(start, entry.end);
+                    retired.push(shadow);
+                }
+            }
+        }
+    }
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|((start, len), _)| start.saturating_add(*len) > from_u64 && *start < to_u64)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                retired.push(shadow);
+            }
+        }
+    }
+    for shadow in retired {
+        crate::host::retire(shadow);
+    }
+}
+
+/// Evict any cached `Shadow` buffers whose host resource was placed in a
+/// superseded alias pool heap (`1 <= placement < before`).
+pub(crate) fn evict_pool_before(before: u64) -> usize {
+    let mut retired: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.iter_mut() {
+            let stale = entry.shadow.as_ref().is_some_and(|s| {
+                let p = crate::poolheap::resource_placement(&s.buffer);
+                p != 0 && p < before
+            });
+            if stale {
+                if let Some(shadow) = entry.shadow.take() {
+                    crate::descriptor::stage::changed(start, entry.end);
+                    retired.push(shadow);
+                }
+            }
+        }
+    }
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                let p = crate::poolheap::resource_placement(&s.buffer);
+                p != 0 && p < before
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                retired.push(shadow);
+            }
+        }
+    }
+    let n = retired.len();
+    for shadow in retired {
+        crate::host::retire(shadow);
+    }
+    n
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1815,6 +1966,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -1850,15 +2002,28 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, placement)| {
+            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap, placement));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
             buffer
+        });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+            slab = Some(placed);
+            Some(buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -1871,6 +2036,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3301,8 +3467,14 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+/// Maximum answers a thread keeps at a time when `opt_shadow_cache` is enabled.
+fn kept_cap() -> usize {
+    if crate::perf_flags::opt_shadow_cache() {
+        16
+    } else {
+        4
+    }
+}
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3335,28 +3507,47 @@ pub(crate) fn kept_report(frames: f64) {
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
+/// end)`, if one does; also prunes expired entries cleanly when present.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
-    })
+    let mut needs_prune = false;
+    let hit = KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        for k in kept {
+            if k.opened != opened {
+                needs_prune = true;
+            } else if k.from <= address && address < k.until && end <= k.end {
+                return Some(f(&k.copy));
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    if needs_prune {
+        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+            kept.retain(|k| k.opened == opened);
+        });
+    }
+    None
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
 fn keep(answer: Kept) {
+    let cap = kept_cap();
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
         kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
+        if kept.len() > cap {
+            kept.truncate(cap);
+        }
+        if kept.len() < cap {
             kept.push(answer);
         } else {
-            *next %= KEPT;
+            *next %= cap;
             kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
+            *next = (*next + 1) % cap;
         }
     });
 }
@@ -3880,21 +4071,17 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
+    // Buffers asked about by the thread before while the table has not
+    // changed: the same copy, with no lock taken.
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
-        #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        if copy.fed {
+            #[cfg(feature = "diagnostics")]
+            KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            note_small(&copy);
+        }
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4001,26 +4188,26 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// First downward [`Buffers`] entry holding `[address, end)`, returning its
+/// key, lower bound `from`, and `&Entry` in a single `BTreeMap` lookup.
+fn holding_entry<'a>(map: &'a Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, &'a Entry)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, from.max(passed), e));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// Exclusive upper bound (`until`) past `address` above which another buffer starts.
+fn holding_until(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -4307,17 +4494,22 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, from, entry)) = holding_entry(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                // Static/fed/owned/mirrored entries without a buffer object stand
+                // until `BUFFERS` is opened (`OPENED` bumps); keep them in TLS so
+                // repeated lookups avoid the global read lock.
+                let cache_entry = entry.object.is_none()
+                    && !shadow.window
+                    && (shadow.fed || crate::perf_flags::opt_shadow_cache());
+                if cache_entry {
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let until = holding_until(&map, address);
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
@@ -4591,6 +4783,17 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
 /// a whole run.
 const WINDOW: u64 = 4 << 20;
 
+/// Grids for a window that on [`WINDOW`]'s would lie over a taken buffer,
+/// coarsest first: the first whose window keeps clear of taken buffers is
+/// used (`loose`). The last, 256 bytes, keeps a window to its ask: in
+/// testers' logs (12-07, 12-08) 21 of 33 windows still over a taken buffer
+/// on 4 KiB had an ask clear of every taken buffer (a 124-byte view 0x10
+/// bytes past one, a 270,000-byte view ending 0x50 bytes short of one).
+const CLIPPED_GRIDS: [u64; 5] = [1 << 20, 256 << 10, 64 << 10, 4 << 10, 256];
+
+/// Windows made on a finer grid to keep clear of taken buffers since the start.
+static CLIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// The window (start, bytes) of title memory for an ask of `[address,
 /// end)` on a grid of `grid` bytes.
 fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
@@ -4629,7 +4832,7 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4660,6 +4863,31 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         note(shadow);
         return Some(shadow.clone());
     }
+    // Partly over a taken buffer (`crate::wcheap`): the window on the
+    // coarsest finer grid ([`CLIPPED_GRIDS`]) that keeps clear of taken
+    // buffers, so the card never shows title memory's stale bytes where the
+    // GPU keeps a buffer. Two testers' runs (12-07) made one such 4 MiB window
+    // each, over 11-13 taken buffers, for a 452- or 576-byte view.
+    if crate::regions::touches_taken(start as usize, len as usize) {
+        for grid in CLIPPED_GRIDS {
+            (start, len) = window_of(address, end, grid);
+            if !crate::regions::touches_taken(start as usize, len as usize) {
+                break;
+            }
+        }
+        if CLIPPED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                at = format_args!("{address:#x}"),
+                len = end - address,
+                window = format_args!("{start:#x}+{len:#x}"),
+                "host copy: a window of title memory outside buffers would lie over a buffer the GPU owns; made on a finer grid instead (said once)"
+            );
+        }
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
@@ -4672,8 +4900,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // Still partly over a taken buffer on the finest grid (the ask itself
+    // meets one): mirrored as any window, its bytes there title memory's
+    // (counted, and said).
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -4772,7 +5001,7 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
 
 #[cfg(test)]
 mod snapshot_pool_tests {
-    use super::keep_in;
+    use super::{keep_in, parse_snapshot_pool_cap, window_mapped_limit};
 
     /// The snapshot pool's rules, old and capped (`LARP_SNAPSHOT_POOL_MB`).
     #[test]
@@ -4802,5 +5031,21 @@ mod snapshot_pool_tests {
         // Capped: a smaller one still fits after a larger one did not.
         assert_eq!(keep_in(&mut pool, Vec::with_capacity(3 * MB), cap).len(), 0);
         assert_eq!(caps(&pool), vec![30, 30, 3]);
+    }
+
+    #[test]
+    fn mapped_windows_and_snapshot_cap_scale_by_memory_tier() {
+        assert_eq!(window_mapped_limit(None, Some(7600 << 20)), 1024 << 20);
+        assert_eq!(window_mapped_limit(None, Some(11500 << 20)), 2048 << 20);
+        assert_eq!(window_mapped_limit(None, Some(24000 << 20)), 4096 << 20);
+        assert_eq!(window_mapped_limit(None, None), 4096 << 20);
+        assert_eq!(window_mapped_limit(Some("512"), Some(24000 << 20)), 512 << 20);
+        assert_eq!(window_mapped_limit(Some("0"), Some(7600 << 20)), 0);
+
+        assert_eq!(parse_snapshot_pool_cap(None, false), None);
+        assert_eq!(parse_snapshot_pool_cap(None, true), Some(128 << 20));
+        assert_eq!(parse_snapshot_pool_cap(Some("0"), true), None);
+        assert_eq!(parse_snapshot_pool_cap(Some("none"), true), None);
+        assert_eq!(parse_snapshot_pool_cap(Some("64"), false), Some(64 << 20));
     }
 }

@@ -494,6 +494,15 @@ impl Module {
         V::Inst(i)
     }
 
+    /// Whether `v` is there throughout block `block`: a constant, a global,
+    /// a function, or an instruction of the block.
+    pub fn defined_in(&self, v: V, block: usize) -> bool {
+        match v {
+            V::Inst(i) => self.blocks[block].body.contains(&i) || self.blocks[block].phis.contains(&i),
+            _ => true,
+        }
+    }
+
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))

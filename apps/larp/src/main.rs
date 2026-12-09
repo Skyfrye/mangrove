@@ -24,9 +24,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The replacement shaders this build compiled (`build.rs`), carried in the program: what
+/// the layer uses unless `LARP_SHADER_REPLACE` names a folder (`larp_gpu::shader_replace`).
+/// Empty for a tree without `shaders/replace`.
+static SHADER_REPLACE: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shader_replace_embedded.rs"));
+
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "mangrove",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -264,6 +269,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Before any command reads the replacements (`run`, `translate`, the pipelines' names).
+    larp_gpu::shader_replace::set_embedded(SHADER_REPLACE);
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -328,7 +335,10 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            larp_loader::dump_stacks_on_schedule();
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
         Command::PcIcons {

@@ -15,6 +15,7 @@ pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
+pub mod eventtrace;
 pub mod file_overlay;
 pub mod files;
 pub mod gameinput;

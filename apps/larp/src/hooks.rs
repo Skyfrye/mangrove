@@ -253,6 +253,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     backbuffer_budget(c, base);
+    game_clock_most_step(base);
+    vehicle_locks(base);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -371,52 +373,193 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The title's vehicle lock setter as it was (`vehicle_locks`).
+static SET_LOCK: AtomicUsize = AtomicUsize::new(0);
+/// Lock states the title set, counted by state (0..=20), for the log.
+static LOCKS_SET: [std::sync::atomic::AtomicU32; 21] = [const { std::sync::atomic::AtomicU32::new(0) }; 21];
+/// The lock states `LARP_UNLOCK_CARS` turns into unlocked (1), a bit each.
+static UNLOCKED_STATES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `vehicle_set_lock(component, state, a, b)` (title+0xFC5030; what
+/// `SET_VEHICLE_DOORS_LOCKED` ends in, and the title's own code in 22
+/// places): counts the states set (`vehicle locks:` lines, the first of
+/// each state and every 500th call), and turns the states named by
+/// `LARP_UNLOCK_CARS` into 1 (unlocked): a car with no lock is got into
+/// without a break-in and so without its hotwire (user 12-09: skip the
+/// car jacking keys, modding the game if need be).
+extern "system" fn vehicle_set_lock(comp: u64, state: u32, a: u32, b: u32) -> u64 {
+    let mut state = state;
+    if let Some(n) = LOCKS_SET.get(state as usize) {
+        let k = n.fetch_add(1, Ordering::Relaxed);
+        if k == 0 || k % 500 == 0 {
+            let counts: Vec<String> = LOCKS_SET
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| match c.load(Ordering::Relaxed) { 0 => None, c => Some(format!("{i}:{c}")) })
+                .collect();
+            tracing::info!(state, a, b, counts = counts.join(" "), "vehicle locks: the title set a lock state");
+        }
+    }
+    if state < 32 && UNLOCKED_STATES.load(Ordering::Relaxed) & (1 << state) != 0 {
+        state = 1;
+    }
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u32, u32, u32) -> u64 =
+        unsafe { std::mem::transmute(SET_LOCK.load(Ordering::Acquire)) };
+    original(comp, state, a, b)
+}
+
+/// Hooks the title's vehicle lock setter ([`vehicle_set_lock`]).
+/// `LARP_UNLOCK_CARS=<states>` (a comma list; `7,8` by default, `none`
+/// for no change) makes those lock states unlocked; `LARP_VEHICLE_LOCKS=0` leaves the setter alone.
+fn vehicle_locks(base: usize) {
+    if std::env::var("LARP_VEHICLE_LOCKS").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    // 7 and 8: the break-in states (the series' "can be broken into" and
+    // its lasting form); t23 saw 1:1001 3:4 7:104 11:2 20:138 on a walk.
+    // `LARP_UNLOCK_CARS=none` keeps every lock the title's.
+    let states = std::env::var("LARP_UNLOCK_CARS").unwrap_or_else(|_| "7,8".to_owned());
+    let bits = states
+        .split(',')
+        .filter_map(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v < 32 && v != 1)
+        .fold(0u32, |b, v| b | 1 << v);
+    UNLOCKED_STATES.store(bits, Ordering::Relaxed);
+    const AT: usize = 0xFC_5030;
+    // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+    const ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    // SAFETY: the entry's bytes are compared by the detour (another build
+    // keeps its code); no title code runs yet; the hook has its signature.
+    match unsafe { larp_loader::detour(base + AT, &ENTRY, &[], vehicle_set_lock as *const () as usize, &SET_LOCK) } {
+        Ok(()) => tracing::info!(unlocked = format_args!("{bits:#x}"), "hook: vehicle locks counted (LARP_UNLOCK_CARS=<states>: those states unlocked)"),
+        Err(e) => tracing::warn!("hook: vehicle lock setter not hooked: {e}"),
+    }
+}
+
+/// The game clock's most step a frame. The title's timer sets
+/// (`fwTimeSet` update at title+0x2226040, every set: game, camera, the
+/// unpaused ones) take the frame's real time between a least step (made
+/// from the frame-rate cap) and a most step of a fifteenth of a second
+/// (the constant at title+0x6159EC0): a frame longer than that moves the
+/// game by a fifteenth only, so below 15 frames a second the game runs in
+/// slow motion (a tester's 8 GB laptop at 10-20 fps, 12-09). The most step
+/// is read from a tenth of a second instead (the constant at title+0x5FC7020),
+/// by the one instruction that loads it (`vmovss xmm3, [rip+..]` at
+/// title+0x2226045): the game keeps real time down to 10 frames a second.
+/// `LARP_CLOCK_MOST_STEP=0` keeps the title's.
+fn game_clock_most_step(base: usize) {
+    if std::env::var("LARP_CLOCK_MOST_STEP").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("hook: the game clock's most step is the title's, a fifteenth of a second (LARP_CLOCK_MOST_STEP=0)");
+        return;
+    }
+    const AT: usize = 0x222_6045;
+    let disp = |target: usize| ((target as i64 - (AT + 8) as i64) as i32).to_le_bytes();
+    let code = |target: usize| {
+        let mut c = [0xC5, 0xFA, 0x10, 0x1D, 0, 0, 0, 0];
+        c[4..].copy_from_slice(&disp(target));
+        c
+    };
+    // SAFETY: the bytes at the site are compared before the write (another
+    // build leaves them as they are); both constants are in the image's
+    // read-only data; the timer has not run yet.
+    match unsafe { larp_loader::patch(base + AT, &code(0x615_9EC0), &code(0x5FC_7020)) } {
+        Ok(()) => tracing::info!("hook: the game clock's most step is a tenth of a second (the title's: a fifteenth): real time kept down to 10 fps (LARP_CLOCK_MOST_STEP=0: the title's)"),
+        Err(e) => tracing::warn!("hook: the game clock's most step not patched: {e}"),
+    }
+}
+
 /// The budget of the block the title's back buffers are carved from, sized
-/// for this run's output where it is not 4K. `tex_backbuffers_create_q`
-/// (title+0x247AD10; once, from the render thread's device init) hands a
-/// budget by console class to an allocation hook, which takes one block of
-/// that size and carves every back buffer from it; the title then breaks
-/// unless under 2 MiB of the block is left. So the budget is the use
-/// rounded up to 2 MiB, not a most, and the stock Series X one (two 4K
-/// buffers) starts at no other output.
+/// for this run's final output. `tex_backbuffers_create_q`
+/// (title+0x247AD10; once, from the render thread's device init) selects a
+/// stock budget by console class (Series S `0x5200000`, Series X `0x4000000`)
+/// and hands it to an allocation hook, which takes one block of that size and
+/// carves every back buffer from it; the title then breaks at `+0x247AF2D`
+/// unless `0 <= budget - used <= 0x1FFFFF` (under 2 MiB left). So the budget
+/// must match the final output rounded up to 2 MiB, never too small and never
+/// 2 MiB or more too large.
 ///
-/// The use here: two back buffers of the output's size and two of the UI
-/// plane's, which `larp_hle::settings` `ui_layout` turns on at 4K for every
-/// other output; each is this layer's own footprint of an RGBA8 target
-/// (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
-/// 1920x1080 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720
-/// 0x4800000. Patched now where the run's size is known (the environment),
-/// else at the title's first settings apply, which names it and comes
-/// before the device is made.
+/// The use here: at `3840x2160` (`larp_hle::settings` `ui_layout` turns the UI
+/// plane off), two 4K back buffers (`0x3FC0000` -> `0x4000000`); at any other
+/// output (`ui_layout` turns the 4K UI plane on), two 4K UI buffers plus two
+/// output buffers (`1920x1080` `0x5200000`, `2560x1440` `0x5E00000`,
+/// `1664x936` `0x4E00000`, `1280x720` `0x4800000`), using this layer's RGBA8
+/// footprint (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
+///
+/// Always deferred to `larp_hle::settings::on_output` (the title's first
+/// settings apply, which comes after `dlss` init and before the device is
+/// made): patching eagerly from `LARP_RESOLUTION` before `dlss` init broke
+/// Series X (and Series S) when neither DLSS nor FSR answered and `applying`
+/// kept the console's own output size while the budget had already been
+/// patched to the requested size.
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
 fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     let sites = c.backbuffer_budget;
-    if let Some((w, h)) = larp_hle::settings::output_size() {
-        patch_backbuffer_budget(&sites, base, w, h);
-    }
     larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
-fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
-    if (w, h) == (3840, 2160) || w == 0 || h == 0 {
+/// Byte footprint of the title's back-buffer set for a `w` x `h` output, matching
+/// `larp_hle::settings` `ui_layout` (UI plane off at `3840x2160`, on at `3840x2160`
+/// for every other output).
+fn backbuffer_used_bytes(w: u32, h: u32) -> Option<u64> {
+    if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    Some(if (w, h) == (3840, 2160) {
+        2 * surface(3840, 2160)
+    } else {
+        2 * surface(3840, 2160) + 2 * surface(w, h)
+    })
+}
+
+/// The budget for a `w` x `h` output (rounded up to 2 MiB so `budget - used < 2 MiB`),
+/// or `None` for invalid sizes.
+fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    u32::try_from(backbuffer_used_bytes(w, h)?.next_multiple_of(0x20_0000)).ok()
+}
+
+/// Whether `sites` (`[Series S, Series X]`) needs patching for `console` at `w` x `h`:
+/// `None` when the active console's stock immediate already equals the needed budget.
+fn backbuffer_budget_target(
+    console: larp_hle::console::Console,
+    sites: &[(usize, u8, u32); 2],
+    w: u32,
+    h: u32,
+) -> Option<u32> {
+    let size = backbuffer_budget_for(w, h)?;
+    let active_stock = match console {
+        larp_hle::console::Console::SeriesS => sites[0].2,
+        larp_hle::console::Console::SeriesX => sites[1].2,
+    };
+    (active_stock != size).then_some(size)
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
 fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(size) = backbuffer_budget_for(w, h) else { return };
+    let console = larp_hle::console::current();
+    let Some(size) = backbuffer_budget_target(console, sites, w, h) else {
+        if let Some(stock) = backbuffer_budget_for(w, h) {
+            tracing::info!(
+                "hook: back-buffer block kept at stock {stock:#x} bytes for a {w}x{h} output ({})",
+                console.name()
+            );
+        }
+        return;
+    };
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
     let mut patched = 0;
+    let mut needed = 0;
     for &(rva, opcode, stock) in sites {
+        if stock == size {
+            continue;
+        }
+        needed += 1;
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
@@ -430,7 +573,8 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    let ui = if (w, h) == (3840, 2160) { "UI plane off" } else { "the UI plane at 4K" };
+    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output ({ui}), {patched} of {needed} budgets patched");
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -1014,13 +1158,16 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
-/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
-/// the function, which posts the item the submit thread runs.
+/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), as does a
+/// request of the title's own or the layer's settings held for this moment
+/// (`larp_hle::settings::render_frame_begins`), then the function, which
+/// posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::settings::render_frame_begins();
     original(token)
 }
 
@@ -1642,6 +1789,37 @@ extern "system" fn reset_sizes() {
     original()
 }
 
+/// `frame_reset_raise()` and `frame_reset_asked()` as they were.
+static RESET_RAISE: AtomicUsize = AtomicUsize::new(0);
+static RESET_ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_reset_raise()` (the frame reset object's slot 0x98,
+/// which the settings manager's set calls for a change of its restart
+/// list on the thread that hands the change over): the request is raised
+/// on the render thread as it begins its next frame
+/// (`larp_hle::settings::defer_frame_reset`), as the upscaler's own is; the
+/// function itself where that thread's frame begins are not seen yet.
+/// Placed only with `LARP_FRAME_RESET_DEFER=1`.
+extern "system" fn frame_reset_raised() {
+    if larp_hle::settings::defer_frame_reset() {
+        return;
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which reads no argument and returns nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_RAISE.load(Ordering::Acquire)) };
+    original()
+}
+
+/// In place of `frame_reset_asked()` (slot 0xA0): the request as it is, or
+/// one waiting for the render thread's next frame begin.
+extern "system" fn frame_reset_is_asked() -> u8 {
+    // SAFETY: as in `frame_reset_raised`; the function returns the byte in
+    // `al`.
+    let original: extern "system" fn() -> u8 = unsafe { std::mem::transmute(RESET_ASKED.load(Ordering::Acquire)) };
+    let asked = original() & 1;
+    asked | u8::from(larp_hle::settings::frame_reset_deferred())
+}
+
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
@@ -1706,11 +1884,51 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     larp_hle::dlss::reset_hooked(base + mode.reset_request);
+                    larp_hle::settings::reset_request_at(base + mode.reset_request);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
                         f.rva
                     );
+                    // With LARP_FRAME_RESET_DEFER=1, the title's own raise
+                    // of the request, then its test (the raise without the
+                    // test would answer "not asked" between a raise and the
+                    // render thread's next frame).
+                    if !larp_hle::settings::frame_reset_defer_wanted() {
+                        return true;
+                    }
+                    let (raise, asked) = (&mode.reset_raise, &mode.reset_asked);
+                    // SAFETY: as above.
+                    let placed = unsafe {
+                        larp_loader::detour(
+                            base + asked.rva,
+                            asked.entry,
+                            asked.rip_relative,
+                            frame_reset_is_asked as *const () as usize,
+                            &RESET_ASKED,
+                        )
+                        .and_then(|()| {
+                            larp_loader::detour(
+                                base + raise.rva,
+                                raise.entry,
+                                raise.rip_relative,
+                                frame_reset_raised as *const () as usize,
+                                &RESET_RAISE,
+                            )
+                        })
+                    };
+                    match placed {
+                        Ok(()) => tracing::debug!(
+                            "hook: frame_reset_raise at title+{:#x}, frame_reset_asked at title+{:#x}: the title's \
+                             own frame reset requests raised on the render thread as it begins a frame",
+                            raise.rva,
+                            asked.rva
+                        ),
+                        Err(e) => tracing::warn!(
+                            "frame reset: frame_reset_raise or frame_reset_asked not placed: {e}; the title raises its \
+                             own requests on the thread that asks"
+                        ),
+                    }
                 }
                 Err(e) => tracing::warn!(
                     "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
@@ -2776,6 +2994,89 @@ mod range_allocator_tests {
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
         assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use larp_hle::console::Console;
+
+    use super::{backbuffer_budget_for, backbuffer_budget_target, backbuffer_used_bytes};
+
+    const STOCK_SITES: [(usize, u8, u32); 2] = [
+        (0x247_AD45, 0xB8, 0x0520_0000), // Series S stock
+        (0x247_AD4A, 0xB9, 0x0400_0000), // Series X stock
+    ];
+
+    #[test]
+    fn budget_always_satisfies_title_2mib_slack_assertion_on_both_consoles() {
+        let sizes = [
+            (1280, 720),
+            (1664, 936),
+            (1920, 1080),
+            (2560, 1440),
+            (3440, 1440),
+            (3840, 2160),
+            (5120, 1440),
+        ];
+        assert_eq!(backbuffer_budget_for(0, 1080), None);
+        assert_eq!(backbuffer_budget_for(1920, 0), None);
+        assert_eq!(backbuffer_budget_for(3840, 2160), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
+
+        for (w, h) in sizes {
+            let used = backbuffer_used_bytes(w, h).unwrap();
+            let budget = u64::from(backbuffer_budget_for(w, h).unwrap());
+            // Exact invariant asserted by tex_backbuffers_create_q (+0x247AF2D) and
+            // its allocation hook (+0x56A2AFD): 0 <= budget - used <= 0x1FFFFF.
+            assert!(used <= budget, "{w}x{h}: used {used:#x} > budget {budget:#x}");
+            assert!(
+                budget - used <= 0x1F_FFFF,
+                "{w}x{h}: slack {:#x} exceeds 0x1FFFFF",
+                budget - used
+            );
+            for console in [Console::SeriesX, Console::SeriesS] {
+                let effective_budget = match backbuffer_budget_target(console, &STOCK_SITES, w, h) {
+                    Some(patched) => u64::from(patched),
+                    None => u64::from(match console {
+                        Console::SeriesS => STOCK_SITES[0].2,
+                        Console::SeriesX => STOCK_SITES[1].2,
+                    }),
+                };
+                assert!(
+                    used <= effective_budget && effective_budget - used <= 0x1F_FFFF,
+                    "{console:?} {w}x{h}: effective budget {effective_budget:#x} vs used {used:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stock_consoles_need_no_patch_at_native_and_series_s_at_4k_patches_down() {
+        assert_eq!(backbuffer_budget_target(Console::SeriesX, &STOCK_SITES, 3840, 2160), None);
+        assert_eq!(backbuffer_budget_target(Console::SeriesS, &STOCK_SITES, 1920, 1080), None);
+        // Series S at 4K (UI plane off) must patch 0x5200000 -> 0x4000000 (else slack 0x1240000 > 0x1FFFFF).
+        assert_eq!(
+            backbuffer_budget_target(Console::SeriesS, &STOCK_SITES, 3840, 2160),
+            Some(0x0400_0000)
+        );
+        // Series X at 1080p (UI plane on) must patch 0x4000000 -> 0x5200000.
+        assert_eq!(
+            backbuffer_budget_target(Console::SeriesX, &STOCK_SITES, 1920, 1080),
+            Some(0x0520_0000)
+        );
+        // Both consoles at 1440p patch to 0x5E00000.
+        assert_eq!(
+            backbuffer_budget_target(Console::SeriesX, &STOCK_SITES, 2560, 1440),
+            Some(0x05E0_0000)
+        );
+        assert_eq!(
+            backbuffer_budget_target(Console::SeriesS, &STOCK_SITES, 2560, 1440),
+            Some(0x05E0_0000)
+        );
     }
 }
 

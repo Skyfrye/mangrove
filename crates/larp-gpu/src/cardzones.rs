@@ -270,6 +270,73 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
 }
 
+/// With the sums on and `LARP_CARD_TIMES_BARRIERS=1`: a mark ahead of one
+/// of the title's barrier calls (`crate::barriers::title_groups`), named
+/// for the work marked before it and `what` the call holds, so a barrier's
+/// wait and flushes stand in a stretch of their own and not in the
+/// stretch of the work ahead of it ([`times`]: a stretch holds what was
+/// recorded after its work). In lp2 (12-08) idling CS_MainBlur's dispatch
+/// left its 0.8 ms stretch as it was. The work after the call marks
+/// again, as its key differs.
+pub(crate) fn barriers(list: &HostList, what: impl FnOnce() -> String) -> Option<String> {
+    if !title_ops() {
+        return None;
+    }
+    let after: String = {
+        let m = list.zones.marks();
+        m.marks.last().map_or_else(|| "nothing".to_owned(), |last| last.name.to_string())
+    };
+    // (After another barrier call: the work before both, once.)
+    let after = after.strip_prefix("after ").unwrap_or(&after);
+    let after = after.strip_prefix("barriers after ").map_or(after.to_owned(), |rest| {
+        format!("{} + barriers", rest.split(": ").next().unwrap_or(rest))
+    });
+    let name = format!("barriers after {after}: {}", what());
+    title_op(list, || name.clone());
+    Some(name)
+}
+
+/// After the barrier call [`barriers`] named `name`: a mark of its own, so
+/// that stretch holds the call alone (its waits, flushes and layout work)
+/// and what the title recorded after it, unmarked, stands in the next.
+pub(crate) fn barriers_recorded(list: &HostList, name: Option<String>) {
+    if let Some(name) = name {
+        title_op(list, || format!("after {name}"));
+    }
+}
+
+/// Whether the title's barrier calls, copies, clears and resolves take
+/// marks of their own (`LARP_CARD_TIMES_BARRIERS=1`, with the sums on).
+pub(crate) fn title_ops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    times() && *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES_BARRIERS").is_ok_and(|v| v == "1"))
+}
+
+/// With [`title_ops`]: a mark ahead of a title command no other mark
+/// names (a copy, a clear, a resolve), named `what`.
+pub(crate) fn title_op(list: &HostList, what: impl FnOnce() -> String) {
+    if !title_ops() {
+        return;
+    }
+    let name = what();
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        h.finish() & !1
+    };
+    if list.zones.key.load(Ordering::Relaxed) != (key | 1) {
+        marked(&list.list, &list.zones, key | 1, SCOPE.get(), Cow::Owned(name));
+    }
+}
+
+/// For [`title_op`]'s names: a texture's size, format and levels.
+pub(crate) fn texture_words(texture: &ID3D12Resource) -> String {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    format!("{}x{}x{} f{} m{}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels)
+}
+
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {

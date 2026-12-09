@@ -45,8 +45,10 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn of(value: Option<&str>) -> Mode {
+        // On by default since fps-loop s1 (25.3 -> 23.7 ms on the walk, picture the same): unset is `1`,
+        // `0` (or anything else) turns a switch off.
         match value {
-            Some("1") => Mode::Once,
+            None | Some("1") => Mode::Once,
             Some("count") => Mode::Counted,
             _ => Mode::Passed,
         }
@@ -207,8 +209,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switches_are_off_unless_they_say_one_or_count() {
-        assert_eq!(Mode::of(None), Mode::Passed);
+    fn the_switches_are_on_unless_they_say_otherwise() {
+        assert_eq!(Mode::of(None), Mode::Once);
         for off in ["", "0", "true", "on", " 1", "1 ", "COUNT", "Count", "2"] {
             assert_eq!(Mode::of(Some(off)), Mode::Passed, "{off:?}");
         }

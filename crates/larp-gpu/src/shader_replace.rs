@@ -1,16 +1,26 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
-//! `larp run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! The replacements come from ([`source`]), in turn:
+//! - the folder `LARP_SHADER_REPLACE=<folder>` names (`0` or `off`: none at
+//!   all), for the harness and development runs;
+//! - else the set the program carries ([`set_embedded`]): what its build
+//!   compiled from `shaders/replace` (`apps/larp/build.rs`), so a program
+//!   needs no folder beside it and never runs another build's;
+//! - else (a program built without the sources) the first that exists of
+//!   `shader-replace` in the executable's folder, `bin\shader-replace` in
+//!   it (a distribution's layout) and `..\..\shader-replace` from it (the
+//!   build tree: the executable is `target\<target>\<profile>\larp.exe`,
+//!   and the build compiles the replacements into `target\shader-replace`).
 //!
-//! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
+//! `larp run` and `translate` stop at their start, with the folders they
+//! looked for, when there is none or it cannot be read ([`open`]): the
+//! programs the layer runs are those with their replacements. One line says
+//! which source was read and how many files it had. A folder named while the
+//! program carries a set of its own is told against that set (a line when
+//! they differ: a folder of another build, or of a diagnostics build).
+//!
+//! A source holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
 //! the code is replaced: the translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its
@@ -18,10 +28,11 @@
 //! replacement binds a subset of what the translation binds; that is
 //! checked against the container's `PSV0` at the program's first use.
 //!
-//! The folder is read once per process, at [`open`]; every file is checked
+//! The source is read once per process, at [`open`]; every file is checked
 //! then and a file that is not a usable container is refused with one
-//! line. A refused file, or a replacement whose bindings the host does not
-//! declare, leaves the translation in place.
+//! line, the same for a folder's file and a carried one. A refused file,
+//! or a replacement whose bindings the host does not declare, leaves the
+//! translation in place.
 //!
 //! Beside a container, `<hash>.<stage>.views` declares the structure views
 //! the replacement traces with ray queries ([`View`]): what the translation
@@ -39,6 +50,7 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -132,7 +144,7 @@ impl std::fmt::Display for Binding {
     }
 }
 
-/// A usable file of the folder.
+/// A usable file of the source.
 struct File {
     path: PathBuf,
     /// The container, its digest set if the file's did not match.
@@ -149,8 +161,91 @@ struct File {
     interface: Option<Interface>,
 }
 
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+/// The usable files of the source, or why it was not read.
+static SET: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+
+/// The replacements the program carries (`apps/larp/build.rs`): file names and contents.
+static EMBEDDED: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+
+/// Gives the layer the replacement shaders the program carries: each file its build made
+/// (`<hash>.<stage>.dxil`, `.views`, `.interface`) by name. Called by the program at its
+/// start, before [`open`] and [`digest`]; a later call is ignored. An empty set is none.
+pub fn set_embedded(files: &'static [(&'static str, &'static [u8])]) {
+    let _ = EMBEDDED.set(files);
+}
+
+/// The program's carried set, when it has one.
+fn embedded() -> Option<&'static [(&'static str, &'static [u8])]> {
+    EMBEDDED.get().copied().filter(|files| !files.is_empty())
+}
+
+/// Where the replacements come from ([`source`]).
+enum Source {
+    /// A folder: `LARP_SHADER_REPLACE`'s (`named`), or one found beside the executable.
+    Folder { dir: PathBuf, named: bool },
+    /// The set the program carries ([`set_embedded`]).
+    Embedded(&'static [(&'static str, &'static [u8])]),
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::Folder { dir, named: true } => write!(f, "the folder {} (LARP_SHADER_REPLACE)", dir.display()),
+            Source::Folder { dir, named: false } => write!(f, "the folder {} (found beside the program)", dir.display()),
+            Source::Embedded(_) => f.write_str("the program's own set (built in)"),
+        }
+    }
+}
+
+/// Where a carried file is said to be, in the log: `[built in]\<name>`.
+const BUILT_IN: &str = "[built in]";
+
+/// A file of a source: its name, where it is (for the log) and its bytes, or why they could
+/// not be read.
+struct Entry {
+    name: String,
+    path: PathBuf,
+    bytes: Result<Cow<'static, [u8]>, String>,
+}
+
+impl Entry {
+    fn extension(&self) -> Option<&str> {
+        Path::new(&self.name).extension().and_then(|e| e.to_str())
+    }
+
+    /// Its bytes as text (a `.views` or `.interface` file).
+    fn text(&self) -> Result<&str, String> {
+        let bytes = self.bytes.as_deref().map_err(|why| why.to_owned())?;
+        std::str::from_utf8(bytes).map_err(|e| format!("unreadable: {e}"))
+    }
+}
+
+/// The files of `source`, by name: a folder's files (not its folders), or the carried set.
+fn entries(source: &Source) -> Result<Vec<Entry>, String> {
+    let mut entries: Vec<Entry> = match source {
+        Source::Embedded(files) => files
+            .iter()
+            .map(|&(name, bytes)| Entry {
+                name: name.to_owned(),
+                path: Path::new(BUILT_IN).join(name),
+                bytes: Ok(Cow::Borrowed(bytes)),
+            })
+            .collect(),
+        Source::Folder { dir, .. } => std::fs::read_dir(dir)
+            .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .map(|path| Entry {
+                name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                bytes: std::fs::read(&path).map(Cow::Owned).map_err(|e| format!("unreadable: {e}")),
+                path,
+            })
+            .collect(),
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -186,21 +281,18 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash.to_owned(), stage))
 }
 
-/// Reads the folder, once. Called at the start of `larp run` and
+/// Reads the source, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER
-        .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| read(&dir))
-        })
-        .as_ref()
+    SET.get_or_init(|| {
+        if switched_off() {
+            tracing::info!("shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's");
+            return Ok(HashMap::new());
+        }
+        source().and_then(|source| read(&source))
+    })
+    .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
 }
@@ -214,81 +306,164 @@ fn switched_off() -> bool {
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+    SET.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// A digest of the replacements in use: the folder's files, by name and
-/// content (none when switched off or not found). Part of what the names of
-/// the pipelines' blobs follow from (`pipeline::names`).
+/// A digest of the replacements in use: the source's files, by name and
+/// content (none when switched off or not found). The same for a set of
+/// files whether a folder holds it or the program carries it. Part of what
+/// the names of the pipelines' blobs follow from (`pipeline::names`).
 pub(crate) fn digest() -> [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     *DIGEST.get_or_init(|| {
-        let mut h = blake3::Hasher::new();
         if switched_off() {
+            let mut h = blake3::Hasher::new();
             h.update(b"off");
-        } else if let Ok(dir) = folder() {
-            let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
-                .unwrap_or_default();
-            paths.sort();
-            for path in paths {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                h.update(&(name.len() as u64).to_le_bytes());
-                h.update(name.as_bytes());
-                h.update(blake3::hash(&bytes).as_bytes());
-            }
+            return *h.finalize().as_bytes();
         }
-        *h.finalize().as_bytes()
+        digest_of(&source().and_then(|source| entries(&source)).unwrap_or_default())
     })
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// [`digest`] of a source's files: each one's name (length, bytes) and the
+/// BLAKE3 of its contents (of none when unreadable), in name order.
+fn digest_of(entries: &[Entry]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for e in entries {
+        let bytes = e.bytes.as_deref().unwrap_or_default();
+        h.update(&(e.name.len() as u64).to_le_bytes());
+        h.update(e.name.as_bytes());
+        h.update(blake3::hash(bytes).as_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// The replacements' source (the module's comment): `LARP_SHADER_REPLACE`'s
+/// folder when set (and not [`switched_off`]), else the program's carried
+/// set, else the first that exists of `<executable's folder>\shader-replace`,
+/// `<executable's folder>\bin\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
-fn folder() -> Result<PathBuf, String> {
+fn source() -> Result<Source, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+        return Ok(Source::Folder { dir: PathBuf::from(dir), named: true });
+    }
+    if let Some(files) = embedded() {
+        return Ok(Source::Embedded(files));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })
+        [Some(at.to_path_buf()), Some(at.join("bin")), at.parent().and_then(Path::parent).map(Path::to_path_buf)]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("shader-replace"))
+            .collect();
+    match looked.iter().find(|d| d.is_dir()) {
+        Some(dir) => Ok(Source::Folder { dir: dir.clone(), named: false }),
+        None => {
+            let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+            Err(format!(
+                "no replacement shaders: the program carries none, and none of these folders exists: {} \
+                 (LARP_SHADER_REPLACE=<folder> names another)",
+                looked.join(", ")
+            ))
+        }
+    }
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+/// A folder's files against the set the program carries, by name: those whose bytes differ,
+/// those the folder lacks, and those the set lacks.
+#[derive(Debug, Default, PartialEq)]
+struct Unlike<'a> {
+    differ: Vec<&'a str>,
+    missing: Vec<&'a str>,
+    extra: Vec<&'a str>,
+}
+
+fn unlike<'a>(carried: &'a [(&'static str, &'static [u8])], entries: &'a [Entry]) -> Unlike<'a> {
+    let mut found = Unlike::default();
+    for &(name, bytes) in carried {
+        match entries.iter().find(|e| e.name == name) {
+            Some(e) if e.bytes.as_deref().ok() != Some(bytes) => found.differ.push(name),
+            Some(_) => {}
+            None => found.missing.push(name),
+        }
+    }
+    found.extra =
+        entries.iter().map(|e| e.name.as_str()).filter(|name| !carried.iter().any(|c| c.0 == *name)).collect();
+    found
+}
+
+/// A folder named while the program carries a set of its own, against that set: a line for
+/// each file that is not the set's, and one in all (the folder's files are used). A folder
+/// of another build, or of a diagnostics build (other defines), runs programs that need not
+/// agree with this build's translations.
+fn against_carried(dir: &Path, entries: &[Entry]) {
+    let Some(carried) = embedded() else {
+        return;
+    };
+    let found = unlike(carried, entries);
+    if found == Unlike::default() {
+        tracing::info!(folder = %dir.display(), "shader replacements: the folder is the program's own set");
+        return;
+    }
+    for &name in &found.differ {
+        let ours = carried.iter().find(|c| c.0 == name).map_or(0, |c| c.1.len());
+        let theirs = entries.iter().find(|e| e.name == name).and_then(|e| e.bytes.as_deref().ok());
+        let theirs = theirs.map_or(0, <[u8]>::len);
+        tracing::warn!(
+            file = %dir.join(name).display(),
+            "shader replacement of another build: the program carries it as {ours} bytes, the folder's is {theirs} \
+             bytes of other content; the folder's is used"
+        );
+    }
+    for &name in &found.missing {
+        tracing::warn!(
+            folder = %dir.display(),
+            "shader replacement missing: the program carries {name}, the folder has none"
+        );
+    }
+    for &name in &found.extra {
+        tracing::warn!(file = %dir.join(name).display(), "shader replacement the program does not carry; it is used");
+    }
+    tracing::warn!(
+        folder = %dir.display(),
+        differ = found.differ.len(),
+        missing = found.missing.len(),
+        extra = found.extra.len(),
+        "shader replacements: the folder is not the set this program carries ({} files differ, {} missing, {} \
+         not in the set; each named above); the folder's are used",
+        found.differ.len(),
+        found.missing.len(),
+        found.extra.len(),
+    );
+}
+
+fn read(source: &Source) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    paths.sort();
-    let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
-    let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    for path in paths {
-        match load(&path) {
+    let entries = entries(source)?;
+    if let Source::Folder { dir, named: true } = source {
+        against_carried(dir, &entries);
+    }
+    let (declarations, rest): (Vec<&Entry>, Vec<&Entry>) =
+        entries.iter().partition(|e| e.extension() == Some("views"));
+    let (interfaces, containers): (Vec<&Entry>, Vec<&Entry>) =
+        rest.into_iter().partition(|e| e.extension() == Some("interface"));
+    for e in containers {
+        match load(e) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
             Err(why) => {
                 refused += 1;
-                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+                tracing::warn!(file = %e.path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
     }
-    for path in declarations {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    for e in declarations {
+        let name = e.name.as_str();
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
@@ -300,7 +475,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                     key.0, key.1
                 ));
             }
-            let views = views(&path);
+            let views = views(e);
             match views {
                 Ok((views, heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
@@ -317,11 +492,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         });
         if let Err(why) = declared {
             refused += 1;
-            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            tracing::warn!(file = %e.path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
-    for path in interfaces {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    for e in interfaces {
+        let name = e.name.as_str();
         let declared = key(name, ".interface")
             .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
             .and_then(|(hash, stage, _)| {
@@ -329,28 +504,31 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 if !files.contains_key(&key) {
                     return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
                 }
-                let interface = read_interface(&path)?;
+                let interface = interface_of(e.text()?)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
                 Ok(())
             });
         if let Err(why) = declared {
             refused += 1;
-            tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+            tracing::warn!(file = %e.path.display(), "shader replacement interface refused: {why}");
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
+    let built_in = matches!(source, Source::Embedded(_));
     tracing::info!(
-        folder = %dir.display(),
+        files = entries.len(),
+        built_in,
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
-        "shader replacements: folder read"
+        "shader replacements: {} files read from {source}",
+        entries.len()
     );
     Ok(files)
 }
 
-/// The (hash, stage name, stage) a file of the folder is for, by its name:
+/// The (hash, stage name, stage) a file of a source is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
 fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
@@ -365,8 +543,8 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// descriptor is 32 bytes), optionally followed by the word `positions`
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn views(e: &Entry) -> Result<(Vec<View>, bool), String> {
+    let text = e.text()?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -411,9 +589,16 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
     Ok((views, heap))
 }
 
-/// What an `.interface` file declares ([`Interface`]).
-fn read_interface(path: &Path) -> Result<Interface, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+/// The immediate samplers an `.interface` file's text declares, as [`without_translation`]
+/// takes them: the console's four words and whether it compares. For the static samplers'
+/// list (`pipeline::samplers`), which must hold every one.
+#[cfg(test)]
+pub(crate) fn interface_samplers(text: &str) -> Result<Vec<([u32; 4], bool)>, String> {
+    interface_of(text).map(|f| f.samplers)
+}
+
+/// What an `.interface` file's text declares ([`Interface`]).
+fn interface_of(text: &str) -> Result<Interface, String> {
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -457,16 +642,15 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
+/// A file of a source: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+fn load(e: &Entry) -> Result<((String, &'static str), File), String> {
+    let Some((hash, stage, kind)) = key(&e.name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut bytes = e.bytes.as_deref().map_err(|why| why.to_owned())?.to_vec();
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -486,7 +670,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes[4..20].copy_from_slice(&digest);
     }
     let file = File {
-        path: path.to_owned(),
+        path: e.path.clone(),
         bytes,
         digest_set,
         bindings,
@@ -773,6 +957,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -876,4 +1061,93 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set of files: a container that does not parse, a declaration and an interface
+    /// beside it, and a misnamed file.
+    static SET: [(&str, &[u8]); 4] = [
+        ("0123456789abcdef.compute.dxil", b"DXBC not a container"),
+        ("0123456789abcdef.compute.interface", b"strides\nuser 7 group-base\n"),
+        ("0123456789abcdef.compute.views", b"0 3 8 positions\n"),
+        ("readme.txt", b"not a replacement"),
+    ];
+
+    /// A folder of its own under the temporary folder with `files` in it.
+    fn folder_with(files: &[(&str, &[u8])], tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written out of order: the source sorts them by name.
+        for (name, bytes) in files.iter().rev() {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        dir
+    }
+
+    /// The same files give the same digest from a folder as from the program (so the
+    /// pipelines' names, and the caches, stay those of the folder), in the same order.
+    #[test]
+    fn a_set_digests_the_same_from_a_folder_and_from_the_program() {
+        let dir = folder_with(&SET, "digest");
+        let folder = entries(&Source::Folder { dir: dir.clone(), named: true }).unwrap();
+        let carried = entries(&Source::Embedded(&SET)).unwrap();
+        let names = |e: &[Entry]| e.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&folder), names(&carried));
+        assert_eq!(names(&carried), SET.iter().map(|f| f.0.to_owned()).collect::<Vec<_>>());
+        assert_eq!(digest_of(&folder), digest_of(&carried));
+        // Another set, another digest.
+        assert_ne!(digest_of(&carried), digest_of(&carried[1..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A carried set is checked as a folder's is: here every file is refused, from either.
+    #[test]
+    fn a_set_is_refused_the_same_from_a_folder_and_from_the_program() {
+        let dir = folder_with(&SET, "refused");
+        let folder = read(&Source::Folder { dir: dir.clone(), named: false }).unwrap();
+        let carried = read(&Source::Embedded(&SET)).unwrap();
+        assert!(folder.is_empty());
+        assert!(carried.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder is told against the carried set file by file.
+    #[test]
+    fn a_folder_is_told_against_the_carried_set() {
+        let same = entries(&Source::Embedded(&SET)).unwrap();
+        assert_eq!(unlike(&SET, &same), Unlike::default());
+        static OTHER: [(&str, &[u8]); 2] = [
+            ("0123456789abcdef.compute.dxil", b"DXBC another build"),
+            ("fedcba9876543210.pixel.dxil", b"DXBC not carried"),
+        ];
+        let other = entries(&Source::Embedded(&OTHER)).unwrap();
+        let found = unlike(&SET, &other);
+        assert_eq!(found.differ, ["0123456789abcdef.compute.dxil"]);
+        let missing = ["0123456789abcdef.compute.interface", "0123456789abcdef.compute.views", "readme.txt"];
+        assert_eq!(found.missing, missing);
+        assert_eq!(found.extra, ["fedcba9876543210.pixel.dxil"]);
+    }
+
+    /// A folder's file is shown at its path, a carried one under `[built in]`.
+    #[test]
+    fn a_carried_file_is_shown_built_in() {
+        let carried = entries(&Source::Embedded(&SET[..1])).unwrap();
+        assert_eq!(carried[0].path, Path::new(BUILT_IN).join(SET[0].0));
+        assert_eq!(carried[0].bytes.as_deref().ok(), Some(SET[0].1));
+    }
+
+    /// The interface's text is read the same from either source.
+    #[test]
+    fn an_interface_is_read_from_text() {
+        let f = interface_of("strides # t255\nuser 7 group-base\nsampler 0 0 00c00000 18500000 0\n").unwrap();
+        assert!(f.strides);
+        assert_eq!(f.group_base, Some(7));
+        assert_eq!(f.samplers, [([0, 0x00c0_0000, 0x1850_0000, 0], false)]);
+        let bytes = Entry { name: "x".into(), path: PathBuf::new(), bytes: Ok(Cow::Borrowed(&[0xff, 0xfe])) };
+        assert!(bytes.text().unwrap_err().starts_with("unreadable"));
+    }
 }

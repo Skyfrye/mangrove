@@ -69,6 +69,7 @@ struct Spec {
 static SPECS: [Spec; TABLES] = [
     Spec { what: "settings", groups: 64, keys: 823, has: 0xC399_A717 },
     Spec { what: "words", groups: 2, keys: 5, has: 0x28AB_3915 },
+    Spec { what: "global", groups: 4096, keys: 36_888, has: QUALITY_LOW },
 ];
 
 /// A text table of the title's.
@@ -76,19 +77,38 @@ static SPECS: [Spec; TABLES] = [
 pub enum Table {
     /// The Settings screen's.
     Settings = 0,
-    /// The five words.
+    /// The five words (Low, Medium, High, Leave, Lever; prefix state 0x0AD4CC51).
     Words = 1,
+    /// The global text table (data.rpf 0x19BE010 in English; 4096 groups,
+    /// 36888 keys across all 13 languages, 6 to 9 blocks), where the quality
+    /// stepper converter (`0xFF1C2A78`) looks up Low/Medium/High.
+    Global = 2,
 }
 
-const TABLES: usize = 2;
+const TABLES: usize = 3;
 
-/// "Ultra", the word for a graphics row's fourth value, goes into the
-/// words table under this key. The table's keys (high 0x28AB3915, low
-/// 0x154A6CD8, med 0x782782AD, leave 0xA36D2958, lever 0x949B314F) are
-/// [`joaat`](super::gfxtab::joaat) hashes of one prefix followed by the
-/// word (the prefix itself is nowhere in the title's files); the prefix
-/// followed by `ultra` hashes to this.
+/// "Ultra", the word for the five-word table's prefix (state 0x0AD4CC51).
+/// Kept for that table; the graphics quality steppers actually use
+/// [`QUALITY_ULTRA`], [`QUALITY_CUSTOM`] and [`QUALITY_SPECIAL`].
 pub const ULTRA: u32 = 0x127A_A26C;
+
+/// The title's quality enum (`0x146D70D18`: Low 0, Medium 1, High 2, Ultra 3,
+/// Custom 4, Special 5) is given `ConversionID = 0xFF1C2A78` in
+/// `settings_menu_make_row` (title+0x23A1A7F). In `data.rpf`'s UI conversion
+/// registry (`0x1C330000`, `PSIN` block `0x03[95]` / map in block `0x12` at
+/// `+0x6C00`), `0xFF1C2A78` already maps all six values to text keys sharing
+/// the unfinished joaat prefix `0x81942D68`:
+///
+/// * `0` -> `0xD4F738DF` (`prefix + "low"`, `"Low"`, in [`Table::Global`])
+/// * `1` -> `0x5C989DF7` (`prefix + "med"`, `"Medium"`, in [`Table::Global`])
+/// * `2` -> `0x9C1CC48D` (`prefix + "high"`, `"High"`, in [`Table::Global`])
+/// * `3` -> `0x50A5E9C8` (missing in all shipped tables -> `"4 / 4"`)
+/// * `4` -> `0xC7506FEE` (`prefix + "cust"`, missing -> water `"5 / 5"`)
+/// * `5` -> `0x1A2C3409` (`prefix + "spec"`, missing)
+pub const QUALITY_LOW: u32 = 0xD4F7_38DF;
+pub const QUALITY_ULTRA: u32 = 0x50A5_E9C8;
+pub const QUALITY_CUSTOM: u32 = 0xC750_6FEE;
+pub const QUALITY_SPECIAL: u32 = 0x1A2C_3409;
 
 const GROUP: usize = 0x110;
 /// A map's control byte for an empty slot.
@@ -99,8 +119,9 @@ const BLOCK_COUNT: usize = 0x4C;
 /// The block type of a text table's map header: the groups (u32), the keys
 /// (u32), the map.
 const MAP_HEADER: u32 = 0x9933_1089;
-/// A text table has four blocks; a resource of more is none.
-const MOST_BLOCKS: usize = 8;
+/// A text table has 4 blocks (settings/words) or 6 to 9 blocks (global, across
+/// all 13 languages); a resource of more is none.
+const MOST_BLOCKS: usize = 12;
 
 /// A placed map we put keys into: where it is, and the first half of its
 /// elements (as the title's, for ours).
@@ -130,7 +151,7 @@ struct Texts {
 }
 
 static TEXTS: Mutex<Texts> =
-    Mutex::new(Texts { wanted: Vec::new(), patch: [Vec::new(), Vec::new()], added: 0, present: 0, failed: 0 });
+    Mutex::new(Texts { wanted: Vec::new(), patch: [const { Vec::new() }; TABLES], added: 0, present: 0, failed: 0 });
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -500,7 +521,7 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        *texts() = Texts { wanted: Vec::new(), patch: [Vec::new(), Vec::new()], added: 0, present: 0, failed: 0 };
+        *texts() = Texts { wanted: Vec::new(), patch: [const { Vec::new() }; TABLES], added: 0, present: 0, failed: 0 };
         guard
     }
 
@@ -910,5 +931,70 @@ mod tests {
             assert_eq!(look_up(spec, map, *key).as_deref(), Some(text.as_str()), "key {key:08x}");
         }
         assert_eq!(look_up(spec, map, ULTRA).as_deref(), Some("Ultra"));
+    }
+
+    #[test]
+    fn the_quality_stepper_keys_follow_one_prefix() {
+        // The keys mapped by ConversionID 0xFF1C2A78 in data.rpf 0x1C330000:
+        // low (0xD4F738DF), med (0x5C989DF7), high (0x9C1CC48D), cust (0xC7506FEE),
+        // spec (0x1A2C3409) all share unfinished joaat prefix 0x81942D68.
+        let keys = [
+            (QUALITY_LOW, "low"),
+            (0x5C98_9DF7, "med"),
+            (0x9C1C_C48D, "high"),
+            (QUALITY_CUSTOM, "cust"),
+            (QUALITY_SPECIAL, "spec"),
+        ];
+        let prefix = before(keys[0].1, unfinish(keys[0].0));
+        assert_eq!(prefix, 0x8194_2D68);
+        for (key, word) in keys {
+            assert_eq!(before(word, unfinish(key)), prefix, "{word}");
+        }
+    }
+
+    /// Inflates a single zlib stream from `data.rpf` at `offset` (e.g. the
+    /// global text table at `0x19BE010`, 0x3B0000 bytes).
+    fn from_data_rpf_stream(offset: u64, compressed_cap: usize, size: usize) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = std::env::var("LARP_TEST_DATA_RPF").unwrap_or_else(|_| r"C:\Games\GTA6 Xbox v1.0.2.1\data.rpf".into());
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            println!("skipped: no {path}");
+            return None;
+        };
+        let mut input = vec![0u8; compressed_cap];
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let got = f.read(&mut input).ok()?;
+        let mut out = vec![0u8; size];
+        let mut z = zlib_rs::Inflate::new(true, 15);
+        loop {
+            let (i, o) = (z.total_in() as usize, z.total_out() as usize);
+            match z.decompress(&input[i..got], &mut out[o..], zlib_rs::InflateFlush::NoFlush) {
+                Ok(zlib_rs::Status::StreamEnd) => break,
+                Ok(zlib_rs::Status::Ok) if (z.total_in() as usize, z.total_out() as usize) != (i, o) => {}
+                other => panic!("{path} at {offset:#x}: not a zlib stream ({other:?})"),
+            }
+        }
+        assert_eq!(z.total_out() as usize, size, "{path} at {offset:#x}: table size");
+        Some(out)
+    }
+
+    #[test]
+    fn the_titles_global_table_takes_quality_words() {
+        let _serial = serial();
+        let spec = &SPECS[Table::Global as usize];
+        let Some(bytes) = from_data_rpf_stream(0x19B_E010, 0x16_0000, 0x3B_0000) else { return };
+        let res = place(bytes);
+        add_to(Table::Global, QUALITY_ULTRA, "Ultra");
+        add_to(Table::Global, QUALITY_CUSTOM, "Custom");
+        add_to(Table::Global, QUALITY_SPECIAL, "Special");
+        assert!(hooked_place(res, false).is_some(), "global text table taken");
+        let map = map_of(res);
+        assert_eq!(counts(), (3, 0, 0));
+        assert_eq!(look_up(spec, map, QUALITY_LOW).as_deref(), Some("Low"));
+        assert_eq!(look_up(spec, map, 0x5C98_9DF7).as_deref(), Some("Medium"));
+        assert_eq!(look_up(spec, map, 0x9C1C_C48D).as_deref(), Some("High"));
+        assert_eq!(look_up(spec, map, QUALITY_ULTRA).as_deref(), Some("Ultra"));
+        assert_eq!(look_up(spec, map, QUALITY_CUSTOM).as_deref(), Some("Custom"));
+        assert_eq!(look_up(spec, map, QUALITY_SPECIAL).as_deref(), Some("Special"));
     }
 }

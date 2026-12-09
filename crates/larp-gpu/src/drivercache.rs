@@ -15,8 +15,11 @@
 //! is taken out of the working set once, at the first look that finds it,
 //! and never again: what the start-up read and nothing used since leaves,
 //! and every page the driver reads after that stays where it is. A thread of
-//! its own looks [`LOOKS`] times, [`every`] seconds apart (the driver maps
-//! one of its files only once loading is under way), then ends.
+//! its own looks every [`every`] seconds for the whole run: the driver maps
+//! one of its files only once loading is under way, and a tester's (12-07,
+//! RTX 5050 8 GB) mapped another 3.6-4.3 GB 8-18 minutes into the world, at
+//! its first slow pipeline creation there, after the five looks this thread
+//! used to make had ended (PC in use 31.1 of 32 GB).
 //! `VirtualUnlock` on memory that is not locked takes the pages out. They are
 //! clean pages of a file, never in the page file: they go to the standby
 //! list, still in memory and counted as available, and one read again is a
@@ -26,19 +29,28 @@
 //!
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
+//! `LARP_DRIVER_CACHE_RETRIM_MB`: when an already-seen DXCache view faults at
+//! least this many MiB back into the process working set (e.g. NVIDIA faulting
+//! 3.6–4.3 GB into an earlier-mapped `.nvph` view minutes into gameplay), trim
+//! it again; 0 restores the old trim-once behavior (default
+//! [`DEFAULT_RETRIM_MB`]).
 //!
 //! This matters more here since the one-time driver profile step raised
 //! the driver's shader cache limit to 100 GB (`crate::nvprofile`): the
 //! cache file, and so its mapped views, can grow past 16 GB.
 //!
-//! From DelusionFix 0c140ef (`drivercache.rs`, DelusionalWizard), as it is.
+//! From DelusionFix 0c140ef (`drivercache.rs`, DelusionalWizard), with
+//! sampled working-set re-trimming for late-faulted views.
 
 use std::time::Duration;
 
 const DEFAULT_EVERY: u64 = 60;
-/// Looks for views not yet taken out, then the thread ends.
-const LOOKS: u32 = 5;
+const DEFAULT_RETRIM_MB: u64 = 256;
 const PIECE: usize = 64 << 20;
+const PAGE: usize = 4096;
+/// Upper bound on pages sampled per view by [`sampled_resident_bytes`]:
+/// 8192 entries = 128 KiB buffer, ~1 MiB stride on an 8 GiB view (< 1 ms).
+const MAX_RESIDENT_SAMPLES: usize = 8192;
 
 /// Seconds between looks, 0 for none.
 fn every() -> u64 {
@@ -46,6 +58,20 @@ fn every() -> u64 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(DEFAULT_EVERY)
+}
+
+/// Resident-bytes threshold for re-trimming an already-seen DXCache view
+/// (`LARP_DRIVER_CACHE_RETRIM_MB`, default 256 MiB; `0` disables re-trim).
+fn retrim_min_bytes() -> Option<u64> {
+    parse_retrim_min_bytes(std::env::var("LARP_DRIVER_CACHE_RETRIM_MB").ok().as_deref())
+}
+
+fn parse_retrim_min_bytes(value: Option<&str>) -> Option<u64> {
+    let mb = match value {
+        Some(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_RETRIM_MB),
+        None => DEFAULT_RETRIM_MB,
+    };
+    (mb > 0).then(|| mb.saturating_mul(1 << 20))
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
@@ -65,17 +91,23 @@ pub(crate) fn second() {
             );
             return;
         }
+        let retrim_min = retrim_min_bytes();
         let _ = std::thread::Builder::new()
             .name("larp driver cache trim".into())
-            .spawn(move || run(every));
+            .spawn(move || run(every, retrim_min));
     });
 }
 
-fn run(every: u64) {
-    let mut done = Vec::new();
-    for _ in 0..LOOKS {
+fn run(every: u64, retrim_min: Option<u64>) {
+    let mut done: Vec<(usize, usize)> = Vec::new();
+    loop {
         std::thread::sleep(Duration::from_secs(every));
-        let views = fresh(find(), &done);
+        let found = find();
+        // Drop entries for unmapped views so a later view mapped at the same
+        // base address is treated as fresh.
+        done.retain(|&(base, _)| found.iter().any(|&(b, _)| b == base));
+        let (views, retrimmed, resident_est) =
+            select_to_trim(&found, &done, retrim_min, sampled_resident_bytes);
         if views.is_empty() {
             continue;
         }
@@ -84,21 +116,90 @@ fn run(every: u64) {
             take_out(base, len, Duration::from_millis(2));
         }
         let after = working_set();
-        done.extend(views.iter().map(|v| v.0));
+        for &(base, len) in &views {
+            if let Some(slot) = done.iter_mut().find(|(b, _)| *b == base) {
+                slot.1 = len;
+            } else {
+                done.push((base, len));
+            }
+        }
         let mb = |b: u64| b >> 20;
         tracing::info!(
-            "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB",
+            "driver shader cache: {} views of {} MB taken out of the working set ({} re-trimmed, ~{} MB resident); the working set {} -> {} MB",
             views.len(),
             mb(views.iter().map(|v| v.1 as u64).sum()),
+            retrimmed,
+            mb(resident_est),
             mb(before),
             mb(after),
         );
     }
 }
 
-/// The views of `found` whose base is not among those taken out already.
-fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
-    found.into_iter().filter(|v| !done.contains(&v.0)).collect()
+/// Picks views from `found` that should be trimmed: any view not yet in `done`,
+/// any view whose mapped length grew, or (when `retrim_min` is `Some`) any
+/// already-seen view whose estimated resident bytes meet or exceed `retrim_min`.
+/// Returns `(selected_views, retrimmed_count, total_estimated_resident_bytes)`.
+fn select_to_trim(
+    found: &[(usize, usize)],
+    done: &[(usize, usize)],
+    retrim_min: Option<u64>,
+    mut resident_fn: impl FnMut(usize, usize) -> Option<u64>,
+) -> (Vec<(usize, usize)>, usize, u64) {
+    let mut out = Vec::new();
+    let mut retrimmed = 0usize;
+    let mut resident_total = 0u64;
+    for &(base, len) in found {
+        match done.iter().find(|&&(b, _)| b == base) {
+            None => out.push((base, len)),
+            Some(&(_, prev_len)) if len > prev_len => out.push((base, len)),
+            Some(_) => {
+                if let Some(min_bytes) = retrim_min
+                    && let Some(est) = resident_fn(base, len)
+                    && est >= min_bytes
+                {
+                    out.push((base, len));
+                    retrimmed += 1;
+                    resident_total = resident_total.saturating_add(est);
+                }
+            }
+        }
+    }
+    (out, retrimmed, resident_total)
+}
+
+/// Estimates how many bytes of `[base, base + len)` are currently resident in
+/// the process working set by querying up to [`MAX_RESIDENT_SAMPLES`] evenly
+/// spaced 4 KiB pages via `K32QueryWorkingSetEx`.
+fn sampled_resident_bytes(base: usize, len: usize) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let pages = len / PAGE;
+    if pages == 0 {
+        return Some(0);
+    }
+    let stride_pages = (pages / MAX_RESIDENT_SAMPLES).max(1);
+    let sample_count = pages.div_ceil(stride_pages);
+    let mut q: Vec<[usize; 2]> = (0..sample_count)
+        .map(|i| [base + i * stride_pages * PAGE, 0])
+        .collect();
+    // SAFETY: our own process; `q` holds `sample_count` PSAPI_WORKING_SET_EX_INFORMATION
+    // entries (each two pointer-sized words: VirtualAddress + VirtualAttributes).
+    let ok = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            q.as_mut_ptr().cast(),
+            std::mem::size_of_val(q.as_slice()) as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let valid = q.iter().filter(|e| e[1] & 1 != 0).count() as u64;
+    let est = valid
+        .saturating_mul(stride_pages as u64)
+        .saturating_mul(PAGE as u64);
+    Some(est.min(len as u64))
 }
 
 /// The views of the driver's shader cache in the process: base and length.
@@ -193,14 +294,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_view_is_taken_out_once() {
+    fn selects_new_grown_and_refaulted_views() {
         let found = vec![(0x1000_0000, 8 << 30), (0x9000_0000, 2 << 30)];
-        assert_eq!(fresh(found.clone(), &[]), found);
-        assert_eq!(
-            fresh(found.clone(), &[0x1000_0000]),
-            vec![(0x9000_0000, 2 << 30)]
-        );
-        assert!(fresh(found, &[0x1000_0000, 0x9000_0000]).is_empty());
+        // First pass: both views are new.
+        let (sel, retrims, _) = select_to_trim(&found, &[], Some(256 << 20), |_, _| Some(0));
+        assert_eq!(sel, found);
+        assert_eq!(retrims, 0);
+
+        // Already trimmed and low resident bytes: skipped.
+        let done = found.clone();
+        let (sel, retrims, _) = select_to_trim(&found, &done, Some(256 << 20), |_, _| Some(64 << 20));
+        assert!(sel.is_empty());
+        assert_eq!(retrims, 0);
+
+        // One view faults >= 256 MiB back into RAM (the tester's 3.6-4.3 GB late fault): re-trimmed.
+        let (sel, retrims, est) = select_to_trim(&found, &done, Some(256 << 20), |base, _| {
+            Some(if base == 0x1000_0000 { 3600 << 20 } else { 0 })
+        });
+        assert_eq!(sel, vec![(0x1000_0000, 8 << 30)]);
+        assert_eq!(retrims, 1);
+        assert_eq!(est, 3600 << 20);
+
+        // Re-trim disabled (LARP_DRIVER_CACHE_RETRIM_MB=0): ignored even when resident is huge.
+        let (sel, retrims, _) = select_to_trim(&found, &done, None, |_, _| Some(4000 << 20));
+        assert!(sel.is_empty());
+        assert_eq!(retrims, 0);
+
+        // View whose mapped length grew is always trimmed even with re-trim disabled.
+        let grown = vec![(0x1000_0000, 10 << 30), (0x9000_0000, 2 << 30)];
+        let (sel, retrims, _) = select_to_trim(&grown, &done, None, |_, _| Some(0));
+        assert_eq!(sel, vec![(0x1000_0000, 10 << 30)]);
+        assert_eq!(retrims, 0);
+
+        assert_eq!(parse_retrim_min_bytes(None), Some(256 << 20));
+        assert_eq!(parse_retrim_min_bytes(Some("0")), None);
+        assert_eq!(parse_retrim_min_bytes(Some("512")), Some(512 << 20));
     }
 
     #[test]
@@ -263,12 +391,17 @@ mod tests {
             }
             let base = view as usize;
             assert_eq!(resident(base), LEN / 4096);
+            assert_eq!(sampled_resident_bytes(base, LEN), Some(LEN as u64));
             assert_eq!(view_len(base), LEN);
             take_out(base, LEN, Duration::ZERO);
             assert!(
                 resident(base) < LEN / 4096 / 8,
                 "{} pages still in the working set",
                 resident(base)
+            );
+            assert!(
+                sampled_resident_bytes(base, LEN).unwrap_or(u64::MAX) < (LEN as u64) / 8,
+                "sampled_resident_bytes stayed high after take_out"
             );
             assert!(
                 (0..LEN)

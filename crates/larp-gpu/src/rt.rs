@@ -3351,7 +3351,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // The batch's kind names its card stretch (`LARP_CARD_TIMES`): which builds cost the card.
+    crate::cardzones::own(l, {
+        let tops = descs.iter().filter(|d| d.0.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL).count();
+        let updates = descs.iter().filter(|d| d.0.SourceAccelerationStructureData != 0).count();
+        let bottoms = descs.len() - tops;
+        match (rehydrate, tops, bottoms, updates) {
+            (true, ..) => "layer: ray-tracing structure builds: rehydrates",
+            (_, t, 0, _) if t > 0 => "layer: ray-tracing structure builds: top levels",
+            (_, 0, b, u) if u == b => "layer: ray-tracing structure builds: bottom-level updates",
+            (_, 0, _, 0) => "layer: ray-tracing structure builds: bottom levels, full",
+            (_, 0, ..) => "layer: ray-tracing structure builds: bottom levels, full and updates",
+            _ => "layer: ray-tracing structure builds: top and bottom levels",
+        }
+    });
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3944,6 +3957,7 @@ float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0)
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
+    if (vertices == 0u) return float3(0.0, 0.0, 0.0);
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
     if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));

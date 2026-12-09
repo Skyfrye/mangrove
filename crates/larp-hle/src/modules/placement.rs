@@ -178,12 +178,55 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest
+/// core class (larpcity/larp #1223). On symmetric multi-CCD CPUs (7950X/9950X),
+/// picks the lowest-numbered L3 domain when it provides at least
+/// [`CONSOLE_PROCESSORS`] logical processors; otherwise preserves the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+/// Restricts `mask` to one hardware thread (the lowest logical processor bit)
+/// per physical core present in `cores`.
+fn one_per_physical_core(cores: &[(u8, u64)], mask: u64) -> u64 {
+    cores
+        .iter()
+        .map(|&(_, core_mask)| core_mask & mask)
+        .filter(|&m| m != 0)
+        .fold(0u64, |acc, m| acc | (m & m.wrapping_neg()))
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
+/// span multiple CCDs (#1223); otherwise all of that class. When `physical` is
+/// true (`LARP_CORES=physical` or `LARP_PHYSICAL_CORES=1`), keeps only one
+/// hardware thread per physical core within that mask.
+fn better(physical: bool) -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -198,15 +241,22 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let under = largest_cache_mask(&caches, fast);
+    let mask = if under & fast != 0 { under & fast } else { fast };
+    let mask = if physical {
+        let phys = one_per_physical_core(&cores, mask);
+        if phys != 0 { phys } else { mask }
+    } else {
+        mask
+    };
+    Some(mask)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    Physical,
     Title,
     Free,
 }
@@ -218,9 +268,16 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
+            Ok("physical") => Mode::Physical,
+            Ok("fast") | Err(_) => {
+                if std::env::var("LARP_PHYSICAL_CORES").ok().as_deref().map(str::trim) == Some("1") {
+                    Mode::Physical
+                } else {
+                    Mode::Fast
+                }
+            }
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, physical, title and free; fast is used");
                 Mode::Fast
             }
         };
@@ -231,9 +288,9 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`] / [`Mode::Physical`], which processors
+/// threads are bound to, and has the layer's frame threads bound as they start.
+/// Called once, before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
@@ -243,15 +300,20 @@ pub fn start() {
 }
 
 /// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+/// bound to (the module's text): in [`Mode::Fast`] / [`Mode::Physical`] the
+/// host's better cores (optionally one hardware thread per physical core)
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => chosen(false),
+        Mode::Physical => chosen(true),
+        Mode::Title | Mode::Free => None,
+    })
 }
 
-fn chosen() -> Option<usize> {
+fn chosen(physical: bool) -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -259,7 +321,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some(better) = better(physical) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -279,6 +341,8 @@ fn chosen() -> Option<usize> {
          as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
          libraries' threads) runs on all of the process's processors"
     );
+    // In the world the background's pipeline compiles run on the others.
+    larp_gpu::pipeline::set_title_processors(wanted);
     Some(wanted as usize)
 }
 
@@ -834,5 +898,29 @@ mod tests {
             }
             close(thread);
         }
+    }
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            first
+        );
+        // Smaller than CONSOLE_PROCESSORS (14) preserves the union.
+        let small1 = 0x0fff;
+        let small2 = 0x0fff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, small1), (32, small2)], small1 | small2),
+            small1 | small2
+        );
+    }
+
+    #[test]
+    fn one_per_physical_core_keeps_lowest_smt_thread() {
+        let cores = [(1, 0b0011), (1, 0b1100), (1, 0b11_0000), (1, 0b1100_0000)];
+        assert_eq!(one_per_physical_core(&cores, 0b1111_1111), 0b0101_0101);
+        assert_eq!(one_per_physical_core(&cores, 0b0011_1100), 0b0001_0100);
     }
 }

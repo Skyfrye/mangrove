@@ -1243,9 +1243,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-        }
+        list.stated_many(
+            read.textures
+                .iter()
+                .zip(&read.says)
+                .map(|(texture, &(at, says))| (&read.copies[at], texture.sub, texture.layout[1], says)),
+        );
         if !read.twins.is_empty() {
             // (Counted under `LARP_GPU_JOIN_BARRIERS`, nothing else.)
             let ins = read.twins.iter().filter(|t| t.0).count();
@@ -1255,9 +1258,27 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            // (`LARP_CARD_TIMES_BARRIERS=1`: the call's time in a stretch of its own.)
+            let zone = crate::cardzones::barriers(list, || {
+                let sync = |i: usize| {
+                    read.kept.iter().map(|g| g.sync[i]).chain(read.textures.iter().map(|t| t.sync[i])).fold(0, |a, s| a | s)
+                };
+                let mut layouts: Vec<(u32, u32)> = read.textures.iter().map(|t| (t.layout[0], t.layout[1])).collect();
+                layouts.sort_unstable();
+                layouts.dedup();
+                format!(
+                    "{} global, {} texture, sync {:#x} -> {:#x}, layouts {:?}",
+                    read.kept.len(),
+                    read.textures.len(),
+                    sync(0),
+                    sync(1),
+                    layouts
+                )
+            });
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
+            crate::cardzones::barriers_recorded(list, zone);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }

@@ -115,6 +115,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
+            // `LARP_PROGRAM_NAMES=1` (diagnostics, off): each program's hash
+            // with the title's name for it, for the card's times by hash.
+            static NAMES: OnceLock<bool> = OnceLock::new();
+            if *NAMES.get_or_init(|| std::env::var("LARP_PROGRAM_NAMES").is_ok_and(|v| v.trim() == "1")) {
+                tracing::info!(stage, hash = hash.as_str(), name = crate::cullfirst::program_name(bytes).unwrap_or("?"), "program");
+            }
             Arc::new(Shader {
                 stage,
                 cull: crate::cullfirst::of_container(stage, bytes, &hash),
@@ -652,7 +658,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -1167,9 +1175,18 @@ mod drawn;
 pub(crate) mod host;
 mod make;
 mod names;
+pub(crate) mod samplers;
+mod seed;
 
 /// `larp variant-bench`: the host's creation times of listed pipelines.
 pub use host::variant_bench;
+
+/// `larp_hle`'s thread placement binds the title's threads to `mask` (the
+/// host's better cores): in the world the background's pipeline work runs
+/// on the process's other processors (`make::set_title_processors`).
+pub fn set_title_processors(mask: u64) {
+    make::set_title_processors(mask);
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

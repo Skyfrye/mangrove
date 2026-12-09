@@ -337,7 +337,28 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    let found = API.get_or_init(|| load(device));
+    let found = API.get_or_init(|| {
+        // Loaded only for a start with DLSS frame generation on
+        // (`LARP_STREAMLINE=1`: always; `=0`: never). With Streamline set up
+        // every present goes through its proxy and the driver's present
+        // thread (NvPresent64.dll) whether frames are generated or not; a
+        // tester's RTX 4070 Ti with its memory 93 % full crashed there after
+        // 9 minutes with frame generation off the whole run (a null read in
+        // nvwgf2umx.dll on that thread, 12-08). Without it Reflex is the
+        // driver's own and FSR still generates frames.
+        match std::env::var("LARP_STREAMLINE").ok().as_deref().map(str::trim) {
+            Some("0") => return Err("LARP_STREAMLINE=0".to_owned()),
+            Some("1") => {}
+            _ if !crate::dlssfg::dlss_asked_at_start() => {
+                return Err(
+                    "DLSS frame generation was off at the start; it is set up at a start with it on, LARP_STREAMLINE=1 sets it up always"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        load(device)
+    });
     match found {
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
@@ -624,12 +645,20 @@ fn viewport() -> Viewport {
     Viewport { base: Base::new(Guid(0x171b6435, 0x9b3c, 0x4fc8, [0x99, 0x94, 0xfb, 0xe5, 0x25, 0x69, 0xaa, 0xa4]), 1), value: 0 }
 }
 
+/// sl_result.h's eWarnOutOfVRAM.
+const OUT_OF_VRAM: i32 = 39;
+
 /// Results other than success, said once each per call.
 fn said(call: &'static str, result: i32) {
     use std::sync::Mutex;
     static SAID: Mutex<Vec<(&str, i32)>> = Mutex::new(Vec::new());
     if result == 0 {
         return;
+    }
+    // eWarnOutOfVRAM: frame generation has no room on the card; the
+    // streamed textures take a level more (`crate::cardmem::texture_drop`).
+    if result == OUT_OF_VRAM {
+        crate::cardmem::out_of_card_memory();
     }
     let mut seen = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(call, result)) {
@@ -743,6 +772,30 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     // SAFETY: tags of the SDK's layout over resources alive for the call;
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+    said("slSetTagForFrame", result);
+    result == 0
+}
+
+/// Clears frame `frame`'s depth, motion-vector and HUD-less tags (null
+/// resources): for a frame whose inputs were rejected or missing, so that
+/// the tags of an earlier frame are not used for it. As upstream does
+/// (larpcity/larp #590): the previous tags may no longer hold what they did.
+pub(crate) fn untag(frame: u64) -> bool {
+    let Some(api) = api() else { return false };
+    let Some(token) = token(api, frame) else { return false };
+    let tags: Vec<ResourceTag> = [BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS]
+        .into_iter()
+        .map(|kind| ResourceTag {
+            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+            resource: std::ptr::null_mut(),
+            kind,
+            lifecycle: ONLY_VALID_NOW,
+            extent: Extent { top: 0, left: 0, width: 0, height: 0 },
+        })
+        .collect();
+    let viewport = viewport();
+    // SAFETY: null tags of the SDK's layout, alive for the call; no list.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     said("slSetTagForFrame", result);
     result == 0
 }

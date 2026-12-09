@@ -1143,6 +1143,36 @@ fn dump_cells(frame: u64) {
     }
 }
 
+/// Whether a target of `width` x `height` in `format` is dumped raw
+/// (`LARP_DUMP_RAW`): set to anything but a list, every one (as before);
+/// set to a list of `f<format>` and `<width>x<height>` entries
+/// (comma-separated), those matching any (a capture of 2560x1440 frames
+/// raw whole is some 8 GB: `LARP_DUMP_RAW=f42,f26,f34` keeps the
+/// reflection and light textures' raw files only).
+#[cfg(feature = "diagnostics")]
+fn raw_wanted(width: u32, height: u32, format: u32) -> bool {
+    static WANTED: std::sync::OnceLock<Option<Option<Vec<String>>>> = std::sync::OnceLock::new();
+    let wanted = WANTED.get_or_init(|| {
+        let v = std::env::var("LARP_DUMP_RAW").ok()?;
+        let list: Vec<String> = v.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+        let entry = |e: &String| {
+            e.strip_prefix('f').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                || e.split_once('x').is_some_and(|(w, h)| {
+                    !w.is_empty() && !h.is_empty() && w.bytes().chain(h.bytes()).all(|b| b.is_ascii_digit())
+                })
+        };
+        Some((!list.is_empty() && list.iter().all(entry)).then_some(list))
+    });
+    match wanted {
+        None => false,
+        Some(None) => true,
+        Some(Some(list)) => {
+            let (f, size) = (format!("f{format}"), format!("{width}x{height}"));
+            list.iter().any(|e| *e == f || *e == size)
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 fn dump_one(
     host: &crate::host::Host,
@@ -1190,8 +1220,9 @@ fn dump_one(
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
         // With `LARP_DUMP_RAW`: the texels as they are, every row, beside the
         // picture: `PRB1`, width, height, format, row pitch, rows (u32 each),
-        // then the rows (the pass recorder's file layout).
-        if std::env::var_os("LARP_DUMP_RAW").is_some()
+        // then the rows (the pass recorder's file layout); of the textures
+        // its list names, if it gives one ([`raw_wanted`]).
+        if raw_wanted(f.Width, f.Height, d.Format.0 as u32)
             && let Some(folder) = folder()
         {
             let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}.prb", d.Width, d.Height, d.Format.0);

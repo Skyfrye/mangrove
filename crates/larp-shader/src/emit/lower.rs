@@ -59,6 +59,8 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<(u8, u32, u32)>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
@@ -708,6 +710,10 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
     /// [`Self::meet`]'s answers, kept across the attempts of one lowering.
     meet_memo: &'a MeetMemo,
     /// The analyses kept across the attempts of one lowering.
@@ -1456,7 +1462,12 @@ pub(super) fn branches_around_of(
     needs: &[usize],
 ) -> Option<Vec<usize>> {
     if super::by_hash::current_lowering().alike {
-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(st, needs);
+        let alike = super::alike::find(p, st, &res.waterfall.reads)?;
+        return if super::by_hash::wave_wide_rules_on() {
+            alike.branches_around(p, st, needs)
+        } else {
+            alike.branches_around_direct(st, needs)
+        };
     }
     branches_around(st, needs)
 }
@@ -2500,6 +2511,45 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether user-data rows add the host's zero
+    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
+/// user-data rows (`super::shader::USER_ZERO`, larpcity/larp #2811).
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA,
+/// in graphics pipeline stages (`LARP_USER_ZERO=0` disables for A/B).
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_USER_ZERO").ok().as_deref() != Some("0")
+    });
+    on && user_zero_for(host_nvidia(), stage)
+}
+
+fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+    nvidia && stage != HwStage::Cs
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3338,6 +3388,8 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
             meet_memo,
             prepared,
         }
@@ -4024,6 +4076,7 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let table_cbvs = self.s.table_cbvs.iter().map(|r| (r.0.0, r.0.1, r.2)).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -4037,6 +4090,7 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            table_cbvs,
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -4480,6 +4534,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, #2811).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -5326,6 +5396,119 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
+    }
+
+    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+    /// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+    /// [`Self::rcp_rounded`]'s cost in every shader.
+    // shortcut: not followed, so left one ULP off where the host is: float compares
+    // (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+    // clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+    // select with a modifier on either input.
+    fn rcp_quantized(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let r = &self.readers;
+        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut work: Vec<(Value, u32)> =
+            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in r.phis.get(val) {
+                work.push((phi, depth));
+            }
+            for &(b, i) in r.insts.get(val) {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+    /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
+    /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
+    /// taken as signed are `d`, the product's distance from that power of two, exactly. One
+    /// ULP of `r` moves `d` by `ma`, so `d / ma` (taken as `d` times `r` scaled to `1 / ma`,
+    /// powers of two only) estimates how many ULPs `r` is off; `r` steps back by that, rounded,
+    /// and one check then takes the last step: `r` is the rounded reciprocal where
+    /// `|2d| < ma` (never equal: `1 / a` is not a midpoint). The estimate is within a ULP even
+    /// when `r` sits across a power of two from the answer. `a` outside exponents 1..=251
+    /// (zero, denormals, infinities, NaN, and those whose reciprocal is near or below the
+    /// smallest normal, where the host may flush it) keeps the quotient as it is
+    /// ([`rcp_rounded_bits`] is the same on the CPU).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
     }
 
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
@@ -8526,29 +8709,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_scalar_load(h, addr, shift, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8568,28 +8733,63 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // A table's buffer view read at offsets fixed in the code: as a
+            // root constant buffer where the host binds one at its bytes,
+            // else (bias row `TABLE_SRV_RAW`) through the raw view; the
+            // branch is uniform.
+            let fixed = match addr {
+                V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                    Some(*offset as u32)
+                }
+                _ => None,
+            };
+            if let Some(base) = fixed
+                && let Some((hc, bias)) = self.table_cbv(src, base.saturating_add(4 * count), true)
+            {
+                let raw_row = self.s.m.i32(super::TABLE_SRV_RAW);
+                let bound = self.s.m.cmp(self.cur, pred::NE, bias, raw_row);
+                let at = self.begin_guarded(Some(bound));
+                let zero = self.s.m.i32(0);
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                let mut read = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let c = self.cur;
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let lit = self.s.m.i32(byte >> 4);
+                            let ri = self.s.m.bin(c, Bin::Add, bias, lit);
+                            let r = self.s.op(
+                                c,
+                                "cbufferLoadLegacy.i32",
+                                Attr::ReadOnly,
+                                self.s.t.cbuf_ret,
+                                59,
+                                &[hc, ri],
+                            );
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    read.push((self.s.m.extract(c, row, (byte >> 2) & 3), zero));
+                }
+                let read = self.end_guarded(at, &read);
+                let unbound = self.s.m.cmp(self.cur, pred::EQ, bias, raw_row);
+                let at = self.begin_guarded(Some(unbound));
+                let h = self.handle(site, src, false, (11, 0))?;
+                let shift = self.view_shift(src)?;
+                let both: Vec<(V, V)> =
+                    self.raw_scalar_load(h, addr, shift, count).into_iter().zip(read).collect();
+                for (k, x) in self.end_guarded(at, &both).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_scalar_load(h, addr, shift, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -8602,6 +8802,38 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A table's constant view read at offsets fixed in the code: through
+        // a root constant buffer the host binds at its bytes
+        // ([`Self::table_cbv`]).
+        if let Some(base) = constant
+            && let Some((h, bias)) = self.table_cbv(src, base.saturating_add(4 * count), false)
+        {
+            self.note_constants(src, Some(base.saturating_add(4 * count)));
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let lit = self.s.m.i32(byte >> 4);
+                        let ri = self.s.m.bin(c, Bin::Add, bias, lit);
+                        let r = self.s.op(
+                            c,
+                            "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly,
+                            self.s.t.cbuf_ret,
+                            59,
+                            &[h, ri],
+                        );
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -9426,6 +9658,37 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// The entry block, where `src`'s handle and the words of its table entry
+    /// are made once for the whole program ([`super::handle_hoist`]): a
+    /// descriptor of a table at a fixed place (not a waterfall loop's), loaded
+    /// with no offset register from a table address the entry block has.
+    /// None: made in the block that reads it.
+    fn hoisted(&mut self, src: &Source) -> Option<usize> {
+        let entry = self.s.entry;
+        if !super::handle_hoist() || self.cur == entry {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return None;
+        }
+        self.table_place(src)?;
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { base, soffset, .. } = &li.fields else {
+            return None;
+        };
+        let (Operand::Scalar { code, .. }, Operand::Scalar { code: NULL, .. }) = (*base, *soffset) else {
+            return None;
+        };
+        let base = li.read(Reg::S(code))?;
+        match self.get(base).ok()? {
+            Val::I32(x) | Val::Bit(x) if self.s.m.defined_in(x, entry) => Some(entry),
+            _ => None,
+        }
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -9436,18 +9699,22 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let here = self.cur;
+                let at = self.hoisted(src).unwrap_or(here);
+                let key = (at, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                self.cur = at;
+                let made = self.heap_index(*load, *first, sampler).map(|index| {
+                    let index = self.listed(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = self.x.res.waterfall.loads.contains(load);
+                    self.s.heap_handle(at, index, sampler, per_lane, props)
+                });
+                self.cur = here;
+                let h = made?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -9685,6 +9952,17 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, true) {
             return Err("a constant view chosen between a table's and another descriptor");
         }
+        let here = self.cur;
+        let at = self.hoisted(src).unwrap_or(here);
+        self.cur = at;
+        let found = self.table_constants_at(src);
+        self.cur = here;
+        found
+    }
+
+    /// [`Self::table_constants`] in the current block (the entry block where
+    /// [`Self::hoisted`]).
+    fn table_constants_at(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first);
@@ -9714,6 +9992,48 @@ impl<'a> Lower<'a> {
         Ok(Some((h, at)))
     }
 
+    /// A table's constant view `src` read up to byte `end` at offsets fixed
+    /// in the code, as a root constant buffer (`LARP_TABLE_CBV`, on by
+    /// default): its handle and the rows the host's bound address begins
+    /// before the view ([`super::shader::USER_CBV_BIAS`]), to add to each
+    /// row read. NVIDIA reads a root constant buffer at a uniform row from
+    /// its constant banks; the raw view of the fed heap
+    /// ([`Self::table_constants`]) costs a heap descriptor and a memory load
+    /// per lane (`shader-cost/taskB` bench on an RTX 5080: 1.9 ms against
+    /// 3.2 ms for 24 constants and 3 samples a pixel at 1440p).
+    ///
+    /// None (the raw view's way) for a view the code does not load from a
+    /// fixed place in its table, picks per lane (a waterfall loop's), reads
+    /// past [`super::shader::TABLE_CBV_END`], or past the stage's first
+    /// views read so (3; 8 for compute: two dwords each of the root
+    /// signature's 64).
+    fn table_cbv(&mut self, src: &Source, end: u32, srv: bool) -> Option<(V, V)> {
+        let on = if srv { super::table_srv_cbv() } else { super::table_cbv() };
+        if !on || end > super::shader::TABLE_CBV_END {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) || !self.through_tables(src, true) {
+            return None;
+        }
+        let place = self.table_place(src)?;
+        // Two dwords of the root signature's 64 each: 8 for compute; 3 a
+        // stage for graphics, where two stages share one signature (4 a
+        // stage with buffer views took mesh and pixel programs to 66 dwords
+        // with the rest of their parameters, and the host refused them).
+        let most = if self.x.native.stage == HwStage::Cs { 8 } else { 3 };
+        let (reg, h) = self.s.table_cbv_handle(place, end, most)?;
+        let c = self.cur;
+        let word = self.host_word(RootType::Other(super::shader::USER_CBV_BIAS), 0, 0);
+        let shift = self.s.m.i32(4 * reg);
+        let w = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self.s.m.i32(15);
+        let bias = self.s.m.bin(c, Bin::And, w, fifteen);
+        Some((h, bias))
+    }
+
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
     /// buffer `h` ([`Self::table_constants`]), as the load's result: four
     /// floats to read as integers.
@@ -9723,7 +10043,9 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
+        // `at` is either 0 (256B-aligned standalone view) or `units << 4` (16B-aligned
+        // fed-heap offset), and `row << 4` is 16B-aligned, so `byte` is always 16B-aligned.
+        let align = self.s.m.i32(if super::raw_load_opt() { 16 } else { 4 });
         self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -9972,12 +10294,16 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let here = self.cur;
+                let at = self.hoisted(src).unwrap_or(here);
+                let key = (at, *load, *first);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                self.cur = at;
+                let made = self.heap_index(*load, *first, false).map(|index| self.listed_shift(src, index));
+                self.cur = here;
+                let v = made?;
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -10030,13 +10356,73 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
+    /// Loads `count` consecutive dwords from raw buffer `h` starting at byte
+    /// offset `addr` (shifted by `shift` when present). With [`super::raw_load_opt`],
+    /// coalesces up to 4 dwords per `rawBufferLoad.f32` (`mask` 1/3/7/15) and
+    /// folds constant `addr + 4*k` before [`Self::shifted`].
+    fn raw_scalar_load(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let opt = super::raw_load_opt();
+        let mut out = Vec::with_capacity(count as usize);
+        let step = if opt { 4 } else { 1 };
+        let mut k = 0u32;
+        while k < count {
+            let chunk = (count - k).min(step);
+            let delta = 4 * k;
+            let a = if opt && delta == 0 {
+                addr
+            } else if opt && let Some(base) = self.s.m.int_value(addr) {
+                self.s.m.i32((base as u32).wrapping_add(delta))
+            } else {
+                let off = self.s.m.i32(delta);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            };
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask_bits: u8 = match chunk {
+                1 => 1,
+                2 => 3,
+                3 => 7,
+                _ => 15,
+            };
+            let mask = self.s.m.i8(mask_bits);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for lane in 0..chunk {
+                let x = self.s.m.extract(c, r, lane);
+                out.push(self.as_int(x));
+            }
+            k += chunk;
+        }
+        out
+    }
+
     /// The byte offset `off` through a raw view that begins `shift` bytes
     /// early, in the current block: `off + shift`, or `off` itself where the
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
+    ///
+    /// With [`super::raw_load_opt`]: every `shift` from [`Self::view_shift`] or
+    /// `USER_VIEW_BIAS` is `<= CONSTANTS_REACH (0x7fff_0000)`, so any literal
+    /// `off < 0x8000_0000` can never overflow `u32` and needs no wrap guard.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        if super::raw_load_opt()
+            && let Some(k) = self.s.m.int_value(off)
+            && (k as u32) < 0x8000_0000
+        {
+            return if (k as u32) == 0 { shift } else { self.s.m.bin(c, Bin::Add, off, shift) };
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
@@ -10861,10 +11247,25 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
+                // off by one ULP for some x). Where a rounding to a whole number reads the
+                // reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a
+                // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
+                // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
+                // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); about 1 in 90
+                // of the title's reciprocals. `v_rcp_iflag_f32` is left as it is: its common use
+                // is the unsigned divide's estimate, which the divide corrects itself (its
+                // `rcp -> mul -> cvt_u32` would match the walk and pay for nothing).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if inst.name() == "v_rcp_f32"
+                    && self.rcp_quantized(inst)
+                {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -15327,6 +15728,200 @@ fn parse_f16_narrow(value: Option<&str>) -> u8 {
     }
 }
 
+/// Whether operand `op` names register `r` (upstream larp 9b3d8db's helper).
+fn operand_has_reg(op: Operand, r: Reg) -> bool {
+    match (op, r) {
+        (Operand::Vector { reg, dwords }, Reg::V(v)) => {
+            v >= reg && v < reg.saturating_add(dwords)
+        }
+        (Operand::Scalar { code, dwords }, Reg::S(s)) => {
+            s >= code && s < code.saturating_add(dwords)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
+/// ops to `regs` without implying either float or integer interpretation on its
+/// own.
+fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
+    let name = u.name();
+    match &u.fields {
+        Fields::Valu(v) => {
+            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
+                return false;
+            }
+            if matches!(
+                name,
+                "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32"
+            ) {
+                return v.src.first().is_some_and(|&s0| {
+                    regs.iter().all(|&r| operand_has_reg(s0, r))
+                }) && !v.src.iter().skip(1).any(|&s| {
+                    regs.iter().any(|&r| operand_has_reg(s, r))
+                });
+            }
+            matches!(
+                name,
+                "v_mov_b32"
+                    | "v_cndmask_b32"
+                    | "v_readfirstlane_b32"
+                    | "v_and_b32"
+                    | "v_or_b32"
+                    | "v_xor_b32"
+                    | "v_not_b32"
+                    | "v_or3_b32"
+                    | "v_xor3_b32"
+                    | "v_and_or_b32"
+                    | "v_bfi_b32"
+            )
+        }
+        Fields::Sop { .. } => matches!(
+            name,
+            "s_mov_b32"
+                | "s_cmov_b32"
+                | "s_cselect_b32"
+                | "s_and_b32"
+                | "s_andn2_b32"
+                | "s_or_b32"
+                | "s_orn2_b32"
+                | "s_xor_b32"
+                | "s_xnor_b32"
+                | "s_nand_b32"
+                | "s_nor_b32"
+                | "s_not_b32"
+        ),
+        Fields::Ds { addr, data, .. } => {
+            matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+                && regs.iter().all(|&r| {
+                    data.iter().any(|&d| operand_has_reg(d, r))
+                        && !addr.is_some_and(|a| operand_has_reg(a, r))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the reciprocal is
+/// near or below the smallest normal, where a host that flushes denormals may return zero.
+const RCP_EXP_MAX: u32 = 251;
+
+/// Roundings to a whole number: a reciprocal they read soon after is corrected
+/// ([`Lower::rcp_quantized`]).
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
+/// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=RCP_EXP_MAX).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF)
+        * f32::from_bits(a & 0x7F80_0000)
+        * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::rcp_rounded_bits;
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
+        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
+        // range, and a spread of others.
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
+            // (below a power of two that is half the one above, so up to 5 bit steps).
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`f16_narrow_level`] for the translations on this thread, in place of the
@@ -15847,6 +16442,91 @@ mod huge_group_tests {
             .map(|_| ())
         });
         assert!(r.is_ok(), "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod raw_load_opt_tests {
+    use super::super::{CONSTANTS_REACH, RAW_LOAD_OPT_FOR_TEST, parse_raw_load_opt, raw_load_opt};
+
+    #[test]
+    fn raw_load_opt_switch_defaults_on_and_honors_disable() {
+        assert!(parse_raw_load_opt(None));
+        assert!(parse_raw_load_opt(Some("1")));
+        assert!(parse_raw_load_opt(Some("true")));
+        assert!(!parse_raw_load_opt(Some("0")));
+        assert!(!parse_raw_load_opt(Some(" 0 ")));
+        assert!(!parse_raw_load_opt(Some("off")));
+        assert!(!parse_raw_load_opt(Some("false")));
+        for on in [false, true] {
+            RAW_LOAD_OPT_FOR_TEST.with(|v| v.set(Some(on)));
+            assert_eq!(raw_load_opt(), on);
+        }
+        RAW_LOAD_OPT_FOR_TEST.with(|v| v.set(None));
+    }
+
+    #[test]
+    fn literal_shift_below_2gib_never_wraps_for_any_valid_shift() {
+        let max_shift = CONSTANTS_REACH as u32;
+        assert!(max_shift <= 0x7fff_0000);
+        for shift in [0u32, 4, 8, 12, 15, 0x1000, max_shift] {
+            for off in [0u32, 4, 16, 1024, 0x10_0000, 0x7fff_fffc, 0x7fff_ffff] {
+                let biased = off.wrapping_add(shift);
+                assert!(biased >= shift, "unexpected wrap for off={off:#x} shift={shift:#x}");
+            }
+        }
+        // Negative/high offsets >= 0x8000_0000 can wrap and therefore keep the guard.
+        assert!(0xffff_fffcu32.wrapping_add(4) < 4);
+    }
+
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .cdxil shader containers"]
+    fn validate_raw_load_opt_on_containers() {
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        let hashes = [
+            "456f02b52910aabc",
+            "6d7fe7745ab9c6d8",
+            "6318f669e4f17d65",
+            "6539386abadf88c7",
+            "89a622617919c92a",
+            "d9fcb8a4425fc59b",
+            "df4b2c7798c14c90",
+            "64ea0f3428db6a24",
+            "adc5c689b0552cc2",
+            "3084ebdc38f9b9ec",
+            "ff2afa5e9a460ff0",
+            "87df99711607dd60",
+            "34fb51b8a0312e82",
+            "b0e293b1b8fa5a77",
+            "fe660f2d6d57de76",
+            "776d835da5ffa646",
+        ];
+        let mut val = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        )
+        .expect("load dxil.dll");
+        let mut total_off = 0usize;
+        let mut total_on = 0usize;
+        let dump_dir = std::env::var("LARP_TEST_DUMP_DXIL").ok();
+        for hash in hashes {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.cdxil"));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            RAW_LOAD_OPT_FOR_TEST.with(|v| v.set(Some(false)));
+            let off = super::super::translate(&bytes).expect("translate off");
+            RAW_LOAD_OPT_FOR_TEST.with(|v| v.set(Some(true)));
+            let mut on = super::super::translate(&bytes).expect("translate on");
+            RAW_LOAD_OPT_FOR_TEST.with(|v| v.set(None));
+            val.validate(&mut on.dxil).unwrap_or_else(|e| panic!("{hash} failed dxil validation: {e}"));
+            if let Some(ref dd) = dump_dir {
+                let _ = std::fs::create_dir_all(dd);
+                let _ = std::fs::write(std::path::Path::new(dd).join(format!("{hash}_off.dxil")), &off.dxil);
+                let _ = std::fs::write(std::path::Path::new(dd).join(format!("{hash}_on.dxil")), &on.dxil);
+            }
+            total_off += off.dxil.len();
+            total_on += on.dxil.len();
+            println!("{hash}: dxil bytes {} -> {} ({:+})", off.dxil.len(), on.dxil.len(), on.dxil.len() as isize - off.dxil.len() as isize);
+        }
+        println!("TOTAL (16 shaders): {} -> {} bytes ({:+})", total_off, total_on, total_on as isize - total_off as isize);
     }
 }
 

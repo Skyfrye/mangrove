@@ -5,11 +5,36 @@ Xbox Series title natively on Windows from files the user supplies.
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not
 affiliated with or endorsed by the game's developer or publisher. The replacement shaders larp keeps in
-`shaders/replace/` are left out here (they are made from the title's own programs); the layer runs without them.
+`shaders/replace/` are left out of this repository (they are made from the title's own programs); the layer
+builds and runs without them.
+
+## How to run
+
+You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
+folder that has `game_scarlett_master.exe`).
+
+1. Download `mangrove-build22.zip` from [Releases](https://github.com/Skyfrye/mangrove/releases).
+2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
+   inside the zip.
+3. Double-click `mangrove.exe`. It finds the game's folder on your drives, or asks you to pick it.
+4. Choose **Series X** (more detail, 10 GB+ cards) or **Series S** (8 GB cards). `series-x.cmd` and
+   `series-s.cmd` start one or the other directly.
+5. **Download them now** fetches DLSS, DLSS frame generation and FSR (about 200 MB). On NVIDIA cards Windows
+   asks once for administrator rights for one driver setting; saying no still plays.
+6. The first start compiles the card's shaders behind the loading screen: 5-20 minutes. Later starts are fast.
+
+In the game, **F10** opens Mangrove's settings (picture, upscaler, frame rate, keys) and **F5** the Protagonist
+Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
+`<game folder>\mangrove-logs\play.log`.
 
 ## What this fork adds
 
 - One program for Series X and Series S, with a first-start launcher (game folder, console, upscaler downloads).
+- Frame rate: card and submit work trimmed (constants read as root constant buffers, fewer state changes,
+  lock-free memory tracking), a swap chain of three buffers, caps of 90 and 120, pacing at the game's tick
+  for less input lag.
+- Saves in `%LOCALAPPDATA%\mangrove\data`, carried over from earlier builds.
+- Getting into cars: hold D to move the carjack or hotwire with the mouse while the camera holds.
 - Shaders compiled behind the game's loading screen; shader translation with less CPU; relaunches reuse the cache.
 - Fixes: memory growth, multi-second stalls (memory made in 2 MiB pieces), a range allocator hang, blocky
   smoke and fire, halos in fog, a settings page that showed no text and crashed.
@@ -50,7 +75,7 @@ cargo build --release -p larp
 target\release\larp.exe
 ```
 
-With no arguments the program is the launcher. `larp.exe run <game dir>\<the title's exe> --execute` starts the
+Release builds rename `larp.exe` to `mangrove.exe`. With no arguments the program is the launcher. `larp.exe run <game dir>\<the title's exe> --execute` starts the
 game directly.
 
 ## License

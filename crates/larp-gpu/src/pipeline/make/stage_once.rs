@@ -77,24 +77,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    AVAILABLE, C_BACKGROUND, C_DRAWN, C_FIRST, C_SOON, C_VARIANT, MAKING, Pending, QUEUE, QUEUED, Queue, REQUESTED,
+    AVAILABLE, C_DRAWN, C_FIRST, C_SOON, C_VARIANT, MAKING, Pending, QUEUE, QUEUED, Queue, REQUESTED,
     Ranked,
 };
 
-/// Whether the guard is on: `LARP_PIPELINE_STAGE_ONCE=1`, read once.
+/// Parses `LARP_PIPELINE_STAGE_ONCE`: on by default; `0` or `off` disables it.
+fn parse_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
+/// Whether the guard is on: on by default (`LARP_PIPELINE_STAGE_ONCE=0` to disable), read once.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_STAGE_ONCE").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!(
-                look_ahead = ahead(),
-                wait_ms = WAIT.as_millis() as u64,
-                "LARP_PIPELINE_STAGE_ONCE=1: no pipeline of the drawn list or the background is begun while one of \
-                 its stages is being compiled; it is left queued and the next one free of that is taken (the first \
-                 held one anyway after a wait of wait_ms with nothing else free)"
-            );
-        }
+        let on = parse_on(std::env::var("LARP_PIPELINE_STAGE_ONCE").ok().as_deref());
+        tracing::info!(
+            on,
+            look_ahead = ahead(),
+            wait_ms = WAIT.as_millis() as u64,
+            "LARP_PIPELINE_STAGE_ONCE: no pipeline of the drawn list or the background is begun while one of \
+             its stages is being compiled (default on; LARP_PIPELINE_STAGE_ONCE=0 to disable)"
+        );
         on
     })
 }
@@ -122,9 +125,9 @@ fn ahead() -> usize {
 const WAIT: Duration = Duration::from_secs(5);
 
 /// The classes whose pipelines can be held back: the drawn list's and the
-/// background's.
+/// non-compute background classes (compute has one pipeline per shader).
 fn guarded(class: u8) -> bool {
-    class == C_DRAWN || class >= C_BACKGROUND
+    class == C_DRAWN || class >= C_FIRST
 }
 
 /// [`key`] tags: the stage's own code; a pixel shader's quad mask variant;
@@ -569,7 +572,7 @@ pub(super) fn say(at: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{C_COMPUTE, C_LIKELY, FROM_LIST, FROM_TITLE, LIKELY_FIRST, LIKELY_LASTING};
+    use super::super::{C_BACKGROUND, C_COMPUTE, C_LIKELY, FROM_LIST, FROM_TITLE, LIKELY_FIRST, LIKELY_LASTING};
     use super::*;
     use crate::pipeline::Shader;
 
@@ -863,23 +866,33 @@ mod tests {
     }
 
     #[test]
-    fn off_by_default_a_worker_takes_as_the_queue_gives() {
-        // The tests' environment does not set the switch.
-        assert!(!on());
-        let v = shader("vertex", b"stage once off: vertex");
+    fn on_by_default_and_can_be_disabled_by_env() {
+        assert!(parse_on(None));
+        assert!(parse_on(Some("1")));
+        assert!(parse_on(Some("on")));
+        assert!(!parse_on(Some("0")));
+        assert!(!parse_on(Some("off")));
+        assert!(!parse_on(Some(" OFF ")));
+        // The tests' environment does not disable the switch.
+        assert!(on());
+        let v = shader("vertex", b"stage once default on: vertex");
         let (a, b) = (pipeline(&[&v]), pipeline(&[&v]));
         let mut q = Queue::new();
         q.push(&a, QUEUED);
         q.push(&b, QUEUED);
         let mut looking = Looking::default();
-        // Both, in order, though they share their stage: `Queue::pop`.
-        assert!(Arc::ptr_eq(&looking.pop(&mut q, C_VARIANT).unwrap().0, &a));
-        assert!(Arc::ptr_eq(&looking.pop(&mut q, C_VARIANT).unwrap().0, &b));
+        // First pipeline takes and holds stage `v`; second is held back until `a` finishes.
+        let taken = looking.pop(&mut q, C_VARIANT).unwrap().0;
+        assert!(Arc::ptr_eq(&taken, &a));
+        let _guard = Taken::new(&a);
         assert!(looking.pop(&mut q, C_VARIANT).is_none());
-        assert_eq!(looking.timeout(Duration::from_millis(500)), Duration::from_millis(500));
-        // Nothing held, nothing counted.
-        let (_taken, _creation) = (Taken::new(&a), Creation::begin(&a));
-        assert!(_taken.0.is_none() && _creation.0.is_none());
+        drop(_guard);
+        // Once `a`'s hold ends, `b` can be taken.
+        let taken_b = looking.pop(&mut q, C_VARIANT).unwrap().0;
+        assert!(Arc::ptr_eq(&taken_b, &b));
+        let _guard_b = Taken::new(&b);
+        drop(_guard_b);
+        assert!(looking.pop(&mut q, C_VARIANT).is_none());
     }
 
     #[test]

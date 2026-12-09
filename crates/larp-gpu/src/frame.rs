@@ -49,23 +49,60 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    ASKED_US.store(asked.as_micros() as u64, Ordering::Relaxed);
+    let interval = with_cap(asked);
+    tracing::info!(?asked, ?interval, "frame interval: asked by the title");
+    start_clock(interval);
+    S_OK
+}
+
+/// The frame-rate cap's interval when it is above the title's 60 (`frame_rate` 90 or 120), in
+/// microseconds; 0: the title's own interval. The title takes a cap above 60 into its settings
+/// (and its game clock's least step) but still asks for a sixtieth of a second a frame.
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+/// The interval the title last asked for, in microseconds (0: none yet).
+static ASKED_US: AtomicU64 = AtomicU64::new(0);
+
+/// The title's settings were applied with a frame-rate cap of `fps` a second (at the start and
+/// at each change in its menus or ours): above 60, the clock ticks at it.
+pub fn set_rate_cap(fps: u32) {
+    let cap = if fps > 60 { 1_000_000 / u64::from(fps) } else { 0 };
+    if CAP_US.swap(cap, Ordering::Relaxed) == cap {
+        return;
+    }
+    tracing::info!(fps, "frame interval: the frame-rate cap {}", if cap == 0 { "is the title's own" } else { "is above 60: the clock ticks at it" });
+    let asked = ASKED_US.load(Ordering::Relaxed);
+    if asked != 0 {
+        start_clock(with_cap(Duration::from_micros(asked)));
+    }
+}
+
+/// `asked`, or the cap's interval where that is shorter.
+fn with_cap(asked: Duration) -> Duration {
+    match CAP_US.load(Ordering::Relaxed) {
+        0 => asked,
+        cap => asked.min(Duration::from_micros(cap)),
+    }
+}
+
+/// The clock ticks every `interval` from now.
+fn start_clock(interval: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
+    let first = first.max(TICK_PACED.load(Ordering::Relaxed));
     *clock() = Some(Clock {
         start: Instant::now(),
         interval,
         first,
     });
-    S_OK
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -107,6 +144,11 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
+    next_tick_after(last(kind))
+}
+
+/// [`next_tick`] for the waits whose last tick `last` holds.
+fn next_tick_after(last: &AtomicU64) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -116,12 +158,76 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+        (c.first + (elapsed / interval + 1) as u64).max(last.load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
     )
+}
+
+/// Pacing at the game tick (`LARP_PACE_AT_TICK`, on unless `0`): the frame clock's wait is
+/// made where the title's update thread begins a game tick, just before the tick reads the pads,
+/// in place of the blocking waits for the flip and vblank before each present. Paced there, a
+/// built frame goes on to the card and the display at once; paced at the present (the console's
+/// way, where its display takes frames as they come), every frame waited there a tick, and the
+/// update thread ran up to a frame or two ahead of it, so a press reached the screen two to three
+/// frames late (at 60 a second, 35 to 50 ms more than needed). As NVIDIA Reflex's frame limit
+/// does, and with or without Reflex. Where no game tick runs (the loading screens, the title's
+/// menus before the world) the waits before the present pace as before.
+fn pace_at_tick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PACE_AT_TICK").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "frame pacing: at the game tick, before it reads the pads (LARP_PACE_AT_TICK=0: at the present, as before)");
+        on
+    })
+}
+
+/// The last tick a game tick began on.
+static TICK_PACED: AtomicU64 = AtomicU64::new(0);
+/// When a game tick was last paced, in microseconds since [`START`] (0: never).
+static PACED_AT_US: AtomicU64 = AtomicU64::new(0);
+static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
+
+/// The title's update thread is about to run a game tick: with pacing at the tick on, it waits
+/// for the frame clock's next tick here. A tick begun late (the frame before took longer than a
+/// tick) begins at once, on the tick that passed.
+pub fn pace_tick() {
+    if !pace_at_tick() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("frame pacing: the wait before the game tick");
+    let (mut tick, mut wait) = next_tick_after(&TICK_PACED);
+    if tick > TICK_PACED.load(Ordering::Relaxed) + 1 {
+        tick -= 1;
+        wait = Duration::ZERO;
+    }
+    crate::framewaits::slept(wait.as_micros() as u64);
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+    TICK_PACED.fetch_max(tick, Ordering::Relaxed);
+    PACED_AT_US.store(now_us(), Ordering::Relaxed);
+}
+
+/// Per wait kind, when a wait was last let through (microseconds since [`START`]). Let through,
+/// a wait still keeps half the clock's interval from the one before: presents of a loading
+/// screen's own beside the ticks (at a change of the game's state; one run went to 128 a second
+/// there) come no faster than twice the cap. Counting one present a tick instead held every
+/// present that came close after another to the next tick (12-09 lagCB2: 31 to 65 ms from the
+/// pad read to the present, as against 23 to 29).
+static LET_THROUGH_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A game tick was paced lately (within four of the clock's intervals): the waits before the
+/// present do not pace too.
+fn paced_at_tick() -> bool {
+    let at = PACED_AT_US.load(Ordering::Relaxed);
+    at != 0 && now_us().saturating_sub(at) < 4 * clock_interval().as_micros() as u64
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -140,6 +246,18 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
+    // Paced at the game tick: the flip and vblank waits before the present end at once.
+    if !origin && paced_at_tick() {
+        let half = clock_interval().as_micros() as u64 / 2;
+        let through = &LET_THROUGH_US[(kind as usize).min(2)];
+        let gap = now_us().saturating_sub(through.load(Ordering::Relaxed));
+        if gap < half {
+            std::thread::sleep(Duration::from_micros(half - gap));
+        }
+        through.store(now_us(), Ordering::Relaxed);
+        last(kind).fetch_max(tick.saturating_sub(1), Ordering::Relaxed);
+        return S_OK;
+    }
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < clock_interval() {

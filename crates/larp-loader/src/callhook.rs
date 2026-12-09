@@ -160,6 +160,29 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Points the `call target` at `site` at `ours` instead (through a jump on a
+/// page within reach): `ours` gets the call's arguments and stack as
+/// `target` would, and decides whether to call `target` itself. Refuses (and
+/// changes nothing) unless the 5 bytes there are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet, and `ours` takes
+/// the arguments `target` takes, in the same calling convention.
+pub unsafe fn replace_call(site: usize, target: usize, ours: usize) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip+0]
+    jump.extend((ours as u64).to_le_bytes());
+    let stub = place(site, &jump)?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, stub)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,

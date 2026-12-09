@@ -246,6 +246,7 @@ fn after_s() -> u64 {
 
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
+    short_start();
     static ONCE: std::sync::Once = std::sync::Once::new();
     if after_s() == 0 {
         return;
@@ -273,6 +274,59 @@ pub(crate) fn start() {
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if said == 2 {
                         stacks("still no frame");
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// `LARP_STALL_MS=<ms>`: every thread's wait state ([`say`]) and stack when
+/// one in-world frame has run `ms` and again at twice that, at most
+/// `LARP_STALL_MAX` dumps a run (default 16). Skips loading screens (before
+/// 1000 draws/frame or 1000 total draws have elapsed) so startup pauses do not
+/// exhaust the dump budget before mid-run gameplay stalls; set
+/// `LARP_STALL_MS_ALL=1` to include loading screens as well.
+fn short_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(ms) = std::env::var("LARP_STALL_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) else {
+        return;
+    };
+    let max_dumps = std::env::var("LARP_STALL_MAX")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(16);
+    let include_loading = std::env::var("LARP_STALL_MS_ALL").is_ok_and(|v| v == "1");
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-stall-short".into()).spawn(move || {
+            let mut frame = crate::frame::current();
+            let mut draws_at_frame = crate::frame::draws();
+            let mut in_world = include_loading;
+            let mut since = std::time::Instant::now();
+            let (mut said, mut total) = (0u32, 0u32);
+            while total < max_dumps {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let now = crate::frame::current();
+                if now != frame {
+                    let draws_now = crate::frame::draws();
+                    if !in_world && draws_now.saturating_sub(draws_at_frame) >= 1000 {
+                        in_world = true;
+                    }
+                    (frame, draws_at_frame, since, said) = (now, draws_now, std::time::Instant::now(), 0);
+                    continue;
+                }
+                if !in_world {
+                    continue;
+                }
+                let at = since.elapsed().as_millis() as u64;
+                if (said == 0 && at >= ms) || (said == 1 && at >= 2 * ms) {
+                    said += 1;
+                    total += 1;
+                    say(&format!("long frame {frame} ({at} ms, LARP_STALL_MS, dump {total}/{max_dumps})"));
+                    if let Some(dump) = STACKS.get() {
+                        tracing::warn!(frame, ms = at, dump = total, max = max_dumps, "long frame (LARP_STALL_MS): every thread's stack follows");
+                        dump();
                     }
                 }
             }
@@ -360,7 +414,8 @@ pub(crate) fn say(why: &str) {
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
+    let mut queues = crate::queue::held_report();
+    queues.push(crate::host::fences_now());
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));

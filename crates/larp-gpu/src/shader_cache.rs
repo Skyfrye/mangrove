@@ -110,6 +110,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And whether the host is NVIDIA's, whose graphics stages add
+        // `USER_ZERO` to user-data rows (#2811).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -357,6 +360,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // (left out when there are none: the layout of every program without
+    // them is the one before them)
+    if !s.table_cbvs.is_empty() {
+        word(&mut out, s.table_cbvs.len() as u32);
+    }
+    for &(slot, dword, end) in &s.table_cbvs {
+        for value in [u32::from(slot), dword, end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -442,6 +455,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = if r.0.is_empty() { 0 } else { r.word()? as usize };
+    let mut table_cbvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -449,6 +467,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        table_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
@@ -532,6 +551,7 @@ fn the_encoding_is_pinned() {
             max_lod: 12.0,
         }],
         root_cbvs: vec![0, 2],
+        table_cbvs: vec![(3, 16, 272)],
         root_srvs: vec![5],
         root_uavs: vec![6, 7],
         root_indexed_views: vec![RootIndexedView {

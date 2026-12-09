@@ -168,7 +168,7 @@ pub(super) fn default_text() -> String {
         for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+            let mut tail = format!("Values: {}. {}", values(s), when(s.when_running()));
             if let Some(var) = s.env {
                 tail.push_str(&format!(" {var} wins over it."));
             }

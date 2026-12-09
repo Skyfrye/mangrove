@@ -39,6 +39,8 @@ use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+mod fft;
+
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -132,9 +134,13 @@ pub struct Stream {
 }
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
-/// frequency-domain impulse response.
+/// frequency-domain impulse response, accelerated with a 1024-point safe
+/// scalar real-FFT over SoA spectra (larpcity/larp #1824).
 pub mod conv {
-    use std::sync::OnceLock;
+    use super::fft::{
+        CFFT_HALF, HALF_BINS, Spectrum, bit_reverse_swap, c2r_pack, fft_plan, fft1024,
+        pack_zero_padded_input, r2c_unpack,
+    };
 
     /// Frames in one block.
     pub const BLOCK: usize = 1024;
@@ -144,85 +150,30 @@ pub mod conv {
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
-    type C = (f32, f32);
-
-    struct Fft {
-        /// `(cos, sin)` of 2πk/N for k in 0..N/2.
-        twiddles: Vec<C>,
-        reversed: Vec<u32>,
-    }
-
-    fn fft() -> &'static Fft {
-        static FFT: OnceLock<Fft> = OnceLock::new();
-        FFT.get_or_init(|| {
-            let bits = N.trailing_zeros();
-            Fft {
-                twiddles: (0..N / 2)
-                    .map(|k| {
-                        let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
-                        (a.cos() as f32, a.sin() as f32)
-                    })
-                    .collect(),
-                reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
-            }
-        })
-    }
-
-    impl Fft {
-        /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
-        /// with e^(+2πi kn/N).
-        fn run(&self, buf: &mut [C], inverse: bool) {
-            for i in 0..N {
-                let j = self.reversed[i] as usize;
-                if i < j {
-                    buf.swap(i, j);
-                }
-            }
-            let mut len = 2;
-            while len <= N {
-                let half = len / 2;
-                let step = N / len;
-                for start in (0..N).step_by(len) {
-                    for j in 0..half {
-                        let (c, s) = self.twiddles[j * step];
-                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
-                        let (br, bi) = buf[start + j + half];
-                        let t = (br * wr - bi * wi, br * wi + bi * wr);
-                        let a = buf[start + j];
-                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
-                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
-                    }
-                }
-                len *= 2;
-            }
-        }
-    }
-
     /// What the inverse transform of a block's summed products is scaled
-    /// by. The products are filled out to all `N` bins (the upper half the
-    /// conjugates of the lower) before the unnormalised inverse transform,
-    /// which then gives `N` times the circular convolution of the input
-    /// block, `BLOCK` samples and as many zeros, with the partition's
-    /// `N`-sample window of the response. (Partition `k` is the unnormalised
-    /// forward transform of samples `BLOCK * (k - 1)` to `BLOCK * (k + 1)` of
-    /// the response, those before 0 zero, so the transform's last `BLOCK`
-    /// samples summed over the partitions are the convolution's newest
-    /// `BLOCK`: see the tests.) `1/N` undoes that factor exactly.
+    /// by (`1/N` undoes the unnormalized 2048-pt inverse transform factor).
     pub const UNIT_SCALE: f32 = 1.0 / N as f32;
     /// The scale used before, `2/N`: every convolution came out at twice its
     /// level, 6 dB over (`LARP_DSP_UNIT_SCALE=0`).
     pub const DOUBLE_SCALE: f32 = 2.0 / N as f32;
 
+    #[inline(always)]
+    fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
+        if head >= delay {
+            head - delay
+        } else {
+            head + len - delay
+        }
+    }
+
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
-        ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
-        /// the newest at `pos`.
-        ring: Vec<f32>,
+        /// The response's partitions in SoA layout (`HALF_BINS` bins each).
+        ir: Vec<Spectrum>,
+        /// The last `partitions` input spectra in SoA layout, newest at `pos`.
+        ring: Vec<Spectrum>,
         pos: usize,
         partitions: usize,
-        work: Vec<C>,
-        acc: Vec<C>,
+        work: Box<Spectrum>,
         /// [`UNIT_SCALE`], or [`DOUBLE_SCALE`] as before.
         scale: f32,
     }
@@ -236,13 +187,25 @@ pub mod conv {
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
+            if partitions == 0 {
+                return None;
+            }
+            let mut ir_parts = Vec::with_capacity(partitions);
+            for p in 0..partitions {
+                let part = &ir[p * N..(p + 1) * N];
+                let mut spec = Spectrum::ZERO;
+                for b in 0..HALF_BINS {
+                    spec.re[b] = part[2 * b];
+                    spec.im[b] = part[2 * b + 1];
+                }
+                ir_parts.push(spec);
+            }
+            Some(Self {
+                ir: ir_parts,
+                ring: vec![Spectrum::ZERO; partitions],
                 pos: 0,
                 partitions,
-                work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+                work: Box::new(Spectrum::ZERO),
                 scale,
             })
         }
@@ -250,47 +213,47 @@ pub mod conv {
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            let fft = fft();
-            let work = &mut self.work;
-            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
-            }
-            work[BLOCK..].fill((0.0, 0.0));
-            fft.run(work, false);
-            let slot = &mut self.ring[self.pos * N..][..N];
-            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
-            }
+            let plan = fft_plan();
+            pack_zero_padded_input(input, &mut self.work, plan);
+            fft1024::<false, true>(&mut self.work, plan);
+            r2c_unpack(&self.work, &mut self.ring[self.pos], plan);
 
-            self.acc.fill((0.0, 0.0));
-            for k in 0..self.partitions {
-                let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+            let n = self.partitions;
+            let head = self.pos;
+            {
+                let x0 = &self.ring[head];
+                let h0 = &self.ir[0];
+                for b in 0..HALF_BINS {
+                    self.work.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+                    self.work.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
                 }
             }
-
-            work[..BLOCK].copy_from_slice(&self.acc);
-            work[BLOCK] = (0.0, 0.0);
-            for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
+            for k in 1..n {
+                let x = &self.ring[ring_slot(head, n, k)];
+                let h = &self.ir[k];
+                for b in 0..HALF_BINS {
+                    self.work.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                    self.work.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+                }
             }
-            fft.run(work, true);
+            self.pos = if head + 1 == n { 0 } else { head + 1 };
+
+            c2r_pack(&mut self.work, plan);
+            bit_reverse_swap(&mut self.work, plan);
+            fft1024::<true, false>(&mut self.work, plan);
 
             let scale = self.scale;
             let [g0, g1] = gains;
-            for (i, out) in output[..BLOCK].iter_mut().enumerate() {
-                let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+            let step = (g1 - g0) / BLOCK as f32;
+            let out = &mut output[..BLOCK];
+            for j in 0..CFFT_HALF {
+                let i0 = 2 * j;
+                let i1 = i0 + 1;
+                let gain0 = g0 + step * i0 as f32;
+                let gain1 = g0 + step * i1 as f32;
+                out[i0] = self.work.re[CFFT_HALF + j] * scale * gain0;
+                out[i1] = self.work.im[CFFT_HALF + j] * scale * gain1;
             }
-            self.pos = (self.pos + 1) % self.partitions;
         }
     }
 }

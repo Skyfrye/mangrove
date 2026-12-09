@@ -26,6 +26,20 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "waits",
         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
-        exports: vec![hle_export!(Sleep)],
+        exports: {
+            let mut e = vec![hle_export!(Sleep)];
+            if super::eventtrace::on() {
+                use super::eventtrace::*;
+                e.extend([
+                    hle_export!(SetEvent),
+                    hle_export!(ResetEvent),
+                    hle_export!(ReleaseSemaphore),
+                    hle_export!(WaitForSingleObject),
+                    hle_export!(WaitForSingleObjectEx),
+                    hle_export!(WaitForMultipleObjects),
+                ]);
+            }
+            e
+        },
     }
 }

@@ -130,11 +130,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_CBV_BIAS, TABLE_CBV_SPACE, TABLE_CBV_END,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -151,6 +151,56 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`larp-gpu`'s does).
+/// Whether tables' constant views read at offsets fixed in the code are read
+/// as root constant buffers (`lower::Lower::table_cbv`): on unless
+/// `LARP_TABLE_CBV=0`.
+pub fn table_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TABLE_CBV.get() {
+        return on;
+    }
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_TABLE_CBV").ok().as_deref() != Some("0"))
+    }
+}
+
+/// Whether tables' buffer views read with scalar loads at offsets fixed in
+/// the code are read as root constant buffers too, where the host finds
+/// their bytes in the fed heap (`lower::Lower` `table_cbv` with `srv`): on
+/// with [`table_cbv`] where `LARP_TABLE_SRV_CBV=1` (off by default: t22, 12-09, drew dark bars in screen rows; likely the fed copy is older than a GPU write to the buffer). The raw view's way
+/// stays in the program behind a uniform branch, taken where the host binds
+/// no such buffer (its bias row 15, [`TABLE_SRV_RAW`]).
+pub fn table_srv_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TABLE_SRV_CBV.get() {
+        return on && table_cbv();
+    }
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        table_cbv() && *ON.get_or_init(|| std::env::var("LARP_TABLE_SRV_CBV").ok().as_deref() == Some("1"))
+    }
+}
+
+/// The bias row ([`USER_CBV_BIAS`]'s nibble) that tells a table's buffer
+/// view read as a root constant buffer to read through its raw view: the
+/// host found no bytes of it to bind.
+pub const TABLE_SRV_RAW: u32 = 15;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`table_srv_cbv`] (off when unset).
+    pub(crate) static TEST_TABLE_SRV_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`table_cbv`] (off when unset).
+    pub(crate) static TEST_TABLE_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -205,6 +255,46 @@ thread_local! {
     /// [`buffer_formats`] for the tests on this thread, in place of the
     /// environment's (`buffer_tests`).
     pub(crate) static BUFFER_FORMATS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`raw_load_opt`] for the tests on this thread, in place of the environment's.
+    pub(crate) static RAW_LOAD_OPT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SHADER_RAW_OPT=0` disables raw buffer load optimizations (on by
+/// default):
+/// - coalescing multi-dword scalar SRV loads (`s_buffer_load_dwordx2/x4/x8/x16`)
+///   into 2/3/4-component `rawBufferLoad`s instead of scalar `mask=1` loops;
+/// - eliding the `u32` wrap-around `icmp ult` + `select` guard in `shifted()`
+///   when the byte offset is a literal `< 0x8000_0000` (all shifts are
+///   `<= CONSTANTS_REACH = 0x7fff_0000`, so `off + shift` cannot wrap);
+/// - declaring 16-byte alignment (`align = 16`) on 16-byte-aligned
+///   `constants_row` loads.
+/// Part of the translation, so the shader cache keys on it ([`crate::SWITCHES`]).
+pub(crate) fn parse_raw_load_opt(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+}
+
+/// Whether a table's descriptor at a fixed place has its handle (its list
+/// word, heap index and handle) made once in the entry block rather than in
+/// each block that reads it (`lower::Lower::hoisted`): on with
+/// `LARP_HANDLE_HOIST=1` (off by default until tried alone: t22's bars came with it and the buffer views' constant buffers). The same reads in fewer places: the title's mesh
+/// programs made about 35 handles of about 24 entries.
+pub fn handle_hoist() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_HANDLE_HOIST").ok().as_deref() == Some("1"))
+    }
+}
+
+pub fn raw_load_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RAW_LOAD_OPT_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_raw_load_opt(std::env::var("LARP_SHADER_RAW_OPT").ok().as_deref()))
 }
 
 /// `LARP_SHADER_PAGE_SPLIT=1`: a global or scalar access of two to four
@@ -499,6 +589,12 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// The tables' constant views the shader reads as root constant
+    /// buffers (`LARP_TABLE_CBV`), `b<n>` in [`TABLE_CBV_SPACE`] for the
+    /// n-th: root parameter of the table, dword of the view in it, and the
+    /// end of the bytes read. The host binds each on 256 bytes at or
+    /// before the view's bytes and sets [`USER_CBV_BIAS`].
+    pub table_cbvs: Vec<(u8, u32, u32)>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -821,6 +917,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        table_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -1687,6 +1784,7 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        table_cbvs: l.table_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),

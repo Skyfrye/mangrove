@@ -35,6 +35,42 @@ struct Signature {
     arguments: Vec<[u32; 4]>,
 }
 
+/// Clears unused union words of `D3D12_INDIRECT_ARGUMENT_DESC` (`[kind, u1, u2, u3]`)
+/// for argument types that carry no union payload (so uninitialized stack bytes
+/// from the title's call to `CreateCommandSignature`, such as `0x7ffd` pointer
+/// halves, are not logged as misleading argument fields).
+fn sanitize_arg(mut arg: [u32; 4]) -> [u32; 4] {
+    match arg[0] {
+        // Draw, DrawIndexed, Dispatch, IndexBufferView, DispatchMesh, Xbox single-pass Dispatch.
+        0 | 1 | 2 | 4 | 10 | 105 => {
+            arg[1] = 0;
+            arg[2] = 0;
+            arg[3] = 0;
+        }
+        _ => {}
+    }
+    arg
+}
+
+/// Human-readable name for a `D3D12_INDIRECT_ARGUMENT_TYPE` (plus Xbox 105).
+pub(crate) fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "draw",
+        1 => "draw_indexed",
+        2 => "dispatch",
+        3 => "vertex_buffer_view",
+        4 => "index_buffer_view",
+        5 => "constant",
+        6 => "cbv",
+        7 => "srv",
+        8 => "uav",
+        9 => "dispatch_rays",
+        10 => "dispatch_mesh",
+        105 => "dispatch_single",
+        _ => "unknown",
+    }
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,
@@ -54,7 +90,11 @@ pub(crate) extern "system" fn create(
         Vec::new()
     } else {
         // SAFETY: the title passes `count` argument descriptions.
-        unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
+        unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }
+            .iter()
+            .copied()
+            .map(sanitize_arg)
+            .collect()
     };
     tracing::debug!(stride = desc.stride, ?arguments, "command signature: created");
     let signature = Box::new(Signature {
@@ -92,3 +132,19 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_clears_uninitialized_union_words_for_payloadless_kinds() {
+        assert_eq!(sanitize_arg([1, 32765, 1192585380, 32765]), [1, 0, 0, 0]);
+        assert_eq!(sanitize_arg([10, 0, 1242195631, 32765]), [10, 0, 0, 0]);
+        assert_eq!(sanitize_arg([105, 123, 456, 789]), [105, 0, 0, 0]);
+        // Constant (5) keeps its root parameter / offset / count words.
+        assert_eq!(sanitize_arg([5, 2, 4, 8]), [5, 2, 4, 8]);
+        assert_eq!(kind_name(1), "draw_indexed");
+        assert_eq!(kind_name(10), "dispatch_mesh");
+    }
+}

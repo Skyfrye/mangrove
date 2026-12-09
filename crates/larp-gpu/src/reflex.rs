@@ -138,7 +138,10 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+// Off by default (12-09): in the new game's opening cutscene, card-bound at
+// 1440p, the sleep cost 0.7-0.8 ms a frame (22.3 -> 21.5 ms) and doubled the
+// frames over 50 ms; the menu's "NVIDIA Reflex" turns it on.
+static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
@@ -377,6 +380,20 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// When each recent frame's simulation began (the game tick that reads the pads), in
+/// microseconds since [`EPOCH`], by frame number modulo the ring's length: the present of the
+/// same frame gives the input's time to the screen's queue (`line`).
+const BEGUN_RING: usize = 64;
+static BEGUN: [AtomicU64; BEGUN_RING] = [const { AtomicU64::new(0) }; BEGUN_RING];
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static TO_PRESENT_N: AtomicU64 = AtomicU64::new(0);
+static TO_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static TO_PRESENT_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_us() -> u64 {
+    EPOCH.elapsed().as_micros() as u64 + 1
+}
+
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
@@ -394,6 +411,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::frame::pace_tick();
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
@@ -414,6 +432,7 @@ pub fn tick_begin() {
         LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);
+    BEGUN[(frame % BEGUN_RING as u64) as usize].store(epoch_us() << 16 | (frame & 0xFFFF), Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
 
@@ -478,6 +497,15 @@ pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if ticked {
+        let begun = BEGUN[(frame % BEGUN_RING as u64) as usize].load(Relaxed);
+        if begun & 0xFFFF == frame & 0xFFFF {
+            let us = epoch_us().saturating_sub(begun >> 16);
+            TO_PRESENT_N.fetch_add(1, Relaxed);
+            TO_PRESENT_US.fetch_add(us, Relaxed);
+            TO_PRESENT_MAX_US.fetch_max(us, Relaxed);
+        }
+    }
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -501,6 +529,15 @@ pub(crate) fn line() {
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
+    let n = TO_PRESENT_N.swap(0, Relaxed);
+    if n != 0 {
+        tracing::info!(
+            "input to present: a game tick's pad read to its frame's present {:.1} ms on average, the longest {:.1} ms ({n} frames); Reflex slept {:.1} ms a tick",
+            TO_PRESENT_US.swap(0, Relaxed) as f64 / 1e3 / n as f64,
+            TO_PRESENT_MAX_US.swap(0, Relaxed) as f64 / 1e3,
+            slept as f64 / 1e3 / sleeps.max(1) as f64,
+        );
+    }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,

@@ -1,5 +1,6 @@
 //! The colour of a presented frame without the title's interface, for
-//! frame generation's UI exclusion (`LARP_FG_HUDLESS=1`; off by default).
+//! frame generation's UI exclusion (`LARP_FG_HUDLESS`; on under Streamline's
+//! DLSS-G unless set otherwise).
 //!
 //! Where the title presents its interface as a plane of its own
 //! (`crate::planes`), frame generation already works on the picture alone
@@ -34,9 +35,11 @@
 //!
 //! From larp-amd d2a20dea (larp-amd-fix), a port of gamingwithhomie/larp
 //! 0739949 (SophieTheDoe, PR #84) and 334be94 (gamingwithhomie, the
-//! `LARP_FG_HUDLESS` switch); there on by default, here off until a run
-//! shows it right: the fork's own package ships it off after a report of a
-//! hang at a cutscene's start with it on (AMD, FSR frame generation).
+//! `LARP_FG_HUDLESS` switch); there on by default. Here it is on under
+//! Streamline's DLSS-G by default (the NVIDIA path that generated the
+//! interface otherwise) and off for FSR, where a report of a hang at a
+//! cutscene's start with it on kept it off. `LARP_FG_HUDLESS=0` turns it off
+//! anywhere; `=1` turns it on for every generator.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -56,26 +59,35 @@ use crate::object::This;
 /// shaders' hashes (`crate::pipeline` `Shader::hash`).
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-/// `LARP_FG_HUDLESS`: `1` (or `on`) captures the colour without the
-/// interface; anything else, or unset, does not.
-fn switched_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+/// `LARP_FG_HUDLESS`, as set: `1` (or `on`) captures the colour without the
+/// interface, any other value does not; `None` when unset.
+fn set_switch() -> Option<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("LARP_FG_HUDLESS").ok().map(|v| matches!(v.trim(), "1" | "on"));
         tracing::info!(
-            on,
+            set = ?set,
             "frame generation: the colour without the title's interface is copied in front of its interface \
-             composite and given to the generator (LARP_FG_HUDLESS=1; off by default)"
+             composite and given to Streamline's DLSS-G (unset: on under Streamline; LARP_FG_HUDLESS=0 off)"
         );
-        on
+        set
     })
 }
 
+/// Whether the capture is on. Set, as `LARP_FG_HUDLESS` says. Unset, on
+/// while Streamline's DLSS-G presents (it generates the interface along
+/// with the scene otherwise: larpcity/larp #3369, #1971); off for the other
+/// generators, as before (a report of a hang at a cutscene's start with it
+/// on, AMD, FSR frame generation).
+fn enabled() -> bool {
+    set_switch().unwrap_or_else(crate::dlssfg::streamline_presenting)
+}
+
 /// Whether draws are looked at for the colour without the interface: the
-/// capture is switched on and frame generation is on (`crate::dlssfg`).
+/// capture is on and frame generation is on (`crate::dlssfg`).
 #[inline]
 pub(crate) fn wanted() -> bool {
-    crate::dlssfg::generated_each() != 0 && switched_on()
+    crate::dlssfg::generated_each() != 0 && enabled()
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -353,7 +365,7 @@ pub(crate) fn not_run(id: u64) {
 /// a copy is never left for a later frame's present to take. Nothing with
 /// `LARP_FG_HUDLESS` off.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    if !switched_on() {
+    if !enabled() {
         return None;
     }
     let shown_at = shown.as_raw() as usize;

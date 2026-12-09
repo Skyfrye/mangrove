@@ -392,27 +392,48 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_MEM_LOG`: emit the host-memory pool breakdown at `INFO` level every
+/// `n` seconds (`1` = 30 s, `<n>` = `n.max(5)` s; unset or `0` = DEBUG-only).
+fn info_every_ms() -> Option<u64> {
+    static CADENCE: OnceLock<Option<u64>> = OnceLock::new();
+    *CADENCE.get_or_init(|| {
+        let v = std::env::var("LARP_MEM_LOG").ok()?;
+        let n = v.trim().parse::<u64>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let secs = if n == 1 { EVERY.as_secs() } else { n.max(5) };
+        Some(secs.saturating_mul(1000))
+    })
+}
+
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] (or `LARP_MEM_LOG` seconds at INFO), and at once when the card's
+/// use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let info_ms = info_every_ms();
+    let debug_on = tracing::enabled!(tracing::Level::DEBUG);
+    if info_ms.is_none() && !debug_on {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let cadence = info_ms.unwrap_or(EVERY.as_millis() as u64);
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + cadence {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, info_ms.is_some());
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -445,7 +466,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -482,4 +503,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if as_info {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }

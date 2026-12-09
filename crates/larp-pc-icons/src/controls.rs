@@ -16,9 +16,9 @@ const KOUT: f64 = 3.0;
 
 /// The keys the default bindings use ([`crate::bindings::DEFAULTS`], every context): drawn black
 /// ([`used_labels`] of the defaults).
-pub(crate) const USED: [&str; 27] = [
+pub(crate) const USED: [&str; 31] = [
     "Esc", "Bksp", "Tab", "Q", "W", "E", "R", "P", "Enter", "A", "S", "D", "F", "G", "H", "Shift",
-    "Z", "X", "C", "V", "M", "Ctrl", "Space", "↑", "↓", "←", "→",
+    "Z", "X", "C", "V", "M", "Ctrl", "Space", "I", "J", "K", "L", "↑", "↓", "←", "→",
 ];
 
 fn label(fonts: &Fonts<'_>, cx: f64, cy: f64, s: &str, cap: f64, fill: &str) -> String {

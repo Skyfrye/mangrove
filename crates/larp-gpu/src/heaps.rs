@@ -196,6 +196,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if HEAP > len {
@@ -215,6 +220,34 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     };
     Some((heap, number, 0))
+}
+
+/// Empty upload heaps kept (`LARP_UPLOAD_SPARE_HEAPS`): defaults to 4 (512 MiB)
+/// on tight-memory machines (`<= 32 GiB` RAM or `<= 8 GB` VRAM) and 8 (1 GiB) on
+/// larger machines (up1/up2 had no second-long frame after the load, which 4 of 8
+/// runs with 1 had).
+fn upload_spares() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = upload_spares_from(
+            std::env::var("LARP_UPLOAD_SPARE_HEAPS").ok().as_deref(),
+            crate::host::tight_memory(),
+        );
+        tracing::info!(
+            spares = n,
+            mb = (n as u64 * HEAP) >> 20,
+            "upload heaps: empty spares kept (LARP_UPLOAD_SPARE_HEAPS)"
+        );
+        n
+    })
+}
+
+fn upload_spares_from(value: Option<&str>, tight: bool) -> usize {
+    let default = if tight { 4 } else { 8 };
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -244,7 +277,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        // Empty heaps kept besides this one: one of each kind, more upload ones
+        // with `LARP_UPLOAD_SPARE_HEAPS=n` (a load's mip landings let 128 MiB
+        // upload heaps go and make them again by the dozen, each creation
+        // holding the driver's lock that every other creation waits for).
+        let spare = if kind == Kind::Upload as usize { upload_spares() } else { 1 };
+        let other_empty =
+            || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= spare;
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
@@ -458,4 +497,18 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod upload_spare_tests {
+    use super::upload_spares_from;
+
+    #[test]
+    fn upload_spares_scales_by_memory_tier_and_honors_override() {
+        assert_eq!(upload_spares_from(None, false), 8);
+        assert_eq!(upload_spares_from(None, true), 4);
+        assert_eq!(upload_spares_from(Some("6"), true), 6);
+        assert_eq!(upload_spares_from(Some("2"), false), 2);
+        assert_eq!(upload_spares_from(Some("0"), true), 4);
+    }
 }

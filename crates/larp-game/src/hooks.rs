@@ -411,6 +411,18 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// `frame_reset_raise()`, slot 0x98 of the frame reset's object's
+    /// table (the object at `+0x763E450`, its table at `+0x61ECC90`): sets
+    /// `g_frame_reset_request` to 1 on the thread that calls it. The
+    /// settings manager's set calls it for a change of its restart list,
+    /// on whatever thread hands the change over; the render thread tests
+    /// the byte twice at a frame's end, and a reset found only at the
+    /// second runs while the update thread builds the next frame
+    /// (`larp_gpu::dlss`' module comment).
+    pub reset_raise: Function,
+    /// `frame_reset_asked() -> bool`, the slot after it (0xA0):
+    /// `g_frame_reset_request` as it is.
+    pub reset_asked: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1783,6 +1795,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        // mov byte ptr [rip + disp32], 1 (ret after it).
+        reset_raise: Function {
+            rva: 0x247_3670,
+            entry: &[0xC6, 0x05, 0xA9, 0xAD, 0x16, 0x05, 0x01],
+            rip_relative: &[2],
+        },
+        // mov al, byte ptr [rip + disp32] (ret after it).
+        reset_asked: Function { rva: 0x247_3680, entry: &[0x8A, 0x05, 0x9A, 0xAD, 0x16, 0x05], rip_relative: &[2] },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),

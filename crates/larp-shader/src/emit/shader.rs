@@ -191,6 +191,25 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`) so the driver cannot fold a
+/// stale constant row in mesh/pixel pipelines (larpcity/larp #2811 / #433).
+pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: for the table
+/// constant view read as root constant buffer `b<n>` of [`TABLE_CBV_SPACE`]
+/// (`Shader::table_cbv_handle`), bits `4n..4n + 4` are the rows of 16 bytes
+/// by which the address the host binds begins before the view's. The host
+/// binds a constant buffer on 256 bytes; a console constant view begins on
+/// 16.
+pub const USER_CBV_BIAS: u32 = 0x10b;
+/// Register space of the table constant views a program reads as root
+/// constant buffers (`LARP_TABLE_CBV`): `b<n>`, n in the order the program
+/// first reads them ([`super::HostShader::table_cbvs`]).
+pub const TABLE_CBV_SPACE: u32 = 2;
+/// The end of the bytes a table constant view read as a root constant
+/// buffer may be read to: its 64 KiB less the 15 rows its bias may add.
+pub const TABLE_CBV_END: u32 = 65536 - 15 * 16;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -307,6 +326,10 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Table constant views read as root constant buffers: (root parameter,
+    /// dword in its table), the handle of `b<index>` in [`TABLE_CBV_SPACE`],
+    /// and the end of the bytes read.
+    pub table_cbvs: Vec<((u8, u32), V, u32)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -402,6 +425,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -547,6 +571,38 @@ impl Shader {
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
         h
+    }
+
+    /// The register and handle of the root constant buffer the table
+    /// constant view at `place` (root parameter, dword in its table) is
+    /// read through, made in the entry block, its end of bytes read taken
+    /// up to `end`; None for a new place past `most` of them.
+    pub fn table_cbv_handle(&mut self, place: (u8, u32), end: u32, most: usize) -> Option<(u32, V)> {
+        if let Some(n) = self.table_cbvs.iter().position(|r| r.0 == place) {
+            let r = &mut self.table_cbvs[n];
+            r.2 = r.2.max(end);
+            return Some((n as u32, r.1));
+        }
+        if self.table_cbvs.len() >= most {
+            return None;
+        }
+        let n = self.table_cbvs.len() as u32;
+        let r = self.m.i32(n);
+        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, 65536);
+        self.table_cbvs.push((place, h, end));
+        Some((n, h))
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -847,6 +903,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -896,6 +953,25 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            for n in 0..self.table_cbvs.len() as u32 {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, TABLE_CBV_SPACE)),
+                    Some(i32c(&mut self, n)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: TABLE_CBV_SPACE,
+                    register: n,
                     dxil_kind: 13,
                 });
             }

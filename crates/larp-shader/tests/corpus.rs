@@ -198,6 +198,7 @@ fn encoding_is_the_shader_caches() {
             max_lod: 3.0,
         }],
         root_cbvs: vec![19],
+        table_cbvs: Vec::new(),
         root_srvs: vec![20, 21],
         root_uavs: vec![],
         root_indexed_views: vec![larp_shader::resource::RootIndexedView {

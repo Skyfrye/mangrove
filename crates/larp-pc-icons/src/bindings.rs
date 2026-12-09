@@ -103,9 +103,11 @@ impl Context {
 }
 
 /// The names on the left of a binding: the pad's buttons, the triggers, the left stick's four ways
-/// (Move), the right stick's (Look, beside the mouse), `Sprint` (the run key, [`SprintMode`]) and
-/// `FirstPerson` (larp's: switches the game's own first-person view, no pad button).
-pub const NAMES: [&str; 26] = [
+/// (Move), the right stick's (Look, beside the mouse), `Sprint` (the run key, [`SprintMode`]),
+/// `FirstPerson` (larp's: switches the game's own first-person view, no pad button) and
+/// `RightStickDrag` / `LeftStickDrag` (larp's: held, the mouse moves that stick and the camera
+/// holds, for the game's stick puzzles).
+pub const NAMES: [&str; 28] = [
     "A",
     "B",
     "X",
@@ -132,10 +134,18 @@ pub const NAMES: [&str; 26] = [
     "LookUp",
     "Sprint",
     "FirstPerson",
+    "RightStickDrag",
+    "LeftStickDrag",
 ];
 
+/// Names that came after a stock file was first written beside the game: a file with no line of
+/// one anywhere has the defaults' keys for it ([`Bindings::keys`]), those no line of the file
+/// already holds.
+const ADDED_LATER: [&str; 6] = ["RightStickDrag", "LeftStickDrag", "LookLeft", "LookRight", "LookDown", "LookUp"];
+
 /// The settings lines (above the first section only).
-pub const SETTINGS: [&str; 7] = [
+pub const SETTINGS: [&str; 10] = [
+    "ButtonPrompts",
     "Sensitivity",
     "AimSensitivity",
     "NativeAim",
@@ -143,6 +153,8 @@ pub const SETTINGS: [&str; 7] = [
     "MenuMouse",
     "SprintMode",
     "VehicleCamera",
+    "EntryMouse",
+    "StickDragRange",
 ];
 
 /// The canonical spelling of a binding name.
@@ -391,6 +403,12 @@ impl Bindings {
                 return keys;
             }
         }
+        if ADDED_LATER.iter().any(|n| n.eq_ignore_ascii_case(name))
+            && !self.lines.iter().any(|l| l.name.eq_ignore_ascii_case(name))
+        {
+            let held = |k: u8| self.lines.iter().any(|l| l.keys.iter().any(|o| overlaps(*o, k)));
+            return defaults().keys(ctx, name).into_iter().filter(|k| !held(*k)).collect();
+        }
         Vec::new()
     }
 
@@ -461,6 +479,12 @@ pub fn read(text: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+/// [`DEFAULTS`] read.
+fn defaults() -> &'static Bindings {
+    static D: std::sync::OnceLock<Bindings> = std::sync::OnceLock::new();
+    D.get_or_init(|| read(DEFAULTS).unwrap_or_default())
+}
+
 /// The defaults: GTA V's PC keys on the title's Default control scheme. Written beside the game
 /// for the player at the first start (the launcher), and made the icons' way by [`with_icon_keys`].
 pub const DEFAULTS: &str = "\
@@ -484,12 +508,23 @@ pub const DEFAULTS: &str = "\
 # back, the wheel scrolls; on the map drag pans, the wheel zooms, a click sets a waypoint.
 # VehicleCamera: auto (GTA V's PC way: the driving camera stays where the mouse put it for
 # 1.5 s, then centres behind), on (the game's own centring) or off (it never centres).
+# Getting into a vehicle (a carjack, a break-in at a locked door, its hotwire): without a
+# controller the hotwire turns the right stick by itself, and the mouse looks around as
+# anywhere. EntryMouse is no longer used. StickDragRange: how far the mouse
+# moves (counts, 100 to 2000) from the stick's centre to its edge, there and for the
+# RightStickDrag / LeftStickDrag keys below.
+# ButtonPrompts: the button pictures the game shows: auto (keyboard keys without a controller,
+# the Xbox buttons with one), keyboard or controller. Mouse, keyboard and controller all work
+# whichever it is; a change shows at the next start.
+ButtonPrompts = auto
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
 InvertY = 0
 MenuMouse = 1
 VehicleCamera = auto
+EntryMouse = off
+StickDragRange = 400
 # Run: hold Shift while moving. The game runs on the left stick's click, which SprintMode
 # presses: click (once as you start moving), hold (held in while moving).
 SprintMode = click
@@ -514,6 +549,131 @@ DpadUp = Up            # cellphone, hold: its app
 DpadDown = Down, Z     # objective / minimap, hold: quick navigation
 DpadLeft = Left        # radio, hold: radio menu
 DpadRight = Right      # detonate explosives, hold: partner menu
+# The right stick from keys, for puzzles without a mouse (a diagonal is the stick's rim).
+LookLeft = J
+LookRight = L
+LookUp = I
+LookDown = K
+# Stick puzzles (a lock to pick, a slim jim, wires to hotwire, a reel): hold one and move the
+# mouse; the stick stays where the mouse leaves it (circle it to turn the stick round), the
+# camera holds, and letting go centres the stick.
+RightStickDrag = Mouse5
+LeftStickDrag = Mouse4
+
+[OnFoot]
+LS =
+Sprint = Shift
+FirstPerson = V        # first / third person (GTA V's next camera key; larp's, no pad button)
+
+[Aiming]
+DpadUp = Up, WheelUp       # zoom the scope in
+DpadDown = Down, WheelDown # zoom the scope out
+
+[Vehicle]
+# GTA V's driving: W and S are gas and brake / reverse, A and D steer, Space is the handbrake,
+# the mouse looks around.
+# MoveUp / MoveDown: the left stick's up and down, which a forklift's forks and a tow truck's
+# arm read (GTA V's Num8 / Num5; PageUp / PageDown without a number pad). Not W and S:
+# driving forward would raise the forks.
+MoveUp = Num8, PageUp
+MoveDown = Num5, PageDown
+RT = W                 # accelerate
+LT = S                 # brake / reverse
+RB = Q, Mouse1         # shoot (the left button: GTA V's drive-by)
+Y = F                  # exit the vehicle
+LS = Shift, E          # horn / nitrous (E: GTA V's horn)
+B = Ctrl, Backspace, H, X  # headlights (H), hold: duck (X)
+
+[Aircraft]
+# GTA V's flying: W and S throttle, A and D yaw, the number pad pitches and rolls.
+MoveUp = Num8          # nose down
+MoveDown = Num5        # nose up
+MoveLeft = Num4        # roll left
+MoveRight = Num6       # roll right
+X = R, A               # yaw left
+B = Ctrl, Backspace, D # yaw right
+LS = Shift, G          # undercarriage (G: GTA V's landing gear)
+
+[Menu]
+# Enter selects, Esc and Backspace go back, P pauses and resumes, the mouse points.
+B = Ctrl, Backspace, Esc
+Menu = P
+";
+
+/// The defaults before the forks keys (build 17): the left stick's up and down unbound in a
+/// vehicle.
+const DEFAULTS_BEFORE_FORKS: &str = "\
+# larp's mouse and keyboard: GTA V's PC keys on the game's Default control scheme
+# (Settings > Control Scheme > Default). One line per pad button or stick direction:
+# `Name = key, key`. Keys: A-Z, 0-9, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace,
+# Up, Down, Left, Right, PageUp, PageDown, Home, End, Insert, Delete, CapsLock, Num0-Num9,
+# F1-F12, Period, Comma, Minus, Equals, LShift/RShift/LCtrl/RCtrl/LAlt/RAlt, Mouse1 (left
+# button) to Mouse5, WheelUp and WheelDown (one short press per notch), or a Windows virtual
+# key code such as 0xA2. `Name =` with no key: nothing.
+#
+# The lines above the first [section] hold everywhere. A section changes the lines it names:
+# [OnFoot] on foot, [Aiming] on foot with the aim held (else as on foot), [Vehicle] in any
+# seat of a car, bike or boat, [Aircraft] at the controls of a plane or helicopter (else as in
+# a vehicle), [Menu] on the game's menus, map, pause and loading screens.
+#
+# The mouse: NativeAim = 1 aims 1:1 through the game's own camera (AimSensitivity: radians per
+# mouse count, 0.00005 to 0.05; InvertY = 1 swaps up and down); NativeAim = 0 moves the right
+# stick, Sensitivity being its deflection per cursor pixel over 8 ms. MenuMouse = 1 shows the
+# cursor on the game's menus and map: hover selects, left click selects, right click goes
+# back, the wheel scrolls; on the map drag pans, the wheel zooms, a click sets a waypoint.
+# VehicleCamera: auto (GTA V's PC way: the driving camera stays where the mouse put it for
+# 1.5 s, then centres behind), on (the game's own centring) or off (it never centres).
+# Getting into a vehicle (a carjack, a break-in at a locked door, its hotwire): without a
+# controller the hotwire turns the right stick by itself, and the mouse looks around as
+# anywhere. EntryMouse is no longer used. StickDragRange: how far the mouse
+# moves (counts, 100 to 2000) from the stick's centre to its edge, there and for the
+# RightStickDrag / LeftStickDrag keys below.
+# ButtonPrompts: the button pictures the game shows: auto (keyboard keys without a controller,
+# the Xbox buttons with one), keyboard or controller. Mouse, keyboard and controller all work
+# whichever it is; a change shows at the next start.
+ButtonPrompts = auto
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+VehicleCamera = auto
+EntryMouse = off
+StickDragRange = 400
+# Run: hold Shift while moving. The game runs on the left stick's click, which SprintMode
+# presses: click (once as you start moving), hold (held in while moving).
+SprintMode = click
+
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+RT = Mouse1            # shoot
+LT = Mouse2            # aim / interact
+A = Space, Enter       # jump / climb (Enter: the phone's select and prompts)
+B = Ctrl, Backspace    # crouch, hold: rest (Backspace: the phone's back)
+X = R                  # melee
+Y = F, E               # interact: enter a vehicle, pick up, talk
+LB = Tab               # holster, hold: loadout
+RB = Q                 # cover, hold: quick throw
+LS = Shift             # (on foot: run, as Sprint below)
+RS = C                 # look behind (hold)
+Menu = Esc, P          # pause
+View = M               # map
+DpadUp = Up            # cellphone, hold: its app
+DpadDown = Down, Z     # objective / minimap, hold: quick navigation
+DpadLeft = Left        # radio, hold: radio menu
+DpadRight = Right      # detonate explosives, hold: partner menu
+# The right stick from keys, for puzzles without a mouse (a diagonal is the stick's rim).
+LookLeft = J
+LookRight = L
+LookUp = I
+LookDown = K
+# Stick puzzles (a lock to pick, a slim jim, wires to hotwire, a reel): hold one and move the
+# mouse; the stick stays where the mouse leaves it (circle it to turn the stick round), the
+# camera holds, and letting go centres the stick.
+RightStickDrag = Mouse5
+LeftStickDrag = Mouse4
 
 [OnFoot]
 LS =
@@ -777,6 +937,12 @@ pub const ACTIONS: &[Action] = &[
     act(Context::OnFoot, "RS", "Look behind"),
     act(Context::OnFoot, "View", "Map"),
     act(Context::OnFoot, "FirstPerson", "First / third person"),
+    act(Context::OnFoot, "RightStickDrag", "Stick puzzle: mouse is the right stick (hold)"),
+    act(Context::OnFoot, "LeftStickDrag", "Stick puzzle: mouse is the left stick (hold)"),
+    act(Context::OnFoot, "LookLeft", "Right stick left (keys)"),
+    act(Context::OnFoot, "LookRight", "Right stick right (keys)"),
+    act(Context::OnFoot, "LookUp", "Right stick up (keys)"),
+    act(Context::OnFoot, "LookDown", "Right stick down (keys)"),
     act(Context::OnFoot, "Menu", "Pause"),
     act(Context::OnFoot, "DpadUp", "Cellphone (hold: phone app)"),
     act(Context::OnFoot, "DpadDown", "Objective / minimap (hold: quick navigation)"),
@@ -894,7 +1060,18 @@ type SettingShown = (
     &'static str,
 );
 
-const SETTINGS_SHOWN: [SettingShown; 7] = [
+const SETTINGS_SHOWN: [SettingShown; 9] = [
+    (
+        "ButtonPrompts",
+        "On-screen buttons",
+        &[
+            ("auto", "Keyboard keys without a controller, Xbox buttons with one"),
+            ("keyboard", "Keyboard and mouse keys"),
+            ("controller", "Xbox controller buttons"),
+        ],
+        None,
+        "The button pictures the game shows. Mouse, keyboard and controller all work whichever it is. Changes at the next start.",
+    ),
     (
         "VehicleCamera",
         "Driving camera",
@@ -951,6 +1128,13 @@ const SETTINGS_SHOWN: [SettingShown; 7] = [
         None,
         "Point and click on the game's menus; drag and zoom the map. Changes at the next start.",
     ),
+    (
+        "StickDragRange",
+        "Stick puzzle mouse range",
+        &[],
+        Some((100.0, 2000.0, 50.0)),
+        "Mouse counts from the stick's centre to its edge while the mouse moves a stick.",
+    ),
 ];
 
 /// Every setting with its value in `file` (the file's text; unreadable: `Err`).
@@ -961,10 +1145,16 @@ pub fn settings_in(file: &str) -> Result<Vec<SettingInfo>, String> {
         .iter()
         .map(|&(name, label, choices, range, about)| {
             let default = defaults.setting(name).unwrap_or_default().to_string();
+            let value = file.setting(name).map_or_else(|| default.clone(), str::to_string);
+            // `EntryMouse = entry`, the default before build 16, reads as off.
+            let value = match (name, value.trim().to_ascii_lowercase().as_str()) {
+                ("EntryMouse", "entry" | "auto" | "on" | "1") => "off".to_string(),
+                _ => value,
+            };
             SettingInfo {
                 name,
                 label,
-                value: file.setting(name).map_or_else(|| default.clone(), str::to_string),
+                value,
                 default,
                 choices,
                 range,
@@ -1179,8 +1369,9 @@ pub fn set_setting(text: &str, name: &str, value: &str) -> String {
 /// The binding lines of larp's former stock files: CNF 67a25de's `bindings.ini`, the icons' former
 /// defaults (A Shift, X Space, B R, LS Ctrl: GTA V's pad, not the title's Default scheme), and the
 /// defaults before the first-person key (V and M both the map). A file whose bindings are exactly
-/// one of them was never made the player's.
-const FORMER_STOCK: [&str; 3] = [
+/// one of them was never made the player's. The last: the defaults before the stick puzzles'
+/// keys (the look keys, the stick drags).
+const FORMER_STOCK: [&str; 5] = [
     "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nSprint = Shift\nRT = Mouse1\n\
      LT = Mouse2\nA = Enter\nB = R, Backspace\nX = Space\nY = F\nLB = Tab\nRB = Q\nLS = Ctrl\n\
      RS = Mouse3\nMenu = Esc\nView = V\nDpadUp = Up\nDpadDown = Down\nDpadLeft = Left\n\
@@ -1198,6 +1389,17 @@ const FORMER_STOCK: [&str; 3] = [
      [Aircraft]\nMoveUp = Num8\nMoveDown = Num5\nMoveLeft = Num4\nMoveRight = Num6\nX = R, A\n\
      B = Ctrl, Backspace, D\nLS = Shift, G\n\
      [Menu]\nB = Ctrl, Backspace, Esc\nMenu = P\n",
+    "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nRT = Mouse1\nLT = Mouse2\n\
+     A = Space, Enter\nB = Ctrl, Backspace\nX = R\nY = F, E\nLB = Tab\nRB = Q\nLS = Shift\nRS = C\n\
+     Menu = Esc, P\nView = M\nDpadUp = Up\nDpadDown = Down, Z\nDpadLeft = Left\nDpadRight = Right\n\
+     [OnFoot]\nLS =\nSprint = Shift\nFirstPerson = V\n\
+     [Aiming]\nDpadUp = Up, WheelUp\nDpadDown = Down, WheelDown\n\
+     [Vehicle]\nMoveUp =\nMoveDown =\nRT = W\nLT = S\nRB = Q, Mouse1\nY = F\nLS = Shift, E\n\
+     B = Ctrl, Backspace, H, X\n\
+     [Aircraft]\nMoveUp = Num8\nMoveDown = Num5\nMoveLeft = Num4\nMoveRight = Num6\nX = R, A\n\
+     B = Ctrl, Backspace, D\nLS = Shift, G\n\
+     [Menu]\nB = Ctrl, Backspace, Esc\nMenu = P\n",
+    DEFAULTS_BEFORE_FORKS,
 ];
 
 /// The bindings of a file as a set: (section, name, keys in order), each line once.
@@ -1515,10 +1717,12 @@ DpadRight = Right
         assert_eq!(k(Context::Aiming, "Sprint"), ["Shift"]);
         assert_eq!(k(Context::Aiming, "A"), ["Space", "Enter"]);
         assert!(k(Context::OnFoot, "DpadUp") == ["Up"]);
-        // Driving: W and S on the triggers, the stick's up and down unbound, no run key.
+        // Driving: W and S on the triggers, the stick's up and down (forks) on Num8 / Num5 and
+        // PageUp / PageDown, no run key.
         assert_eq!(k(Context::Vehicle, "RT"), ["W"]);
         assert_eq!(k(Context::Vehicle, "LT"), ["S"]);
-        assert!(k(Context::Vehicle, "MoveUp").is_empty());
+        assert_eq!(k(Context::Vehicle, "MoveUp"), ["Num8", "PageUp"]);
+        assert_eq!(k(Context::Vehicle, "MoveDown"), ["Num5", "PageDown"]);
         assert_eq!(k(Context::Vehicle, "MoveLeft"), ["A"]);
         assert_eq!(k(Context::Vehicle, "A"), ["Space", "Enter"]);
         assert_eq!(k(Context::Vehicle, "RB"), ["Q", "Mouse1"]);
@@ -1595,8 +1799,37 @@ DpadRight = Right
         let mut was = read(FORMER_STOCK[2]).unwrap();
         let mut now = read(DEFAULTS).unwrap();
         was.lines.retain(|l| l.name != "View");
-        now.lines.retain(|l| l.name != "View" && l.name != "FirstPerson");
+        now.lines.retain(|l| {
+            l.name != "View"
+                && l.name != "FirstPerson"
+                && !ADDED_LATER.contains(&l.name)
+                && !(l.section == Some(Context::Vehicle) && l.name.starts_with("Move"))
+        });
+        was.lines.retain(|l| !(l.section == Some(Context::Vehicle) && l.name.starts_with("Move")));
         assert_eq!(binding_set(&was), binding_set(&now), "only the map and first-person keys moved");
+        // The defaults before the look keys and the stick drags: those lines added, nothing moved.
+        let before = format!("EntryMouse = off\n{}", FORMER_STOCK[3]);
+        let up = read(&upgrade_stock(&before).unwrap()).unwrap();
+        assert_eq!(up.setting("EntryMouse"), Some("off"));
+        assert_eq!(names(&up.keys(Context::OnFoot, "LookLeft")), ["J"]);
+        assert_eq!(names(&up.keys(Context::Vehicle, "RightStickDrag")), ["Mouse5"]);
+        let was = read(FORMER_STOCK[3]).unwrap();
+        let mut now = read(DEFAULTS).unwrap();
+        now.lines.retain(|l| !ADDED_LATER.contains(&l.name));
+        let forks = |b: &mut Bindings| {
+            b.lines.retain(|l| !(l.section == Some(Context::Vehicle) && l.name.starts_with("Move")))
+        };
+        let mut was = was;
+        forks(&mut was);
+        forks(&mut now);
+        assert_eq!(binding_set(&was), binding_set(&now), "only lines added");
+        // The defaults before the forks keys: the stick's up and down on Num8 / Num5 and PageUp /
+        // PageDown in a vehicle, W and S still the gas and brake.
+        let up = read(&upgrade_stock(&DEFAULTS_BEFORE_FORKS.replace("Sensitivity = 0.135", "Sensitivity = 0.2")).unwrap()).unwrap();
+        assert_eq!(up.setting("Sensitivity"), Some("0.2"));
+        assert_eq!(names(&up.keys(Context::Vehicle, "MoveUp")), ["Num8", "PageUp"]);
+        assert_eq!(names(&up.keys(Context::Vehicle, "MoveDown")), ["Num5", "PageDown"]);
+        assert_eq!(names(&up.keys(Context::Vehicle, "RT")), ["W"]);
         // A file the player changed is theirs.
         assert!(upgrade_stock(&LARP.replace("X = Space", "X = Space, J")).is_none());
         assert!(upgrade_stock(DEFAULTS).is_none());
@@ -1723,7 +1956,7 @@ DpadRight = Right
     #[test]
     fn the_controls_screen_draws_the_keys_the_bindings_use() {
         // The keys drawn black on the controls screen's keyboard: every key of the defaults the
-        // picture has (not the mouse, the number pad or the wheel).
+        // picture has (not the mouse, the number pad, PageUp / PageDown or the wheel).
         let arrows = [("↑", "Up"), ("↓", "Down"), ("←", "Left"), ("→", "Right"), ("Bksp", "Backspace")];
         let mut drawn: Vec<String> = crate::controls::USED
             .iter()
@@ -1734,7 +1967,7 @@ DpadRight = Right
             .lines
             .iter()
             .flat_map(|l| l.keys.iter().copied())
-            .filter(|k| !is_mouse_button(*k) && !matches!(k, 0x0E | 0x0F | 0x60..=0x6F))
+            .filter(|k| !is_mouse_button(*k) && !matches!(k, 0x0E | 0x0F | 0x21 | 0x22 | 0x60..=0x6F))
             .map(key_name)
             .collect();
         keys.sort_unstable();
@@ -1812,8 +2045,10 @@ DpadRight = Right
     #[test]
     fn every_setting_is_listed_with_its_value_and_default() {
         let s = settings_in("VehicleCamera = off\nInvertY = 1").unwrap();
-        assert_eq!(s.len(), SETTINGS.len());
-        assert!(SETTINGS.iter().all(|n| s.iter().any(|i| i.name == *n)));
+        // (`EntryMouse` is read from a file and no longer shown: build 17 has no carjack mode.)
+        let shown: Vec<_> = SETTINGS.iter().filter(|n| **n != "EntryMouse").collect();
+        assert_eq!(s.len(), shown.len());
+        assert!(shown.iter().all(|n| s.iter().any(|i| i.name == **n)));
         let cam = s.iter().find(|i| i.name == "VehicleCamera").unwrap();
         assert_eq!((cam.value.as_str(), cam.default.as_str()), ("off", "auto"));
         assert!(cam.choices.iter().any(|(v, _)| *v == "auto"));
