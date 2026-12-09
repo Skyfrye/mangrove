@@ -106,6 +106,13 @@ pub(crate) enum By {
     Drain,
 }
 
+/// Whether a slot that keeps `kept` and is made of `made` keeps the same
+/// host resource ([`HostHeap::keep`]).
+fn same_resource(kept: Option<&ID3D12Resource>, made: Option<&ID3D12Resource>) -> bool {
+    use windows::core::Interface;
+    matches!((kept, made), (Some(kept), Some(made)) if kept.as_raw() == made.as_raw())
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
@@ -1533,7 +1540,16 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // The resource the slot keeps already (a buffer view made again
+            // on the same host copy, as the heap pass's are): kept as it
+            // is, with no reference retired and none taken anew in its
+            // place ([`HostHeap::keep_shown`]).
+            if same_resource(kept.as_ref(), resource.as_ref()) {
+                return;
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1727,6 +1743,24 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        // A buffer view left for the draw that reads it: its copy made
+        // ahead (`crate::shadow::copies_ahead_on`), asked once the lock
+        // over the records is let go.
+        let mut left_buffer = false;
+        let view = self.make_from_locked(index, handle, by, again, &mut left_buffer);
+        if left_buffer
+            && let Some(view) = &view
+            && crate::shadow::copies_ahead_on()
+            && let Some((address, len)) = ahead_range(view)
+        {
+            crate::shadow::ahead_of_view(address, len);
+        }
+        view
+    }
+
+    /// [`HostHeap::make_from`] under the lock over `made`; `left_buffer`
+    /// set when it left a buffer view for the draw that reads it.
+    fn make_from_locked(&self, index: u32, handle: u64, by: By, again: bool, left_buffer: &mut bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1753,8 +1787,21 @@ impl HostHeap {
             }
             return None;
         }
+        // (A wait for the lock inside the heap pass is timed for its report,
+        // [`pass_lock_waits`].)
         #[cfg(not(feature = "diagnostics"))]
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = match self.made.try_lock() {
+            Ok(made) => made,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waiting = in_heap_pass().then(std::time::Instant::now);
+                let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(waiting) = waiting {
+                    pass_waited(waiting.elapsed());
+                }
+                made
+            }
+        };
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -1767,7 +1814,12 @@ impl HostHeap {
             };
             free.unwrap_or_else(|| {
                 let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                self.made.lock().unwrap_or_else(|e| e.into_inner())
+                let waiting = in_heap_pass().then(std::time::Instant::now);
+                let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(waiting) = waiting {
+                    pass_waited(waiting.elapsed());
+                }
+                made
             })
         };
         let [tag, i, generation] = super::read_record::<3>(handle);
@@ -1959,6 +2011,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            *left_buffer = later && waiting.is_none();
             made[index as usize] = if later { 0 } else { key };
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2301,6 +2354,17 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             Some((base, crate::shadow::view_extent(base, width, read_end)))
         }
         _ => None,
+    }
+}
+
+/// The title memory whose host copy the making of buffer view `view` finds
+/// ([`make`]): a constant view's own range, another buffer view's whole
+/// buffer ([`buffer_extent`]). For the copies made ahead
+/// (`crate::shadow::make_ahead`).
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    match *view {
+        View::Constant(address, size) => Some((address, u64::from(size))),
+        _ => buffer_extent(view),
     }
 }
 
@@ -4087,6 +4151,36 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
+    /// The copy made ahead for a buffer view the title wrote is asked for by
+    /// the range its making will look the copy up by: a placed buffer
+    /// view's whole buffer ([`buffer_extent`], as [`make`] finds it), a
+    /// constant view's own range. A placed texture's view asks for none.
+    #[test]
+    fn a_buffer_view_left_for_its_draw_is_made_ahead_on_the_range_its_making_finds() {
+        let base = 0x7ff3_0000_0040u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x1_0000;
+        let mut desc = [0u32; 16];
+        // A raw view of 16 dwords from the 4th.
+        desc[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        desc[4] = 4;
+        desc[6] = 16;
+        desc[8] = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        assert_eq!(ahead_range(&view), buffer_extent(&view));
+        assert_eq!(ahead_range(&view), Some((base, 0x1_0000)));
+        let unordered = View::Placed(true, resource, desc);
+        assert_eq!(ahead_range(&unordered), Some((base, 0x1_0000)));
+        assert_eq!(ahead_range(&View::Constant(base + 0x100, 256)), Some((base + 0x100, 256)));
+        let mut texture = resource;
+        texture[0] = 3;
+        assert_eq!(ahead_range(&View::Placed(false, texture, desc)), None);
+    }
+
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
     /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
@@ -4607,6 +4701,27 @@ thread_local! {
 
 fn in_heap_pass() -> bool {
     IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The waits of this thread's heap pass walks for a heap's lock over
+    /// its records (`made`), since the thread's start, and their nanoseconds.
+    static PASS_WAITS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn pass_waited(took: std::time::Duration) {
+    PASS_WAITS.with(|w| {
+        let (n, ns) = w.get();
+        w.set((n + 1, ns + took.as_nanos() as u64));
+    });
+}
+
+/// The waits of the calling thread's heap pass walks for a heap's lock over
+/// its records since the thread's start, and their nanoseconds (the heap
+/// pass's report, `crate::draw`): the title's writes and other makings hold
+/// it.
+pub(crate) fn pass_lock_waits() -> (u64, u64) {
+    PASS_WAITS.with(std::cell::Cell::get)
 }
 
 /// Names title slot `index` for the next heap pass unless this thread is the

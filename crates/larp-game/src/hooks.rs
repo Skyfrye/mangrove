@@ -1315,6 +1315,128 @@ impl AudioMixUnlock {
     }
 }
 
+/// The dynamic weather and season fixes (`apps/larp` `weather.rs`; ported
+/// from DelusionalWizard/Delusion d81f6c1, sov87 larp-weather-fix,
+/// GPL-3.0-or-later): one byte patch, ten detours, and the title functions
+/// and globals the detours use. Every entry here is compared before any of
+/// them goes in; one that differs leaves all of them out. Weather types,
+/// seasons and day patterns are read from the title's own loaded tables at
+/// run time; none of them are here.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// In the weather-type native (title+0x3E950F0): the overtime path
+    /// passes `persist = 1` to `start_overtime` whatever the script asked;
+    /// `mov r8b, bl` passes the script's flag.
+    pub overtime_persist: Load,
+    /// `CLEAR_WEATHER_TYPE_PERSIST`'s body (`forced_type >= 0` ->
+    /// `handoff_to_dynamic(forced_type, 1)`), called with the script lock
+    /// held.
+    pub clear_weather_persist: Function,
+    /// `_RESET_WEATHER_OVERRIDES` (native(ctx)): in this build it takes the
+    /// script lock and gives it back, nothing else.
+    pub reset_weather_overrides: Function,
+    /// `find_weather_in_season(type, *day_offset, *time_offset) -> found`:
+    /// where the active season's day patterns next show `type`.
+    pub find_weather_in_season: Function,
+    /// `handoff_to_dynamic(type, allow_fallback)`: from a forced type back
+    /// to the dynamic schedule, by shifting the schedule so it shows `type`
+    /// now.
+    pub handoff_to_dynamic: Function,
+    /// `eval_offset_hours(hours, *out)`: the dynamic weather `hours` from
+    /// the clock (forecasts, the handoff's check).
+    pub eval_offset_hours: Function,
+    /// `prev_day_pattern(*state) -> *pattern`: the day before
+    /// `state.day`'s pattern, as `(day - 1) % days` unsigned.
+    pub prev_day_pattern: Function,
+    /// The dynamic weather's update, once a frame on the game thread.
+    pub update_dynamic: Function,
+    /// `update_overtime(allow_complete) -> done`: the overtime transition,
+    /// stage 1 then the stage-2 release to the dynamic schedule.
+    pub update_overtime: Function,
+    /// The clock's save and load handlers (save buffer).
+    pub clock_save: Function,
+    pub clock_load: Function,
+    pub calls: WeatherCalls,
+    pub globals: WeatherGlobals,
+}
+
+/// Title functions the weather detours call. Never detoured: their first
+/// instructions are compared before any weather hook goes in.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    /// The title's recursive lock and its release (`lock(lock)`).
+    pub lock: Function,
+    pub unlock: Function,
+    pub ms_per_game_minute: Function,
+    /// `eval_at_date(*date, *state, *out)`.
+    pub eval_at_date: Function,
+    /// `clear_forced()`: `forced_type = -1`, overtime to dynamic, not frozen.
+    pub clear_forced: Function,
+    /// `start_overtime(type, seconds, persist_after)`.
+    pub start_overtime: Function,
+    /// `segment_end(*state, day_fraction) -> day_fraction` and its start.
+    pub segment_end: Function,
+    pub segment_start: Function,
+    /// `time_scale_at(day_fraction) -> scale`.
+    pub time_scale_at: Function,
+    /// `day_fraction_to_hms(fraction, *h, *m, *s)`.
+    pub day_fraction_to_hms: Function,
+    /// Date arithmetic on the title's 32-byte dates: `diff_seconds(*a, *b)`,
+    /// `add_seconds(*date, n)`, `add_days(*date, n)`,
+    /// `epoch_seconds(*date, year)`, `days_since_year(*date, year)`.
+    pub diff_seconds: Function,
+    pub add_seconds: Function,
+    pub add_days: Function,
+    pub epoch_seconds: Function,
+    pub days_since_year: Function,
+}
+
+/// Offsets in the image of the weather's globals.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherGlobals {
+    /// The script lock the weather natives take.
+    pub script_lock: usize,
+    /// Pointer to the atmosphere preset map (+4: its entry count; the
+    /// erase decrements it).
+    pub preset_map: usize,
+    /// A byte the source names "on mission"; read by the title in 29
+    /// places, its meaning not confirmed here.
+    pub on_mission: usize,
+    /// A byte saved with the clock: the clock is paused.
+    pub clock_paused: usize,
+    /// The game clock, a 32-byte date.
+    pub clock: usize,
+    pub frame_seconds: usize,
+    pub clock_time_scale: usize,
+    /// The schedule's shift: whole days and a fraction of a day.
+    pub day_offset: usize,
+    pub time_offset: usize,
+    pub overtime_type: usize,
+    pub overtime_ms: usize,
+    pub overtime_left_ms: usize,
+    pub release_minutes: usize,
+    pub persist_after_overtime: usize,
+    pub release_pending: usize,
+    /// Epoch seconds (in the shifted clock) the weather holds until.
+    pub hold_until: usize,
+    pub forced_type: usize,
+    pub frozen: usize,
+    /// A scripted transition's types (-1 when none).
+    pub script_from: usize,
+    pub script_to: usize,
+    pub override_type: usize,
+    pub transition_fraction: usize,
+    /// The title's loaded day patterns (80 bytes each) and weather sets
+    /// (24 bytes each, their cycles 40), with their counts (u16).
+    pub day_patterns: usize,
+    pub day_pattern_count: usize,
+    pub weather_sets: usize,
+    pub weather_set_count: usize,
+    /// The active set's and season's indices.
+    pub cycle: usize,
+    pub season: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1402,6 +1524,9 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The dynamic weather and season fixes (`apps/larp` `weather.rs`,
+    /// `LARP_WEATHER_FIX=1`).
+    pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2155,6 +2280,136 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    // Offsets and layouts from DelusionalWizard/Delusion d81f6c1 (sov87
+    // larp-weather-fix, GPL-3.0-or-later), each checked against
+    // game_scarlett_master.exe 1.0.2.1: prologues byte for byte, function
+    // starts by .pdata or int3 padding and direct callers, and every global
+    // by the title code that reads it (the RIP-relative loads below, the
+    // weather update, the overtime update, the hold check at +0x23710A0).
+    weather: Some(Weather {
+        // In the weather-type native at +0x3E950F0 (rbx = its third
+        // argument, the persist flag): `mov r8b, 1` before
+        // `call start_overtime_weather` becomes `mov r8b, bl`.
+        overtime_persist: Load { rva: 0x3E9_5141, old: &[0x41, 0xB0, 0x01], new: &[0x41, 0x88, 0xD8] },
+        // mov ecx, [rip + 6C8DCB6h] (force_type_idx); then test, js, mov dl, 1, jmp handoff.
+        clear_weather_persist: Function { rva: 0x3EB_8510, entry: &[0x8B, 0x0D, 0xB6, 0xDC, 0xC8, 0x06], rip_relative: &[2] },
+        // push rsi; sub rsp, 20h.
+        reset_weather_overrides: Function { rva: 0x3E8_FC40, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // push r15, r14, r13.
+        find_weather_in_season: Function { rva: 0x237_0A60, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        handoff_to_dynamic: Function {
+            rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8, rdx.
+        eval_offset_hours: Function { rva: 0x237_0E40, entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0], rip_relative: &[] },
+        // mov edx, [rcx]; mov rax, [rip + 87D562Fh] (weather_sets).
+        prev_day_pattern: Function {
+            rva: 0x237_0F00,
+            entry: &[0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08],
+            rip_relative: &[5],
+        },
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        // push r14, rsi, rdi, rbx.
+        update_overtime: Function { rva: 0x237_1B40, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        // push rsi, rdi; sub rsp, 28h.
+        clock_save: Function { rva: 0x288_0CB0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push rsi; sub rsp, 20h.
+        clock_load: Function { rva: 0x288_0D50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        calls: WeatherCalls {
+            // push r15, r14, rsi.
+            lock: Function { rva: 0x000_4B40, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+            // mov rax, [rcx]; dec dword [rcx+10h].
+            unlock: Function { rva: 0x4D9_DAB0, entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10], rip_relative: &[] },
+            // mov eax, [rip + 7B9EF2Eh].
+            ms_per_game_minute: Function { rva: 0x036_39B0, entry: &[0x8B, 0x05, 0x2E, 0xEF, 0xB9, 0x07], rip_relative: &[2] },
+            // push rsi, rdi, rbx; sub rsp, 20h.
+            eval_at_date: Function { rva: 0x158_12E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            // sub rsp, 28h; vxorps xmm1, xmm1, xmm1.
+            clear_forced: Function {
+                rva: 0x237_0E70,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xF0, 0x57, 0xC9],
+                rip_relative: &[],
+            },
+            // cmp ecx, -1; je +8.
+            start_overtime: Function { rva: 0x237_0EB0, entry: &[0x83, 0xF9, 0xFF, 0x74, 0x08], rip_relative: &[] },
+            // mov eax, [rcx]; mov r8, [rip + 87D465Fh] (weather_sets).
+            segment_end: Function {
+                rva: 0x237_1ED0,
+                entry: &[0x8B, 0x01, 0x4C, 0x8B, 0x05, 0x5F, 0x46, 0x7D, 0x08],
+                rip_relative: &[5],
+            },
+            // mov eax, [rcx]; mov r8, [rip + 87D45FFh] (weather_sets).
+            segment_start: Function {
+                rva: 0x237_1F30,
+                entry: &[0x8B, 0x01, 0x4C, 0x8B, 0x05, 0xFF, 0x45, 0x7D, 0x08],
+                rip_relative: &[5],
+            },
+            // sub rsp, 38h; vmovaps [rsp+20h], xmm6.
+            time_scale_at: Function {
+                rva: 0x434_5340,
+                entry: &[0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20],
+                rip_relative: &[],
+            },
+            // vmulss xmm0, xmm0, [rip + 129F568h].
+            day_fraction_to_hms: Function {
+                rva: 0x4EB_B950,
+                entry: &[0xC5, 0xFA, 0x59, 0x05, 0x68, 0xF5, 0x29, 0x01],
+                rip_relative: &[4],
+            },
+            // push rsi, rdi, rbp, rbx; sub rsp, 28h.
+            diff_seconds: Function {
+                rva: 0x51A_CF50,
+                entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+                rip_relative: &[],
+            },
+            // push r14, rsi, rdi, rbx.
+            add_seconds: Function { rva: 0x51A_CFB0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+            // jmp +0Bh (a thunk).
+            add_days: Function { rva: 0x51A_D0A0, entry: &[0xE9, 0x0B, 0x00, 0x00, 0x00], rip_relative: &[] },
+            // push rsi, rdi; sub rsp, 28h.
+            epoch_seconds: Function { rva: 0x535_1DC0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+            // push rsi, rdi, rbp, rbx; sub rsp, 28h.
+            days_since_year: Function {
+                rva: 0x535_1DF0,
+                entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+                rip_relative: &[],
+            },
+        },
+        globals: WeatherGlobals {
+            script_lock: 0xAAD_44E0,
+            preset_map: 0x856_E340,
+            on_mission: 0x9E4_0E38,
+            clock_paused: 0x7F0_28B3,
+            clock: 0xAB5_CDC0,
+            frame_seconds: 0xABB_EF4C,
+            clock_time_scale: 0xAB4_9E78,
+            day_offset: 0xAB4_6140,
+            time_offset: 0xAB4_6144,
+            overtime_type: 0xAB4_61B0,
+            overtime_ms: 0xAB4_61B4,
+            overtime_left_ms: 0xAB4_61B8,
+            release_minutes: 0xAB4_61C0,
+            persist_after_overtime: 0xAB4_61C5,
+            release_pending: 0xAB4_61C6,
+            hold_until: 0xAB4_61C8,
+            forced_type: 0xAB4_61CC,
+            frozen: 0xAB4_61D0,
+            script_from: 0xAB4_61E8,
+            script_to: 0xAB4_61EC,
+            override_type: 0xAB4_6418,
+            transition_fraction: 0xAB4_651C,
+            day_patterns: 0xAB4_6528,
+            day_pattern_count: 0xAB4_6530,
+            weather_sets: 0xAB4_6538,
+            weather_set_count: 0xAB4_6540,
+            cycle: 0xAB4_6548,
+            season: 0xAB4_654C,
+        },
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2185,5 +2440,57 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// Where a RIP-relative operand at `at` in a function's first bytes points.
+    fn aimed(f: &Function, at: usize, end: usize) -> usize {
+        let disp = i32::from_le_bytes(f.entry[at..at + 4].try_into().unwrap()) as isize;
+        (f.rva + end).wrapping_add_signed(disp)
+    }
+
+    /// The weather table agrees with itself: the patch is `mov r8b, 1` to
+    /// `mov r8b, bl` of the same length, every detour displaces at least a
+    /// jump's five bytes with its RIP-relative fields inside them, and the
+    /// loads in the prologues read the globals the table names.
+    #[test]
+    fn the_weather_table_is_consistent() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.overtime_persist.old, &[0x41, 0xB0, 0x01]);
+        assert_eq!(w.overtime_persist.new, &[0x41, 0x88, 0xD8]);
+        let detours = [
+            w.clear_weather_persist,
+            w.reset_weather_overrides,
+            w.find_weather_in_season,
+            w.handoff_to_dynamic,
+            w.eval_offset_hours,
+            w.prev_day_pattern,
+            w.update_dynamic,
+            w.update_overtime,
+            w.clock_save,
+            w.clock_load,
+        ];
+        for f in detours {
+            assert!(f.entry.len() >= 5, "{:#x}", f.rva);
+            assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()), "{:#x}", f.rva);
+        }
+        let mut rvas: Vec<usize> = detours.iter().map(|f| f.rva).collect();
+        rvas.push(w.overtime_persist.rva);
+        rvas.sort_unstable();
+        rvas.dedup();
+        assert_eq!(rvas.len(), 11, "no two weather hooks at one place");
+        let g = w.globals;
+        // mov ecx, [rip+disp32] (6 bytes): the forced type.
+        assert_eq!(aimed(&w.clear_weather_persist, 2, 6), g.forced_type);
+        // mov edx, [rcx]; mov rax, [rip+disp32] (ends at 9): the weather sets.
+        assert_eq!(aimed(&w.prev_day_pattern, 5, 9), g.weather_sets);
+        assert_eq!(aimed(&w.calls.segment_end, 5, 9), g.weather_sets);
+        assert_eq!(aimed(&w.calls.segment_start, 5, 9), g.weather_sets);
+        // The counts sit 8 bytes past their arrays, the season past the cycle.
+        assert_eq!(g.weather_set_count, g.weather_sets + 8);
+        assert_eq!(g.day_pattern_count, g.day_patterns + 8);
+        assert_eq!(g.season, g.cycle + 4);
+        assert_eq!(g.time_offset, g.day_offset + 4);
     }
 }

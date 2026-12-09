@@ -15926,7 +15926,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 /// - `2`: also the denormal halves in float arithmetic, `|f| × 2^24` rounded and
 ///   converted; the same bits on a host whose f32 product and rounding are IEEE's.
 ///
-/// Off by default until the drivers' pipeline times and the pictures are measured. Part of
+/// `3` by default (unset); `0` turns it off. Part of
 /// the translation, so the shader cache keys on it ([`crate::SWITCHES`]).
 fn f16_narrow_level() -> u8 {
     #[cfg(test)]
@@ -15937,13 +15937,16 @@ fn f16_narrow_level() -> u8 {
     *LEVEL.get_or_init(|| parse_f16_narrow(std::env::var("LARP_SHADER_F16_NARROW").ok().as_deref()))
 }
 
-/// `LARP_SHADER_F16_NARROW`'s level: `1`, `2`, `3`/`native`, or `4`/`half` (trimmed), anything else 0 (off).
+/// `LARP_SHADER_F16_NARROW`'s level: `1`, `2`, `3`/`native`, or `4`/`half` (trimmed), unset 3, anything else 0 (off).
 fn parse_f16_narrow(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
         Some("3") | Some("native") => 3,
         Some("4") | Some("half") => 4,
+        // On by default at 3 (12-09: f8425d3c 0.485 -> 0.053 ms of the card in the opening
+        // cutscene, pictures unchanged); `LARP_SHADER_F16_NARROW=0` turns it off.
+        None => 3,
         _ => 0,
     }
 }
@@ -16605,7 +16608,7 @@ mod f16_narrow_tests {
     #[test]
     fn the_switch_is_off_one_or_two() {
         for (value, level) in [
-            (None, 0),
+            (None, 3),
             (Some("0"), 0),
             (Some(""), 0),
             (Some(" 1 "), 1),

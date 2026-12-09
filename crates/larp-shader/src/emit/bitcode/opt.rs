@@ -109,6 +109,10 @@ pub const HOIST: u32 = 1 << 14;
 pub const THREAD_JOINS: u32 = 1 << 15;
 /// The folding part of `LARP_SHADER_DEAD_JOINS`.
 pub const DEAD_JOINS: u32 = 1 << 16;
+/// Elide provably-in-bounds `UMin(const + shift, 0x7fffffc0)` clamps (level 1)
+/// and skip `SLOT_SHIFTS` (`t253`) loads when `in_heap` bit 31 is set (level 2)
+/// (`LARP_SHADER_SHIFT_OPT`).
+pub const SHIFT_OPT: u32 = 1 << 17;
 /// Every phase-4 pass.
 pub const PHASE4: u32 = BITS
     | GUARD_RUNS
@@ -119,7 +123,8 @@ pub const PHASE4: u32 = BITS
     | LATE_INPUTS
     | HOIST
     | THREAD_JOINS
-    | DEAD_JOINS;
+    | DEAD_JOINS
+    | SHIFT_OPT;
 const _: () = assert!(ALL & PHASE4 == 0);
 
 /// The phase-4 passes [`Module::optimise`] runs besides its `passes`, and
@@ -136,6 +141,10 @@ pub(crate) struct Extra {
     /// guarded runs with explicit memory reads or >=8 selects in a branch;
     /// 2 lowers the pure-ALU threshold to >=4 selects.
     pub guard_level: u8,
+    /// [`SHIFT_OPT`]'s level: 1 elides provably-in-bounds `UMin(off, 0x7fffffc0)`
+    /// clamps using the `<= CONSTANTS_REACH` shift bound; 2 also skips
+    /// `SLOT_SHIFTS` (`t253`) loads behind `if (!in_heap)`.
+    pub shift_level: u8,
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -514,6 +523,20 @@ impl Module {
                         break;
                     }
                 }
+            }
+        }
+        // Phase 4: shift clamp elision & conditional SLOT_SHIFTS skip (`LARP_SHADER_SHIFT_OPT`).
+        if extra.passes & SHIFT_OPT != 0 {
+            let mut s_changed = false;
+            if extra.shift_level >= 2 && self.guard_slot_shifts() {
+                rounds.tree = None;
+                s_changed = true;
+            }
+            if self.elide_shift_clamps() {
+                s_changed = true;
+            }
+            if s_changed {
+                dead_clean = false;
             }
         }
         if passes & DEAD != 0 {
@@ -3050,6 +3073,383 @@ impl Module {
         false
     }
 
+    /// Whether instruction `i` is a `rawBufferLoad` from `SLOT_SHIFTS` (`t253, space1`).
+    fn is_slot_shifts_raw_load(&self, i: u32) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        if !name.starts_with("rawBufferLoad") {
+            return false;
+        }
+        let check = || -> Option<bool> {
+            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            Some(
+                field(0)? == u64::from(SLOT_SHIFTS)
+                    && field(2)? == u64::from(ROOT_CBV_SPACE)
+                    && field(3)? == 0,
+            )
+        };
+        check().unwrap_or(false)
+    }
+
+    /// If `v` is `bitcast(extractvalue(rawBufferLoad(SLOT_SHIFTS, byte), 0))`,
+    /// returns `(ld, ex, bc, byte)`.
+    fn slot_shift_chain(&self, v: V) -> Option<(u32, u32, u32, V)> {
+        let V::Inst(bc) = v else { return None };
+        let Op::Cast(Cast::Bitcast, V::Inst(ex)) = self.insts[bc as usize].op else {
+            return None;
+        };
+        let Op::Extract(V::Inst(ld), 0) = self.insts[ex as usize].op else {
+            return None;
+        };
+        if !self.is_slot_shifts_raw_load(ld) {
+            return None;
+        }
+        let Op::Call(_, ref args) = self.insts[ld as usize].op else {
+            return None;
+        };
+        let byte = *args.get(2)?;
+        Some((ld, ex, bc, byte))
+    }
+
+    /// Whether `v` is the `in_heap` bit-31 predicate `icmp ne (lshr _, 31), 0`.
+    fn is_in_heap_cond(&self, v: V) -> bool {
+        let V::Inst(ci) = v else { return false };
+        let Op::Cmp(pred::NE, V::Inst(sh), k) = self.insts[ci as usize].op else {
+            return false;
+        };
+        self.int_k(k).is_some_and(|(_, kv)| kv == 0)
+            && matches!(self.insts[sh as usize].op, Op::Bin(Bin::LShr, _, s) if self.int_k(s).is_some_and(|(_, sv)| sv == 31))
+    }
+
+    /// Whether `v` is a host view shift (`<= CONSTANTS_REACH = 0x7fff_0000`).
+    fn is_view_shift_value(&self, v: V) -> bool {
+        if self.slot_shift_chain(v).is_some() {
+            return true;
+        }
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Select(c, t, f) => {
+                self.is_in_heap_cond(*c)
+                    && self.slot_shift_chain(*f).is_some()
+                    && matches!(t, V::Inst(ti) if matches!(self.insts[*ti as usize].op, Op::Bin(Bin::Shl, _, s) if self.int_k(s).is_some_and(|(_, sv)| sv == 4)))
+            }
+            Op::Phi(inc) if inc.len() == 2 => {
+                let is_shl4 = |x: V| matches!(x, V::Inst(xi) if matches!(self.insts[xi as usize].op, Op::Bin(Bin::Shl, _, s) if self.int_k(s).is_some_and(|(_, sv)| sv == 4)));
+                let (a, b) = (inc[0].0, inc[1].0);
+                (is_shl4(a) && self.slot_shift_chain(b).is_some())
+                    || (is_shl4(b) && self.slot_shift_chain(a).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// Sound upper bound for an unsigned 32-bit value, additionally using the
+    /// host invariant that every view shift (`SLOT_SHIFTS` or `in_heap` offset)
+    /// is `<= CONSTANTS_REACH (0x7fff_0000)`.
+    fn u32_upper_bound_with_shifts(&self, v: V, depth: u8) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if self.is_view_shift_value(v) {
+            return crate::emit::CONSTANTS_REACH as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(idx) = v else {
+            return u32::MAX;
+        };
+        let d = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::And, x, y) => self
+                .u32_upper_bound_with_shifts(*x, d)
+                .min(self.u32_upper_bound_with_shifts(*y, d)),
+            Op::Bin(Bin::LShr, x, y) => {
+                if let Some((_, s)) = self.int_k(*y)
+                    && s < 32
+                {
+                    self.u32_upper_bound_with_shifts(*x, d) >> (s as u32)
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Shl, x, y) => {
+                if let Some((_, s)) = self.int_k(*y)
+                    && s < 32
+                {
+                    let s = s as u32;
+                    let ux = self.u32_upper_bound_with_shifts(*x, d);
+                    if ux <= (u32::MAX >> s) {
+                        ux << s
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Add | Bin::Or, x, y) => self
+                .u32_upper_bound_with_shifts(*x, d)
+                .checked_add(self.u32_upper_bound_with_shifts(*y, d))
+                .unwrap_or(u32::MAX),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(b) if b > 0 && b < 32 => (1u32 << b) - 1,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self
+                .u32_upper_bound_with_shifts(*t, d)
+                .max(self.u32_upper_bound_with_shifts(*f, d)),
+            Op::Call(f, args) => {
+                if let Some((a, b)) = self.is_dx_umin(*f, args) {
+                    self.u32_upper_bound_with_shifts(a, d)
+                        .min(self.u32_upper_bound_with_shifts(b, d))
+                } else {
+                    u32::MAX
+                }
+            }
+            _ => u32::MAX,
+        }
+    }
+
+    /// [`SHIFT_OPT`] level 1+: elides `UMin(off, bound)` when `off` is provably
+    /// `<= bound` using the `<= CONSTANTS_REACH (0x7fff_0000)` view-shift bound,
+    /// letting the host compiler fold constant field offsets into `LDG [base + imm]`.
+    fn elide_shift_clamps(&mut self) -> bool {
+        let reached = self.reached();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Call(f, ref args) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let Some((a, b)) = self.is_dx_umin(f, args) else {
+                    continue;
+                };
+                let replacement = if let Some((_, kb)) = self.int_k(b)
+                    && self.u32_upper_bound_with_shifts(a, 5) <= kb as u32
+                {
+                    Some(a)
+                } else if let Some((_, ka)) = self.int_k(a)
+                    && self.u32_upper_bound_with_shifts(b, 5) <= ka as u32
+                {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(r) = replacement {
+                    repl[i as usize] = Some(r);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// [`SHIFT_OPT`] level 2: moves `SLOT_SHIFTS` (`t253`) loads feeding
+    /// `Select(in_heap, offset, shift_bits)` into `if (!in_heap) { load }`,
+    /// skipping the `t253` VRAM read completely for fed-heap views (bit 31 set).
+    fn guard_slot_shifts(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        let whole = self.check_blocks().is_ok();
+        let reached = self.reached();
+        let mut total_uses = vec![0u32; self.insts.len()];
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        total_uses[src as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                total_uses[c as usize] += 1;
+            }
+        }
+
+        let mut phi_repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any_changed = false;
+        let mut b = 0usize;
+        while b < self.blocks.len() {
+            if self.blocks[b].term.is_none() || self.blocks[b].body.len() < 4 {
+                b += 1;
+                continue;
+            }
+            let body = &self.blocks[b].body;
+            let mut found = None;
+            for (sel_pos, &sel) in body.iter().enumerate() {
+                let Op::Select(in_heap, offset, shift_val) = self.insts[sel as usize].op else {
+                    continue;
+                };
+                if !self.is_in_heap_cond(in_heap) {
+                    continue;
+                }
+                let Some((ld, ex, bc, byte)) = self.slot_shift_chain(shift_val) else {
+                    continue;
+                };
+                // Only move when the chain `{ld, ex, bc}` lives in `b` before `sel` and
+                // has no uses outside `{ld, ex, bc, sel}`.
+                if total_uses[ld as usize] != 1
+                    || total_uses[ex as usize] != 1
+                    || total_uses[bc as usize] != 1
+                {
+                    continue;
+                }
+                let Some(ld_pos) = body[..sel_pos].iter().position(|&x| x == ld) else {
+                    continue;
+                };
+                let Some(ex_pos) = body[..sel_pos].iter().position(|&x| x == ex) else {
+                    continue;
+                };
+                let Some(bc_pos) = body[..sel_pos].iter().position(|&x| x == bc) else {
+                    continue;
+                };
+                // Also pull private `byte = shl(slot, 2)` and `slot = UMin(idx, max)` into `read_blk`.
+                let mut move_set = vec![ld_pos, ex_pos, bc_pos];
+                if let V::Inst(byte_i) = byte
+                    && total_uses[byte_i as usize] == 1
+                    && let Some(bp) = body[..ld_pos].iter().position(|&x| x == byte_i)
+                {
+                    move_set.push(bp);
+                    if let Op::Bin(Bin::Shl, V::Inst(slot_i), _) = self.insts[byte_i as usize].op
+                        && total_uses[slot_i as usize] == 1
+                        && let Some(sp) = body[..bp].iter().position(|&x| x == slot_i)
+                    {
+                        move_set.push(sp);
+                    }
+                }
+                move_set.sort_unstable();
+                found = Some((sel_pos, sel, in_heap, offset, shift_val, move_set));
+                break;
+            }
+            let Some((sel_pos, sel, in_heap, offset, shift_val, move_set)) = found else {
+                b += 1;
+                continue;
+            };
+
+            let read_blk = self.new_block();
+            let join_blk = self.new_block();
+            let orig_term = self.blocks[b].term.take();
+            let orig_body = std::mem::take(&mut self.blocks[b].body);
+            let mut pre_body = Vec::with_capacity(sel_pos);
+            let mut read_body = Vec::with_capacity(move_set.len());
+            let mut post_body = Vec::with_capacity(orig_body.len() - sel_pos - 1);
+            let mut mi = 0usize;
+            for (pos, inst) in orig_body.into_iter().enumerate() {
+                if pos == sel_pos {
+                    continue;
+                }
+                if mi < move_set.len() && move_set[mi] == pos {
+                    read_body.push(inst);
+                    mi += 1;
+                } else if pos < sel_pos {
+                    pre_body.push(inst);
+                } else {
+                    post_body.push(inst);
+                }
+            }
+
+            self.blocks[b].body = pre_body;
+            self.blocks[b].term = Some(Term::CondBr(in_heap, join_blk, read_blk));
+            self.blocks[read_blk].body = read_body;
+            self.blocks[read_blk].term = Some(Term::Br(join_blk));
+
+            let ty = self.insts[sel as usize].ty;
+            let phi = self.phi(join_blk, ty);
+            self.set_phi(phi, vec![(offset, b), (shift_val, read_blk)]);
+            total_uses.resize(self.insts.len(), 0);
+            phi_repl.resize(self.insts.len(), None);
+            phi_repl[sel as usize] = Some(phi);
+
+            self.blocks[join_blk].body = post_body;
+            self.blocks[join_blk].term = orig_term;
+            if let Some(term) = orig_term {
+                let succs = successors(Some(term));
+                for (si, &succ) in succs.iter().enumerate() {
+                    if succs[..si].contains(&succ) {
+                        continue;
+                    }
+                    self.join_from(succ, b, join_blk);
+                }
+            }
+            for l in &mut self.limited {
+                if *l == b {
+                    *l = join_blk;
+                }
+            }
+            any_changed = true;
+            // Continue scanning `join_blk` (appended at end) in subsequent iterations.
+            b += 1;
+        }
+
+        if any_changed {
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&phi_repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&phi_repl, v));
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        if any_changed
+            && whole
+            && let Err(e) = self.check_blocks()
+        {
+            panic!("SHIFT_OPT: {e}");
+        }
+        any_changed
+    }
+
     /// The joins of block `to` that took a value from block `from` take it
     /// from block `instead`.
     fn join_from(&mut self, to: usize, from: usize, instead: usize) {
@@ -3464,6 +3864,7 @@ mod tests {
                 passes: EDGE_BLOCKS,
                 edge_level: 1,
                 guard_level: 0,
+                shift_level: 0,
             },
         ] {
             let mut k = kit();
@@ -3662,6 +4063,7 @@ mod tests {
                 passes: EDGE_BLOCKS,
                 edge_level: 2,
                 guard_level: 0,
+                shift_level: 0,
             },
         );
         assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == join && f == other));
@@ -5460,6 +5862,7 @@ mod tests {
             passes: GUARD_RUNS,
             edge_level: 0,
             guard_level: 1,
+            shift_level: 0,
         };
         k.m.optimise(ALL, &extra);
         // `inner` should be eliminated: only 1 select (`outer`) remains, reading `add(x, 3)`.
@@ -5496,6 +5899,7 @@ mod tests {
             passes: GUARD_RUNS,
             edge_level: 0,
             guard_level: 1,
+            shift_level: 0,
         };
         k.m.optimise(ALL, &extra);
         let selects = k.m.blocks[k.b]
@@ -5532,6 +5936,7 @@ mod tests {
             passes: GUARD_RUNS,
             edge_level: 0,
             guard_level: 1,
+            shift_level: 0,
         };
         k.m.optimise(ALL, &extra);
         assert!(
@@ -5588,6 +5993,7 @@ mod tests {
             passes: GUARD_RUNS,
             edge_level: 0,
             guard_level: 2,
+            shift_level: 0,
         };
         k.m.optimise(ALL, &extra);
         assert!(
@@ -5642,6 +6048,7 @@ mod tests {
                 p.set(Some(crate::emit::phase4::Phase4 {
                     edge_blocks: 0,
                     guard_runs: 1,
+                    shift_opt: 0,
                 }))
             });
             let mut g1 = crate::emit::translate(&bytes).expect("translate guard_runs=1");
@@ -5649,6 +6056,7 @@ mod tests {
                 p.set(Some(crate::emit::phase4::Phase4 {
                     edge_blocks: 0,
                     guard_runs: 2,
+                    shift_opt: 0,
                 }))
             });
             let mut g2 = crate::emit::translate(&bytes).expect("translate guard_runs=2");
@@ -5664,6 +6072,234 @@ mod tests {
                 100.0 * (g1.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
                 g2.dxil.len(),
                 100.0 * (g2.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
+            );
+        }
+    }
+
+    /// Helper: builds a realistic `SLOT_SHIFTS` (`t253, space1`) load + `in_heap` select,
+    /// returning `(module, entry, slot_shift_select, umin_fn, writes_fn, slot_word)`.
+    fn build_slot_shift_fixture() -> (Module, usize, V, V, V, V) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i8t = k.m.int(8);
+        let i1t = k.m.int(1);
+        let f32t = k.m.float();
+        let i8_ptr = k.m.ptr(i8t);
+        let handle = k.m.named_struct("dx.types.Handle", vec![i8_ptr]);
+        let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret = k.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        let (k0, k2, k4, k31, k40, k139, k216, k217, k_max_slot) = (
+            k.m.i32(0),
+            k.m.i32(2),
+            k.m.i32(4),
+            k.m.i32(31),
+            k.m.i32(40),
+            k.m.i32(139),
+            k.m.i32(216),
+            k.m.i32(217),
+            k.m.i32(2_097_151),
+        );
+        let k_slot_shifts = k.m.i32(u32::from(SLOT_SHIFTS));
+        let k_space = k.m.i32(ROOT_CBV_SPACE);
+        let k_srv_cls = k.m.i8(0);
+        let k_false = k.m.bool(false);
+        let k_mask1 = k.m.i8(1);
+        let k_undef = k.m.undef(i32t);
+        let bind = k.m.aggregate(bind_ty, &[k_slot_shifts, k_slot_shifts, k_space, k_srv_cls]);
+        let k11 = k.m.i32(11);
+        let props = k.m.aggregate(props_ty, &[k11, k0]);
+
+        let create_bind = k.m.dx_op(
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            handle,
+            i32t,
+            &[bind, k_slot_shifts, k_false],
+        );
+        let h_undef = k.m.undef(handle);
+        let annotate = k.m.dx_op("annotateHandle", Attr::ReadNone, handle, i32t, &[h_undef, props]);
+        let raw_load = k.m.dx_op(
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ret,
+            i32t,
+            &[h_undef, k0, k_undef, k_mask1, k4],
+        );
+        let umin_fn = k.m.dx_op("binary.i32", Attr::ReadNone, i32t, i32t, &[k0, k0]);
+
+        let slot_word = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let flag = k.m.bin(k.b, Bin::LShr, slot_word, k31);
+        let in_heap = k.m.cmp(k.b, pred::NE, flag, k0);
+        let offset = k.m.bin(k.b, Bin::Shl, slot_word, k4);
+        let h_raw = k.m.call(k.b, create_bind, vec![k217, bind, k_slot_shifts, k_false]);
+        let h = k.m.call(k.b, annotate, vec![k216, h_raw, props]);
+        let clamped_slot = k.m.call(k.b, umin_fn, vec![k40, slot_word, k_max_slot]);
+        let byte = k.m.bin(k.b, Bin::Shl, clamped_slot, k2);
+        let ld = k.m.call(k.b, raw_load, vec![k139, h, byte, k_undef, k_mask1, k4]);
+        let ex = k.m.extract(k.b, ld, 0);
+        let bc = k.m.cast(k.b, Cast::Bitcast, ex, i32t);
+        let shift = k.m.select(k.b, in_heap, offset, bc);
+        let _ = i1t;
+        (k.m, k.b, shift, umin_fn, k.writes, slot_word)
+    }
+
+    #[test]
+    fn shift_opt_level1_elides_in_bounds_umin_and_keeps_overflowing_umin() {
+        let (mut m, b, shift, umin_fn, writes, slot_word) = build_slot_shift_fixture();
+        let (k40, k92, k_big, k_2g, k0, k1, k2) = (
+            m.i32(40),
+            m.i32(92),
+            m.i32(0x20000),
+            m.i32(0x7fff_ffc0),
+            m.i32(0),
+            m.i32(1),
+            m.i32(2),
+        );
+        // 92 + shift <= 0x7fff_005c <= 0x7fff_ffc0 -> MUST be elided.
+        let small_off = m.bin(b, Bin::Add, k92, shift);
+        let clamp_small = m.call(b, umin_fn, vec![k40, small_off, k_2g]);
+        // 0x20000 + shift may exceed 0x7fff_ffc0 -> MUST stay.
+        let big_off = m.bin(b, Bin::Add, k_big, shift);
+        let clamp_big = m.call(b, umin_fn, vec![k40, big_off, k_2g]);
+        // Arbitrary dynamic offset -> MUST stay.
+        let dyn_off = m.bin(b, Bin::Mul, slot_word, k92);
+        let clamp_dyn = m.call(b, umin_fn, vec![k40, dyn_off, k_2g]);
+
+        m.call(b, writes, vec![clamp_small, k0]);
+        m.call(b, writes, vec![clamp_big, k1]);
+        m.call(b, writes, vec![clamp_dyn, k2]);
+        m.terminate(b, Term::Ret);
+
+        let extra = Extra {
+            passes: SHIFT_OPT,
+            edge_level: 0,
+            guard_level: 0,
+            shift_level: 1,
+        };
+        m.optimise(ALL, &extra);
+        let umin_2g_left = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, args)
+                    if m.is_dx_umin(*f, args).is_some_and(|(_, b)| b == k_2g))
+            })
+            .count();
+        assert_eq!(umin_2g_left, 2, "only the 2 potentially-overflowing 2GiB clamps may remain");
+        assert!(matches!(m.blocks[b].term, Some(Term::Ret)), "level 1 must not alter CFG");
+        m.check_blocks().expect("valid after SHIFT_OPT=1");
+        m.write().expect("a whole module");
+    }
+
+    #[test]
+    fn shift_opt_level2_guards_slot_shifts_load_and_elides_umin() {
+        let (mut m, b, shift, umin_fn, writes, _) = build_slot_shift_fixture();
+        let (k40, k92, k_2g, k0) = (m.i32(40), m.i32(92), m.i32(0x7fff_ffc0), m.i32(0));
+        let small_off = m.bin(b, Bin::Add, k92, shift);
+        let clamp_small = m.call(b, umin_fn, vec![k40, small_off, k_2g]);
+        m.call(b, writes, vec![clamp_small, k0]);
+        m.terminate(b, Term::Ret);
+
+        let extra = Extra {
+            passes: SHIFT_OPT,
+            edge_level: 0,
+            guard_level: 0,
+            shift_level: 2,
+        };
+        m.optimise(ALL, &extra);
+        // Entry block must branch on `in_heap` to skip `SLOT_SHIFTS` load.
+        let Some(Term::CondBr(_, join_b, read_b)) = m.blocks[b].term else {
+            panic!("SHIFT_OPT=2 must branch around SLOT_SHIFTS load");
+        };
+        assert!(
+            m.blocks[read_b].body.iter().any(|&i| m.is_slot_shifts_raw_load(i)),
+            "SLOT_SHIFTS rawBufferLoad must live inside the !in_heap branch"
+        );
+        assert_eq!(m.blocks[join_b].phis.len(), 1, "join block must merge shift via phi");
+        let umin_2g_left: usize = m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, args)
+                    if m.is_dx_umin(*f, args).is_some_and(|(_, b)| b == k_2g))
+            })
+            .count();
+        assert_eq!(umin_2g_left, 0, "in-bounds 2GiB clamp must still be elided through the shift phi");
+        m.check_blocks().expect("valid after SHIFT_OPT=2");
+        m.write().expect("a whole module");
+    }
+
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS and D3D12 GPU"]
+    fn validate_shift_opt_on_containers() {
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_nvidia(true);
+        let hashes = [
+            "89a622617919c92a",
+            "6539386abadf88c7",
+            "be6ce5d849d51127",
+            "940c2635dc1312f4",
+            "2dc364df5d3278b8",
+            "34fb51b8a0312e82",
+            "f8425d3c03df62a0",
+            "f133e35efed2a48a",
+            "20b78ee12ecdb57d",
+        ];
+        let mut val = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        )
+        .expect("load dxil.dll");
+        let host = crate::emit::host::Host::new().ok();
+        for hash in hashes {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.cdxil"));
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            crate::emit::phase4::PHASE4_FOR_TEST.with(|p| p.set(Some(crate::emit::phase4::Phase4::default())));
+            let base = crate::emit::translate(&bytes).expect("translate base");
+            crate::emit::phase4::PHASE4_FOR_TEST.with(|p| {
+                p.set(Some(crate::emit::phase4::Phase4 {
+                    edge_blocks: 0,
+                    guard_runs: 0,
+                    shift_opt: 1,
+                }))
+            });
+            let mut s1 = crate::emit::translate(&bytes).expect("translate shift_opt=1");
+            crate::emit::phase4::PHASE4_FOR_TEST.with(|p| {
+                p.set(Some(crate::emit::phase4::Phase4 {
+                    edge_blocks: 0,
+                    guard_runs: 0,
+                    shift_opt: 2,
+                }))
+            });
+            let mut s2 = crate::emit::translate(&bytes).expect("translate shift_opt=2");
+            crate::emit::phase4::PHASE4_FOR_TEST.with(|p| p.set(None));
+            val.validate(&mut s1.dxil)
+                .unwrap_or_else(|e| panic!("{hash} SHIFT_OPT=1 failed dxil.dll validation: {e}"));
+            val.validate(&mut s2.dxil)
+                .unwrap_or_else(|e| panic!("{hash} SHIFT_OPT=2 failed dxil.dll validation: {e}"));
+            let mut gpu_note = String::new();
+            if let Some(h) = &host
+                && s1.stage == crate::native::HwStage::Cs
+            {
+                h.compute_pipeline(&s1)
+                    .unwrap_or_else(|e| panic!("{hash} SHIFT_OPT=1 CreateComputePipelineState failed: {e}"));
+                h.compute_pipeline(&s2)
+                    .unwrap_or_else(|e| panic!("{hash} SHIFT_OPT=2 CreateComputePipelineState failed: {e}"));
+                gpu_note = " [D3D12 PSO OK]".to_owned();
+            }
+            println!(
+                "{hash}: dxil bytes {} -> S1 {} ({:+.1}%) -> S2 {} ({:+.1}%){gpu_note}",
+                base.dxil.len(),
+                s1.dxil.len(),
+                100.0 * (s1.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
+                s2.dxil.len(),
+                100.0 * (s2.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
             );
         }
     }

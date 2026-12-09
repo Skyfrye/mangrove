@@ -730,9 +730,36 @@ impl Plan {
 /// The sites of the program with this hash, checked against `p` (the program as decoded,
 /// without substitution, whose resources `native` describes): `None` when the program is not
 /// listed; otherwise the plan, or the name of the first check that failed.
+///
+/// With `LARP_SOFT_RT` ([`soft_rt`]) no program is listed: every walk stays in its translated
+/// program and runs on the emulated node test (`super::intersect`) in shader code, with no
+/// host ray query, for a card without DXR tier 1.1 (on which the listed programs' queries
+/// cannot be made: their dispatches are dropped). Ported from DelusionalWizard/Delusion
+/// d81f6c1 (LARP-no-rtx-fix).
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<Plan, String>> {
+    if soft_rt() {
+        return None;
+    }
     let entry = TABLE.iter().find(|e| e.hash == hash)?;
     Some(check_all(entry, native, p))
+}
+
+/// Whether `LARP_SOFT_RT` (set, and not `0`) asks for software ray tracing ([`plan`]); read
+/// once. One of [`crate::SWITCHES`], so the shader cache keeps its translations apart. The
+/// layer then builds no host structure (`larp-gpu` `rt`).
+pub fn soft_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SOFT_RT_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| std::env::var_os("LARP_SOFT_RT").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`soft_rt`] on this thread, for a test (`None`: the environment's).
+    static SOFT_RT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A body's instructions in the program as built: from C (block, index) up to J, which is
@@ -3117,3 +3144,137 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
+
+#[cfg(test)]
+mod soft_rt_tests {
+    use super::{SOFT_RT_FOR_TEST, is_rtas_slot, listed};
+    use crate::Container;
+    use crate::emit::by_hash;
+
+    /// The node tests in the program [`super::super::translate`] translates of `bytes`
+    /// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`), with its hash; `None` where it
+    /// does not decode.
+    fn node_tests(bytes: &[u8]) -> Option<(u64, usize)> {
+        let c = Container::parse(bytes).ok()?;
+        let hash = by_hash::hash(&c);
+        let _hash = by_hash::enter_hash(hash);
+        let native = super::super::translated_program(&c).ok()?;
+        let p = crate::spill::build(&native).ok()?;
+        let n = p.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| i.name().starts_with("image_bvh")).count();
+        Some((hash, n))
+    }
+
+    /// The translation of `bytes` with `LARP_SOFT_RT` as `soft`, not from the reuse memo.
+    fn translated(bytes: &[u8], soft: bool) -> Result<super::super::HostShader, crate::ShaderError> {
+        SOFT_RT_FOR_TEST.with(|s| s.set(Some(soft)));
+        let out = super::super::translate_as(bytes, super::super::reuse::Variant::Normal, false);
+        SOFT_RT_FOR_TEST.with(|s| s.set(None));
+        out
+    }
+
+    /// Every program of the corpus with a node test (the title's RT programs: the listed ones,
+    /// the replaced ones and the rest), translated with `LARP_SOFT_RT=1`: it translates where it
+    /// translates without the switch, binds no host structure (no ray query), and passes
+    /// dxil.dll's validation. A listed program binds one without the switch.
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .cdxil shader containers and dxil.dll"]
+    fn soft_rt_translations_validate_on_containers() {
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("read LARP_TEST_CONTAINERS")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+            .collect();
+        files.sort();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(6);
+        // The programs with node tests: (hash, node tests, path).
+        let chunk = files.len().div_ceil(threads).max(1);
+        let mut rt: Vec<(u64, usize, std::path::PathBuf)> = std::thread::scope(|s| {
+            let workers: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        let mut out = Vec::new();
+                        for path in part {
+                            let Ok(bytes) = std::fs::read(path) else { continue };
+                            let found = std::panic::catch_unwind(|| node_tests(&bytes)).ok().flatten();
+                            if let Some((hash, n)) = found
+                                && n > 0
+                            {
+                                out.push((hash, n, path.clone()));
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("scan worker")).collect()
+        });
+        rt.sort();
+        println!("{} containers, {} with node tests", files.len(), rt.len());
+        let chunk = rt.len().div_ceil(threads).max(1);
+        let results: Vec<String> = std::thread::scope(|s| {
+            let workers: Vec<_> = rt
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        let mut val = super::super::validator::Validator::load(
+                            super::super::validator::Validator::default_path().as_deref(),
+                        )
+                        .expect("load dxil.dll");
+                        let mut lines = Vec::new();
+                        for (hash, n, path) in part {
+                            let bytes = std::fs::read(path).expect("read container");
+                            let is_listed = listed(*hash);
+                            let queries = |s: &super::super::HostShader| s.root_srvs.iter().any(|&r| is_rtas_slot(r));
+                            let hard = std::panic::catch_unwind(|| translated(&bytes, false));
+                            let soft = std::panic::catch_unwind(|| translated(&bytes, true));
+                            let hard_line = match &hard {
+                                Ok(Ok(h)) => format!("hard ok queries={}", queries(h)),
+                                Ok(Err(e)) => format!("hard err ({e})"),
+                                Err(_) => "hard panicked".to_owned(),
+                            };
+                            let verdict = match soft {
+                                Ok(Ok(s)) if queries(&s) => "FAIL soft binds a host structure".to_owned(),
+                                Ok(Ok(mut s)) => match val.validate(&mut s.dxil) {
+                                    Ok(()) => format!("ok soft validated ({} bytes)", s.dxil.len()),
+                                    Err(e) => format!("FAIL soft dxil.dll: {}", e.lines().next().unwrap_or("")),
+                                },
+                                Ok(Err(e)) if matches!(hard, Ok(Err(_))) => format!("same soft err as hard ({e})"),
+                                Ok(Err(e)) => format!("FAIL soft err only ({e})"),
+                                Err(_) => "FAIL soft panicked".to_owned(),
+                            };
+                            let hard_fail = is_listed && !matches!(&hard, Ok(Ok(h)) if queries(h));
+                            lines.push(format!(
+                                "{hash:016x} nodes={n} listed={is_listed} {hard_line}: {verdict}{}",
+                                if hard_fail { " (note: listed, no query without the switch)" } else { "" }
+                            ));
+                        }
+                        lines
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("translate worker")).collect()
+        });
+        for line in &results {
+            println!("{line}");
+        }
+        let failed: Vec<&String> = results.iter().filter(|l| l.contains("FAIL")).collect();
+        let validated = results.iter().filter(|l| l.contains("ok soft validated")).count();
+        println!("{validated} of {} validated with LARP_SOFT_RT=1, {} failed", results.len(), failed.len());
+        assert!(!rt.is_empty(), "no program with a node test in {dir}");
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// The switch reads the test override, and the shader cache keys on it.
+    #[test]
+    fn soft_rt_switch() {
+        SOFT_RT_FOR_TEST.with(|s| s.set(Some(true)));
+        assert!(super::soft_rt());
+        SOFT_RT_FOR_TEST.with(|s| s.set(Some(false)));
+        assert!(!super::soft_rt());
+        SOFT_RT_FOR_TEST.with(|s| s.set(None));
+        assert!(crate::SWITCHES.contains(&"LARP_SOFT_RT"));
+    }
+}

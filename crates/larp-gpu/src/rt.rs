@@ -71,6 +71,27 @@
 //! prebuild is the console library's own and the title's memory functions run as they were
 //! ([`crate::bvh`]).
 //!
+//! **Two modes build no host structure** ([`building`]; both off by default; ported from
+//! DelusionalWizard/Delusion d81f6c1, LARP-no-rtx-fix):
+//!
+//! - `LARP_RT=off` ([`switched_off`]): ray tracing switched off. [`Ready`] is still made (on a
+//!   device of tier 1.1), for its empty top level: the calls make nothing as above, and every
+//!   program translated with host ray queries, and every replacement that declares structure
+//!   views, is bound the empty top level ([`structure`], [`show`]). Each query then misses and
+//!   the title's code after it takes its own miss path, as for a ray that hits nothing on the
+//!   console: no RT occlusion, reflection or GI hit, but never stale or unwritten output (the
+//!   dispatches run, and write what a miss writes). Builds, copies, the structures' memory and
+//!   the traversal cost nothing.
+//! - `LARP_SOFT_RT=1` (`larp_shader::emit::sites::soft_rt`, one of `larp_shader::SWITCHES`):
+//!   no program is translated with host ray queries; each keeps its walk of the console's
+//!   structures, run by the emulated node test in shader code, and the replacements that trace
+//!   with hardware queries are left out (`shader_replace`), but for the five whose programs do
+//!   not translate: those trace the empty top level. No other host structure would be read, so
+//!   none is built, as with `LARP_RT=off`. Nothing in this layer builds the
+//!   console's structures either (the builder's calls make nothing and its programs never run,
+//!   [`crate::bvh`]): a walk reads structure memory nothing wrote, whose root reads as zero, so
+//!   every walk finds an empty structure and misses until the console builder runs.
+//!
 //! Each host bottom level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its build reads, and
 //! each host top level an array of one dword an instance: the pool offset of the copy of the
@@ -220,8 +241,39 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// `LARP_RT=off` (or `0`): ray tracing switched off (the module's docs); read once.
+pub(crate) fn switched_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("LARP_RT").is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0"))
+}
+
+/// Whether the title's builder calls get no host structure: with `LARP_RT=off`
+/// ([`switched_off`]), and with `LARP_SOFT_RT` (no program traces one).
+fn builds_none() -> bool {
+    switched_off() || larp_shader::emit::sites::soft_rt()
+}
+
+/// [`ready`] where the title's builder calls get host structures. `None` in the modes that
+/// build none ([`builds_none`]); [`Ready`] is still made at the first call there (its empty
+/// top level is what every query is bound, [`structure`]), and the calls go as without host
+/// ray tracing.
+fn building() -> Option<&'static Ready> {
+    let ready = ready()?;
+    (!builds_none()).then_some(ready)
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    if switched_off() {
+        tracing::info!(
+            "host ray tracing: switched off (LARP_RT=off): no structure is built, every ray query traces an empty              top level and misses (the title's miss path: no RT shadows, reflections or GI hits)"
+        );
+    }
+    if larp_shader::emit::sites::soft_rt() {
+        tracing::warn!(
+            "host ray tracing: LARP_SOFT_RT: the title's walks run in shader code; no host structure is built, and              nothing builds the console's structures, so every walk finds an empty structure and misses"
+        );
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -237,6 +289,11 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        if !larp_shader::emit::sites::soft_rt() {
+            tracing::warn!(
+                "host ray tracing: the programs translated with ray queries cannot be made on this card and their                  dispatches are dropped; LARP_SOFT_RT=1 keeps the title's walks in shader code instead"
+            );
+        }
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -1123,7 +1180,7 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
-    if made().is_none() || len == 0 {
+    if made().is_none() || builds_none() || len == 0 {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
@@ -1441,7 +1498,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
 /// title memory, in which every build is then refused as in no block of ours (counted, said
 /// once), and whose free is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-    if ready().is_none() {
+    if building().is_none() {
         return title(size);
     }
     let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
@@ -1485,9 +1542,10 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///   when the write-combined heap owns it, `xmem_bvh_deferred_free_list_flush_q`): counted,
 ///   its record (if any) ends, and the title's function does what it does with it.
 ///
-/// Without host ray tracing nothing here was made, and the title's function runs.
+/// Without host ray tracing, or in a mode that builds none ([`building`]), nothing here was
+/// made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
-    if at == 0 || made().is_none() {
+    if at == 0 || made().is_none() || builds_none() {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
@@ -1905,6 +1963,10 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    // (every listed program does with `LARP_SOFT_RT`: said once at the set-up)
+    if larp_shader::emit::sites::soft_rt() {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2013,7 +2075,7 @@ struct Job {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
-    let Some(ready) = ready() else { return };
+    let Some(ready) = building() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2130,7 +2192,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
-    let Some(ready) = ready() else { return };
+    let Some(ready) = building() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2316,7 +2378,7 @@ fn rehydrate_recipe(job: &Job, inputs: u64, copies_from: usize) -> Option<[u8; 3
 /// copy is a clone, counted by why. The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
-    let Some(ready) = ready() else { return };
+    let Some(ready) = building() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
@@ -2787,7 +2849,7 @@ fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
-    let Some(ready) = ready() else {
+    let Some(ready) = building() else {
         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
         return None;
     };

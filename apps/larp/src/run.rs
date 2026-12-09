@@ -174,6 +174,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     // Last of the hooks: it checks that no other hook stands at its places.
     crate::hooks::protagonist_swap(image.base());
     let late = LateDlls {

@@ -1157,6 +1157,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut tries = 0u32;
+    // From the first yield on: when the read began to wait past its spins
+    // ([`record_waits`]).
+    let mut waiting: Option<std::time::Instant> = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1170,6 +1173,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Some(waiting) = waiting {
+                    let took = waiting.elapsed().as_nanos() as u64;
+                    RECORD_WAITS.with(|w| {
+                        let (n, ns) = w.get();
+                        w.set((n + 1, ns + took));
+                    });
+                }
                 return words;
             }
         }
@@ -1181,6 +1191,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if tries <= READ_SPINS {
             std::hint::spin_loop();
         } else if tries <= READ_SPINS + READ_YIELDS {
+            if waiting.is_none() {
+                waiting = Some(std::time::Instant::now());
+            }
             std::thread::yield_now();
         } else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1196,6 +1209,20 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
     }
+}
+
+thread_local! {
+    /// The calling thread's record reads that waited past their spins for a
+    /// write in their stripe ([`read_record`]) since its start, and the
+    /// nanoseconds of those waits.
+    static RECORD_WAITS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The calling thread's record reads that yielded or slept for a write in
+/// their stripe since its start, and the nanoseconds they waited (the heap
+/// pass's report, `crate::draw`).
+pub(crate) fn record_waits() -> (u64, u64) {
+    RECORD_WAITS.with(std::cell::Cell::get)
 }
 
 /// [`read_record`]: spins for a write in the stripe, then yields of the

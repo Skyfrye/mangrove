@@ -2019,6 +2019,24 @@ struct HeapResolved {
     loop_at: f64,
     picks_watch_n: usize,
     changes_n: usize,
+    /// Host copies the walk made itself (`crate::shadow::made_on_this_thread`;
+    /// not made ahead, `LARP_COPIES_AHEAD`) and their milliseconds; its
+    /// waits for the heap's lock over its records and their milliseconds
+    /// (`crate::descriptor::host::pass_lock_waits`).
+    made_n: u64,
+    made_ms: f64,
+    /// Those by kind (`crate::shadow::MADE_KINDS`: mirrored, owned, taken,
+    /// buffer object, window; then the copies made ahead it took), and
+    /// their microseconds.
+    made_by: [u64; crate::shadow::MADE_KINDS],
+    made_by_us: [u64; crate::shadow::MADE_KINDS],
+    waits_n: u64,
+    wait_ms: f64,
+    /// Its reads of slot records that waited past their spins for a write
+    /// in their stripe (`crate::descriptor::record_waits`), and their
+    /// milliseconds.
+    stripe_n: u64,
+    stripe_ms: f64,
 }
 
 /// The heap buffer views pass's look at the slots of `host` (the host heap
@@ -2118,6 +2136,9 @@ fn heap_resolve(
     let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     let (mut t_mirror, mut t_copy) = (0f64, 0f64);
     let loop_at = started.elapsed().as_secs_f64() * 1e3;
+    let made_before = crate::shadow::made_on_this_thread();
+    let waits_before = crate::descriptor::host::pass_lock_waits();
+    let stripe_before = crate::descriptor::record_waits();
     for (n, &index) in slots.iter().enumerate() {
         // (A pass ahead whose heap is being dropped: its picks go with it.)
         if ahead && stop() {
@@ -2218,7 +2239,32 @@ fn heap_resolve(
             picks.put(index, now);
         }
     }
-    Some(HeapResolved { slots, all, full_why, why, t_mirror, t_copy, loop_at, picks_watch_n, changes_n })
+    let made = crate::shadow::made_on_this_thread();
+    let made_by: [u64; crate::shadow::MADE_KINDS] = std::array::from_fn(|k| made.0[k] - made_before.0[k]);
+    let made_by_us: [u64; crate::shadow::MADE_KINDS] = std::array::from_fn(|k| (made.1[k] - made_before.1[k]) / 1000);
+    let made_n: u64 = made_by[..crate::shadow::MADE_PREMADE].iter().sum();
+    let made_ns: u64 = (0..crate::shadow::MADE_PREMADE).map(|k| made.1[k] - made_before.1[k]).sum();
+    let waits = crate::descriptor::host::pass_lock_waits();
+    let stripe = crate::descriptor::record_waits();
+    Some(HeapResolved {
+        slots,
+        all,
+        full_why,
+        why,
+        t_mirror,
+        t_copy,
+        loop_at,
+        picks_watch_n,
+        changes_n,
+        made_n,
+        made_ms: made_ns as f64 / 1e6,
+        made_by,
+        made_by_us,
+        waits_n: waits.0 - waits_before.0,
+        wait_ms: (waits.1 - waits_before.1) as f64 / 1e6,
+        stripe_n: stripe.0 - stripe_before.0,
+        stripe_ms: (stripe.1 - stripe_before.1) as f64 / 1e6,
+    })
 }
 
 /// `LARP_HEAP_AHEAD=1` (port-gellhorn 5655326): a thread of the layer's own
@@ -2296,6 +2342,10 @@ fn heap_passes_ahead() {
         HEAP_AHEAD_COUNTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
+
+/// Host copies the frame's heap passes made themselves since the start (not
+/// made ahead, `LARP_COPIES_AHEAD`), and their microseconds.
+pub(crate) static HEAP_PASS_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Heap passes that found the last one still running and refreshed its spans
 /// instead of waiting (`heap_buffers`).
@@ -4475,8 +4525,25 @@ impl State {
                 }
             });
         }
-        let Some(HeapResolved { slots, all, full_why, why, t_mirror, t_copy, loop_at, picks_watch_n, changes_n }) =
-            heap_resolve(heap, host, picks, started, false, &|| false)
+        let Some(HeapResolved {
+            slots,
+            all,
+            full_why,
+            why,
+            t_mirror,
+            t_copy,
+            loop_at,
+            picks_watch_n,
+            changes_n,
+            made_n,
+            made_ms,
+            made_by,
+            made_by_us,
+            waits_n,
+            wait_ms,
+            stripe_n,
+            stripe_ms,
+        }) = heap_resolve(heap, host, picks, started, false, &|| false)
         else {
             return Some(gpu);
         };
@@ -4512,13 +4579,30 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_PASS_MADE[0].fetch_add(made_n, Ordering::Relaxed);
+        HEAP_PASS_MADE[1].fetch_add((made_ms * 1e3) as u64, Ordering::Relaxed);
         if started.elapsed().as_millis() >= 20 {
+            // The copies made ahead since the start (`LARP_COPIES_AHEAD`):
+            // views sent and dropped, the thread's milliseconds, what each
+            // ask came to (`crate::shadow::AheadWhy`: made, kept aside, had
+            // one, outside buffers, fed heap, kind not made ahead, raced, not
+            // kept, failed) and the copies kept aside let go untaken; and the
+            // copies the passes made themselves since the start, with their
+            // milliseconds.
+            let ahead = crate::shadow::AHEAD_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            let ahead_why = crate::shadow::AHEAD_WHY.each_ref().map(|c| c.load(Ordering::Relaxed));
+            let ahead_expired = crate::shadow::AHEAD_EXPIRED.load(Ordering::Relaxed);
+            let pass_made = HEAP_PASS_MADE.each_ref().map(|c| c.load(Ordering::Relaxed));
             tracing::info!(
                 slots = slots.len(), all, passes = full_why.0, changes_lost = full_why.1, releases_lost = full_why.2,
                 frame, ms = started.elapsed().as_millis(), resolved_ms, spans_ms = refresh_at - resolved_ms,
                 refresh_ms = started.elapsed().as_secs_f64() * 1e3 - refresh_at, copies = spans.len(), mb = bytes >> 20,
                 unwatched_n, unwatched_mb = unwatched_bytes >> 20, why = ?why, mirror_ms = t_mirror * 1e3, copy_ms = t_copy * 1e3, gather_ms = loop_at, by_watch = picks_watch_n, changes_n,
                 lock_ms, drop_ms, drops_apart = drops_apart(),
+                made_n, made_ms, made_by = ?made_by, made_by_us = ?made_by_us, waits_n, wait_ms, stripe_n, stripe_ms,
+                ahead_on = crate::shadow::copies_ahead_on(), ahead = ?&ahead[..2], ahead_ms = ahead[2] / 1000,
+                ahead_why = ?ahead_why, ahead_expired,
+                pass_made_n = pass_made[0], pass_made_ms = pass_made[1] / 1000,
                 "heap pass (buffer views picked by index): a slow one"
             );
         }

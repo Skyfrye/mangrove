@@ -4695,6 +4695,20 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
 fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+    lookup_as(address, len, end, false, &mut AheadWhy::Made)
+}
+
+/// [`lookup`]; `ahead`: a making ahead of the asks ([`make_ahead`]), which
+/// answers `None` and says in `why` what it did. A copy whose storing reads
+/// nothing of title memory and queues no upload (a mirrored copy, a copy of
+/// memory the GPU owns that is not a taken buffer) it stores in the table
+/// as the ask would; a buffer object's copy and a taken buffer's it makes
+/// and keeps aside ([`PREMADE`]) for the ask, which stores it with its first
+/// upload as it stores one it makes ([`take_premade`]). Memory outside
+/// buffers, buffers with a copy, the fed heap, readbacks and copies placed in
+/// the alias pool are left to the ask.
+#[track_caller]
+fn lookup_as(address: u64, len: u64, end: u64, ahead: bool, why: &mut AheadWhy) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -4706,8 +4720,19 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, entry)) = holding_entry(&map, address, end) else {
+                if ahead {
+                    *why = AheadWhy::Outside;
+                    return None;
+                }
                 return missed(map, address, end, len);
             };
+            // A copy there already (or one of a buffer object that left its
+            // class, which its next ask replaces), or one kept aside for the
+            // ask: nothing made ahead.
+            if ahead && (entry.shadow.is_some() || premade_for(key)) {
+                *why = AheadWhy::Had;
+                return None;
+            }
             if let Some(shadow) = &entry.shadow {
                 // Static/fed/owned/mirrored entries without a buffer object stand
                 // until `BUFFERS` is opened (`OPENED` bumps); keep them in TLS so
@@ -4764,19 +4789,63 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 }
                 _ => Plan::Mirrored,
             };
+            // Ahead, stored: copies whose storing neither reads title
+            // memory nor queues an upload, a mirrored copy (its bytes come at
+            // each refresh, as for one made at the ask) and a copy of memory
+            // the GPU owns that is not a taken buffer (made zeroed or in its
+            // pool, written only by the card). Kept aside ([`PREMADE`]): a
+            // buffer object's copy and a taken buffer's, which the ask
+            // stores with their first upload, as it would one it made.
+            if ahead {
+                match plan {
+                    Plan::Mirrored => {}
+                    Plan::Owned if !entry.taken && !crate::regions::in_taken(key.0 as usize, bytes as usize) => {}
+                    Plan::Owned | Plan::Uploaded(_) if premade_on() => {}
+                    Plan::Fed(..) => {
+                        *why = AheadWhy::Fed;
+                        return None;
+                    }
+                    _ => {
+                        *why = AheadWhy::Kind;
+                        return None;
+                    }
+                }
+            }
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
-        // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
+        let kind = made_kind(&plan, key.0, bytes);
+        // Kept aside ahead: made with no lock held, stored by the ask.
+        if ahead && kind >= MADE_TAKEN {
+            let making = std::time::Instant::now();
+            let copy = match plan {
+                Plan::Uploaded(object) => Shadow::uploaded_copy(object),
+                _ => Shadow::owned_copy(key.0, bytes, false),
+            };
+            made_here(kind, making.elapsed());
+            let Some(copy) = copy else {
+                *why = AheadWhy::Failed;
+                return None;
+            };
+            *why = put_premade(key, seen.end, Arc::new(copy));
+            return None;
+        }
+        // Made with no lock held; for an ask, the copy made ahead if one fits.
+        let premade = if ahead { None } else { take_premade(key, &plan, &seen) };
+        let making = (premade.is_none() && !matches!(plan, Plan::Fed(..))).then(std::time::Instant::now);
+        let copy = match (premade, plan) {
+            (Some(copy), _) => copy,
+            (None, Plan::Uploaded(object)) => Arc::new(Shadow::uploaded_copy(object)?),
+            (None, Plan::Owned) => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            (None, Plan::Fed(from, to)) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
             },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+            (None, Plan::Mirrored) => Arc::new(mirrored(key.0, bytes)?),
         };
+        if let Some(making) = making {
+            made_here(kind, making.elapsed());
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4792,6 +4861,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 lost(copy);
                 continue 'ask;
             };
+            // Ahead: another thread's copy stands, and a copy whose storing
+            // would read title memory or queue an upload (a close said so
+            // since the plan) is left to the ask.
+            if ahead
+                && (entry.shadow.is_some()
+                    || copy.uploaded.is_some()
+                    || copy.readback.is_some()
+                    || (entry.taken && entry.upload && copy.taken))
+            {
+                drop(map);
+                lost(copy);
+                *why = AheadWhy::Raced;
+                return None;
+            }
             // An uploaded copy of a buffer object that left its class is
             // replaced; any other copy another thread stored is the answer.
             let stale = !seen.in_class && entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some());
@@ -4854,6 +4937,294 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             note_small(&copy);
             return Some(copy);
         }
+    }
+}
+
+/// The kinds of copy [`lookup`] and [`loose`] make, counted by the thread
+/// that made them ([`made_on_this_thread`]): a mirrored copy, a copy of
+/// memory the GPU owns, of a taken buffer (memory the GPU owns whose bytes
+/// the CPU may write, uploaded), of a buffer object (`crate::bufobj`), a
+/// window outside buffers; and the copies an ask took made ahead
+/// ([`take_premade`]), whose making it did not pay.
+pub(crate) const MADE_MIRRORED: usize = 0;
+pub(crate) const MADE_OWNED: usize = 1;
+pub(crate) const MADE_TAKEN: usize = 2;
+pub(crate) const MADE_OBJECT: usize = 3;
+pub(crate) const MADE_WINDOW: usize = 4;
+pub(crate) const MADE_PREMADE: usize = 5;
+pub(crate) const MADE_KINDS: usize = 6;
+/// (The fed heap's: not counted.)
+const MADE_FED: usize = MADE_KINDS;
+
+/// The kind of copy `plan` makes for the title buffer `[start, start + bytes)`.
+fn made_kind(plan: &Plan, start: u64, bytes: u64) -> usize {
+    match plan {
+        Plan::Mirrored => MADE_MIRRORED,
+        Plan::Owned if crate::regions::in_taken(start as usize, bytes as usize) => MADE_TAKEN,
+        Plan::Owned => MADE_OWNED,
+        Plan::Uploaded(_) => MADE_OBJECT,
+        Plan::Fed(..) => MADE_FED,
+    }
+}
+
+thread_local! {
+    /// The copies made on this thread since its start by kind ([`MADE_KINDS`]),
+    /// and the nanoseconds their making took.
+    static MADE_HERE: std::cell::Cell<([u64; MADE_KINDS], [u64; MADE_KINDS])> =
+        const { std::cell::Cell::new(([0; MADE_KINDS], [0; MADE_KINDS])) };
+}
+
+fn made_here(kind: usize, took: std::time::Duration) {
+    if kind >= MADE_KINDS {
+        return;
+    }
+    MADE_HERE.with(|m| {
+        let (mut n, mut ns) = m.get();
+        n[kind] += 1;
+        ns[kind] += took.as_nanos() as u64;
+        m.set((n, ns));
+    });
+}
+
+/// The copies made on the calling thread since its start by kind
+/// ([`MADE_KINDS`]), and the nanoseconds their making took (the heap pass's
+/// report, `crate::draw`).
+pub(crate) fn made_on_this_thread() -> ([u64; MADE_KINDS], [u64; MADE_KINDS]) {
+    MADE_HERE.with(std::cell::Cell::get)
+}
+
+/// What [`make_ahead`] did with an ask, as an index of [`AHEAD_WHY`]: made
+/// and stored a copy; made one and kept it aside for the ask ([`PREMADE`]);
+/// found a copy there (or one kept aside); found no buffer holding the
+/// range (memory outside buffers, the first 64 KiB, a piece); the fed heap;
+/// a kind it does not make ahead; another thread stored a copy first (or
+/// the buffer changed meanwhile); kept none aside (a readback's, one placed
+/// in the alias pool, or the store full); the making failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AheadWhy {
+    Made = 0,
+    Premade,
+    Had,
+    Outside,
+    Fed,
+    Kind,
+    Raced,
+    NotKept,
+    Failed,
+}
+
+/// The asks of [`make_ahead`] since the start by [`AheadWhy`].
+pub(crate) static AHEAD_WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Makes the copy of the title buffer holding `[address, address + len)`
+/// ahead of the ask that will need it (the buffer view of a heap slot the
+/// title wrote, made by the next draw or heap pass that reads it), with no
+/// read of title memory and no upload ([`lookup_as`]): the same copy the ask
+/// would make, made earlier, by another thread. A mirrored copy's bytes are
+/// what the ask brings up to date, as for a copy made at the ask; memory the
+/// GPU owns is made zeroed (or in its pool) either way; a buffer object's
+/// and a taken buffer's copy is kept aside, and the ask that stores it
+/// sends its first upload, from title memory as it is then.
+pub(crate) fn make_ahead(address: u64, len: u64) -> AheadWhy {
+    let Some(end) = address.checked_add(len.max(1)) else { return AheadWhy::Outside };
+    if address < NULL_PAGE || crate::pieces::holds(address, len) {
+        return AheadWhy::Outside;
+    }
+    let mut why = AheadWhy::Made;
+    lookup_as(address, len, end, true, &mut why);
+    why
+}
+
+/// `LARP_COPIES_AHEAD_KEPT` (on by default; `=0` off, with
+/// `LARP_COPIES_AHEAD` on): the copies of buffer objects and taken buffers
+/// are made ahead too and kept aside ([`PREMADE`]) for the ask that needs
+/// them, which stores them and sends their first upload as it does for one
+/// it makes. Said once.
+fn premade_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPIES_AHEAD_KEPT").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "LARP_COPIES_AHEAD_KEPT: copies of buffer objects and taken buffers made ahead too and kept aside for \
+             the ask, which stores them with their first upload (=0: made by the ask)"
+        );
+        on
+    })
+}
+
+/// A copy made ahead and kept aside for the ask of its title buffer
+/// ([`lookup_as`]): the entry's end when it was made, the frame it was made
+/// in.
+struct Premade {
+    end: u64,
+    frame: u64,
+    copy: Arc<Shadow>,
+}
+
+/// The copies kept aside, by the key of their title buffer's entry. A copy
+/// is taken by the ask whose plan it fits ([`take_premade`]); one not taken
+/// within [`PREMADE_FRAMES`] frames is let go by the thread of the copies
+/// made ahead ([`expire_premade`]).
+static PREMADE: Mutex<Option<std::collections::HashMap<(u64, usize), Premade>>> = Mutex::new(None);
+
+/// Frames a copy is kept aside at most.
+const PREMADE_FRAMES: u64 = 8;
+/// Copies kept aside at most.
+const PREMADE_MOST: usize = 4096;
+
+/// Whether a copy is kept aside for the entry `key`.
+fn premade_for(key: (u64, usize)) -> bool {
+    PREMADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key))
+}
+
+/// Keeps `copy` aside for the entry `key` (ending at `end`) unless it is a
+/// readback's, placed in the alias pool, or the store is full.
+fn put_premade(key: (u64, usize), end: u64, copy: Arc<Shadow>) -> AheadWhy {
+    if copy.readback.is_some() || crate::poolheap::resource_placement(&copy.buffer) != 0 {
+        lost(copy);
+        return AheadWhy::NotKept;
+    }
+    let frame = crate::frame::current();
+    let mut guard = PREMADE.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = guard.get_or_insert_with(Default::default);
+    if kept.len() >= PREMADE_MOST || kept.contains_key(&key) {
+        drop(guard);
+        lost(copy);
+        return AheadWhy::NotKept;
+    }
+    kept.insert(key, Premade { end, frame, copy });
+    AheadWhy::Premade
+}
+
+/// The copy kept aside for the entry `key` if it is the one `plan` makes for
+/// the entry as `seen`: of the same end, a buffer object's copy of the same
+/// object, or a copy of memory the GPU owns made as `Shadow::owned_copy`
+/// makes it now (taken or not alike, no readback). Taken out either way; a
+/// copy that does not fit is let go.
+fn take_premade(key: (u64, usize), plan: &Plan, seen: &Seen) -> Option<Arc<Shadow>> {
+    if !matches!(plan, Plan::Uploaded(_) | Plan::Owned) {
+        return None;
+    }
+    let premade = {
+        let mut kept = PREMADE.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_mut().filter(|k| !k.is_empty())?.remove(&key)?
+    };
+    let copy = premade.copy;
+    let bytes = seen.end - key.0;
+    let fits = premade.end == seen.end
+        && match plan {
+            Plan::Uploaded(object) => copy.uploaded.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)),
+            Plan::Owned => {
+                let taken = crate::regions::in_taken(key.0 as usize, bytes as usize);
+                copy.uploaded.is_none()
+                    && copy.owned
+                    && !copy.window
+                    && copy.taken == taken
+                    && copy.readback.is_none()
+                    && (!taken || crate::copyback::readbacks::of(key.0 as usize, bytes as usize).is_none())
+            }
+            _ => false,
+        };
+    if !fits {
+        lost(copy);
+        return None;
+    }
+    made_here(MADE_PREMADE, std::time::Duration::ZERO);
+    Some(copy)
+}
+
+/// Lets go of the copies kept aside past [`PREMADE_FRAMES`] frames (on the
+/// thread of the copies made ahead, with the store let go).
+fn expire_premade() {
+    let frame = crate::frame::current();
+    let gone: Vec<Premade> = {
+        let mut kept = PREMADE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(kept) = kept.as_mut().filter(|k| !k.is_empty()) else { return };
+        let old: Vec<(u64, usize)> =
+            kept.iter().filter(|(_, p)| frame > p.frame + PREMADE_FRAMES).map(|(k, _)| *k).collect();
+        old.into_iter().filter_map(|k| kept.remove(&k)).collect()
+    };
+    AHEAD_EXPIRED.fetch_add(gone.len() as u64, Ordering::Relaxed);
+    for premade in gone {
+        lost(premade.copy);
+    }
+}
+
+/// Copies kept aside and let go untaken since the start.
+pub(crate) static AHEAD_EXPIRED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_COPIES_AHEAD` (on by default; `=0` off): the host copies of the
+/// buffers that buffer views the title writes into its view heaps read are
+/// made on a thread of the layer's own as the views are written
+/// ([`ahead_of_view`], [`make_ahead`]), not by the heap pass or draw that
+/// first reads the view. At a camera cut the title writes 1,000-7,000 such
+/// views and up to some 300 of them need a copy made: committed or placed
+/// buffers of 64 KiB and more, 0.1-0.3 ms each, which the heap pass
+/// (buffer views picked by index) made one by one on the recording thread
+/// (`crate::draw`; 80-93% of its view making, the frames over 50 ms of the
+/// opening cutscene). Buffer objects' and taken buffers' copies are kept
+/// aside for their ask (`LARP_COPIES_AHEAD_KEPT`). Said once.
+pub(crate) fn copies_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPIES_AHEAD").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "LARP_COPIES_AHEAD: host copies of the buffers the title's heap buffer views read made on a thread of their              own as the views are written, not by the heap pass that first reads them (=0: by the pass, as before)"
+        );
+        on
+    })
+}
+
+/// Asks waiting for the thread of [`copies_ahead_on`] at most: past it an
+/// ask is dropped (its copy is made by the pass that needs it, as before).
+const AHEAD_QUEUE: usize = 1 << 16;
+
+/// Copies made ahead since the start: asks sent, asks dropped (the queue
+/// full), and the microseconds the thread worked (what each ask came to:
+/// [`AHEAD_WHY`]).
+pub(crate) static AHEAD_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The title wrote the buffer view `[address, address + len)` reads into a
+/// heap slot ([`copies_ahead_on`]): its copy is made on the thread of the
+/// copies made ahead, if it needs one. Sends and returns; drops the ask if
+/// the thread is behind by [`AHEAD_QUEUE`].
+pub(crate) fn ahead_of_view(address: u64, len: u64) {
+    static TO: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<(u64, u64)>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::sync_channel::<(u64, u64)>(AHEAD_QUEUE);
+        std::thread::Builder::new()
+            .name("larp copies ahead".into())
+            .spawn(move || copies_ahead(take))
+            .map_err(|e| tracing::warn!("host copies ahead: no thread ({e}); copies are made by the asks, as before"))
+            .ok()
+            .map(|_| send)
+    });
+    let Some(to) = to else { return };
+    AHEAD_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    if to.try_send((address, len)).is_err() {
+        AHEAD_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The thread of the copies made ahead: takes what is sent, the same range
+/// once a batch, and makes each copy needed ([`make_ahead`]).
+fn copies_ahead(take: std::sync::mpsc::Receiver<(u64, u64)>) {
+    crate::host::frame_thread();
+    let mut batch: Vec<(u64, u64)> = Vec::new();
+    while let Ok(first) = take.recv() {
+        batch.clear();
+        batch.push(first);
+        batch.extend(take.try_iter().take(AHEAD_QUEUE));
+        batch.sort_unstable();
+        batch.dedup();
+        let started = std::time::Instant::now();
+        for &(address, len) in &batch {
+            AHEAD_WHY[make_ahead(address, len) as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        expire_premade();
+        AHEAD_COUNTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -5103,9 +5474,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
     // buffer and texture objects only).
+    let making = std::time::Instant::now();
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        made_here(MADE_WINDOW, making.elapsed());
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
@@ -5146,6 +5519,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
+    made_here(MADE_WINDOW, making.elapsed());
     note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
@@ -5282,5 +5656,42 @@ mod snapshot_pool_tests {
         assert_eq!(parse_snapshot_pool_cap(Some("0"), true), None);
         assert_eq!(parse_snapshot_pool_cap(Some("none"), true), None);
         assert_eq!(parse_snapshot_pool_cap(Some("64"), false), Some(64 << 20));
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{AHEAD_WHY, AheadWhy, LOOSE, copies_ahead, make_ahead};
+    use std::sync::atomic::Ordering;
+
+    /// Memory no title buffer holds, the first 64 KiB and a range past the
+    /// address space get no copy made ahead, and no window outside buffers
+    /// is made for them: the ask that needs one makes it, as before
+    /// (`LARP_COPIES_AHEAD`).
+    #[test]
+    fn nothing_is_made_ahead_outside_buffers() {
+        let windows = LOOSE.lock().unwrap().len();
+        assert_eq!(make_ahead(0x7ff1_2340_0000, 0x1000), AheadWhy::Outside);
+        assert_eq!(make_ahead(0x7ff1_2340_0000, 0), AheadWhy::Outside);
+        assert_eq!(make_ahead(0x20, 0x100), AheadWhy::Outside);
+        assert_eq!(make_ahead(u64::MAX - 4, 0x100), AheadWhy::Outside);
+        assert_eq!(LOOSE.lock().unwrap().len(), windows);
+    }
+
+    /// The thread of the copies made ahead takes what was sent and asks for
+    /// each range once a batch, and ends when no sender is left.
+    #[test]
+    fn the_thread_asks_for_each_range_once_a_batch() {
+        let count = || AHEAD_WHY.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let before = count();
+        let (send, take) = std::sync::mpsc::sync_channel(8);
+        for ask in [(0x7ff2_0000_0000, 64), (0x7ff2_0000_0000, 64), (0x7ff2_0001_0000, 64)] {
+            send.send(ask).unwrap();
+        }
+        drop(send);
+        copies_ahead(take);
+        let after = count();
+        assert_eq!(after[AheadWhy::Made as usize] - before[AheadWhy::Made as usize], 0, "made");
+        assert_eq!(after[AheadWhy::Outside as usize] - before[AheadWhy::Outside as usize], 2, "asks outside buffers");
     }
 }

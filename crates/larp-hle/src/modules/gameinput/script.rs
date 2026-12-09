@@ -16,6 +16,9 @@
 //!         | +<after>[,<after>]: once every step above it has happened, and
 //!           <after> (f<frames> frames begun, <seconds>s) since the last
 //!           step happened; both must pass where both are given
+//!         | <when>!d<draws>: as <when>, but left out if by then the host
+//!           draws <draws> a frame (the world is up): start-screen presses
+//!           that must not reach the world
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         tap <button>            down, up once two frames more have
 //!                                 begun: held through one whole frame of
@@ -84,6 +87,8 @@ enum What {
 struct Step {
     when: When,
     what: What,
+    /// Left out if, when due, the host draws this many a frame.
+    unless: Option<u64>,
 }
 
 fn button_name(bit: u32) -> &'static str {
@@ -190,7 +195,16 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let (first, unless) = match first.split_once('!') {
+            Some((w, u)) => match u.strip_prefix('d').and_then(|d| d.parse().ok()) {
+                Some(d) => (w, Some(d)),
+                None => {
+                    return Err((i + 1, format!("bad `!d<draws>` in `{first}`")));
+                }
+            },
+            None => (*first, None),
+        };
+        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what, unless }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
@@ -260,6 +274,15 @@ impl Scripted {
             };
             if !due {
                 left.push(step);
+                continue;
+            }
+            if step.unless.is_some_and(|d| self.draw_rate.0 >= d as f64) {
+                tracing::info!(
+                    "input script: left out (the host draws {:.0} a frame), {:.1} s: {}",
+                    self.draw_rate.0,
+                    elapsed.as_secs_f64(),
+                    step.what
+                );
                 continue;
             }
             self.last = Some((now, frame));
@@ -425,12 +448,15 @@ mod tests {
     fn relative_steps_and_taps() {
         let steps = parse("110s press MENU\n+f6,0.4s tap DOWN\n+2s tap A # in\n+f3 down B\n").unwrap();
         assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(110)));
-        assert_eq!(steps[1], Step { when: When::After(6, Duration::from_millis(400)), what: What::Tap(DOWN) });
-        assert_eq!(steps[2], Step { when: When::After(0, Duration::from_secs(2)), what: What::Tap(A) });
+        assert_eq!(steps[1], Step { when: When::After(6, Duration::from_millis(400)), what: What::Tap(DOWN), unless: None });
+        assert_eq!(steps[2], Step { when: When::After(0, Duration::from_secs(2)), what: What::Tap(A), unless: None });
         assert_eq!(steps[3].when, When::After(3, Duration::ZERO));
         assert_eq!(parse("d1000 up MENU").unwrap()[0].when, When::Draws(1000));
         assert!(parse("+d1000 up MENU").is_err());
         assert!(parse("++f3 tap A").is_err());
         assert!(parse("+x tap A").is_err());
+        let s = parse("60s!d1000 press A").unwrap()[0];
+        assert_eq!((s.when, s.unless), (When::Seconds(Duration::from_secs(60)), Some(1000)));
+        assert!(parse("60s!x press A").is_err());
     }
 }

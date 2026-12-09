@@ -63,8 +63,26 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
 const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
-/// cameras did not run (a map, a cut-scene), and the camera must not jump.
-const STALE_US: u64 = 100_000;
+/// cameras did not run (a cut-scene, a camera cut), and the camera must not
+/// jump. 350 ms, not 100 (ported from DelusionalWizard/Delusion d81f6c1,
+/// LarpCeption d2f1ae8): a frame or streaming hitch past 100 ms dropped a
+/// whole fast swipe, the camera skipping it. A pause, a menu, the map, F10 or
+/// a focus change never reach this: they release the capture
+/// ([`set_captured`]), which drops the counts on every poll, and raw input
+/// adds none while released; the weapon wheel and the mouse on a stick drop
+/// them too. This bounds only a capture that stays on while the look does
+/// not run.
+const STALE_US: u64 = 350_000;
+/// A second look camera (the orbit and the first-person camera both run while
+/// one blends into the other) gets the counts the first took when it runs in
+/// the same frame of the title (the engine clock, [`ENGINE_TIME_MS`],
+/// unchanged) within [`BLEND_MAX_US`], or within [`BLEND_US`] by the wall
+/// clock alone (also where the engine clock is missing or reads 0). The cap
+/// keeps a clock that stands still from handing the same counts out again
+/// and again (ported from DelusionalWizard/Delusion d81f6c1, LarpCeption
+/// d2f1ae8).
+const BLEND_US: u64 = 2_500;
+const BLEND_MAX_US: u64 = 45_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The title's image when it is [`BUILD`], with the look hook in or not
@@ -78,19 +96,25 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 /// When the look last ran (µs since start), and the block, counts and engine
 /// clock (ms) it took them at: a second camera running its look in the same
-/// frame of the title (the same engine clock), or within 1.5 ms, gets the
-/// same counts. Under load the two cameras' looks of one frame can lie more
-/// than 1.5 ms apart; by the window alone the second (often the camera shown)
+/// frame of the title (the same engine clock) within 45 ms, or within 2.5 ms,
+/// gets the same counts ([`same_tick`]). Under load the two cameras' looks of
+/// one frame can lie more than the window apart; by the window alone (once
+/// 1.5 ms) the second (often the camera shown)
 /// then took only the counts since the first, and the turn came out uneven
 /// (user, 2026-12-08: "the mouse camera feels weird").
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static LATCH: std::sync::Mutex<(usize, u64, i32, i32, Option<u32>)> = std::sync::Mutex::new((0, 0, 0, 0, None));
-/// Second-camera looks since the last count line: within 1.5 ms; later but in
-/// the same frame (shared by the engine clock, split by the window alone).
+/// Second-camera looks since the last count line: within [`BLEND_US`]; later
+/// but in the same frame (shared by the engine clock, split by the window
+/// alone).
 static SHARED_IN_WINDOW: AtomicU32 = AtomicU32::new(0);
 static SHARED_BY_FRAME: AtomicU32 = AtomicU32::new(0);
 /// The window raw input was registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// The dedicated raw input thread owns the mouse's `WM_INPUT` ([`start_raw_thread`]).
+static RAW_THREAD: AtomicBool = AtomicBool::new(false);
+/// [`start_raw_thread`] was tried (once a run).
+static RAW_THREAD_TRIED: AtomicBool = AtomicBool::new(false);
 /// The mouse moves a stick now (`gameinput::mnk`: getting into a vehicle, a stick-drag key
 /// held): the look takes none of its counts ([`take_stick_counts`] does) and the title's own
 /// look deltas are held at zero, so the camera stays still.
@@ -291,19 +315,45 @@ fn take_delta(block: usize) -> (i32, i32) {
     let frame_ms = engine_ms();
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy, last_ms) = *latch;
-    if last_block != 0 && block != last_block {
-        let in_window = now.saturating_sub(last_us) < 1_500;
-        let same_frame = frame_ms.is_some() && frame_ms == last_ms;
-        if in_window || same_frame {
-            (if in_window { &SHARED_IN_WINDOW } else { &SHARED_BY_FRAME }).fetch_add(1, Ordering::Relaxed);
-            count_line(now);
-            return (last_dx, last_dy);
-        }
+    if let Some(shared) = same_tick(block, last_block, frame_ms, last_ms, now.saturating_sub(last_us)) {
+        (match shared {
+            Shared::Window => &SHARED_IN_WINDOW,
+            Shared::Frame => &SHARED_BY_FRAME,
+        })
+        .fetch_add(1, Ordering::Relaxed);
+        count_line(now);
+        return (last_dx, last_dy);
     }
     let dx = RAW_DX.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DX.swap(0, Ordering::AcqRel));
     let dy = RAW_DY.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DY.swap(0, Ordering::AcqRel));
     *latch = (block, now, dx, dy, frame_ms);
     (dx, dy)
+}
+
+/// How a second camera's look shares the last hand-out's counts ([`same_tick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shared {
+    /// Within [`BLEND_US`] by the wall clock.
+    Window,
+    /// Later, but in the same frame by the engine clock (within [`BLEND_MAX_US`]).
+    Frame,
+}
+
+/// Whether a look on `block` belongs to the same frame as the last hand-out
+/// (on `last_block`, `elapsed_us` ago, at the engine clock `last_ms`): it then
+/// gets the same counts. The same camera again never does; an engine clock of
+/// `None` or 0 does not count as a frame.
+fn same_tick(block: usize, last_block: usize, frame_ms: Option<u32>, last_ms: Option<u32>, elapsed_us: u64) -> Option<Shared> {
+    if block == last_block || last_block == 0 || elapsed_us >= BLEND_MAX_US {
+        return None;
+    }
+    if elapsed_us < BLEND_US {
+        return Some(Shared::Window);
+    }
+    match (frame_ms, last_ms) {
+        (Some(now), Some(last)) if now != 0 && now == last => Some(Shared::Frame),
+        _ => None,
+    }
 }
 
 /// The title's engine clock (ms), the same through one frame's update; None
@@ -315,7 +365,7 @@ fn engine_ms() -> Option<u32> {
 }
 
 /// Every 30 s at most (and only when some were shared by the frame): how
-/// many second-camera looks shared a frame's counts, by the 1.5 ms window and
+/// many second-camera looks shared a frame's counts, by the 2.5 ms window and
 /// by the engine clock alone.
 fn count_line(now: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -326,9 +376,9 @@ fn count_line(now: u64) {
     let (window, frame) = (SHARED_IN_WINDOW.swap(0, Ordering::Relaxed), SHARED_BY_FRAME.swap(0, Ordering::Relaxed));
     if frame > 0 {
         tracing::info!(
-            within_1_5_ms = window,
+            within_2_5_ms = window,
             same_frame_later = frame,
-            "mouse aiming: a second camera's look shared the frame's mouse counts (same_frame_later: split by the old 1.5 ms window alone)"
+            "mouse aiming: a second camera's look shared the frame's mouse counts (same_frame_later: split by the 2.5 ms window alone)"
         );
     }
 }
@@ -410,7 +460,9 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
 
 /// A window message for the look: raw input registered for the window the
 /// first time it sends one, and `WM_INPUT`'s counts gathered while
-/// captured. Every message goes on to the window.
+/// captured. Every message goes on to the window. With
+/// `LARP_RAWINPUT_THREAD=1` the mouse's raw input goes to a thread of its own
+/// instead ([`start_raw_thread`]), and the window's `WM_INPUT` is left alone.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
     if !installed() || hwnd.is_null() {
@@ -421,10 +473,115 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     // SAFETY: a plain query.
     let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
-        register_raw(hwnd);
+        // The dedicated thread, tried once when switched on; the game window
+        // where it is off or did not start.
+        let thread = RAW_THREAD.load(Ordering::Acquire)
+            || (raw_thread_wanted() && !RAW_THREAD_TRIED.swap(true, Ordering::Relaxed) && start_raw_thread());
+        if !thread {
+            register_raw(hwnd);
+        }
     }
+    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) && !RAW_THREAD.load(Ordering::Acquire) {
+        raw_input(lparam);
+    }
+}
+
+/// `LARP_RAWINPUT_THREAD`: the mouse's raw input on a thread of its own when
+/// `1`/`on`/`true`/`yes`; off by default (the game window's, as before).
+fn raw_thread_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        std::env::var("LARP_RAWINPUT_THREAD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+unsafe extern "system" fn raw_sink(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
         raw_input(lparam);
+    }
+    // SAFETY: the default handling of our own window's message (for
+    // `WM_INPUT`, the system's cleanup of the input).
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// The mouse's raw input on a thread of its own at the highest priority (a
+/// message-only window, `RIDEV_INPUTSINK`), not behind the game window's
+/// message loop, which runs once a frame: at 30-40 fps a 1000-8000 Hz mouse's
+/// messages waited for it in bursts (ported from DelusionalWizard/Delusion
+/// d81f6c1, LarpCeption d2f1ae8; here off unless `LARP_RAWINPUT_THREAD=1`).
+/// The counts are gathered as before, only while captured; nothing in how they
+/// are scaled or handed out changes. Whether it started.
+fn start_raw_thread() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), &'static str>>(1);
+    let spawned = std::thread::Builder::new().name("larp raw mouse".into()).spawn(move || {
+        // SAFETY: a message-only window of ours on this thread, and its message loop.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class: Vec<u16> = "LarpRawMouse\0".encode_utf16().collect();
+            let wc = wm::WNDCLASSW { lpfnWndProc: Some(raw_sink), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+            if wm::RegisterClassW(&wc) == 0 {
+                let _ = tx.send(Err("its window class was refused"));
+                return;
+            }
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                wm::HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                let _ = tx.send(Err("its window was refused"));
+                return;
+            }
+            let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+            if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                wm::DestroyWindow(hwnd);
+                let _ = tx.send(Err("raw input was refused"));
+                return;
+            }
+            RAW_THREAD.store(true, Ordering::Release);
+            let _ = tx.send(Ok(()));
+            let mut msg: wm::MSG = std::mem::zeroed();
+            while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                wm::DispatchMessageW(&msg);
+            }
+            // The loop ended: back to the game window at its next focus.
+            RAW_THREAD.store(false, Ordering::Release);
+            RAW_WINDOW.store(0, Ordering::Relaxed);
+        }
+    });
+    if spawned.is_err() {
+        tracing::warn!("mouse aiming: raw input thread not spawned; on the game window");
+        return false;
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => {
+            tracing::info!("mouse aiming: raw mouse input on its own thread (LARP_RAWINPUT_THREAD=1)");
+            true
+        }
+        Ok(Err(why)) => {
+            tracing::warn!(why, "mouse aiming: raw input thread did not start; on the game window");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("mouse aiming: raw input thread did not answer; on the game window");
+            false
+        }
     }
 }
 
@@ -1405,5 +1562,48 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod swipe_tests {
+    //! Adapted from DelusionalWizard/Delusion d81f6c1 (LarpCeption d2f1ae8).
+    use super::{BLEND_MAX_US, BLEND_US, STALE_US, Shared, same_tick};
+
+    #[test]
+    fn a_second_camera_in_the_same_frame_gets_the_same_counts_after_a_slow_frame() {
+        // Two cameras 8 ms apart in one frame (a slow frame): the same counts.
+        assert_eq!(same_tick(2, 1, Some(5000), Some(5000), 8_000), Some(Shared::Frame));
+        // The next frame's look takes fresh counts.
+        assert_eq!(same_tick(2, 1, Some(5033), Some(5000), 8_000), None);
+        // The same camera again never repeats counts.
+        assert_eq!(same_tick(1, 1, Some(5000), Some(5000), 100), None);
+        // No hand-out yet.
+        assert_eq!(same_tick(2, 0, Some(5000), Some(5000), 100), None);
+    }
+
+    #[test]
+    fn without_an_engine_clock_only_the_short_window_shares() {
+        for (now, last) in [(None, None), (Some(0), Some(0))] {
+            assert_eq!(same_tick(2, 1, now, last, 2_000), Some(Shared::Window));
+            assert_eq!(same_tick(2, 1, now, last, BLEND_US), None);
+            assert_eq!(same_tick(2, 1, now, last, 8_000), None);
+        }
+        // Within the window, a changed clock still shares (as before).
+        assert_eq!(same_tick(2, 1, Some(5001), Some(5000), 1_000), Some(Shared::Window));
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_shares_no_longer_than_the_cap() {
+        assert_eq!(same_tick(2, 1, Some(5000), Some(5000), BLEND_MAX_US - 1), Some(Shared::Frame));
+        assert_eq!(same_tick(2, 1, Some(5000), Some(5000), BLEND_MAX_US), None);
+        assert_eq!(same_tick(2, 1, Some(5000), Some(5000), 1_000_000), None);
+    }
+
+    #[test]
+    fn a_hitch_shorter_than_the_stale_limit_keeps_the_swipe() {
+        // A 200 ms hitch (a streaming stall at 30 fps): kept now, dropped before (100 ms);
+        // a cut-scene's seconds still dropped.
+        const { assert!(200_000 <= STALE_US && STALE_US < 1_000_000) };
     }
 }

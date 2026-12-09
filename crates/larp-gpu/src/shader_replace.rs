@@ -513,6 +513,25 @@ fn read(source: &Source) -> Result<HashMap<(String, &'static str), File>, String
             tracing::warn!(file = %e.path.display(), "shader replacement interface refused: {why}");
         }
     }
+    // `LARP_SOFT_RT` (`larp_shader::emit::sites::soft_rt`): a replacement that declares
+    // structure views, or picks them from the view heap, traces them with hardware ray queries,
+    // which a card without DXR tier 1.1 cannot make; the translation (its walks kept) runs in
+    // its place. The others stay, and so does one with an interface: its program does not
+    // translate (five of the title's trace programs, with or without the switch, `sites`'
+    // corpus test), so without it the dispatch would be dropped and its output left unwritten;
+    // with it the dispatch traces the empty top level and misses (`crate::rt`, no host structure
+    // is built in this mode), where the card can make it. (Ported from
+    // DelusionalWizard/Delusion d81f6c1, LARP-no-rtx-fix, whose package emptied the whole folder
+    // and whose port left out every replacement with views.)
+    if larp_shader::emit::sites::soft_rt() {
+        let before = files.len();
+        files.retain(|_, f| (f.views.is_empty() && !f.heap) || f.interface.is_some());
+        tracing::info!(
+            left_out = before - files.len(),
+            kept = files.len(),
+            "LARP_SOFT_RT: replacement shaders that trace with hardware ray queries are left out"
+        );
+    }
     REFUSED.fetch_add(refused, Relaxed);
     let built_in = matches!(source, Source::Embedded(_));
     tracing::info!(
