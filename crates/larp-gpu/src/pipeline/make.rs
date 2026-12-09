@@ -3912,18 +3912,99 @@ fn background_open() -> bool {
 ///
 /// A worker that finds the background held waits as one that finds the
 /// queue empty ([`next`]): it looks again in half a second at the latest.
+/// What background pipeline classes are drained once the world is up
+/// (`LARP_PIPELINE_WORLD_FILL`):
+/// - `all` / `1` (default): drain all background classes in the world (unchanged
+///   behaviour).
+/// - `compute`: drain undispatched compute pipelines (`C_COMPUTE_BG`) so compute
+///   dispatches don't stall, but stop speculative background compilation of the
+///   ~81k never-drawn graphics/mesh permutations (`C_FIRST`..=`C_VARIANT`). Any
+///   pipeline actually drawn in the world still jumps to `Queue::requested` and
+///   compiles immediately on an uncontended urgent worker.
+/// - `off` / `0`: pause all background classes (`C_COMPUTE_BG`..=`C_VARIANT`) in
+///   the world.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorldFill {
+    Off,
+    Compute,
+    All,
+}
+
+fn parse_world_fill(value: Option<&str>) -> WorldFill {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("compute") => WorldFill::Compute,
+        Some("off" | "0" | "false" | "none") => WorldFill::Off,
+        _ => WorldFill::All,
+    }
+}
+
+fn world_fill() -> WorldFill {
+    static MODE: OnceLock<WorldFill> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_world_fill(std::env::var("LARP_PIPELINE_WORLD_FILL").ok().as_deref());
+        if mode != WorldFill::All {
+            tracing::info!(
+                ?mode,
+                "LARP_PIPELINE_WORLD_FILL: background pipeline compilation in the world \
+                 (default: all; =compute drains undispatched compute only, =off pauses all background fill)"
+            );
+        }
+        mode
+    })
+}
+
+/// Computes the highest queue class a worker may pop from.
+fn next_upto(urgent: bool, in_world: bool, bg_open: bool, ahead: bool, fill: WorldFill) -> u8 {
+    if urgent {
+        return C_SOON;
+    }
+    if !in_world {
+        return if bg_open { C_VARIANT } else { C_BACKGROUND - 1 };
+    }
+    match fill {
+        WorldFill::Off => C_BACKGROUND - 1,
+        WorldFill::Compute => {
+            if ahead || bg_open {
+                C_COMPUTE_BG
+            } else {
+                C_BACKGROUND - 1
+            }
+        }
+        WorldFill::All => {
+            if bg_open {
+                C_VARIANT
+            } else if ahead {
+                C_COMPUTE_BG
+            } else {
+                C_BACKGROUND - 1
+            }
+        }
+    }
+}
+
+/// Default physical memory floor (MB) below which speculative background fill pauses
+/// (0: off unless `LARP_PIPELINE_FILL_FREE_MB` is set).
+const DEFAULT_FILL_FREE_MB: u64 = 0;
+
+fn parse_fill_free_mb(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(n) => n,
+        None => DEFAULT_FILL_FREE_MB,
+    }
+}
+
 fn fill_holds() -> (bool, u64) {
     static HOLDS: OnceLock<(bool, u64)> = OnceLock::new();
     *HOLDS.get_or_init(|| {
         let yields = parse_default_on(std::env::var("LARP_PIPELINE_FILL_YIELDS").ok().as_deref());
-        let floor_mb = std::env::var("LARP_PIPELINE_FILL_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let floor_mb = parse_fill_free_mb(std::env::var("LARP_PIPELINE_FILL_FREE_MB").ok().as_deref());
         if yields || floor_mb != 0 {
             tracing::info!(
                 yields_to_needed = yields,
                 floor_mb,
                 "LARP_PIPELINE_FILL_YIELDS, LARP_PIPELINE_FILL_FREE_MB: in the world no background pipeline is begun \
                  while a needed one is queued or being made, or with less physical memory available than the floor \
-                 (yields default on; LARP_PIPELINE_FILL_YIELDS=0 to disable)"
+                 (yields default on, floor default 4096 MB; =0 to disable)"
             );
         }
         (yields, floor_mb)
@@ -4004,18 +4085,10 @@ fn next(urgent: bool) -> (Arc<Pending>, bool, usize, u8, Option<BackgroundSlot>)
     loop {
         // In the world the undispatched computes go ahead of the background
         // on every worker, outside its count and its holds ([`compute_ahead`]).
-        let ahead = IN_WORLD.load(Ordering::Relaxed) && compute_ahead();
-        let upto = if urgent {
-            C_SOON
-        } else if background_open() {
-            C_VARIANT
-        } else if ahead {
-            C_COMPUTE_BG
-        } else {
-            // The last class before the background's ([`C_LIKELY`], which
-            // is empty with no rule set: [`C_DRAWN`] then, as it was).
-            C_BACKGROUND - 1
-        };
+        let in_world = IN_WORLD.load(Ordering::Relaxed);
+        let fill = world_fill();
+        let ahead = in_world && compute_ahead() && fill != WorldFill::Off;
+        let upto = next_upto(urgent, in_world, background_open(), ahead, fill);
         if let Some((p, asked, class)) = looking.pop(&mut queue, upto) {
             let slot = (!asked && class >= C_BACKGROUND && !(ahead && class == C_COMPUTE_BG)).then(|| {
                 BACKGROUND_NOW.fetch_add(1, Ordering::Relaxed);
@@ -4321,14 +4394,20 @@ fn urgent_count() -> usize {
 /// to 42-48 ms (11-16 ms preparing its frames, from 4-9) while the
 /// background's 8 workers at idle priority made some 60,000 quick graphics
 /// pipelines in 40 s.
+fn parse_background_limit(value: Option<&str>, logical: usize) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(n) => n,
+        None => ((logical / 4) as u64).max(1),
+    }
+}
+
 fn background_limit() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("LARP_PIPELINE_BACKGROUND_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or((LOGICAL.load(Ordering::Relaxed) / 4) as u64)
-            .max(1)
+        parse_background_limit(
+            std::env::var("LARP_PIPELINE_BACKGROUND_WORKERS").ok().as_deref(),
+            LOGICAL.load(Ordering::Relaxed),
+        )
     })
 }
 
@@ -5164,5 +5243,42 @@ mod tests {
         assert_eq!(q2.push(&undisp2, REQUESTED), Some(false));
         assert!(undisp2.needed.load(Ordering::Relaxed));
         assert_eq!(drain(&mut q2, C_SOON), vec![(undisp2.key.clone(), true)]);
+    }
+
+    #[test]
+    fn world_fill_defaults_to_all_and_opt_in_stops_speculative_graphics_in_world() {
+        assert_eq!(parse_world_fill(None), WorldFill::All);
+        assert_eq!(parse_world_fill(Some("all")), WorldFill::All);
+        assert_eq!(parse_world_fill(Some("1")), WorldFill::All);
+        assert_eq!(parse_world_fill(Some("compute")), WorldFill::Compute);
+        assert_eq!(parse_world_fill(Some("off")), WorldFill::Off);
+        assert_eq!(parse_world_fill(Some("0")), WorldFill::Off);
+
+        // Before world loads, normal workers can still drain up to C_VARIANT.
+        assert_eq!(next_upto(false, false, true, false, WorldFill::Compute), C_VARIANT);
+        // Urgent workers always stay capped at C_SOON.
+        assert_eq!(next_upto(true, true, true, true, WorldFill::All), C_SOON);
+        // In the world with default Compute mode: stops at C_COMPUTE_BG, never drains 81k C_FIRST..C_VARIANT.
+        assert_eq!(next_upto(false, true, true, true, WorldFill::Compute), C_COMPUTE_BG);
+        assert_eq!(next_upto(false, true, true, false, WorldFill::Compute), C_COMPUTE_BG);
+        assert_eq!(next_upto(false, true, false, false, WorldFill::Compute), C_BACKGROUND - 1);
+        // In the world with Off mode: skips all background classes even if ahead=true.
+        assert_eq!(next_upto(false, true, true, true, WorldFill::Off), C_BACKGROUND - 1);
+        // In the world with All mode: drains C_VARIANT when bg_open, C_COMPUTE_BG when ahead only.
+        assert_eq!(next_upto(false, true, true, true, WorldFill::All), C_VARIANT);
+        assert_eq!(next_upto(false, true, false, true, WorldFill::All), C_COMPUTE_BG);
+        assert_eq!(next_upto(false, true, false, false, WorldFill::All), C_BACKGROUND - 1);
+    }
+
+    #[test]
+    fn background_limit_and_fill_free_mb_honor_explicit_zero() {
+        assert_eq!(parse_background_limit(None, 20), 5);
+        assert_eq!(parse_background_limit(None, 2), 1);
+        assert_eq!(parse_background_limit(Some("0"), 20), 0);
+        assert_eq!(parse_background_limit(Some(" 3 "), 20), 3);
+
+        assert_eq!(parse_fill_free_mb(None), DEFAULT_FILL_FREE_MB);
+        assert_eq!(parse_fill_free_mb(Some("0")), 0);
+        assert_eq!(parse_fill_free_mb(Some("2048")), 2048);
     }
 }

@@ -584,9 +584,11 @@ pub fn golden_dir() -> PathBuf {
 
 /// The settings `larp corpus run --host nv` makes before it translates (as the layer does on
 /// this machine's NVIDIA card): waves of at most 32 lanes, a view heap whose null slot is
-/// 999,999, the title's views ending at 606,782.
+/// 999,999, the title's views ending at 606,782, graphics stages adding `USER_ZERO` to their
+/// user-data rows.
 pub fn host_nv() {
     larp_shader::emit::set_host_max_wave(32);
+    larp_shader::emit::set_host_nvidia(true);
     larp_shader::emit::set_view_heap_limit(999_999);
     larp_shader::emit::set_view_title_limit(606_782);
 }

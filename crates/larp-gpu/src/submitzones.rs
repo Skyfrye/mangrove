@@ -111,7 +111,7 @@ thread_local! {
 /// `LARP_SUBMIT_TIMES=1` (off by default; fps-loop t1): the time of each
 /// stage of `Host::submit` summed, said per frame at the frame line
 /// ([`line`]). Places entered inside a stage count as that stage.
-fn timed() -> bool {
+pub(crate) fn timed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| v.trim() == "1"))
 }
@@ -167,6 +167,8 @@ pub(crate) fn line(frames: f64) {
     if !timed() || frames <= 0.0 {
         return;
     }
+    // The title's table fills (carried, built, in place), beside the stages.
+    crate::tablefill::report(frames);
     use std::sync::atomic::Ordering::Relaxed;
     let us: Vec<u64> = STAGE_US.iter().map(|c| c.swap(0, Relaxed)).collect();
     let n = SUBMISSIONS.swap(0, Relaxed) as f64 / frames;

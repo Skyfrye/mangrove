@@ -937,13 +937,14 @@ impl Late {
 }
 
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+/// other reader (a drain then waits for it when `wait_if_reading`) or of no
+/// use any more. `by_drain`: a drain reads what the texture threads have
+/// not reached (and the workers that help it, `LARP_TEX_WORKERS`); the
+/// texture threads leave an upload over the upload bound to the drain.
+fn read_late(late: &Late, by_drain: bool, wait_if_reading: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        while wait_if_reading && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -1016,6 +1017,11 @@ fn read_late(late: &Late, by_drain: bool) {
         add(READ_RELEASED, 1);
         return;
     }
+    // Bytes ready for the recorder ahead of the submission
+    // (`LARP_ASYNC_TEX_RECORD`).
+    if !by_drain {
+        notify_ready_uploads();
+    }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
@@ -1055,9 +1061,103 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// `LARP_TEX_WORKERS=N` (2 to 8; port of larp-xmem 31196e6, off by
+/// default: one texture thread, as before): the textures' bytes are read and
+/// detiled by a pool of N threads ([`late_pool`]), and a drain that finds
+/// uploads not read yet hands them to the whole pool and reads beside it
+/// ([`take`]). Said once when on.
+fn tex_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_TEX_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, 8));
+        if n > 1 {
+            tracing::info!(
+                workers = n,
+                "LARP_TEX_WORKERS: the textures' bytes are read and detiled by a pool of threads, which also helps a drain \
+                 (larp-xmem 31196e6)"
+            );
+        }
+        n
+    })
+}
+
+/// The texture threads' queue with `LARP_TEX_WORKERS` (each item with
+/// whether it is read for a drain).
+struct LatePool {
+    queue: Mutex<std::collections::VecDeque<(Arc<Late>, bool)>>,
+    wake: std::sync::Condvar,
+}
+
+/// The pool of texture threads, started at the first upload, with
+/// `LARP_TEX_WORKERS` over 1. None without it or when no thread started.
+fn late_pool() -> Option<&'static LatePool> {
+    static POOL: OnceLock<Option<&'static LatePool>> = OnceLock::new();
+    *POOL.get_or_init(|| {
+        let workers = tex_workers();
+        if workers < 2 {
+            return None;
+        }
+        let pool: &'static LatePool =
+            Box::leak(Box::new(LatePool { queue: Mutex::new(std::collections::VecDeque::new()), wake: std::sync::Condvar::new() }));
+        let mut spawned = 0usize;
+        for i in 0..workers {
+            let work = move || {
+                crate::host::set_thread_priority(1);
+                crate::host::frame_thread();
+                loop {
+                    let (late, by_drain) = {
+                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&late, by_drain, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => tracing::warn!("texture events: texture thread {i} not started: {e}"),
+            }
+        }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture threads (LARP_TEX_WORKERS), the drains read the textures' bytes");
+        }
+        Some(pool)
+    })
+}
+
+/// Puts the uploads of `unread` not read yet at the front of the texture
+/// threads' queue as a drain's (`LARP_TEX_WORKERS`): every thread helps the
+/// drain, which reads them from the other end ([`take`]).
+fn send_late_urgent(pool: &LatePool, unread: &[Arc<Late>]) {
+    let mut pushed = 0usize;
+    let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+    // In reverse, so that `unread[0]` is first while the drain reads from
+    // the back.
+    for late in unread.iter().rev() {
+        if matches!(*late.state(), Bytes::Waiting) {
+            q.push_front((late.clone(), true));
+            pushed += 1;
+        }
+    }
+    drop(q);
+    if pushed > 0 {
+        pool.wake.notify_all();
+    }
+}
+
+/// Hands `late` to the texture thread, started at the first one (or to the
+/// pool of them, `LARP_TEX_WORKERS`). Without the thread the drain reads
+/// it.
 fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = late_pool() {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back((late.clone(), false));
+        pool.wake.notify_one();
+        return;
+    }
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
@@ -1065,7 +1165,7 @@ fn send_late(late: &Arc<Late>) {
             crate::host::set_thread_priority(1);
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                read_late(&late, false, false);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -4045,6 +4145,63 @@ pub(crate) struct Drained {
     pub(crate) remakes: Vec<u64>,
 }
 
+/// Wakes the recorder of uploads ahead of the submission
+/// (`LARP_ASYNC_TEX_RECORD`, `crate::host`) when a texture thread has read
+/// an upload's bytes; nothing while it is not running.
+static READY_WATCHED: AtomicBool = AtomicBool::new(false);
+static READY_WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+fn notify_ready_uploads() {
+    if !READY_WATCHED.load(Relaxed) {
+        return;
+    }
+    let (lock, wake) = &READY_WAKE;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    wake.notify_one();
+}
+
+/// For the recorder ahead of the submission (`LARP_ASYNC_TEX_RECORD`):
+/// waits until a texture thread has read an upload's bytes since the last
+/// call.
+pub(crate) fn wait_for_ready_uploads() {
+    READY_WATCHED.store(true, Relaxed);
+    let (lock, wake) = &READY_WAKE;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*ready {
+        ready = wake.wait(ready).unwrap_or_else(|e| e.into_inner());
+    }
+    *ready = false;
+}
+
+/// For the recorder ahead of the submission (`LARP_ASYNC_TEX_RECORD`): the
+/// longest run of queued uploads from the first whose bytes are read (or of
+/// no use any more), taken out in event order as [`take`] takes them; the
+/// slots to make, null or make again stay for the drain, which comes after
+/// them.
+pub(crate) fn take_ready_uploads() -> Vec<Upload> {
+    with_queue(|q| {
+        let ready = q.uploads.iter().take_while(|p| matches!(*p.late.state(), Bytes::Read(..) | Bytes::Dropped)).count();
+        let mut uploads = Vec::with_capacity(ready);
+        for p in q.uploads.drain(..ready) {
+            let late = p.late;
+            late.hosted.queued.fetch_sub(1, Relaxed);
+            let (from, counted) = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+                Bytes::Read(Some((buffer, offset)), counted) => (Some((buffer, offset, late.shape.clone())), counted),
+                Bytes::Read(None, counted) => (None, counted),
+                _ => (None, 0),
+            };
+            q.bytes = q.bytes.saturating_sub(counted);
+            if let Some((_, _, shape)) = &from
+                && let Some(Some(f)) = shape.footprints.get()
+            {
+                add(COPIES, f.parts.len() as u64);
+            }
+            uploads.push(Upload { hosted: late.hosted.clone(), from });
+        }
+        uploads
+    })
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -4073,8 +4230,20 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        // With a pool of texture threads (`LARP_TEX_WORKERS`) they help:
+        // those not read yet go to the front of their queue, the drain
+        // reads from the back without waiting on the ones they read, then
+        // waits for any still being read.
+        if unread.len() > 1
+            && let Some(pool) = late_pool()
+        {
+            send_late_urgent(pool, &unread);
+            for late in unread.iter().rev() {
+                read_late(late, true, false);
+            }
+        }
         for late in &unread {
-            read_late(late, true);
+            read_late(late, true, true);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {

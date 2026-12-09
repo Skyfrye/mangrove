@@ -141,6 +141,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::crash_note;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use memreport::on_report as on_memory_report;
 pub use output_mode::set_present_size;

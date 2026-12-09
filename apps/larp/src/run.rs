@@ -131,6 +131,7 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    larp_loader::add_crash_lines(larp_gpu::crash_note);
     // `LARP_CRASH_LOG=<file>` (the launcher's, beside the game's log), else beside the title's data.
     let crashes = std::env::var_os("LARP_CRASH_LOG").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
     larp_loader::log_crashes_to(crashes.unwrap_or_else(|| temp.with_file_name("crashes.log")));
@@ -164,6 +165,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::settings_menu(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    crate::hooks::range_merge_guard(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

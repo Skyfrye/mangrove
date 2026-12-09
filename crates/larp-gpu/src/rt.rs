@@ -2146,11 +2146,32 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let dedup = rehydrate_dedup_on();
+    // (`LARP_RT_REHYDRATE_DEDUP`) Each bottom level built: its destination, its recipe, and
+    // the range of the structure standing there before.
+    let mut recipes: Vec<(u64, [u8; 32], Option<usize>)> = Vec::new();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let copies_from = if dedup { COPIES.with(|c| c.borrow().len()) } else { 0 };
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if dedup && !job.top && job.posts.is_empty() {
+                let standing = standing_lease(dest);
+                match rehydrate_recipe(&job, d + 8, copies_from) {
+                    Some(recipe) if standing.is_some() && recipe_stands(dest, &recipe, standing) => {
+                        // The same structure stands there, from the same bytes: not built again,
+                        // and its copies not brought up to date for it.
+                        COPIES.with(|c| c.borrow_mut().truncate(copies_from));
+                        REHYDRATE_DEDUP[0].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Some(recipe) => recipes.push((dest, recipe, standing)),
+                    None => {
+                        REHYDRATE_DEDUP[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2158,6 +2179,135 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
     }
     record(list, jobs, true);
+    if !recipes.is_empty() {
+        // The recipe of each structure this call put at its destination (a new range there);
+        // none where it put none.
+        let now: Vec<Option<RecipeLease>> = {
+            let m = map_read();
+            recipes
+                .iter()
+                .map(|&(dest, _, _)| {
+                    m.as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .filter(|s| !s.top)
+                        .and_then(|s| s.lease.as_ref())
+                        .map(|l| RecipeLease(Arc::downgrade(l)))
+                })
+                .collect()
+        };
+        let mut r = RECIPES.lock().unwrap_or_else(|e| e.into_inner());
+        let r = r.get_or_insert_with(BTreeMap::new);
+        for ((dest, recipe, before), now) in recipes.into_iter().zip(now) {
+            match now {
+                Some(lease) if Some(lease.0.as_ptr() as usize) != before => {
+                    REHYDRATE_DEDUP[1].fetch_add(1, Ordering::Relaxed);
+                    r.insert(dest, (recipe, lease));
+                }
+                _ => {
+                    r.remove(&dest);
+                }
+            }
+        }
+        // Those whose structure is gone.
+        static KEPT: AtomicU64 = AtomicU64::new(1024);
+        if r.len() as u64 > KEPT.load(Ordering::Relaxed) {
+            r.retain(|_, (_, lease)| lease.0.strong_count() > 0);
+            KEPT.store((r.len() as u64 * 2).max(1024), Ordering::Relaxed);
+        }
+    }
+}
+
+/// `LARP_RT_REHYDRATE_DEDUP=1` (after ReVIctory 88e5e59): a rehydrate of a bottom level
+/// where a structure it put stands, from the same recipe (flags, count, the geometry
+/// descriptions, transforms and every byte of title memory its copies read, hashed), is not
+/// built again. Off by default. Said once when on.
+fn rehydrate_dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_REHYDRATE_DEDUP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_RT_REHYDRATE_DEDUP=1: a rehydrate where the same structure from the same bytes stands is not \
+                 built again (after ReVIctory 88e5e59)"
+            );
+        }
+        on
+    })
+}
+
+/// A prebuilt structure's range, held weakly by its recipe ([`RECIPES`]).
+struct RecipeLease(std::sync::Weak<Lease>);
+// SAFETY: only compared and counted; the lease is never reached through it on another thread
+// (D3D12 objects are free-threaded in any case).
+unsafe impl Send for RecipeLease {}
+
+/// `LARP_RT_REHYDRATE_DEDUP`: per destination, the recipe of the prebuilt structure a
+/// rehydrate put there and its range (another structure there has another range, or none).
+static RECIPES: Mutex<Option<BTreeMap<u64, ([u8; 32], RecipeLease)>>> = Mutex::new(None);
+
+/// Since the last line: rehydrates not built again, bottom levels whose recipe was kept, and
+/// those that had none (title memory not readable, or too many bytes).
+static REHYDRATE_DEDUP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The range of the prebuilt bottom level standing at `dest`, if one does.
+fn standing_lease(dest: u64) -> Option<usize> {
+    map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| !s.top).and_then(|s| s.lease.as_ref()).map(|l| Arc::as_ptr(l) as usize)
+}
+
+/// Whether the structure standing at `dest` (its range `standing`) was put there by a
+/// rehydrate of `recipe`.
+fn recipe_stands(dest: u64, recipe: &[u8; 32], standing: Option<usize>) -> bool {
+    let r = RECIPES.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref()
+        .and_then(|r| r.get(&dest))
+        .is_some_and(|(kept, lease)| kept == recipe && lease.0.strong_count() > 0 && Some(lease.0.as_ptr() as usize) == standing)
+}
+
+/// The recipe of the rehydrate `job` of the inputs at `inputs`, its copies those of
+/// [`COPIES`] from `copies_from`: its flags and count, the bytes of its geometry descriptions,
+/// its transforms, and the title ranges its copies read with their bytes. `None` when title
+/// memory could not be read, past 64 MiB of it, or where a range is a piece's or in a buffer
+/// the card writes (title memory does not hold its bytes).
+fn rehydrate_recipe(job: &Job, inputs: u64, copies_from: usize) -> Option<[u8; 32]> {
+    const MOST: u64 = 64 << 20;
+    let mut h = blake3::Hasher::new();
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    let mut title = |h: &mut blake3::Hasher, at: u64, len: u64| -> Option<()> {
+        total += len;
+        // (A piece's bytes, or those of a buffer the card writes, are not title memory's.)
+        if total > MOST || crate::pieces::holds(at, len) || crate::regions::touches_taken(at as usize, len as usize) {
+            return None;
+        }
+        h.update(&at.to_le_bytes());
+        h.update(&len.to_le_bytes());
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(64 << 10) as usize;
+            buf.resize(n, 0);
+            crate::host::read_title((at + done) as *const u8, &mut buf[..n]).then_some(())?;
+            h.update(&buf[..n]);
+            done += n as u64;
+        }
+        Some(())
+    };
+    h.update(&job.flags.to_le_bytes());
+    h.update(&job.count.to_le_bytes());
+    let descs = read::<u64>(inputs + 16)?;
+    title(&mut h, descs, u64::from(job.count.min(MOST_GEOMETRIES)) * 56)?;
+    for (g, at, bytes) in &job.transforms {
+        h.update(&(*g as u64).to_le_bytes());
+        h.update(&at.to_le_bytes());
+        for w in bytes {
+            h.update(&w.to_le_bytes());
+        }
+    }
+    let ranges: Vec<(u64, u64)> =
+        COPIES.with(|c| c.borrow().get(copies_from..).map(|c| c.iter().map(|(_, at, len)| (*at, *len)).collect()))?;
+    for (at, len) in ranges {
+        title(&mut h, at, len)?;
+    }
+    Some(*h.finalize().as_bytes())
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -4826,6 +4976,16 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+        );
+    }
+    if rehydrate_dedup_on() {
+        let d: [u64; 3] = std::array::from_fn(|i| REHYDRATE_DEDUP[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "  host ray tracing, rehydrates (LARP_RT_REHYDRATE_DEDUP) per frame: not built again (the same structure \
+             stands) {:.2}, built with their recipe kept {:.2}, built with no recipe {:.2}",
+            d[0] as f64 / frames,
+            d[1] as f64 / frames,
+            d[2] as f64 / frames,
         );
     }
     {

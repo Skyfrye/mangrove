@@ -1027,6 +1027,27 @@ const OWN_SHIFT: u32 = 30;
 const OWED: u32 = 1 << 29;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 27;
+/// In an entry of [`Built::entries`], with [`OWED`] (`LARP_TABLE_LAZY=1`,
+/// port-gellhorn 0da838f): not found yet, as the stage of its build does
+/// not read it; its word is found where a stage first reads it, and the
+/// list put again ([`State::stand`]).
+const UNBUILT: u32 = 1 << 24;
+
+/// `LARP_TABLE_LAZY=1`: a list's build leaves the entries its stage does not
+/// read for their first read ([`UNBUILT`]). Said once when on.
+fn table_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TABLE_LAZY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_TABLE_LAZY=1: a table list's build leaves the entries its stage does not read for their first read \
+                 (port-gellhorn 0da838f)"
+            );
+        }
+        on
+    })
+}
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -1958,6 +1979,17 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 static HEAP_FORGET: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 fn forget_heap_at(host_ptr: usize) {
+    // No pass ahead of the recorders looks at the heap from now on
+    // (`LARP_HEAP_AHEAD`): one under way on it gives up at its next slot.
+    if heap_ahead_on() {
+        AHEAD_STOP.store(host_ptr, Ordering::Release);
+        let mut target = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        if target.is_some_and(|(_, host)| host == host_ptr) {
+            *target = None;
+        }
+        drop(target);
+        let _ = AHEAD_STOP.compare_exchange(host_ptr, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
     let gone = match HEAP_PICKS.try_lock() {
         Ok(mut kept) => kept.as_mut().and_then(|kept| kept.remove(&host_ptr)),
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_mut().and_then(|kept| kept.remove(&host_ptr)),
@@ -1973,6 +2005,296 @@ fn forget_heap_at(host_ptr: usize) {
         .and_then(|spans| spans.remove(&host_ptr));
     drop_apart(gone);
     drop_apart(gone_spans);
+}
+
+/// What [`heap_resolve`] found: the slots it looked at, whether that was all
+/// of them, why, and its times, for the frame pass's report.
+struct HeapResolved {
+    slots: Vec<u32>,
+    all: bool,
+    full_why: (u64, bool, bool),
+    why: [u64; 5],
+    t_mirror: f64,
+    t_copy: f64,
+    loop_at: f64,
+    picks_watch_n: usize,
+    changes_n: usize,
+}
+
+/// The heap buffer views pass's look at the slots of `host` (the host heap
+/// of `heap`) something named since the last pass ([`Picks`]): each slot's
+/// view made and what it reads kept in `picks`. `started`: when the pass
+/// began. `ahead`: a pass ahead of the recorders (`LARP_HEAP_AHEAD`,
+/// [`heap_passes_ahead`]), whose counts are not the frame pass's and which
+/// gives up (None) when `stop` says its heap is being dropped.
+fn heap_resolve(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    picks: &mut Picks,
+    started: std::time::Instant,
+    ahead: bool,
+    stop: &dyn Fn() -> bool,
+) -> Option<HeapResolved> {
+    // The counts before anything is resolved: what this pass finds
+    // shows every change and release up to them, and a later one names
+    // its slots at the next pass.
+    let seq = crate::descriptor::stage::seq();
+    let ended = crate::descriptor::ended_count();
+    let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
+    let entries = crate::descriptor::ended_in(picks.ended, ended);
+    let mut slots = host.buffer_changes();
+    let mut why = [0u64; 5];
+    let mut changes_n = 0usize;
+    let picks_watch_n = picks.by_watch.len();
+    let full_why = (picks.passes, changes.is_none(), entries.is_none());
+    let all = match (picks.passes, changes, entries) {
+        (1.., Some(changes), Some(entries)) => {
+            let written = slots.len();
+            for entry in entries {
+                slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+            }
+            let released = slots.len();
+            changes_n = changes.len();
+            if !changes.is_empty() {
+                let changes = joined(changes);
+                for (watch, at) in &picks.by_watch {
+                    if meets(&changes, *watch) {
+                        slots.extend(at.iter().copied());
+                    }
+                }
+            }
+            why[0] = written as u64;
+            why[1] = (released - written) as u64;
+            why[2] = (slots.len() - released) as u64;
+            false
+        }
+        _ => {
+            slots.extend(host.buffer_slots());
+            slots.extend(picks.slots.keys().copied());
+            true
+        }
+    };
+    slots.sort_unstable();
+    slots.dedup();
+    if all {
+        why[3] = slots.len() as u64;
+    }
+    picks.seq = seq;
+    picks.ended = ended;
+    picks.passes += 1;
+    // In a diagnostics build, the sweep: a share of the heap's buffer
+    // slots at every pass, named or not, so that each is looked at once
+    // in `SWEEP_PASSES` passes. It checks the events above: a slot it
+    // finds changed that none of them named is counted and said
+    // (`HEAP_SWEEP_FOUND`), and brought up to date as a named one is.
+    // (One run: none found in 45 reports, 16,000 slots swept a frame.)
+    // Without it a slot is looked at when an event names it, and at no
+    // other time.
+    #[cfg(feature = "diagnostics")]
+    let named = slots.len();
+    #[cfg(feature = "diagnostics")]
+    if !all && !ahead {
+        let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
+        let swept = host.buffer_slots_from(picks.cursor, share);
+        picks.cursor = match swept.last() {
+            Some(&last) if swept.len() == share => last.saturating_add(1),
+            _ => 0,
+        };
+        for slot in swept {
+            if slots[..named].binary_search(&slot).is_err() {
+                slots.push(slot);
+            }
+        }
+        why[4] = (slots.len() - named) as u64;
+    }
+    if !ahead {
+        for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    // Whether the device was there before the pass: a view that removes
+    // it is named below.
+    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+    let (mut t_mirror, mut t_copy) = (0f64, 0f64);
+    let loop_at = started.elapsed().as_secs_f64() * 1e3;
+    for (n, &index) in slots.iter().enumerate() {
+        // (A pass ahead whose heap is being dropped: its picks go with it.)
+        if ahead && stop() {
+            return None;
+        }
+        let _before = picks.take(index);
+        // For a slot of the sweep's share: whether the title wrote it
+        // since the pass began, and the counts now. Taken before the
+        // look, which may make a copy itself.
+        #[cfg(feature = "diagnostics")]
+        let swept = (n >= named)
+            .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+        let handle = heap.handle(index);
+        let t0 = std::time::Instant::now();
+        let view = {
+            let _walk = crate::descriptor::host::HeapPassWalk::enter();
+            handle.and_then(|handle| host.mirror(index, handle, true))
+        };
+        t_mirror += t0.elapsed().as_secs_f64();
+        let now = match (&view, handle) {
+            (Some(view), Some(handle)) => {
+                // Every 64 views while the device lives (a cheap query).
+                if alive
+                    && n % 64 == 63
+                    && let Some(why) = crate::descriptor::host::device_removed()
+                {
+                    alive = false;
+                    GONE.store(true, Ordering::Relaxed);
+                    let last: Vec<String> = slots[n - 63..=n]
+                        .iter()
+                        .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                        .map(|s| s.chars().take(200).collect())
+                        .collect();
+                    tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
+                    crate::host::log_removal_context();
+                }
+                // The copy the slot shows (`buffer_copy`), not the one
+                // the view's range alone would find.
+                let t1 = std::time::Instant::now();
+                let r = crate::descriptor::host::buffer_copy_watched(view);
+                t_copy += t1.elapsed().as_secs_f64();
+                r.map(|(found, watch)| {
+                    let copy = found.map(|((shadow, address, len), _)| {
+                        #[cfg(feature = "diagnostics")]
+                        if host.shows(index, &shadow.buffer) == Some(false) {
+                            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (shadow.shared(), address, address + len)
+                    });
+                    Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                })
+            }
+            _ => None,
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some((written, seq_then, ended_then)) = swept
+            && let before = &_before
+            && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+            && !written
+        {
+            // Named since the pass began, for the next pass: by a
+            // change of the copies of its memory, or by a release that
+            // ended its view. (A log that lost some counts as naming.)
+            let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+            let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
+                let told = joined(told);
+                watches.iter().flatten().any(|watch| meets(&told, *watch))
+            });
+            let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
+                before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+            });
+            if !changed && !released {
+                HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+                    const WHAT: [&str; 5] = [
+                        "its view had ended",
+                        "its memory has no copy any more",
+                        "its memory has a copy where it had none",
+                        "its memory has another copy",
+                        "its view reads another range of the same copy",
+                    ];
+                    let text: String =
+                        view.as_ref().map(|v| format!("{v:?}")).unwrap_or_default().chars().take(200).collect();
+                    tracing::warn!(
+                        slot = index,
+                        found = WHAT[what],
+                        watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                        entry = ?before.as_ref().and_then(|p| p.entry),
+                        view = %text,
+                        "buffer views picked by index: the sweep found a slot changed that no event had named (the \
+                         first 32 are said)"
+                    );
+                }
+            }
+        }
+        if let Some(now) = now {
+            picks.put(index, now);
+        }
+    }
+    Some(HeapResolved { slots, all, full_why, why, t_mirror, t_copy, loop_at, picks_watch_n, changes_n })
+}
+
+/// `LARP_HEAP_AHEAD=1` (port-gellhorn 5655326): a thread of the layer's own
+/// runs the heap buffer views pass's look at the named slots
+/// ([`heap_resolve`]) every millisecond over the heap the frame's pass last
+/// ran on ([`heap_passes_ahead`]), so the pass at a frame's first draw that
+/// needs the heap ([`State::heap_buffers`]) has only the last millisecond's
+/// slots left to look at. The frame's pass still makes and publishes the
+/// spans and refreshes the copies, at the same moment as before. Said once
+/// when on.
+fn heap_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_AHEAD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_HEAP_AHEAD=1: a thread of its own keeps the heap buffer views pass current every millisecond, ahead \
+                 of the recorders (port-gellhorn 5655326)"
+            );
+        }
+        on
+    })
+}
+
+/// The heap the passes ahead look at: the title heap's address and its host
+/// heap's, set by the frame's pass, cleared by the heap's drop
+/// ([`forget_heap_at`], which waits here for a pass ahead under way).
+static AHEAD: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// The host heap being dropped: a pass ahead over it gives up at once.
+static AHEAD_STOP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Whether a pass ahead holds [`HEAP_PICKS`]: the frame's pass then waits
+/// for it (its work is the frame pass's own) rather than refresh the last
+/// spans.
+static AHEAD_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Passes ahead since the start, the slots they looked at, their
+/// microseconds, and the frame passes that waited for one.
+pub(crate) static HEAP_AHEAD_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The thread of the passes ahead (`LARP_HEAP_AHEAD`): every millisecond,
+/// unless a recorder's pass holds the picks, the slots named since the last
+/// pass are looked at as the frame's pass would ([`heap_resolve`]).
+fn heap_passes_ahead() {
+    crate::host::frame_thread();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let target = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((heap_at, host_at)) = *target else { continue };
+        let mut kept = match HEAP_PICKS.try_lock() {
+            Ok(kept) => kept,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => continue,
+        };
+        // A heap dropped while a pass held the picks: not looked at.
+        if HEAP_FORGET.lock().unwrap_or_else(|e| e.into_inner()).contains(&host_at) {
+            continue;
+        }
+        let Some(picks) = kept.as_mut().and_then(|k| k.get_mut(&host_at)) else { continue };
+        AHEAD_RUNNING.store(true, Ordering::Release);
+        // SAFETY: the heap's drop clears the target under `AHEAD`, which is
+        // held here, before any of its fields goes ([`forget_heap_at`]).
+        let heap = unsafe { &*(heap_at as *const crate::descriptor::Heap) };
+        let started = std::time::Instant::now();
+        let looked = match heap.host() {
+            Some(host) if std::ptr::from_ref(host) as usize == host_at => {
+                heap_resolve(heap, host, picks, started, true, &|| AHEAD_STOP.load(Ordering::Acquire) == host_at)
+                    .map_or(0, |r| r.slots.len())
+            }
+            _ => 0,
+        };
+        drop(kept);
+        AHEAD_RUNNING.store(false, Ordering::Release);
+        drop(target);
+        HEAP_AHEAD_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        HEAP_AHEAD_COUNTS[1].fetch_add(looked as u64, Ordering::Relaxed);
+        HEAP_AHEAD_COUNTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Heap passes that found the last one still running and refreshed its spans
@@ -2267,6 +2589,75 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// Whether a list can be built from the list before it: the layout, read
+/// now, names the same entries in the same order (each its index and
+/// class), and the list before holds a record for each. The last is the
+/// list's own invariant, and a list that breaks it is built whole: a build
+/// from it would read and write records it does not have.
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len() && records == entries.len() && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
+}
+
+#[cfg(test)]
+mod names_the_same_tests {
+    use super::{OWED, names_the_same, sized_for};
+    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+
+    fn entry(k: u32, class: u32) -> u32 {
+        k | class << CLASS_SHIFT
+    }
+
+    #[test]
+    fn the_same_entries_with_a_record_each_carry() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
+        // (The list before keeps its entries' other bits: they are not the shape.)
+        let before = [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
+        assert!(names_the_same(&now, &before, 4));
+        assert!(names_the_same(&[], &[], 0));
+    }
+
+    #[test]
+    fn another_index_class_or_length_does_not_carry() {
+        let now = [entry(0, SRV), entry(1, SRV)];
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
+    }
+
+    /// larpcity/larp issue 3844: seven entries and seven before them, with
+    /// six records, was built from the list before and wrote a seventh record.
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
+
+    /// The words and the places are read and written by an entry's index
+    /// in the same build: a list before whose sizes are not a whole build's
+    /// for the table does not carry either.
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
+    }
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -3461,6 +3852,7 @@ impl State {
         // `bias_bind`.
         let step = crate::pipeline::host::bias_bind(self.host_pipeline == p.pso.as_raw() as usize, self.host_bias, p.bias);
         if step.set_pipeline {
+            note_bind(list, p, compute);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -4024,6 +4416,12 @@ impl State {
         let mut kept = match HEAP_PICKS.try_lock() {
             Ok(kept) => kept,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // A pass ahead (`LARP_HEAP_AHEAD`) does this pass's own work:
+            // waited for.
+            Err(std::sync::TryLockError::WouldBlock) if AHEAD_RUNNING.load(Ordering::Acquire) => {
+                HEAP_AHEAD_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
                 let last = (!waits)
                     .then(|| {
@@ -4061,183 +4459,27 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
-        // The counts before anything is resolved: what this pass finds
-        // shows every change and release up to them, and a later one names
-        // its slots at the next pass.
-        let seq = crate::descriptor::stage::seq();
-        let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
-        let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
-        let mut why = [0u64; 5];
-        let mut changes_n = 0usize;
-        let picks_watch_n = picks.by_watch.len();
-        let full_why = (picks.passes, changes.is_none(), entries.is_none());
-        let all = match (picks.passes, changes, entries) {
-            (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
-                for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
-                }
-                let released = slots.len();
-                changes_n = changes.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
-                false
+        // The heap the passes ahead look at from now on (`LARP_HEAP_AHEAD`).
+        if heap_ahead_on() {
+            // (Once a frame; a pass ahead holds it only while it holds the
+            // picks, which this pass holds.)
+            let mut target = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Some((std::ptr::from_ref(heap) as usize, host_key));
+            if *target != now {
+                *target = now;
             }
-            _ => {
-                slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
-                true
-            }
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| {
+                if let Err(e) = std::thread::Builder::new().name("larp heap passes ahead".into()).spawn(heap_passes_ahead) {
+                    tracing::warn!("heap pass: no thread for the passes ahead ({e}); LARP_HEAP_AHEAD does nothing");
+                }
+            });
+        }
+        let Some(HeapResolved { slots, all, full_why, why, t_mirror, t_copy, loop_at, picks_watch_n, changes_n }) =
+            heap_resolve(heap, host, picks, started, false, &|| false)
+        else {
+            return Some(gpu);
         };
-        slots.sort_unstable();
-        slots.dedup();
-        if all {
-            why[3] = slots.len() as u64;
-        }
-        picks.seq = seq;
-        picks.ended = ended;
-        picks.passes += 1;
-        // In a diagnostics build, the sweep: a share of the heap's buffer
-        // slots at every pass, named or not, so that each is looked at once
-        // in `SWEEP_PASSES` passes. It checks the events above: a slot it
-        // finds changed that none of them named is counted and said
-        // (`HEAP_SWEEP_FOUND`), and brought up to date as a named one is.
-        // (One run: none found in 45 reports, 16,000 slots swept a frame.)
-        // Without it a slot is looked at when an event names it, and at no
-        // other time.
-        #[cfg(feature = "diagnostics")]
-        let named = slots.len();
-        #[cfg(feature = "diagnostics")]
-        if !all {
-            let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
-            let swept = host.buffer_slots_from(picks.cursor, share);
-            picks.cursor = match swept.last() {
-                Some(&last) if swept.len() == share => last.saturating_add(1),
-                _ => 0,
-            };
-            for slot in swept {
-                if slots[..named].binary_search(&slot).is_err() {
-                    slots.push(slot);
-                }
-            }
-            why[4] = (slots.len() - named) as u64;
-        }
-        for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
-            count.fetch_add(n, Ordering::Relaxed);
-        }
-        // Whether the device was there before the pass: a view that removes
-        // it is named below.
-        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        let (mut t_mirror, mut t_copy) = (0f64, 0f64);
-        let loop_at = started.elapsed().as_secs_f64() * 1e3;
-        for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
-            // For a slot of the sweep's share: whether the title wrote it
-            // since the pass began, and the counts now. Taken before the
-            // look, which may make a copy itself.
-            #[cfg(feature = "diagnostics")]
-            let swept = (n >= named)
-                .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let t0 = std::time::Instant::now();
-            let view = {
-                let _walk = crate::descriptor::host::HeapPassWalk::enter();
-                handle.and_then(|handle| host.mirror(index, handle, true))
-            };
-            t_mirror += t0.elapsed().as_secs_f64();
-            let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
-                    if alive
-                        && n % 64 == 63
-                        && let Some(why) = crate::descriptor::host::device_removed()
-                    {
-                        alive = false;
-                        GONE.store(true, Ordering::Relaxed);
-                        let last: Vec<String> = slots[n - 63..=n]
-                            .iter()
-                            .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                            .map(|s| s.chars().take(200).collect())
-                            .collect();
-                        tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
-                        crate::host::log_removal_context();
-                    }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    let t1 = std::time::Instant::now();
-                    let r = crate::descriptor::host::buffer_copy_watched(view);
-                    t_copy += t1.elapsed().as_secs_f64();
-                    r.map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
-                            #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
-                                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (shadow.shared(), address, address + len)
-                        });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                    })
-                }
-                _ => None,
-            };
-            #[cfg(feature = "diagnostics")]
-            if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
-                && !written
-            {
-                // Named since the pass began, for the next pass: by a
-                // change of the copies of its memory, or by a release that
-                // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
-                let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
-                    let told = joined(told);
-                    watches.iter().flatten().any(|watch| meets(&told, *watch))
-                });
-                let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
-                });
-                if !changed && !released {
-                    HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
-                        const WHAT: [&str; 5] = [
-                            "its view had ended",
-                            "its memory has no copy any more",
-                            "its memory has a copy where it had none",
-                            "its memory has another copy",
-                            "its view reads another range of the same copy",
-                        ];
-                        let text: String =
-                            view.as_ref().map(|v| format!("{v:?}")).unwrap_or_default().chars().take(200).collect();
-                        tracing::warn!(
-                            slot = index,
-                            found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
-                            view = %text,
-                            "buffer views picked by index: the sweep found a slot changed that no event had named (the \
-                             first 32 are said)"
-                        );
-                    }
-                }
-            }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
-        }
         let resolved_ms = started.elapsed().as_secs_f64() * 1e3;
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -5868,11 +6110,24 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            if from_before
+                && built.entries.len() == built.before.len()
+                && (built.records.len() != built.entries.len() || !sized_for(count, built.words.len(), built.at.len()))
+            {
+                // (larpcity/larp issue 3844: such a build wrote a record past the end.)
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    at = built.at.len(),
+                    count,
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry;                      built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5888,6 +6143,7 @@ impl State {
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
+            let lazy = table_lazy();
             let (mut carried, mut next_bytes) = (0u64, 0);
             built.found.clear();
             if from_before {
@@ -5901,7 +6157,8 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record.is_some() && built.records[i] == record && built.before[i] & UNBUILT == 0)
+                    .then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5940,7 +6197,20 @@ impl State {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
+                    // Not read by this stage: found at its first read
+                    // ([`UNBUILT`]); its word stays as it was, unread.
+                    None if lazy && kept.is_none() && !reads.has(k) => {
+                        tablefill::add(N::Anew, 1);
+                        tablefill::add(N::AnewUnread, 1);
+                        built.at[k as usize] = i as u16 + 1;
+                        built.records[i] = record;
+                        built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | OWED | UNBUILT;
+                        continue;
+                    }
                     None => {
+                        if lazy {
+                            tablefill::add(N::Anew, 1);
+                        }
                         self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
@@ -5948,7 +6218,7 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                built.entries[i] = walked(e & !UNBUILT, &entry);
             }
             built.owe();
             if changed {
@@ -5996,7 +6266,7 @@ impl State {
                 };
                 changed |= entry.word != *word;
                 *word = entry.word;
-                *e = walked(*e, &entry);
+                *e = walked(*e & !UNBUILT, &entry);
             }
             built.owe();
             if changed {
@@ -6042,29 +6312,61 @@ impl State {
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
-        let mut work = |state: &mut Self, built: &mut Built, k: u32| {
+        // Whether an entry found at its first read ([`UNBUILT`]) changed a
+        // word.
+        let mut rebuilt = false;
+        let mut work = |state: &mut Self, built: &mut Built, k: u32| -> Option<()> {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if e & UNBUILT != 0 {
+                tablefill::add(N::BuiltAtRead, 1);
+                let entry = state.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), true, None)?;
+                rebuilt |= entry.word != built.words[k as usize];
+                built.words[k as usize] = entry.word;
+                let new_e = walked(e & !UNBUILT, &entry);
+                built.entries[i] = new_e;
+                if new_e & OWED == 0 {
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                }
+            } else if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
+            Some(())
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
             let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
             while both != 0 {
-                work(self, built, at as u32 * 64 + both.trailing_zeros());
+                if work(self, built, at as u32 * 64 + both.trailing_zeros()).is_none() {
+                    built.made = false;
+                    return None;
+                }
                 both &= both - 1;
             }
         }
         for &k in reads.picks {
-            if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                work(self, built, k);
+            if !reads.names(k)
+                && built.owes(k)
+                && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+                && work(self, built, k).is_none()
+            {
+                built.made = false;
+                return None;
             }
         }
         built.found.clear();
+        if rebuilt {
+            // The draws recorded before read the list where it lies, and
+            // none of them read these entries: the list goes in anew.
+            let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset) = place;
+        }
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {
@@ -7299,6 +7601,52 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// The thread's last pipeline bind handed to the driver, for a crash report
+/// ([`crash_note`]): name (pipelines live for the process), pipeline, host
+/// list and its driver list, frame, kind.
+#[derive(Clone, Copy)]
+struct LastBind {
+    name: (*const u8, usize),
+    pso: usize,
+    list: usize,
+    driver_list: usize,
+    frame: u64,
+    kind: &'static str,
+}
+
+thread_local! {
+    static LAST_BIND: std::cell::Cell<Option<LastBind>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_bind(list: &HostList, p: &HostPipeline, compute: bool) {
+    let kind = if compute { "compute" } else if p.mesh { "mesh" } else { "graphics" };
+    LAST_BIND.set(Some(LastBind {
+        name: (p.name.as_ptr(), p.name.len()),
+        pso: p.pso.as_raw() as usize,
+        list: list as *const HostList as usize,
+        driver_list: list.list.as_raw() as usize,
+        frame: crate::frame::current(),
+        kind,
+    }));
+}
+
+/// The faulting thread's last pipeline bind, for the crash report (empty
+/// if it made none).
+pub fn crash_note() -> String {
+    let Some(b) = LAST_BIND.get() else { return String::new() };
+    // SAFETY: host pipelines (and their names) are kept for the process.
+    let name = unsafe { std::str::from_utf8(std::slice::from_raw_parts(b.name.0, b.name.1)).unwrap_or("?") };
+    format!(
+        "  this thread's last pipeline bind: {} pipeline {name} ({:#x}) on host list {:#x} (driver list {:#x}), frame {} (now {})",
+        b.kind,
+        b.pso,
+        b.list,
+        b.driver_list,
+        b.frame,
+        crate::frame::current()
+    )
 }
 
 /// The host command signature for one argument of `kind` with records

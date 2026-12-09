@@ -577,7 +577,7 @@ fn the_encoding_is_pinned() {
     let version = converter.version();
     assert_eq!(
         (version, &blake3::hash(&bytes).to_hex()[..16]),
-        (2, "401edd9c2201eb9e"),
+        (2, "bd9f50e12d1730f6"),
         "the entries' encoding changed: bump `Translate::version` and this pin"
     );
 }

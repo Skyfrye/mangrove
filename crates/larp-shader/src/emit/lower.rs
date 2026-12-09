@@ -2546,8 +2546,35 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     on && user_zero_for(host_nvidia(), stage)
 }
 
+/// Whether a buffer's size query gets a non-uniform handle of its own
+/// (`Lower::size_view_handle`): unless `LARP_SIZE_VIEW_OWN=0`.
+fn size_view_own() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| std::env::var("LARP_SIZE_VIEW_OWN").ok().as_deref() != Some("0"))
+}
+
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
     nvidia && stage != HwStage::Cs
+}
+
+#[cfg(test)]
+mod user_zero_tests {
+    use super::HwStage;
+
+    #[test]
+    fn user_zero_is_for_nvidia_graphics_stages_only() {
+        for (nvidia, stage, wanted) in [
+            (true, HwStage::Ps, true),
+            (true, HwStage::Ms, true),
+            (true, HwStage::Vs, true),
+            (true, HwStage::Cs, false),
+            (false, HwStage::Ps, false),
+            (false, HwStage::Ms, false),
+            (false, HwStage::Cs, false),
+        ] {
+            assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+        }
+    }
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -5374,6 +5401,16 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // The -0/+0 tie-breaker only fires when both operands are ±0.0.
+        // Skip all 9 guard ops when both operands are identical or either is a
+        // non-zero float constant (bit-exact: `zeros` is provably false or both
+        // zeros already share the same sign).
+        if a == b
+            || self.s.m.float_bits(a).is_some_and(|bits| bits & 0x7FFF_FFFF != 0)
+            || self.s.m.float_bits(b).is_some_and(|bits| bits & 0x7FFF_FFFF != 0)
+        {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5535,6 +5572,21 @@ impl<'a> Lower<'a> {
     /// fewer instructions ([`narrow_f16`]).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let level = f16_narrow_level();
+        if level >= 3 {
+            let c = self.cur;
+            if rtz {
+                // `dx.op.legacyF32ToF16` (opcode 130): 1 hardware instruction (RTZ on NVIDIA, AMD, WARP).
+                return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+            }
+            // SM 6.2 native 16-bit conversion: IEEE-754 round-to-nearest-even in 1 hardware op
+            // (`F2F.F16.F32` on NVIDIA / `v_cvt_f16_f32` on AMD), replacing 42 emulated integer ops.
+            self.s.flags |= flags::NATIVE_16BIT_OPS;
+            let half_ty = self.s.m.half();
+            let i16_ty = self.s.m.int(16);
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
+            let bits16 = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+            return self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
+        }
         if level != 0 {
             let c = self.cur;
             return narrow_f16(&mut HalfEmit { s: &mut self.s, c }, f, rtz, level == 2);
@@ -5660,6 +5712,25 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        // Fast path: when two operands are non-NaN constants `lo_k <= hi_k`
+        // (the standard `clamp(x, lo, hi)` pattern), `FMin(FMax(x, lo_k), hi_k)`
+        // is 2 ops instead of 11 and is bit-exact even for `x = NaN` because
+        // DXIL `FMax(NaN, lo_k) = lo_k` and `FMin(lo_k, hi_k) = lo_k`, which
+        // matches RDNA2's NaN-returns-minimum rule.
+        let non_nan_const = |v: V| {
+            self.s.m.float_bits(v).map(f32::from_bits).filter(|x| !x.is_nan())
+        };
+        let clamp_pair = match (non_nan_const(a), non_nan_const(b), non_nan_const(third)) {
+            (Some(fa), Some(fb), _) => Some((third, a, fa, b, fb)),
+            (Some(fa), _, Some(fc)) => Some((b, a, fa, third, fc)),
+            (_, Some(fb), Some(fc)) => Some((a, b, fb, third, fc)),
+            _ => None,
+        };
+        if let Some((x, v1, f1, v2, f2)) = clamp_pair {
+            let (lo_k, hi_k) = if f1 <= f2 { (v1, v2) } else { (v2, v1) };
+            let t = self.binary(35, x, lo_k); // FMax(x, lo_k)
+            return self.binary(36, t, hi_k);  // FMin(t, hi_k)
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -9091,7 +9162,7 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9687,6 +9758,29 @@ impl<'a> Lower<'a> {
             Val::I32(x) | Val::Bit(x) if self.s.m.defined_in(x, entry) => Some(entry),
             _ => None,
         }
+    }
+
+    /// The handle a buffer's size is asked of (`getDimensions`): a handle of
+    /// its own, marked non-uniform, not the one the buffer's loads share.
+    /// AMD's shader compiler (`amdxc64`, RX 9060 XT / 9070 / 9070 XT)
+    /// dereferenced a null pointer (`0xC0000005`, exit -1073741819) while
+    /// making pipelines whose buffer size query shared a uniform heap handle
+    /// with the buffer's loads. Images, and waterfall loops' loads, keep
+    /// [`Self::handle`]. `LARP_SIZE_VIEW_OWN=0` shares the handle again.
+    fn size_view_handle(
+        &mut self,
+        site: Site,
+        first: u8,
+        src: &Source,
+        props: (u32, u32),
+        buffer: bool,
+    ) -> Result<V, Why> {
+        if !buffer || !size_view_own() || self.x.res.waterfall.loads.contains(&site) {
+            return self.handle(site, src, false, props);
+        }
+        let index = self.heap_index(site, first, false)?;
+        let index = self.listed(src, index, false, props);
+        Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -12007,6 +12101,72 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Whether native DXIL `half` ALU is enabled for the current instruction
+    /// (`LARP_SHADER_F16_NARROW=4|half` and round-to-nearest-even mode).
+    fn native_half_alu(&self) -> bool {
+        f16_narrow_level() >= 4 && self.mode16 != Some(3)
+    }
+
+    /// Low 16 bits of `x` (`i32`) reinterpreted as a native DXIL `half`.
+    fn i32_to_half(&mut self, x: V) -> V {
+        self.s.flags |= flags::NATIVE_16BIT_OPS;
+        let i16t = self.s.m.int(16);
+        let halft = self.s.m.half();
+        let lo = self.s.m.cast(self.cur, Cast::Trunc, x, i16t);
+        self.s.m.cast(self.cur, Cast::Bitcast, lo, halft)
+    }
+
+    /// Native DXIL `half` reinterpreted as the low 16 bits of an `i32`.
+    fn half_to_i32(&mut self, h: V) -> V {
+        let i16t = self.s.m.int(16);
+        let bits16 = self.s.m.cast(self.cur, Cast::Bitcast, h, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, bits16, self.s.t.i32)
+    }
+
+    /// 16-bit float source `k` as a native DXIL `half` with abs/neg modifiers.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let raw = self.half_src(inst, k)?;
+        let mut h = self.i32_to_half(raw);
+        let halft = self.s.m.half();
+        if v.abs >> k & 1 != 0 {
+            h = self.s.op(self.cur, "unary.f16", Attr::ReadNone, halft, 6, &[h]);
+        }
+        if v.neg >> k & 1 != 0 {
+            let z = self.s.m.f16(0x8000);
+            h = self.s.m.bin(self.cur, Bin::Sub, z, h);
+        }
+        Ok(h)
+    }
+
+    /// Applies optional `omod`/`clamp` in native `half` and writes to the destination half.
+    fn finish_half_alu(
+        &mut self,
+        inst: &Inst,
+        mut h: V,
+        omod: u8,
+        clamp: bool,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let halft = self.s.m.half();
+        match omod {
+            0 => {}
+            k => {
+                // 1.0, 2.0, 4.0, 0.5 in IEEE-754 binary16
+                let bits = [0x3C00u16, 0x4000, 0x4400, 0x3800][usize::from(k)];
+                let factor = self.s.m.f16(bits);
+                h = self.s.m.bin(self.cur, Bin::Mul, h, factor);
+            }
+        }
+        if clamp {
+            h = self.s.op(self.cur, "unary.f16", Attr::ReadNone, halft, 7, &[h]);
+        }
+        let bits32 = self.half_to_i32(h);
+        self.write_half(inst, bits32, guard)
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -12154,6 +12314,19 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         if float2.contains(&name) {
+            if self.native_half_alu() {
+                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let halft = self.s.m.half();
+                let r = match name {
+                    "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, halft, 35, &[a, b]),
+                    _ => self.s.op(c, "binary.f16", Attr::ReadNone, halft, 36, &[a, b]),
+                };
+                return self.finish_half_alu(inst, r, v.omod, v.clamp, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -12166,6 +12339,29 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
+            if self.native_half_alu()
+                && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
+            {
+                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    let x = if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    self.i32_to_half(x)
+                } else {
+                    self.half_hsrc(inst, 2)?
+                };
+                let halft = self.s.m.half();
+                let r = self.s.op(c, "tertiary.f16", Attr::ReadNone, halft, 46, &[a, b, acc]);
+                return self.finish_half_alu(inst, r, v.omod, v.clamp, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                 // The accumulator is the destination's half that is written.
@@ -12445,12 +12641,21 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        let native_half = float && self.native_half_alu();
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if native_half {
+                    let mut x = self.i32_to_half(h);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f16(0x8000);
+                        x = self.s.m.bin(c, Bin::Sub, z, x);
+                    }
+                    xs.push(x);
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12464,7 +12669,20 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native_half {
+                let halft = self.s.m.half();
+                let mut h = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, halft, 36, &[xs[0], xs[1]]),
+                    "max_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, halft, 35, &[xs[0], xs[1]]),
+                    _ => self.s.op(c, "tertiary.f16", Attr::ReadNone, halft, 46, &[xs[0], xs[1], xs[2]]),
+                };
+                if v.clamp {
+                    h = self.s.op(c, "unary.f16", Attr::ReadNone, halft, 7, &[h]);
+                }
+                self.half_to_i32(h)
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -15719,11 +15937,13 @@ fn f16_narrow_level() -> u8 {
     *LEVEL.get_or_init(|| parse_f16_narrow(std::env::var("LARP_SHADER_F16_NARROW").ok().as_deref()))
 }
 
-/// `LARP_SHADER_F16_NARROW`'s level: `1` or `2` (trimmed), anything else 0 (off).
+/// `LARP_SHADER_F16_NARROW`'s level: `1`, `2`, `3`/`native`, or `4`/`half` (trimmed), anything else 0 (off).
 fn parse_f16_narrow(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") | Some("native") => 3,
+        Some("4") | Some("half") => 4,
         _ => 0,
     }
 }
@@ -16384,15 +16604,125 @@ mod f16_narrow_tests {
     /// The switch's values, and the tests' own level in place of the environment's.
     #[test]
     fn the_switch_is_off_one_or_two() {
-        for (value, level) in [(None, 0), (Some("0"), 0), (Some(""), 0), (Some(" 1 "), 1), (Some("2\n"), 2), (Some("3"), 0)]
-        {
+        for (value, level) in [
+            (None, 0),
+            (Some("0"), 0),
+            (Some(""), 0),
+            (Some(" 1 "), 1),
+            (Some("2\n"), 2),
+            (Some("3"), 3),
+            (Some(" native "), 3),
+            (Some("4"), 4),
+            (Some(" half "), 4),
+            (Some("5"), 0),
+        ] {
             assert_eq!(parse_f16_narrow(value), level, "{value:?}");
         }
-        for level in [2, 1, 0] {
+        for level in [4, 3, 2, 1, 0] {
             F16_NARROW_FOR_TEST.with(|l| l.set(Some(level)));
             assert_eq!(f16_narrow_level(), level);
         }
         F16_NARROW_FOR_TEST.with(|l| l.set(None));
+    }
+
+    /// Native f16 narrowing (`LARP_SHADER_F16_NARROW=3` / `native`) lowers an f16
+    /// compute shader (`v_add_f16` + `v_cvt_pkrtz_f16_f32`) with far fewer DXIL
+    /// instructions and sets `NATIVE_16BIT_OPS`.
+    #[test]
+    fn native_f16_narrow_lowers_and_sets_flag() {
+        use super::{Parts, lower};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        use crate::{io, ir, resource, structure};
+        // v_mov_b32 v0, 0x3c003c00; v_add_f16 v1, v0, v0; v_cvt_pkrtz_f16_f32 v2, v0, v1; s_endpgm
+        // Simpler: v_add_f16_e32 v1, v0, v0 (0x6402_0100); s_endpgm (0xBF81_0000)
+        let words = [0x6402_0100u32, 0xBF81_0000];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        F16_NARROW_FOR_TEST.with(|l| l.set(Some(0)));
+        let base = lower(&parts).expect("level 0 lower");
+        F16_NARROW_FOR_TEST.with(|l| l.set(Some(3)));
+        let mut nat = lower(&parts).expect("level 3 lower");
+        F16_NARROW_FOR_TEST.with(|l| l.set(None));
+        assert!(
+            nat.dxil.len() < base.dxil.len(),
+            "native {} should be smaller than emulated {}",
+            nat.dxil.len(),
+            base.dxil.len()
+        );
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut nat.dxil)
+                .expect("native f16 DXIL must pass dxil.dll validation");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .cdxil shader containers"]
+    fn validate_native_f16_on_containers() {
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        let hashes = [
+            "f8425d3c03df62a0",
+            "d9fcb8a4425fc59b",
+            "df4b2c7798c14c90",
+            "b0e293b1b8fa5a77",
+            "fe660f2d6d57de76",
+            "03c01507703d7449",
+            "2dc364df5d3278b8",
+            "34fb51b8a0312e82",
+        ];
+        let mut val = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        )
+        .expect("load dxil.dll");
+        for hash in hashes {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.cdxil"));
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            F16_NARROW_FOR_TEST.with(|l| l.set(Some(0)));
+            let base = super::super::translate(&bytes).expect("translate level 0");
+            F16_NARROW_FOR_TEST.with(|l| l.set(Some(3)));
+            let mut nat3 = super::super::translate(&bytes).expect("translate level 3");
+            F16_NARROW_FOR_TEST.with(|l| l.set(Some(4)));
+            let mut nat4 = super::super::translate(&bytes).expect("translate level 4");
+            F16_NARROW_FOR_TEST.with(|l| l.set(None));
+            val.validate(&mut nat3.dxil)
+                .unwrap_or_else(|e| panic!("{hash} level 3 failed dxil.dll validation: {e}"));
+            val.validate(&mut nat4.dxil)
+                .unwrap_or_else(|e| panic!("{hash} level 4 failed dxil.dll validation: {e}"));
+            println!(
+                "{hash}: dxil bytes {} -> L3 {} ({:.1}%) -> L4 {} ({:.1}%)",
+                base.dxil.len(),
+                nat3.dxil.len(),
+                100.0 * (nat3.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
+                nat4.dxil.len(),
+                100.0 * (nat4.dxil.len() as f64 - base.dxil.len() as f64) / base.dxil.len() as f64,
+            );
+        }
     }
 }
 

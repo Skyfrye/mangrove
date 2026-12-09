@@ -97,6 +97,17 @@ fn title_output() -> String {
 }
 
 /// Installs the handlers; call once before running title code.
+/// A line the crash report adds after the stack, made on the faulting thread
+/// ([`add_crash_lines`]).
+static NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Has each crash report add `note()`'s line (empty: none), made on the
+/// faulting thread, e.g. what the host graphics layer last asked of the
+/// driver there.
+pub fn add_crash_lines(note: fn() -> String) {
+    let _ = NOTE.set(note);
+}
+
 pub fn report_crashes() {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
@@ -498,6 +509,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    // What the layers note of the faulting thread's last work (`add_crash_lines`).
+    if let Some(note) = NOTE.get() {
+        let note = note();
+        if !note.is_empty() {
+            line(note);
+        }
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

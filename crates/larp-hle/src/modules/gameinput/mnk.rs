@@ -958,13 +958,19 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     } else {
         right_drag.unwrap_or(m.stick)
     };
+    let keyed = t.buttons.iter().filter(|(vk, _)| held(*vk)).fold(0, |v, (_, bit)| v | bit);
+    // Focus: Ctrl+C or Shift+C press both sticks in (L3 + R3).
+    let modifier = held(0x10) || held(0x11);
+    let stick_key = t.buttons.iter().any(|(vk, bit)| bit & RIGHT_STICK != 0 && held(*vk));
+    let modifier_bits = t
+        .buttons
+        .iter()
+        .filter(|(vk, _)| held(*vk) && (model::overlaps(*vk, 0x10) || model::overlaps(*vk, 0x11)))
+        .fold(0, |v, (_, bit)| v | bit);
+    let keyed = lock_focus().step(keyed, modifier_bits, modifier, !menu && stick_key, now);
+    let sprint_buttons = if focus_latched() { 0 } else { sprint_buttons };
     Some(PadState {
-        buttons: t
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(ui_pad.buttons, |v, (_, bit)| v | bit)
-            | sprint_buttons,
+        buttons: ui_pad.buttons | keyed | sprint_buttons,
         left_trigger: axes[0].max(ui_pad.left_trigger),
         right_trigger: axes[1].max(ui_pad.right_trigger),
         left_x: left[0],
@@ -972,6 +978,68 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         right_x: right[0],
         right_y: right[1],
     })
+}
+
+/// Focus (L3 + R3, both sticks in) from the keyboard: a modifier (Ctrl or Shift)
+/// with the right stick's key (C). User 12-09: a tester was stuck in a quest
+/// that asks for focus; on foot Shift only runs while moving and Ctrl is B, so no
+/// key pressed the left stick standing still.
+///
+/// Both sticks go in together, after [`FOCUS_GAP`] with neither (C held alone
+/// first is the right stick already in; the title wants both pressed at once).
+/// A modifier's own buttons (Ctrl's B) wait [`FOCUS_WAIT`] after it goes down,
+/// so Ctrl then C does not crouch first, and stay out until the modifier is let
+/// go once it made focus.
+#[derive(Default)]
+struct Focus {
+    /// Since when the modifier has been held.
+    modifier_since: Option<Instant>,
+    /// Since when the chord has been held.
+    chord_since: Option<Instant>,
+    /// The chord was made while this modifier hold lasts.
+    latched: bool,
+}
+
+const FOCUS_GAP: Duration = Duration::from_millis(60);
+const FOCUS_WAIT: Duration = Duration::from_millis(150);
+
+static FOCUS_LATCHED: AtomicBool = AtomicBool::new(false);
+
+impl Focus {
+    /// The keyed buttons with focus applied: `keyed` (all held keys' buttons),
+    /// `modifier_bits` (those of held Ctrl / Shift keys), `modifier` (Ctrl or
+    /// Shift held), `stick_key` (the right stick's key held, not on a menu).
+    fn step(&mut self, keyed: u32, modifier_bits: u32, modifier: bool, stick_key: bool, now: Instant) -> u32 {
+        if !modifier {
+            *self = Focus::default();
+            FOCUS_LATCHED.store(false, Relaxed);
+            return keyed;
+        }
+        let since = *self.modifier_since.get_or_insert(now);
+        if stick_key {
+            self.latched = true;
+            FOCUS_LATCHED.store(true, Relaxed);
+            let chord = *self.chord_since.get_or_insert(now);
+            let rest = keyed & !modifier_bits & !(LEFT_STICK | RIGHT_STICK);
+            return if now.saturating_duration_since(chord) < FOCUS_GAP { rest } else { rest | LEFT_STICK | RIGHT_STICK };
+        }
+        self.chord_since = None;
+        if self.latched || now.saturating_duration_since(since) < FOCUS_WAIT {
+            keyed & !modifier_bits
+        } else {
+            keyed
+        }
+    }
+}
+
+fn lock_focus() -> MutexGuard<'static, Focus> {
+    static FOCUS: OnceLock<Mutex<Focus>> = OnceLock::new();
+    FOCUS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Focus took this modifier hold: Shift's run stays out too.
+fn focus_latched() -> bool {
+    FOCUS_LATCHED.load(Relaxed)
 }
 
 /// A sprint click starts this long after the player starts moving (the
@@ -1564,6 +1632,30 @@ fn fixed_script_held(now: Instant) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn focus_chord_presses_both_sticks_together() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut f = Focus::default();
+        // Ctrl (B) then C: B held back, then both sticks after the gap, never B.
+        assert_eq!(f.step(B, B, true, false, ms(0)), 0, "Ctrl alone waits");
+        assert_eq!(f.step(B | RIGHT_STICK, B, true, true, ms(50)), 0, "the gap: neither stick");
+        assert_eq!(f.step(B | RIGHT_STICK, B, true, true, ms(120)), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(f.step(B, B, true, false, ms(200)), 0, "C let go, Ctrl held: no crouch");
+        assert_eq!(f.step(0, 0, false, false, ms(250)), 0);
+        // Ctrl alone held past the wait is B as ever.
+        assert_eq!(f.step(B, B, true, false, ms(300)), 0);
+        assert_eq!(f.step(B, B, true, false, ms(460)), B);
+        assert_eq!(f.step(0, 0, false, false, ms(500)), 0);
+        // C first (right stick in), then Shift: both released for the gap, then both.
+        let mut f = Focus::default();
+        assert_eq!(f.step(RIGHT_STICK, 0, false, false, ms(0)), RIGHT_STICK);
+        assert_eq!(f.step(RIGHT_STICK, 0, true, true, ms(30)), 0);
+        assert_eq!(f.step(RIGHT_STICK, 0, true, true, ms(100)), LEFT_STICK | RIGHT_STICK);
+        // Other keys pass through the chord.
+        assert_eq!(f.step(RIGHT_STICK | A, 0, true, true, ms(140)), LEFT_STICK | RIGHT_STICK | A);
+    }
     use super::*;
 
     fn defaults() -> Config {

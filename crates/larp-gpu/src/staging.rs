@@ -219,6 +219,15 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// One more queued upload shares a piece cut from `arena` (one per run
+    /// of a buffer object's changed pages, `LARP_BUFOBJ_PAGES`): its
+    /// [`Staging::taken`] is counted too.
+    pub(crate) fn shared(&mut self, arena: Option<usize>) {
+        if let Some(a) = arena.and_then(|i| self.arenas[i].as_mut()) {
+            a.usage.waiting += 1;
+        }
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.

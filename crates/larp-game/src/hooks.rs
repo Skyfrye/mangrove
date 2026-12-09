@@ -377,6 +377,20 @@ pub struct RangeAllocator {
     /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
     /// half, -1 included, and every legal node index means what it did.
     pub is_free_node_head: Load,
+    /// The merge of two neighbouring nodes (`+0xAD52F0`, `merge(cx, dx)`,
+    /// u16 indices, a leaf): it adds one node's size to the other's and
+    /// relinks the neighbour named by the merged-away node's `prev` (or
+    /// `next`, or the size-list link at `+4`), writing the neighbour's
+    /// `next` (`prev`, `+6`) without checking it for the -1 "none" link.
+    /// The link is sign-extended, then zero-extended from 32 bits, so -1
+    /// writes 20 * 0xFFFFFFFF bytes past the array (the crash at
+    /// `+0xAD533C`). Replaced whole by a copy that skips a negative link
+    /// (`apps/larp` `hooks.rs` `range_merge`); `entry` is its first
+    /// instruction (`mov rax, [nodes]`).
+    pub merge: Function,
+    /// Offset in the image of the pointer to the node array (20-byte
+    /// nodes: `prev`, `next`, `+4`, `+6` i16/u16, `+8` u32, `+0xC` size).
+    pub nodes: usize,
     /// Offsets in the image of the allocator's globals: the node array's
     /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
     /// `+0x908F02E`) and the two reserved list heads (u16,
@@ -897,6 +911,27 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
+    /// The recording threads' queue of phase jobs (`LARP_PHASE_ORDER`).
+    pub queue: PhaseQueue,
+}
+
+/// The queue `frame_run_render_phases` hands a run of parallel phases to
+/// the recording threads through, one job each: a ring of 128 job
+/// pointers under a lock, pushed at `write` and taken at `read` (each the
+/// index of the last one, wrapping at 128), `count` queued, a null job
+/// after a run's last for each thread (it then says it is done). A job's
+/// phase number is at +8; its list is sent in the run's order whoever
+/// records it (`frame_run_render_phases` waits for the jobs in order).
+/// (port-gellhorn c4dd2f2.)
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// In `frame_subrender_worker_main`, the call that takes the queue's
+    /// lock before a thread takes the job after `read`; the lock is the
+    /// call's rcx.
+    pub take_lock: crate::mips::CallSite,
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1567,6 +1602,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // [rcx+8]`); a third and a jump follow.
         invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
         id: 0x1C,
+        queue: PhaseQueue {
+            take_lock: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            ring: 0x9C3_BA30,
+            read: 0x9C3_BE4C,
+            count: 0x9C3_BE50,
+        },
         names: &[
             (1, "lighting"),
             (2, "radar"),
@@ -1768,6 +1809,9 @@ const HOOKS: &[Hooks] = &[Hooks {
             old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
             new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
         },
+        // mov rax, [908F020h] (the node array).
+        merge: Function { rva: 0xAD_52F0, entry: &[0x48, 0x8B, 0x05, 0x29, 0x9D, 0x5B, 0x08], rip_relative: &[3] },
+        nodes: 0x908_F020,
         capacity: 0x908_F01C,
         watermark: 0x908_F02E,
         head_a: 0x908_F030,

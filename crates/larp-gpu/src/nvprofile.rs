@@ -204,6 +204,9 @@ impl Drop for Session<'_> {
 pub struct Done {
     /// The program was in no profile and was put into [`PROFILE`].
     pub added: bool,
+    /// The application entry of the profile that the program's path matched
+    /// (the one the driver uses at launch).
+    pub matched: String,
     /// The setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
@@ -261,6 +264,42 @@ fn text(text: &str) -> Option<Box<Text>> {
     // One unit at least stays the terminator.
     out.get_mut(..units.len()).filter(|_| units.len() < 2048)?.copy_from_slice(&units);
     Some(out)
+}
+
+/// The program's path as the driver's settings database keys an application:
+/// a DOS (`C:\...`) or UNC (`\\server\...`) path with backslashes, never a
+/// verbatim (`\\?\`) one. NVAPI promises the profile a process gets at
+/// launch for such a path only; a program started through a verbatim or
+/// forward-slashed path (a canonicalized path in a script) is otherwise
+/// looked up by a key the driver may match to no profile, so the profile it
+/// uses at launch goes unread and unset.
+fn lookup_name(exe: &str) -> Result<String, String> {
+    use std::path::{Component, Path, Prefix};
+
+    let mut name = exe.replace('/', "\\");
+    if name.starts_with(r"\\?\") && name.split('\\').any(|part| part.ends_with(['.', ' '])) {
+        return Err("stripping the verbatim path prefix would change the program's name".to_owned());
+    }
+    let path = Path::new(&name);
+    match path.components().next() {
+        Some(Component::Prefix(p)) if path.is_absolute() => match p.kind() {
+            Prefix::VerbatimDisk(_) => name.replace_range(..4, ""),
+            Prefix::VerbatimUNC(_, _) => name.replace_range(..8, r"\\"),
+            Prefix::Disk(_) | Prefix::UNC(_, _) => (),
+            _ => return Err(format!("{exe}: not a DOS or UNC path")),
+        },
+        _ => return Err(format!("{exe}: not a full path")),
+    }
+    if name.contains('\0') {
+        return Err(format!("{exe}: has a NUL"));
+    }
+    Ok(name)
+}
+
+/// An NVAPI string as text, up to its terminator.
+fn untext(text: &Text) -> String {
+    let end = text.iter().position(|&u| u == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
 }
 
 /// A structure of NVAPI's, zeroed.
@@ -339,7 +378,8 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
-    let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
+    let key = lookup_name(path.to_str().ok_or("the program's path is not text")?)?;
+    let mut full = text(&key).ok_or("the program's path does not fit an NVAPI string")?;
     let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
 
     let mut handle: Handle = std::ptr::null_mut();
@@ -407,6 +447,9 @@ fn write(api: &Api) -> Result<Done, Refused> {
     } else {
         ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
+    // The application entry the driver matched for the path: the file name,
+    // or a path of its own (a user's in Profile Inspector), said in the lines.
+    let matched = if added { file.to_owned() } else { untext(&application.name) };
 
     let mut setting = zeroed::<Setting>();
     setting.version = crate::reflex::version::<Setting>();
@@ -465,7 +508,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     // where the profile has none), so that nothing counts as written.
     let size_before =
         if raised { size_before } else { Some(size_before.unwrap_or((effective, if size_global.is_some() { 1 } else { 3 }))) };
-    Ok(Done { added, before, now, size_before, size_now, size_global })
+    Ok(Done { added, matched, before, now, size_before, size_now, size_global })
 }
 
 /// What [`ensure`] found or did.
@@ -511,6 +554,7 @@ pub(crate) fn apply() {
                 %setting,
                 value = format_args!("{:#010x}", done.now),
                 cache = %done.sizes(),
+                matched = %done.matched,
                 "NVIDIA driver profile: the shader heap setting is set, the shader disk cache's size is as large"
             );
         }
@@ -519,6 +563,7 @@ pub(crate) fn apply() {
             before = format_args!("{:#010x}", done.before),
             now = format_args!("{:#010x}", done.now),
             cache = %done.sizes(),
+            matched = %done.matched,
             program_added_to_profile = done.added.then_some(PROFILE),
             "NVIDIA driver profile: the shader heap setting and the shader disk cache's size were written for this \
              program; the driver may have read the profile before this, the next start has them for certain"
@@ -555,7 +600,9 @@ pub fn command() -> i32 {
         }
         Outcome::Set(done) => {
             println!(
-                "NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {:#010x}); {}",
+                "NVIDIA driver profile: the shader heap setting is set for {path} (matched application \"{}\"; \
+                 {SETTING:#010x} = {:#010x}); {}",
+                done.matched,
                 done.now,
                 done.sizes()
             );
@@ -565,8 +612,9 @@ pub fn command() -> i32 {
             let profile =
                 if done.added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
-                "NVIDIA driver profile: written for {path}{profile}: the shader heap setting ({SETTING:#010x}: \
-                 {:#010x} -> {:#010x}); {}",
+                "NVIDIA driver profile: written for {path}{profile} (matched application \"{}\"): the shader \
+                 heap setting ({SETTING:#010x}: {:#010x} -> {:#010x}); {}",
+                done.matched,
                 done.before,
                 done.now,
                 done.sizes()
@@ -601,5 +649,38 @@ mod tests {
         assert_eq!(heap_value(0x1000_0000, 0), 0x1000_0000, "0: left as it is");
         assert_eq!(HEAP_MIN % 0x1_0000, 0, "a multiple of 64 KiB");
         assert_eq!(4032u32 << 20, 0xFC00_0000);
+    }
+
+    /// The driver is asked by a DOS or UNC path with backslashes: a verbatim
+    /// or forward-slashed path of the program is turned into one, and what
+    /// cannot be one is refused rather than looked up by a key no profile has.
+    #[test]
+    fn the_driver_is_asked_by_a_dos_or_unc_path() {
+        for (input, expected) in [
+            (r"C:\Games\mangrove.exe", r"C:\Games\mangrove.exe"),
+            (r"\\?\C:\Games ü\mangrove.exe", r"C:\Games ü\mangrove.exe"),
+            ("C:/Games ü/mangrove.exe", r"C:\Games ü\mangrove.exe"),
+            (r"\\?\UNC\server\share\mangrove.exe", r"\\server\share\mangrove.exe"),
+            ("//server/share/mangrove.exe", r"\\server\share\mangrove.exe"),
+        ] {
+            assert_eq!(lookup_name(input).unwrap(), expected, "{input}");
+        }
+        for invalid in [
+            "mangrove.exe",
+            r"C:mangrove.exe",
+            r"\Games\mangrove.exe",
+            r"\\.\pipe\mangrove",
+            r"\\?\GLOBALROOT\Device\mangrove",
+            r"\\?\C:\Games.\mangrove.exe",
+            "C:\\foo\0bar.exe",
+        ] {
+            assert!(lookup_name(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn an_nvapi_string_reads_back_to_its_terminator() {
+        assert_eq!(untext(&text(r"C:\Games\mangrove.exe").unwrap()), r"C:\Games\mangrove.exe");
+        assert_eq!(untext(&[0; 2048]), "");
     }
 }

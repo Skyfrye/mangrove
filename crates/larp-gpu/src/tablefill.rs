@@ -324,6 +324,12 @@ pub(crate) enum N {
     Carries,
     Carried,
     CarriesInPlace,
+    /// `LARP_TABLE_LAZY=1` (port-gellhorn 0da838f): entries a build found
+    /// anew by their slot, those of them its stage does not read (left for
+    /// their first read), and those found at a later read.
+    Anew,
+    AnewUnread,
+    BuiltAtRead,
     /// Diagnostics builds' check: carried entries
     /// whose word was found again as a build finds it, and those found
     /// another.
@@ -380,7 +386,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::submitzones::timed()) {
         return;
     }
     LOCAL.with(|l| {
@@ -424,8 +430,9 @@ fn text(v: &[f64; COUNTS]) -> String {
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         from it, {:.0} of those lists in its place (no word changed); {:.0} entries found anew by their slot, {:.0} \
+         of them not read by the stage, {:.0} found at a later read (LARP_TABLE_LAZY: the unread ones left for their \
+         first read); root arguments at a bind, sent and not sent as the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -446,6 +453,9 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Carries),
         at(N::Carried),
         at(N::CarriesInPlace),
+        at(N::Anew),
+        at(N::AnewUnread),
+        at(N::BuiltAtRead),
         at(N::RootTables),
         at(N::RootTablesSame),
         at(N::RootViews),

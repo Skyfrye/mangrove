@@ -128,6 +128,12 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LARP_BUFOBJ_PAGES=1` (port-gellhorn 44c001c),
+    /// once a close sent it up whole: per 4 KiB page from its start, the
+    /// fingerprint of the bytes last sent up ([`fingerprint`]), so that a
+    /// later close sends only the pages that changed ([`owned_upload`]). An
+    /// object written once before its first use (most) keeps none.
+    sent: Mutex<Option<Vec<[u64; 4]>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -149,6 +155,12 @@ struct Lines {
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// With `LARP_FEED_DIRECT=1` (`crate::heapfeed::direct_wanted`), where
+    /// the heap is in the card's memory that the CPU maps: the copy's
+    /// buffer's first byte, mapped (write-combined: the CPU writes it and
+    /// never reads it). Null otherwise. Not the copy's `data`, which stays
+    /// null: nothing of the copies' own code reaches the bytes through it.
+    direct: *mut u8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1964,6 +1976,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            sent: Mutex::new(None),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2068,16 +2081,43 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
+    /// zeroed, that no CPU reads, placed over a host heap of its own
     /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
+    ///
+    /// With `LARP_FEED_DIRECT=1` (`crate::heapfeed::direct_wanted`) the host
+    /// heap is in the card's memory that the CPU maps (a large BAR), and the
+    /// copy's buffer is mapped whole ([`Shadow::fed_direct`]): the feed
+    /// writes the announced bytes there itself, and the copy queue carries
+    /// none. Where that heap cannot be had, the heap is as without it.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let mapped = if crate::heapfeed::direct_wanted() {
+            let mapped = host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size);
+            if mapped.is_none() {
+                tracing::warn!(
+                    "the fed graphics heap (LARP_FEED_DIRECT=1): no heap of {} MB in the card's memory that the CPU maps \
+                     (GPU upload heaps supported: {}); fed through the copy queue",
+                    size >> 20,
+                    host.gpu_upload_supported(),
+                );
+            }
+            mapped
+        } else {
+            None
+        };
+        let (buffer, heap, direct) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2085,8 +2125,17 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), direct });
         Some(shadow)
+    }
+
+    /// The fed heap's buffer mapped in the card's memory, its first byte
+    /// (the title buffer's start) and its bytes, where it is
+    /// (`LARP_FEED_DIRECT=1`, [`Shadow::fed_copy`]): write-combined, written
+    /// by the CPU and never read by it.
+    pub(crate) fn fed_direct(&self) -> Option<(*mut u8, u64)> {
+        let lines = self.lines.as_ref()?;
+        (!lines.direct.is_null()).then_some((lines.direct, lines.bytes))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -3805,12 +3854,14 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to `at` in `copy` (its start but for a buffer
+/// object's changed pages, `LARP_BUFOBJ_PAGES`) ahead of the submission's
+/// lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -3902,10 +3953,75 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+///
+/// `LARP_BUFOBJ_PAGES=1` (port-gellhorn 44c001c, off by default): a buffer
+/// object's close after the one that sent it whole sends only its pages
+/// whose bytes differ from those last sent ([`Shadow::sent`]). port-gellhorn
+/// measured, in City1's play, some 70 closes a frame sending 20 MB of
+/// objects of which 0.5 MB had changed (23 MB a frame on the copy queue down
+/// to 0.6). Whole in diagnostics builds (the check hashes the whole object).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
+    let by_pages = matches!(why, Upload::Written)
+        && shadow.uploaded.is_some()
+        && !cfg!(feature = "diagnostics")
+        && bufobj_pages();
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = shadow.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if by_pages && let Some(prints) = sent.as_mut() {
+            let (runs, bytes, now) = changed_pages(shadow, prints);
+            if bytes.is_empty() {
+                PAGES_SENT[0].fetch_add(1, Ordering::Relaxed);
+                PAGES_SENT[2].fetch_add(shadow.len, Ordering::Relaxed);
+                if let Some(object) = &shadow.uploaded {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
+                }
+                return;
+            }
+            match sends.staging.cut_from(bytes.len() as u64, &mut made) {
+                Ok(piece) => {
+                    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                    // SAFETY: the upload memory's mapping, `bytes.len()` at least.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                    for (page, print) in now {
+                        prints[page] = print;
+                    }
+                    let mut from = 0;
+                    for (i, (at, len)) in runs.into_iter().enumerate() {
+                        if i > 0 {
+                            sends.staging.shared(arena);
+                        }
+                        sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset: offset + from, at, len, arena });
+                        from += len;
+                    }
+                    PAGES_SENT[0].fetch_add(1, Ordering::Relaxed);
+                    PAGES_SENT[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    PAGES_SENT[2].fetch_add(shadow.len, Ordering::Relaxed);
+                    if let Some(object) = &shadow.uploaded {
+                        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &bytes);
+                    }
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    drop(sends);
+                    drop(made);
+                    return;
+                }
+                Err(want) => {
+                    drop(sent);
+                    drop(sends);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => made = Some(m),
+                        None => {
+                            no_upload(shadow);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        drop(sent);
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -3926,6 +4042,87 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
         }
     }
+}
+
+/// `LARP_BUFOBJ_PAGES=1`: a buffer object's close after its first sends
+/// only its changed 4 KiB pages ([`owned_upload`]). Said once when on.
+fn bufobj_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BUFOBJ_PAGES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_BUFOBJ_PAGES=1: a buffer object's close after the one that sent it whole sends only its 4 KiB \
+                 pages whose fingerprint changed (port-gellhorn 44c001c)"
+            );
+        }
+        on
+    })
+}
+
+/// With `LARP_BUFOBJ_PAGES=1`, since the last report: closes sent by pages,
+/// the bytes they sent, and the bytes of the whole objects they stood for.
+static PAGES_SENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The buffer objects' closes sent by pages since the last call, as
+/// (closes, bytes sent, bytes of the whole objects); none while
+/// `LARP_BUFOBJ_PAGES` is off or none was.
+pub(crate) fn pages_sent() -> Option<[u64; 3]> {
+    let v = PAGES_SENT.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    (v[0] > 0).then_some(v)
+}
+
+/// The page of a buffer object's [`Shadow::sent`].
+const SENT_PAGE: usize = 4096;
+
+/// A 256-bit fingerprint of a page's bytes (port-gellhorn): four lanes of a
+/// multiply-rotate mix over its 8-byte words, each step one-to-one in the
+/// lane and in the word, so any one word changed always changes it. Not a
+/// cryptographic hash: words changed so that their lane comes out equal go
+/// unseen (some 2^-64 a page).
+fn fingerprint(bytes: &[u8]) -> [u64; 4] {
+    const K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0xff51_afd7_ed55_8ccd];
+    let mut h = K;
+    let mut mix = |c: &[u8]| {
+        for (lane, w) in c.chunks_exact(8).enumerate() {
+            let w = u64::from_le_bytes(w.try_into().unwrap_or([0; 8]));
+            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
+        }
+    };
+    let mut words = bytes.chunks_exact(32);
+    words.by_ref().for_each(&mut mix);
+    if !words.remainder().is_empty() {
+        let mut tail = [0u8; 32];
+        tail[..words.remainder().len()].copy_from_slice(words.remainder());
+        mix(&tail);
+    }
+    h
+}
+
+/// The pages of `shadow`'s title memory (from its start) whose fingerprint
+/// differs from `prints`, those last sent up: joined runs (offset, length),
+/// their bytes now in order, and their fingerprints now. Nothing is changed.
+#[allow(clippy::type_complexity)]
+fn changed_pages(shadow: &Shadow, prints: &[[u64; 4]]) -> (Vec<(u64, u64)>, Vec<u8>, Vec<(usize, [u64; 4])>) {
+    let (mut runs, mut bytes, mut now): (Vec<(u64, u64)>, Vec<u8>, Vec<_>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut page = [0u8; SENT_PAGE];
+    for (i, last) in prints.iter().enumerate() {
+        let at = i * SENT_PAGE;
+        let read = &mut page[..(shadow.len as usize).saturating_sub(at).min(SENT_PAGE)];
+        if !crate::host::read_title((shadow.start as usize + at) as *const u8, read) {
+            read.fill(0);
+        }
+        let print = fingerprint(read);
+        if print != *last {
+            match runs.last_mut() {
+                Some(run) if run.0 + run.1 == at as u64 => run.1 += read.len() as u64,
+                _ => runs.push((at as u64, read.len() as u64)),
+            }
+            bytes.extend_from_slice(read);
+            now.push((i, print));
+        }
+    }
+    (runs, bytes, now)
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -3974,10 +4171,24 @@ fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+                // `LARP_BUFOBJ_PAGES`: a close keeps what it sent, for the
+                // next close's pages ([`owned_upload`]); a first use does
+                // not.
+                if matches!(why, crate::bufobj::Sent::Close) && bufobj_pages() {
+                    let mut last = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut last) {
+                        last.fill(0);
+                    }
+                    into.copy_from_slice(&last);
+                    crate::bufobj::sent(object, why, &last);
+                    *shadow.sent.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(last.chunks(SENT_PAGE).map(fingerprint).collect());
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
                 }
-                crate::bufobj::sent(object, why, into);
             }
         }
         None => {
@@ -4001,7 +4212,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4997,6 +5208,30 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     out.push(("shadow_let_go_bytes", LET_GO[1].load(Ordering::Relaxed)));
     out.push(("shadow_card_bytes", CARD_BYTES[0].load(Ordering::Relaxed)));
     out.push(("shadow_card_before_bytes", CARD_BYTES[1].load(Ordering::Relaxed)));
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    /// A page's fingerprint changes with any one word of it, the tail's
+    /// bytes too, and with a sign bit, and not with nothing
+    /// (`LARP_BUFOBJ_PAGES`).
+    #[test]
+    fn fingerprint_sees_one_word() {
+        use super::{SENT_PAGE, fingerprint};
+        let page: Vec<u8> = (0..SENT_PAGE + 5).map(|i| (i * 7) as u8).collect();
+        let print = fingerprint(&page);
+        assert_eq!(print, fingerprint(&page));
+        for at in [0, 7, 8, 63, 2048, SENT_PAGE - 1, SENT_PAGE + 4] {
+            for bit in [0u8, 0x80] {
+                let mut changed = page.clone();
+                changed[at] ^= if bit == 0 { 1 } else { bit };
+                assert_ne!(print, fingerprint(&changed), "byte {at}");
+            }
+        }
+        let mut two = page.clone();
+        (two[7], two[39]) = (two[7] ^ 0x80, two[39] ^ 0x80);
+        assert_ne!(print, fingerprint(&two));
+    }
 }
 
 #[cfg(test)]

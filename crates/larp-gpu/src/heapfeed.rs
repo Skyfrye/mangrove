@@ -16,6 +16,22 @@
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
 //!
+//! With `LARP_FEED_DIRECT=1` ([`direct_wanted`]) and a host that has heaps
+//! in the card's memory that the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a
+//! large BAR), the card buffer is made there and mapped
+//! (`Shadow::fed_direct`), and an announcement's bytes are taken from title
+//! memory straight into it, at once, under the feed's lock: no upload
+//! memory, no copy queued, nothing for [`send`] to send. That is the
+//! console's way: the CPU writes the heap's memory and the GPU reads it as
+//! it is. The bytes reach the card earlier than a copy would (at the
+//! announcement, not ahead of the next submission), as a copy already may
+//! while earlier flights run (the copy queue waits for none of them); the
+//! title keeps its writes off bytes its work still reads by its own fences,
+//! which the layer signals only once that work has finished on the host.
+//! The mapped memory is write-combined: nothing here reads it. Without such
+//! heaps, or where the heap cannot be made, the copy queue feeds it as
+//! before.
+//!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
@@ -194,6 +210,28 @@ struct Queued {
     len: u64,
 }
 
+/// The card buffer mapped in the card's memory (`Shadow::fed_direct`): its
+/// first byte, which is the heap's title start, and its bytes. Written only
+/// under the feed's lock, and never read.
+struct Direct {
+    at: *mut u8,
+    bytes: u64,
+}
+
+// SAFETY: a mapping of a buffer the feed holds for the run (the fed heap's
+// copy is never let go, [`FED`]), written only under the feed's lock.
+unsafe impl Send for Direct {}
+
+/// `LARP_FEED_DIRECT=1`: the fed heap's card buffer is made in the card's
+/// memory that the CPU maps, and announcements write it directly (see the
+/// module's words). On by default (12-09 open world: the submit path's
+/// stages 16.7 -> 6.4 ms a frame, pictures unchanged); `LARP_FEED_DIRECT=0`
+/// feeds it through the copy queue as before.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_FEED_DIRECT").is_some_and(|v| v == "0"))
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -214,6 +252,9 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// With `LARP_FEED_DIRECT=1` and the card buffer mapped: where
+    /// announcements write their bytes, in place of [`Feed::queued`].
+    direct: Option<Direct>,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -234,6 +275,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -338,6 +380,10 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(Direct { at, bytes }) = self.direct {
+            self.write_direct(at, bytes, start, from, to);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -357,6 +403,44 @@ impl Feed {
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// `LARP_FEED_DIRECT=1`: title bytes `[from, to)` of the heap taken
+    /// straight into the card buffer mapped at `at` (`bytes` long, from the
+    /// heap's title start `start`), under the feed's lock. A plain forward
+    /// copy into the mapping ([`take`]: one `rep movsb`, the kernel's read
+    /// where title memory faults); the mapping is write-combined and
+    /// nothing reads it. Counted for the copy queue's line
+    /// (`crate::host::copy_line`).
+    fn write_direct(&mut self, at: *mut u8, bytes: u64, start: usize, from: usize, to: usize) {
+        let (offset, len) = (from - start, to - from);
+        if (offset + len) as u64 > bytes {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the fed graphics heap: a range {offset:#x}+{len:#x} past its mapped card buffer of {bytes:#x} bytes was \
+                     not written (said once)"
+                )
+            });
+            return;
+        }
+        // SAFETY: `[offset, offset + len)` lies in the mapped buffer (checked
+        // above), which the feed holds for the run.
+        let dst = unsafe { at.add(offset) };
+        // With the check: taken into the model, and from there into the
+        // card buffer.
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), len);
+            // SAFETY: `dst` is `len` bytes of the mapping, apart from the
+            // model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+            crate::host::fed_written_direct(len as u64);
+            return;
+        }
+        take(from, dst, len);
+        crate::host::fed_written_direct(len as u64);
     }
 }
 
@@ -390,6 +474,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        // Mapped in the card's memory: written there, the fill too.
+        feed.direct = shadow.fed_direct().map(|(at, bytes)| Direct { at, bytes });
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -420,12 +506,21 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        let direct = feed.direct.as_ref().map(|d| d.bytes);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        match direct {
+            Some(bytes) => tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: fed directly (LARP_FEED_DIRECT=1), one buffer of {} MB \
+                 in the card's memory that the CPU maps (a GPU upload heap), the title's announced bytes written straight \
+                 into it; no copies on the copy queue; nothing compared, nothing fetched back, no guards",
+                bytes >> 20
+            ),
+            None => tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at \
+                 the title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            ),
+        }
         return true;
     }
 }

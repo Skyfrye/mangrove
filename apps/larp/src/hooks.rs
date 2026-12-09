@@ -1063,18 +1063,196 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    if id == FRAME_BEGINS {
+        MOVED.store(0, Ordering::Relaxed);
+    }
+    let begun = PHASE_TIMES.get().map(|t| t.elapsed().as_nanos() as u64);
     let result = original(phase);
+    if let Some(begun) = begun {
+        phase_timed(id, begun);
+    }
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
-pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+/// The clock the phases' times are taken on, once they are
+/// (`LARP_PHASE_ORDER`, `LARP_PHASE_TIMES`); with `LARP_PHASE_TIMES=1`, per
+/// phase number its calls, its ns recording, its longest ns and the sum of
+/// its starts' ns after the frame's first phase began.
+static PHASE_TIMES: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PHASE_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PHASE_STATS: [[std::sync::atomic::AtomicU64; 4]; 256] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
+/// The frame's first phase's start (ns), the frames counted, the last line's ns.
+static PHASE_FRAME: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The phase that begins the frame's draws.
+const FRAME_BEGINS: u32 = 62;
+/// Per phase number, the µs a call of it records, as an average that
+/// follows the last eight calls or so.
+static PHASE_COST: [std::sync::atomic::AtomicU32; 256] = [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+
+fn phase_timed(id: u32, begun: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(clock) = PHASE_TIMES.get() else { return };
+    let ended = clock.elapsed().as_nanos() as u64;
+    let took = ended.saturating_sub(begun);
+    if let Some(cost) = PHASE_COST.get(id as usize) {
+        let us = (took / 1000).min(u64::from(u32::MAX / 8)) as u32;
+        let old = cost.load(Relaxed);
+        cost.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Relaxed);
+    }
+    if !PHASE_LOG.load(Relaxed) {
         return;
+    }
+    if id == FRAME_BEGINS {
+        PHASE_FRAME[0].store(begun, Relaxed);
+        let frames = PHASE_FRAME[1].fetch_add(1, Relaxed) + 1;
+        if begun.saturating_sub(PHASE_FRAME[2].load(Relaxed)) > 5_000_000_000 {
+            PHASE_FRAME[2].store(begun, Relaxed);
+            PHASE_FRAME[1].store(0, Relaxed);
+            phase_line(frames);
+        }
+    }
+    let Some(s) = PHASE_STATS.get(id as usize) else { return };
+    s[0].fetch_add(1, Relaxed);
+    s[1].fetch_add(took, Relaxed);
+    s[2].fetch_max(took, Relaxed);
+    s[3].fetch_add(begun.saturating_sub(PHASE_FRAME[0].load(Relaxed)), Relaxed);
+}
+
+/// The phases' times since the line before, the heaviest first
+/// (`LARP_PHASE_TIMES=1`).
+fn phase_line(frames: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = frames.max(1) as f64;
+    let mut rows: Vec<(usize, [u64; 4])> = PHASE_STATS
+        .iter()
+        .enumerate()
+        .map(|(id, s)| (id, s.each_ref().map(|a| a.swap(0, Relaxed))))
+        .filter(|r| r.1[0] > 0)
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1[1]));
+    let text: Vec<String> = rows
+        .iter()
+        .take(16)
+        .map(|(id, [n, ns, most, at])| {
+            let name = PHASE_NAMES.get().and_then(|v| v.get(*id)).map_or("?", |v| v.0);
+            format!(
+                "{name} {:.2} ms ({:.1} calls, the longest {:.2}, begun {:.1} ms after the frame's first)",
+                *ns as f64 / 1e6 / f,
+                *n as f64 / f,
+                *most as f64 / 1e6,
+                *at as f64 / 1e6 / *n as f64
+            )
+        })
+        .collect();
+    tracing::info!(
+        moved = MOVED_TOTAL.swap(0, Relaxed),
+        "render phases recorded, per frame over {frames} frames, the heaviest 16 (LARP_PHASE_TIMES): {}",
+        text.join("; ")
+    );
+}
+
+/// The lock function the recording threads' take of a job called, and the
+/// queue's ring, last index taken and count, in the image.
+static TAKE_LOCK: AtomicUsize = AtomicUsize::new(0);
+static PHASE_QUEUE: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+/// A job that records for this long (µs) or longer is taken before the
+/// lighter ones queued ahead of it (`LARP_PHASE_ORDER_US`; default 8000, the
+/// value port-gellhorn measured with on its PC).
+static HEAVY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8000);
+/// Jobs moved to the front since the frame's first phase began, and in all
+/// since the last phase line.
+static MOVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MOVED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// In place of the lock call before a recording thread takes the next
+/// phase job (`LARP_PHASE_ORDER=1`): the lock, then the heaviest queued job
+/// of the run moved to the front ([`heaviest_first`]), two a frame: the
+/// lists are sent in the run's order, so the light jobs that come first are
+/// kept flowing to the sender on the other threads (port-gellhorn: with
+/// every heavy one first, the sender waited for them and sent the frame's
+/// lists late; four a frame measured no better than none).
+extern "system" fn take_locked(lock: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: the function the call named, as `render_phases` read it.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TAKE_LOCK.load(Ordering::Acquire)) };
+    let result = original(lock);
+    if MOVED.load(Relaxed) < 2
+        && let Some(&(ring, read, count)) = PHASE_QUEUE.get()
+        // SAFETY: the title's queue, under its lock, just taken.
+        && unsafe { heaviest_first(ring as *mut usize, (read as *const i32).read(), (count as *const i32).read()) }
+    {
+        MOVED.fetch_add(1, Relaxed);
+        MOVED_TOTAL.fetch_add(1, Relaxed);
+    }
+    result
+}
+
+/// Of the `count` jobs queued after index `read` of the 128 at `ring`, up
+/// to the first null (a run's end), the one whose phase records longest
+/// goes first, if it is [`HEAVY_US`] or more; the others keep their order.
+/// Whether one moved. The jobs' lists are sent in the run's order whoever
+/// records them first, so only the time each is recorded at changes: a
+/// heavy phase begun last held the frame (port-gellhorn: the recording
+/// thread on lighting ran 9.5 ms past the others').
+///
+/// # Safety
+/// `ring` is the queue's ring of 128 job pointers, held under its lock;
+/// a job not null has its phase number at +8.
+unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
+    // SAFETY: by contract.
+    let job = |j: usize| unsafe { ring.add(slot(j)).read() };
+    let cost = |job: usize| {
+        // SAFETY: by contract.
+        let id = unsafe { ((job + 8) as *const u32).read() };
+        PHASE_COST.get(id as usize).map_or(0, |c| c.load(Relaxed))
+    };
+    let (mut best, mut most) = (0, 0);
+    for j in 0..count.clamp(0, 128) as usize {
+        let at = job(j);
+        if at == 0 {
+            break;
+        }
+        let c = cost(at);
+        if c > most {
+            (best, most) = (j, c);
+        }
+    }
+    if best == 0 || most < HEAVY_US.load(Relaxed) {
+        return false;
+    }
+    let heavy = job(best);
+    for j in (0..best).rev() {
+        // SAFETY: by contract.
+        unsafe { ring.add(slot(j + 1)).write(job(j)) };
+    }
+    // SAFETY: by contract.
+    unsafe { ring.add(slot(0)).write(heavy) };
+    true
+}
+
+/// Detours the title's call of a render phase in the image at `base`, if
+/// it is a build we have it for. In a build that is a profiler's client the
+/// zones of the card's time are grouped by the phase whose work they are.
+/// `LARP_PHASE_ORDER=1` (port-gellhorn c4dd2f2, off by default): each
+/// phase's time is kept, and the recording threads take the heaviest queued
+/// phase first ([`take_locked`]). `LARP_PHASE_TIMES=1`: the phases' times
+/// are logged every 5 s. Call before the title runs.
+pub fn render_phases(blake3_hex: &str, base: usize) {
+    let logged = std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| v.trim() == "1");
+    let ordered = std::env::var("LARP_PHASE_ORDER").is_ok_and(|v| v.trim() == "1");
+    if !(logged || ordered || larp_tracy::ON) {
+        return;
+    }
+    if let Some(us) = std::env::var("LARP_PHASE_ORDER_US").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        HEAVY_US.store(us, Ordering::Relaxed);
+    }
+    if logged || ordered {
+        let _ = PHASE_TIMES.set(std::time::Instant::now());
+        PHASE_LOG.store(logged, Ordering::Relaxed);
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
@@ -1099,7 +1277,33 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+            return;
+        }
+    }
+    if !ordered {
+        return;
+    }
+    let q = phases.queue;
+    let site = base + q.take_lock.rva;
+    let rel = i32::from_le_bytes([q.take_lock.bytes[1], q.take_lock.bytes[2], q.take_lock.bytes[3], q.take_lock.bytes[4]]);
+    TAKE_LOCK.store((site + 5).wrapping_add_signed(rel as isize), Ordering::Release);
+    // SAFETY: as above; the call's bytes are compared before they change.
+    match unsafe { larp_loader::call_site(site, &q.take_lock.bytes, take_locked as *const () as usize) } {
+        Ok(()) => {
+            let _ = PHASE_QUEUE.set((base + q.ring, base + q.read, base + q.count));
+            tracing::info!(
+                heavy_us = HEAVY_US.load(Ordering::Relaxed),
+                "LARP_PHASE_ORDER=1: the recording threads take the heaviest queued render phase first, two a frame \
+                 (port-gellhorn c4dd2f2)"
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: the phase queue's take at title+{:#x} not placed: {e}; phases are taken in the title's order \
+             (LARP_PHASE_ORDER)",
+            q.take_lock.rva
+        ),
     }
 }
 
@@ -2950,6 +3154,177 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The range allocator's node array and its watermark, for [`merge_guarded`].
+static RANGE_NODES: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the range allocator's 20-byte nodes (`larp_game::hooks::RangeAllocator::merge`).
+#[repr(C)]
+struct RangeNode {
+    prev: i16,
+    next: i16,
+    size_link: i16,
+    size_back: u16,
+    f08: u32,
+    size: u32,
+    f10: u32,
+}
+
+const _: () = assert!(size_of::<RangeNode>() == 20);
+
+/// The title's merge of nodes `cx` and `dx` (`+0xAD52F0`), instruction for
+/// instruction, but a neighbour link that is negative (-1, "none") is not
+/// followed: the title's code sign-extends it and then zero-extends it from
+/// 32 bits, so -1 wrote 20 * 0xFFFFFFFF bytes past the array (the crash at
+/// `+0xAD533C`). Every other write is the title's, in its order.
+///
+/// # Safety
+/// `nodes` is the allocator's array and `cx`, `dx` index nodes of it (the
+/// title's callers' promise, as for the original).
+unsafe fn range_merge(nodes: *mut RangeNode, watermark: u16, cx: u16, dx: u16) {
+    // SAFETY: the caller's promise; a link followed is non-negative, so a
+    // node of the array as the title links them.
+    unsafe {
+        let a = nodes.add(usize::from(cx));
+        let b = nodes.add(usize::from(dx));
+        if watermark > cx {
+            // `cx` goes into `dx`, which takes its size, +8 and `next`.
+            (*b).size = (*b).size.wrapping_add((*a).size);
+            (*b).f08 = (*a).f08;
+            (*a).size = 0;
+            let next = (*a).next;
+            (*b).next = next;
+            if next >= 0 {
+                (*nodes.add(next as usize)).prev = dx as i16;
+            }
+            a.cast::<u64>().write_unaligned(u64::MAX);
+        } else {
+            // `dx` goes into `cx`, which takes its size, `prev` and (with
+            // `dx` past the watermark too) its size-list link.
+            (*a).size = (*a).size.wrapping_add((*b).size);
+            (*b).size = 0;
+            let prev = (*b).prev;
+            (*a).prev = prev;
+            if prev >= 0 {
+                (*nodes.add(prev as usize)).next = cx as i16;
+            }
+            if watermark <= dx {
+                let link = (*b).size_link;
+                (*a).size_link = link;
+                if link >= 0 {
+                    (*nodes.add(link as usize)).size_back = cx;
+                }
+            }
+            b.cast::<u64>().write_unaligned(u64::MAX);
+        }
+    }
+}
+
+/// In place of `+0xAD52F0` ([`range_merge`] on the image's globals).
+extern "system" fn merge_guarded(cx: u16, dx: u16) {
+    let [nodes, watermark] = [&RANGE_NODES, &RANGE_GLOBALS[1]].map(|a| a.load(Ordering::Relaxed));
+    // SAFETY: both are the image's globals, stored before the replacement
+    // was placed; the title's caller holds the allocator as for the original.
+    unsafe {
+        let nodes = (nodes as *const *mut RangeNode).read_volatile();
+        let watermark = (watermark as *const u16).read_volatile();
+        if nodes.is_null() {
+            return;
+        }
+        range_merge(nodes, watermark, cx, dx);
+    }
+}
+
+/// Replaces the range allocator's node merge with [`merge_guarded`], which
+/// does not follow a -1 neighbour link (`larp_game::hooks::RangeAllocator::merge`).
+/// The free-node patch of [`range_allocator`] keeps -1 from being handed to
+/// the merge as a node; this covers a -1 left in a merged node's own links.
+/// `LARP_RANGE_MERGE_GUARD=0` leaves the title's merge as it is. Call before
+/// the title runs.
+pub fn range_merge_guard(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        return;
+    };
+    if std::env::var("LARP_RANGE_MERGE_GUARD").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        tracing::info!("hook: range allocator's merge left as it is (LARP_RANGE_MERGE_GUARD=0)");
+        return;
+    }
+    RANGE_NODES.store(base + r.nodes, Ordering::Relaxed);
+    RANGE_GLOBALS[1].store(base + r.watermark, Ordering::Relaxed);
+    let f = &r.merge;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `entry` is the merge's first whole instruction and no branch targets
+    // it; the replacement does all the merge did; no title code runs yet.
+    match unsafe { larp_loader::replace(base + f.rva, f.entry, merge_guarded as *const () as usize) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's merge does not follow a -1 link (the crash at +0xAD533C)"
+        ),
+        Err(e) => tracing::warn!("hook: range allocator's merge at title+{:#x} not replaced: {e}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod range_merge_tests {
+    use super::{RangeNode, range_merge};
+
+    fn node(prev: i16, next: i16, size_link: i16, size: u32) -> RangeNode {
+        RangeNode { prev, next, size_link, size_back: 0, f08: 0, size, f10: 0 }
+    }
+
+    fn freed(n: &RangeNode) -> bool {
+        (n.prev, n.next, n.size_link, n.size_back) == (-1, -1, -1, 0xFFFF)
+    }
+
+    /// Below the watermark, `cx` goes into `dx`: sizes added, `dx` takes
+    /// `cx`'s +8 and `next`, the next node's `prev` is `dx`, `cx` is freed.
+    #[test]
+    fn below_the_watermark_cx_goes_into_dx() {
+        let mut n = [node(-1, 2, -1, 40), node(7, 0, 5, 60), node(0, -1, -1, 9)];
+        n[0].f08 = 0x1234;
+        unsafe { range_merge(n.as_mut_ptr(), 3, 0, 1) };
+        assert_eq!((n[1].size, n[1].f08, n[1].next, n[1].prev), (100, 0x1234, 2, 7));
+        assert_eq!(n[2].prev, 1);
+        assert_eq!(n[0].size, 0);
+        assert!(freed(&n[0]));
+    }
+
+    /// The same with `cx`'s `next` -1: nothing is written for it.
+    #[test]
+    fn a_next_of_minus_one_is_not_followed() {
+        let mut n = [node(-1, -1, -1, 40), node(7, 0, 5, 60)];
+        unsafe { range_merge(n.as_mut_ptr(), 2, 0, 1) };
+        assert_eq!((n[1].size, n[1].next), (100, -1));
+        assert!(freed(&n[0]));
+    }
+
+    /// At or past the watermark, `dx` goes into `cx`: `cx` takes `dx`'s
+    /// `prev` and, with `dx` past it too, its size-list link; a -1 in
+    /// either is not followed.
+    #[test]
+    fn past_the_watermark_dx_goes_into_cx_and_minus_one_links_are_not_followed() {
+        let mut n = [node(0, 0, 0, 0), node(-1, -1, -1, 50), node(0, 0, 0, 25)];
+        unsafe { range_merge(n.as_mut_ptr(), 1, 2, 1) };
+        assert_eq!((n[2].size, n[2].prev, n[2].size_link), (75, -1, -1));
+        assert!(freed(&n[1]));
+
+        let mut n = [node(5, 5, 5, 0), node(0, 4, 3, 50), node(9, 9, 9, 25), node(0, 0, 0, 0)];
+        unsafe { range_merge(n.as_mut_ptr(), 1, 2, 1) };
+        assert_eq!((n[2].size, n[2].prev, n[2].size_link), (75, 0, 3));
+        assert_eq!(n[0].next, 2, "the merged-away node's prev now leads to cx");
+        assert_eq!(n[3].size_back, 2);
+        assert!(freed(&n[1]));
+    }
+
+    /// With `dx` below the watermark (and `cx` not), the size-list link stays `cx`'s own.
+    #[test]
+    fn past_the_watermark_with_dx_below_it_keeps_cxs_size_link() {
+        let mut n = [node(-1, 0, 7, 10), node(0, 0, 0, 0), node(0, 0, 4, 5)];
+        unsafe { range_merge(n.as_mut_ptr(), 1, 2, 0) };
+        assert_eq!((n[2].size, n[2].prev, n[2].size_link), (15, -1, 4));
+        assert!(freed(&n[0]));
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -2994,6 +3369,19 @@ mod range_allocator_tests {
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
         assert_eq!(r.head_b - r.head_a, 2);
+        assert_eq!(r.nodes, r.capacity + 4, "the node array's pointer");
+    }
+
+    /// The merge's first instruction is the load of the node array through
+    /// its RIP-relative pointer: from the instruction's end, the displacement
+    /// lands on `nodes`.
+    #[test]
+    fn the_merge_entry_loads_the_node_array() {
+        let r = range_allocator();
+        let f = r.merge;
+        assert_eq!(&f.entry[..3], &[0x48, 0x8B, 0x05], "mov rax, [rip+disp32]");
+        let disp = i32::from_le_bytes(f.entry[3..7].try_into().unwrap());
+        assert_eq!((f.rva + f.entry.len()).wrapping_add_signed(disp as isize), r.nodes);
     }
 }
 
@@ -3109,5 +3497,40 @@ pub fn protagonist_swap(base: usize) {
             dir.display()
         ),
         Err(e) => tracing::warn!("protagonist swap mod: left out: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod phase_order_tests {
+    /// The heaviest queued job of the run goes first, the others keep their
+    /// order, a run's end (a null job) bounds the look, and a light one
+    /// stays where it is (`LARP_PHASE_ORDER`).
+    #[test]
+    fn heaviest_first_takes_the_heavy_job_of_the_run_first() {
+        use super::{PHASE_COST, heaviest_first};
+        use std::sync::atomic::Ordering::Relaxed;
+        // Jobs with phase numbers 200 to 204 at +8; 203 the heaviest, 204
+        // behind a null.
+        let jobs: Vec<[u32; 4]> = (200..205).map(|id| [0, 0, id, 0]).collect();
+        let at = |i: usize| jobs[i].as_ptr() as usize;
+        for (id, us) in [(200, 100), (201, 9000), (202, 50), (203, 12_000), (204, 90_000)] {
+            PHASE_COST[id].store(us, Relaxed);
+        }
+        let mut ring = [0usize; 128];
+        // Taken up to index 125: the queue wraps past 127.
+        let queued = [at(0), at(1), at(2), at(3), 0, at(4)];
+        for (j, &job) in queued.iter().enumerate() {
+            ring[(126 + j) % 128] = job;
+        }
+        // SAFETY: a ring of 128 and jobs with their numbers at +8.
+        assert!(unsafe { heaviest_first(ring.as_mut_ptr(), 125, 6) });
+        assert_eq!([ring[126], ring[127], ring[0], ring[1], ring[2], ring[3]], [at(3), at(0), at(1), at(2), 0, at(4)]);
+        // Nothing heavy ahead of the run's end: the order stays.
+        PHASE_COST[203].store(10, Relaxed);
+        PHASE_COST[201].store(10, Relaxed);
+        let before = ring;
+        // SAFETY: as above.
+        assert!(!unsafe { heaviest_first(ring.as_mut_ptr(), 125, 6) });
+        assert_eq!(ring, before);
     }
 }

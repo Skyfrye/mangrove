@@ -312,7 +312,8 @@ fn check_version(run_nv: &Path, run_amd: &Path, containers: &Path, write: Option
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum HostKind {
     /// As on this PC (NVIDIA): waves of at most 32 lanes, a view heap of
-    /// 1,000,000 views (its null slot 999,999).
+    /// 1,000,000 views (its null slot 999,999), graphics stages reading user
+    /// data at `row + USER_ZERO`.
     Nv,
     /// As on AMD: waves of 64, a view heap of 2^21 views.
     Amd,
@@ -1316,8 +1317,9 @@ fn config_line(host: HostKind) -> String {
         .filter_map(|s| std::env::var(s).ok().map(|v| format!("{s}={v}")))
         .collect();
     format!(
-        "host={host:?} wave32={} view_limit={} title_limit={} opt={} loop_limit={} switches=[{}]",
+        "host={host:?} wave32={} nvidia={} view_limit={} title_limit={} opt={} loop_limit={} switches=[{}]",
         emit::host_uses_wave32(),
+        emit::host_nvidia(),
         emit::view_heap_limit(),
         emit::view_title_limit(),
         emit::shader_opt(),
@@ -1539,6 +1541,9 @@ fn run(r: &Run) -> Result<()> {
     match r.host {
         HostKind::Nv => {
             emit::set_host_max_wave(32);
+            // NVIDIA's graphics stages add `USER_ZERO` to their user-data rows
+            // (`host.rs` sets it from the adapter's vendor, larpcity/larp #2811).
+            emit::set_host_nvidia(true);
             larp_hle::translate_as_host(1_000_000 - 1);
         }
         HostKind::Amd => {

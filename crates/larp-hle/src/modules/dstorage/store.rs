@@ -123,6 +123,35 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// Stops the storing: `writing` cleared and the queue emptied under the
+/// queue's lock, so that no [`enqueue`] racing it leaves an entry (and its
+/// bytes, counted in [`PENDING`]) behind.
+fn stop_writing(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Relaxed);
+    queue.clear();
+}
+
+/// The store could not be opened: failed, and what was queued while it was
+/// being read (kept from [`LOADING`] on, with no writer to take it) let go.
+fn fail_open(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Relaxed);
+    stop_writing(store, writing);
+}
+
+/// Queues `entry` for the writer while `writing` is set (checked under the
+/// queue's lock); `false` and `entry` let go once [`stop_writing`] has run.
+fn enqueue(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Relaxed) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -152,13 +181,19 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Relaxed);
+                    fail_open(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Relaxed);
+        match STORE.get() {
+            Some(store) => fail_open(store, &STATE, &WRITING),
+            None => {
+                STATE.store(FAILED, Relaxed);
+                WRITING.store(false, Relaxed);
+            }
+        }
     }
 }
 
@@ -358,10 +393,9 @@ fn write(store: &Store, mut files: Files) {
             .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
             .and_then(|()| write_all_at(&files.index, &record, files.index_end));
         if let Err(error) = written {
-            WRITING.store(false, Relaxed);
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            continue;
+            stop_writing(store, &WRITING);
+            return;
         }
         files.data_end += loc.record_len();
         files.index_end += INDEX_RECORD as u64;
@@ -580,8 +614,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
+        enqueue(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -645,4 +678,67 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store {
+            data: PathBuf::from("unused"),
+            cap: 64 << 20,
+            index: RwLock::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn entry(n: u64, len: usize) -> Entry {
+        let mut key = [0u8; KEY];
+        key[..8].copy_from_slice(&n.to_le_bytes());
+        // Counted as `keep` counts it; the `Kept` gives it back when let go.
+        PENDING.fetch_add(len as u64, Relaxed);
+        Entry { key: Key(key), path: r"G:\data\stream.rpf".into(), bytes: Kept(vec![0xAB; len]) }
+    }
+
+    /// A store that could not be opened lets go of what was queued while it
+    /// was being read, and of anything put after.
+    #[test]
+    fn a_failed_open_lets_queued_entries_go_and_takes_no_more() {
+        let store = store();
+        let (state, writing) = (AtomicU8::new(LOADING), AtomicBool::new(true));
+        for i in 0..3 {
+            assert!(enqueue(&store, &writing, entry(i, 4096)));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+        fail_open(&store, &state, &writing);
+        assert_eq!(state.load(Relaxed), FAILED);
+        assert!(!writing.load(Relaxed));
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert!(!enqueue(&store, &writing, entry(9, 8192)));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn puts_racing_a_failed_open_leave_nothing_queued() {
+        let store = store();
+        let (state, writing) = (AtomicU8::new(LOADING), AtomicBool::new(true));
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let (store, writing) = (&store, &writing);
+                s.spawn(move || {
+                    for i in 0..64 {
+                        enqueue(store, writing, entry((t << 16) + i, 512));
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open(&store, &state, &writing);
+            });
+        });
+        assert!(!writing.load(Relaxed));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
 }
