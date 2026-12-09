@@ -2926,22 +2926,53 @@ fn mark_needed(p: &Pending) {
     }
 }
 
-/// `LARP_PIPELINE_WAIT_NEEDED` (on by default when skipped draws are on; `=0`
-/// or `=off` waits for all queued pipelines): the loading screen's wait
-/// ([`wait_until_all_made`]) lasts until the needed pipelines are made
-/// ([`NEEDED`]): asked pipelines, dispatched compute, drawn list (including
-/// built-in seed), and `LARP_PIPELINE_LIKELY` (`lasting`). Background pipelines
-/// compile once the world is up.
+/// `LARP_PIPELINE_WAIT_NEEDED=1` (with skipped draws on): the loading
+/// screen's wait ([`wait_until_all_made`]) lasts until the needed pipelines
+/// are made ([`NEEDED`]): asked pipelines, dispatched compute, drawn list
+/// (including built-in seed), and `LARP_PIPELINE_LIKELY` (`lasting`); the
+/// rest compile once the world is up.
+///
+/// Off by default since 12-09 (user: "Yes" to "make new builds compile all
+/// shaders on the first start"): the loading screen waits for every queued
+/// pipeline. A warm start queues none (those with a blob on disk are left
+/// out, [`super::names::LEFT_OUT`]), so only the first start after a change
+/// of the translation waits longer, about 12 minutes on an RTX 5080. With
+/// the needed-only wait, the user's first start of build 24 entered the
+/// world with 79,960 pipelines left; 70,600 were still being made 15
+/// minutes later, four workers busy all the while and each mesh pipeline
+/// 3-8 s to make, and a shootout ran at 50-55 ms a frame with the card
+/// 49-91 % busy.
 fn waits_for_needed_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = skip_on() && parse_default_on(std::env::var("LARP_PIPELINE_WAIT_NEEDED").ok().as_deref());
+        let on = skip_on() && needed_only_asked(std::env::var("LARP_PIPELINE_WAIT_NEEDED").ok().as_deref());
         tracing::info!(
             on,
-            "LARP_PIPELINE_WAIT_NEEDED: the loading screen waits for needed pipelines only (default on; =0 to wait for all)"
+            "LARP_PIPELINE_WAIT_NEEDED: the loading screen waits for needed pipelines only (default off: it waits for all; =1 for needed only)"
         );
         on
     })
+}
+
+/// Whether `LARP_PIPELINE_WAIT_NEEDED`'s value asks for the needed-only wait:
+/// `1` or `on`.
+fn needed_only_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+}
+
+#[cfg(test)]
+mod needed_only_tests {
+    use super::needed_only_asked;
+
+    #[test]
+    fn the_loading_screen_waits_for_all_unless_asked() {
+        assert!(!needed_only_asked(None));
+        assert!(!needed_only_asked(Some("0")));
+        assert!(!needed_only_asked(Some("off")));
+        assert!(!needed_only_asked(Some("")));
+        assert!(needed_only_asked(Some("1")));
+        assert!(needed_only_asked(Some(" ON ")));
+    }
 }
 
 /// One left the queue made.
@@ -5099,9 +5130,9 @@ mod tests {
         assert_eq!(needed_share(0, 4000), 1.0);
         // More left than the most seen (a reading between two of them): none made.
         assert_eq!(needed_share(5000, 4000), 0.0);
-        // Default cold-start set enables needed-only wait and progress.
-        assert!(waits_for_needed_only());
-        assert!(progress_of_needed());
+        // The loading screen waits for every queued pipeline by default (8688082), so the progress is of all of them.
+        assert!(!waits_for_needed_only());
+        assert!(!progress_of_needed());
     }
 
     #[test]

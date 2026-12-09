@@ -57,6 +57,12 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
 - **[Kerosene](https://github.com/ACDevkit/Kerosene)** by ACDevkit (MIT) and
   **[first-person-native](https://github.com/ChuangHoward902/first-person-native)** by ChuangHoward902 (MIT): the
   camera fields and the call behind first person.
+- **[vodka](https://github.com/skuza-oss/vodka)** by skuza-oss and its contributors (GPL-3.0), another fork of
+  the same base: 13 of its hand-written replacement shaders and its ray-tracing structure mark, its heap-pass and
+  bind-path savings, the launcher's PC checks, and its fixes for XMA decoding, Windows 10 power throttling,
+  pipelines kept at exit, the stream budget, borderless letterboxing, HDR, mods and touchpad (ported by hand, each
+  commit names its source). Its choice of **[mimalloc](https://github.com/microsoft/mimalloc)** (Microsoft, MIT) as
+  the allocator is taken too.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only) was used as a reference for
   how the same title behaves under another layer. Fixes inspired by it were written anew.
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its contributors (GPL-3.0) is the source of

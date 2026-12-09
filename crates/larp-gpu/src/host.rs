@@ -3081,6 +3081,49 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// A list's deferred work under one lock ([`HostList::refresh_batch`]): its
+/// asks do what [`HostList::defer_refresh`] and [`HostList::hold_copy`] do,
+/// in the same order, without taking the lock for each.
+pub(crate) struct RefreshBatch<'a> {
+    deferred: &'a mut Deferred,
+    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+}
+
+impl RefreshBatch<'_> {
+    /// [`HostList::defer_refresh`].
+    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.deferred.refreshed.insert(key) {
+            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    /// [`HostList::hold_copy`].
+    pub(crate) fn hold(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let first = if lately.load(Ordering::Relaxed) == copy {
+            false
+        } else {
+            let first = match self.deferred.copies_held.entry(copy) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(shadow.clone());
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            };
+            lately.store(copy, Ordering::Relaxed);
+            first
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+        }
+        first
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -11339,6 +11382,16 @@ impl Host {
 }
 
 impl HostList {
+    /// The layout subresource `subresource` of `copy` has at this point of
+    /// the list's recording: after the lists submitted, this list's own
+    /// barriers of it so far.
+    pub(crate) fn layout_of_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, subresource: u32) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let own = entries.iter().filter(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy)).map(|(_, sub, stated)| (*sub, *stated));
+        crate::barriers::resolve_subresource_layout(copy.shape(), initial, own, subresource)
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -12725,6 +12778,16 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Runs `f` with the list's deferred work locked once for all its asks
+    /// ([`RefreshBatch`]): the heap pass asks some 6,000 copies a frame,
+    /// each [`HostList::defer_refresh`] or [`HostList::hold_copy`] taking
+    /// the lock again (skuza-oss/vodka ed07de8, `defer_refresh_batch`).
+    /// Nothing that takes the list's locks may run inside `f`.
+    pub(crate) fn refresh_batch<R>(&self, f: impl FnOnce(&mut RefreshBatch<'_>) -> R) -> R {
+        let mut deferred = self.deferred();
+        f(&mut RefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately })
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -14270,6 +14333,7 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let parts = crate::draw::HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14367,7 +14431,13 @@ impl Meter {
             tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}; \
+                 of the pass's ms: {:.2} finding the slots, {:.2} making views, {:.2} finding their copies, {:.2} \
+                 refreshing",
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
@@ -14580,6 +14650,11 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    let was = SWAPCHAIN_SIZE.swap(packed_size(width, height), Ordering::AcqRel);
+                    if was != 0 && !same_aspect(was, packed_size(width, height)) {
+                        post_refit(p.hwnd);
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -14779,6 +14854,7 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -14791,6 +14867,7 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            SWAPCHAIN_SIZE.store(packed_size(width, height), Ordering::Release);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             start_borderless(hwnd, width, height);
             let copy = self.new_list()?;
@@ -15582,19 +15659,34 @@ extern "system" fn window_proc(
 /// ours), before anything else sees `message`: true if it is Alt+Enter in
 /// the window the picture is shown in, which then goes no further. The key
 /// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
+/// its monitor ([`switch_borderless`]), at the picture's aspect with black
+/// bars where the monitor's differs ([`fit_borderless`]). The swap chain is
+/// not touched: its buffers keep the title's size and stretch to the
+/// window, as they do to a window of any size, so neither the copy into
+/// them nor frame generation (made for the picture's size) is told
+/// anything. The shown window's activation, size, display and monitor
+/// changes are followed for a letterboxed window ([`follow_letterbox`]) and
+/// go on.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    // The start's switch to borderless ([`start_borderless`]), once.
+    // The start's switch to borderless ([`start_borderless`]), once; or a
+    // borderless window fitted again ([`REFIT`]).
     if message != 0 && message == borderless_message() {
+        if wparam == REFIT {
+            refit_borderless(HWND(hwnd));
+            return true;
+        }
         let shown = hwnd as usize == SHOWN_IN.load(Ordering::Acquire);
         let framed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|w| w.hwnd != hwnd as usize);
         if shown && framed {
             switch_borderless(HWND(hwnd));
         }
         return true;
+    }
+    if matches!(message, WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED)
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        follow_letterbox(HWND(hwnd), message, wparam);
+        return false;
     }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
@@ -15664,6 +15756,11 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    /// Fitted inside its monitor with the black backdrop over the rest
+    /// ([`fit_borderless`]): topmost while it is the active window.
+    letterboxed: bool,
+    /// The monitor it was fitted to (`HMONITOR` as a number).
+    monitor: isize,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -15680,18 +15777,21 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            hide_backdrop();
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
+            // The frame put back is drawn; a letterboxed window was made
+            // topmost, which it is no longer.
+            let (z_after, z_flags) = if was.letterboxed { (Some(HWND_NOTOPMOST), SET_WINDOW_POS_FLAGS(0)) } else { (None, SWP_NOZORDER) };
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                z_after,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | z_flags,
             );
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
@@ -15710,25 +15810,298 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        let Some(fit) = fit_borderless(hwnd) else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            tracing::warn!("Alt+Enter: the window's monitor is not known; the window stays as it is");
+            return;
+        };
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            hwnd: hwnd.0 as usize,
+            style,
+            ex_style,
+            placement,
+            letterboxed: fit.letterboxed,
+            monitor: fit.monitor,
+        });
+    }
+}
+
+/// [`borderless_message`]'s parameter for a borderless window fitted again
+/// ([`refit_borderless`]); 0 is the start's switch.
+const REFIT: usize = 3;
+
+/// The swap chain's size, `(width << 32) | height` ([`packed_size`]), for
+/// the fit of a borderless window ([`fit_borderless`]); 0 before one is made.
+static SWAPCHAIN_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The black window over the monitor behind a letterboxed one
+/// ([`ensure_backdrop`]); 0 until one is needed.
+static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn packed_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+/// Whether two [`packed_size`]s have the same aspect.
+fn same_aspect(a: u64, b: u64) -> bool {
+    let (aw, ah, bw, bh) = (a >> 32, a & 0xFFFF_FFFF, b >> 32, b & 0xFFFF_FFFF);
+    u128::from(aw) * u128::from(bh) == u128::from(ah) * u128::from(bw)
+}
+
+/// Where a picture of `sw` x `sh` goes inside a monitor of `mw` x `mh`, kept
+/// at its aspect and centred: `(x, y, width, height)` from the monitor's
+/// corner. Bars of 1% of the monitor's side or less are not kept (the
+/// whole monitor is): stretching that little does not show, and a sliver
+/// of 1 to 3 pixels (16:9 on a 1360x768 panel) would only cost the window
+/// covering its monitor.
+fn fit_aspect(mw: i32, mh: i32, sw: u32, sh: u32) -> (i32, i32, i32, i32) {
+    if mw <= 0 || mh <= 0 || sw == 0 || sh == 0 {
+        return (0, 0, mw, mh);
+    }
+    let (mw64, mh64, sw64, sh64) = (i64::from(mw), i64::from(mh), i64::from(sw), i64::from(sh));
+    let (lhs, rhs) = (mw64 * sh64, mh64 * sw64);
+    if lhs < rhs {
+        // Wider than the monitor: bars above and below.
+        let fit_h = ((lhs + sw64 / 2) / sw64) as i32;
+        if (mh - fit_h) * 100 > mh {
+            return (0, (mh - fit_h) / 2, mw, fit_h);
+        }
+    } else if lhs > rhs {
+        // Narrower: bars left and right.
+        let fit_w = ((rhs + sh64 / 2) / sh64) as i32;
+        if (mw - fit_w) * 100 > mw {
+            return ((mw - fit_w) / 2, 0, fit_w, mh);
+        }
+    }
+    (0, 0, mw, mh)
+}
+
+/// Whether a borderless window is stretched over its whole monitor
+/// whatever the picture's aspect, as before: `LARP_BORDERLESS_STRETCH=1`,
+/// or under Wine, where winex11 makes a window full-screen only if it
+/// covers its whole monitor.
+fn borderless_stretched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BORDERLESS_STRETCH").is_ok_and(|v| v.trim() == "1")) || on_wine()
+}
+
+/// What [`fit_borderless`] did.
+struct Fit {
+    letterboxed: bool,
+    monitor: isize,
+}
+
+/// Sizes the frameless `hwnd` to the picture's aspect inside the monitor it
+/// is on, centred ([`fit_aspect`]), with the black backdrop over the rest
+/// of the monitor when that leaves bars; `None` if the monitor is not
+/// known. A letterboxed window is topmost while it is the active one, so
+/// the taskbar stays under the bars, but only if it is the foreground
+/// window now: fitted from the background (a resize, a display change),
+/// a topmost window would cover the app in use and no deactivation would
+/// come to clear it; [`follow_letterbox`] makes it topmost once it is
+/// activated. On the window's thread.
+fn fit_borderless(hwnd: HWND) -> Option<Fit> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: our caller's window and our backdrop, on the window's thread.
+    unsafe {
+        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(handle, &mut monitor).as_bool() {
+            return None;
+        }
         let m = monitor.rcMonitor;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+        let (mw, mh) = (m.right - m.left, m.bottom - m.top);
+        let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+        let (x, y, w, h) =
+            if borderless_stretched() { (0, 0, mw, mh) } else { fit_aspect(mw, mh, (packed >> 32) as u32, packed as u32) };
+        let letterboxed = w < mw || h < mh;
+        let foreground = GetForegroundWindow() == hwnd;
+        // `HWND_NOTOPMOST` is `HWND_TOP` for a window that is not topmost,
+        // and clears it for one a fit again no longer letterboxes.
+        let (z_after, z_flags) = match (foreground, letterboxed) {
+            (false, _) => (None, SWP_NOZORDER),
+            (true, true) => (Some(HWND_TOPMOST), SET_WINDOW_POS_FLAGS(0)),
+            (true, false) => (Some(HWND_NOTOPMOST), SET_WINDOW_POS_FLAGS(0)),
+        };
+        let _ = SetWindowPos(hwnd, z_after, m.left + x, m.top + y, w, h, SWP_NOOWNERZORDER | SWP_FRAMECHANGED | z_flags);
+        if letterboxed {
+            if let Some(backdrop) = ensure_backdrop() {
+                let _ = SetWindowPos(backdrop, Some(hwnd), m.left, m.top, mw, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+            }
+        } else {
+            hide_backdrop();
+        }
         tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
+            left = m.left + x,
+            top = m.top + y,
+            width = w,
+            height = h,
+            letterboxed,
+            foreground,
+            "Alt+Enter: the window is over its monitor, without a frame (LARP_BORDERLESS_STRETCH=1: stretched over all of it)"
         );
+        Some(Fit { letterboxed, monitor: handle.0 as isize })
+    }
+}
+
+/// Fits a borderless `hwnd` again ([`fit_borderless`]): after the swap
+/// chain changed aspect, the display or its scaling changed, or the window
+/// landed on another monitor. On the window's thread.
+fn refit_borderless(hwnd: HWND) {
+    let ours = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd.0 as usize);
+    // SAFETY: a plain query of our caller's window.
+    if !ours || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    // (Not held while the window is moved: that sends it messages.)
+    let Some(fit) = fit_borderless(hwnd) else { return };
+    let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(w) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+        w.letterboxed = fit.letterboxed;
+        w.monitor = fit.monitor;
+    }
+}
+
+/// Asks `hwnd`'s own thread to fit it again ([`refit_borderless`]).
+fn post_refit(hwnd: HWND) {
+    let message = borderless_message();
+    if message != 0 {
+        // SAFETY: a message to a window of this process.
+        let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(REFIT), LPARAM(0)) };
+    }
+}
+
+/// For the shown window's messages ([`alt_enter`]), while it is borderless:
+/// a letterboxed one is topmost while active and its backdrop follows it
+/// (shown behind it, hidden while it is minimized), and one whose display,
+/// scaling or monitor changed is fitted again. The message goes on.
+fn follow_letterbox(hwnd: HWND, message: u32, wparam: usize) {
+    let Some((letterboxed, monitor)) = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|w| w.hwnd == hwnd.0 as usize)
+        .map(|w| (w.letterboxed, w.monitor))
+    else {
+        return;
+    };
+    let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY: the shown window and the backdrop, on the shown window's
+    // thread: their order, visibility and plain queries.
+    unsafe {
+        match message {
+            WM_ACTIVATE if letterboxed => {
+                let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+                let minimized = (wparam >> 16) & 0xFFFF != 0;
+                if active {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, z_only);
+                    if !minimized
+                        && !IsIconic(hwnd).as_bool()
+                        && let Some(backdrop) = backdrop()
+                    {
+                        let _ = SetWindowPos(backdrop, Some(hwnd), 0, 0, 0, 0, z_only | SWP_SHOWWINDOW);
+                    }
+                } else {
+                    if let Some(backdrop) = backdrop() {
+                        let _ = SetWindowPos(backdrop, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_only);
+                    }
+                    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_only);
+                    if minimized {
+                        hide_backdrop();
+                    }
+                }
+            }
+            // A minimized game leaves no black monitor behind.
+            WM_SIZE if wparam == SIZE_MINIMIZED as usize => hide_backdrop(),
+            // Back from minimized: the activation came while it was still
+            // minimized, so the backdrop is shown here. Not fitted again:
+            // that would size the window and come back through WM_SIZE.
+            WM_SIZE if letterboxed => {
+                if let Some(backdrop) = backdrop() {
+                    let _ = SetWindowPos(backdrop, Some(hwnd), 0, 0, 0, 0, z_only | SWP_SHOWWINDOW);
+                }
+            }
+            // The title's own procedure may still move the window for
+            // these: fitted again once it has.
+            WM_DISPLAYCHANGE | WM_DPICHANGED => post_refit(hwnd),
+            WM_WINDOWPOSCHANGED => {
+                use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+                if !IsIconic(hwnd).as_bool() && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize != monitor {
+                    post_refit(hwnd);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The backdrop window, once made.
+fn backdrop() -> Option<HWND> {
+    let backdrop = BACKDROP.load(Ordering::Acquire);
+    (backdrop != 0).then_some(HWND(backdrop as *mut std::ffi::c_void))
+}
+
+fn hide_backdrop() {
+    if let Some(backdrop) = backdrop() {
+        // SAFETY: our own backdrop window.
+        let _ = unsafe { ShowWindow(backdrop, SW_HIDE) };
+    }
+}
+
+/// The backdrop's procedure: a click on the bars activates the game's
+/// window, never the backdrop.
+extern "system" fn backdrop_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        let shown = SHOWN_IN.load(Ordering::Acquire);
+        if shown != 0 {
+            // SAFETY: our own presentation window.
+            let _ = unsafe { SetForegroundWindow(HWND(shown as *mut std::ffi::c_void)) };
+        }
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    // SAFETY: the default handling for the backdrop.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// The black, never active tool window (no taskbar button) behind a
+/// letterboxed window, made on the first need, on the window's thread.
+fn ensure_backdrop() -> Option<HWND> {
+    if let Some(backdrop) = backdrop() {
+        return Some(backdrop);
+    }
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    const CLASS: PCWSTR = w!("larp-backdrop");
+    // SAFETY: registers our class once and makes a plain popup of it.
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(backdrop_proc),
+            hInstance: instance.into(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        BACKDROP.store(hwnd.0 as usize, Ordering::Release);
+        Some(hwnd)
     }
 }
 
@@ -15875,5 +16248,37 @@ mod sweep_nosettle_tests {
         sweeper.join().unwrap();
         assert_eq!(*submitted.lock().unwrap(), 1);
         assert!(try_enter_sweep(&sweeping).is_some());
+    }
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::{fit_aspect, packed_size, same_aspect};
+
+    #[test]
+    fn fit_aspect_letterboxes_and_pillarboxes() {
+        assert_eq!(fit_aspect(2560, 1600, 2560, 1440), (0, 80, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1600, 3840, 2160), (0, 80, 2560, 1440));
+        assert_eq!(fit_aspect(3440, 1440, 2560, 1440), (440, 0, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1440, 2560, 1440), (0, 0, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1600, 0, 0), (0, 0, 2560, 1600));
+        // 4:3 on 16:9, and 16:9 on a portrait monitor.
+        assert_eq!(fit_aspect(1920, 1080, 1024, 768), (240, 0, 1440, 1080));
+        assert_eq!(fit_aspect(1080, 1920, 1920, 1080), (0, 656, 1080, 608));
+    }
+
+    #[test]
+    fn fit_aspect_drops_slivers_of_one_percent_or_less() {
+        // 16:9 on 1360x768 would leave a 3 px bar; on 1366x768 it fits.
+        assert_eq!(fit_aspect(1360, 768, 1920, 1080), (0, 0, 1360, 768));
+        assert_eq!(fit_aspect(1366, 768, 1920, 1080), (0, 0, 1366, 768));
+        // 16:10 on 16:9 (10% bars) is still pillarboxed.
+        assert_eq!(fit_aspect(1920, 1080, 1680, 1050), (96, 0, 1728, 1080));
+    }
+
+    #[test]
+    fn aspects_compare_by_ratio() {
+        assert!(same_aspect(packed_size(1920, 1080), packed_size(2560, 1440)));
+        assert!(!same_aspect(packed_size(1920, 1080), packed_size(1920, 1200)));
     }
 }

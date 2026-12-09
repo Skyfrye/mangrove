@@ -29,6 +29,9 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    // Ours, where the line above is the game's: a tester's log says which build made it.
+    println!("mangrove       {}", crate::summary::build_stamp());
+    println!("allocator      {}", larp_gpu::allocator());
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -136,6 +139,7 @@ pub fn run(
     let crashes = std::env::var_os("LARP_CRASH_LOG").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
     larp_loader::log_crashes_to(crashes.unwrap_or_else(|| temp.with_file_name("crashes.log")));
     larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::modules::kernel::save_pipelines_on_console_close();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);

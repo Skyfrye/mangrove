@@ -11,12 +11,15 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+mod mods;
 mod pc_icons;
+mod pcsetup;
 mod pieces;
 mod play;
 mod run;
 mod shader;
 mod subrender;
+mod summary;
 mod translate;
 mod weather;
 
@@ -140,10 +143,11 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// A target for the title's streamed memory (texture levels and
+        /// geometry) in MB, below the pool it sets for the console it
+        /// sees: for a card with less memory than that console. Its
+        /// category budgets are lowered in this ratio and the title drops
+        /// levels to fit; the pool's own budget stays the title's.
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
@@ -163,6 +167,8 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// The launcher's checks of this PC (`pcsetup.rs`), printed: nothing is changed.
+    Pccheck,
     /// Make the PC key icons (keyboard and mouse art in place of the
     /// controller's, neverresetbr/iconicpink-blue's design) from the game's
     /// own files, only read, into a folder of the cache, and beside them the
@@ -338,10 +344,26 @@ fn main() -> Result<()> {
             title_args,
         } => {
             larp_loader::dump_stacks_on_schedule();
+            // Native mods from the folder `LARP_MODS_DIR` names (none
+            // unless set), before the title is mapped and started.
+            if execute {
+                mods::load_mods();
+            }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Pccheck => {
+            let exe = std::env::current_exe()?;
+            let cache = std::env::var_os("LARP_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| exe.clone());
+            for check in pcsetup::checks(&cache) {
+                println!("{}", check.line());
+                if let Some(fix) = &check.fix {
+                    println!("    fix ({}{}): {} {}", if fix.admin { "administrator" } else { "no rights needed" }, if fix.restart { ", restart" } else { "" }, fix.program, fix.args);
+                }
+            }
+            Ok(())
+        }
         Command::PcIcons {
             game_dir,
             out,

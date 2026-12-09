@@ -284,6 +284,90 @@ impl Drop for Staged {
     }
 }
 
+/// The memory a set's views lie in, written before each view is among the
+/// set's views and only ever growing: the lowest start and highest end, and
+/// which 64 KiB blocks they cover (a bit by a hash of the block), or that a
+/// view covered too many blocks to note (`wide`). A change whose range it
+/// cannot meet skips the set's lock and its views ([`changed`], which runs
+/// with the copies' table locked). It may say a range meets where none
+/// does, never the other way (skuza-oss/vodka c446437).
+struct RangeFilter {
+    min: AtomicU64,
+    max: AtomicU64,
+    bloom: [AtomicU64; 4],
+    wide: AtomicBool,
+}
+
+impl RangeFilter {
+    const BLOCK_SHIFT: u32 = 16;
+    /// A view over more blocks than this makes the filter `wide`.
+    const NOTED_MOST: u64 = 8;
+    /// A change over more blocks than this is taken to meet.
+    const ASKED_MOST: u64 = 64;
+
+    const fn new() -> Self {
+        Self {
+            min: AtomicU64::new(u64::MAX),
+            max: AtomicU64::new(0),
+            bloom: [const { AtomicU64::new(0) }; 4],
+            wide: AtomicBool::new(false),
+        }
+    }
+
+    fn block_bit(block: u64) -> (usize, u64) {
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1 << (h & 63))
+    }
+
+    /// Notes `[start, end)`. (Each word is only written where it changes,
+    /// as nearly every view finds it noted already.)
+    fn record(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        if start < self.min.load(SeqCst) {
+            self.min.fetch_min(start, SeqCst);
+        }
+        if end > self.max.load(SeqCst) {
+            self.max.fetch_max(end, SeqCst);
+        }
+        let (first, last) = (start >> Self::BLOCK_SHIFT, (end - 1) >> Self::BLOCK_SHIFT);
+        if last - first >= Self::NOTED_MOST {
+            if !self.wide.load(SeqCst) {
+                self.wide.store(true, SeqCst);
+            }
+            return;
+        }
+        if self.wide.load(SeqCst) {
+            return;
+        }
+        for block in first..=last {
+            let (word, bit) = Self::block_bit(block);
+            if self.bloom[word].load(SeqCst) & bit == 0 {
+                self.bloom[word].fetch_or(bit, SeqCst);
+            }
+        }
+    }
+
+    /// Whether a view noted may meet `[start, end)`.
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        if end <= start || self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
+            return false;
+        }
+        if self.wide.load(SeqCst) {
+            return true;
+        }
+        let (first, last) = (start >> Self::BLOCK_SHIFT, (end - 1) >> Self::BLOCK_SHIFT);
+        if last - first >= Self::ASKED_MOST {
+            return true;
+        }
+        (first..=last).any(|block| {
+            let (word, bit) = Self::block_bit(block);
+            self.bloom[word].load(SeqCst) & bit != 0
+        })
+    }
+}
+
 /// The staging slots of the views one thread made of per-frame memory
 /// while it had this set (one frame of its views, or [`FRAMED_MOST`]),
 /// the views, and the host resources they show, each once. The thread
@@ -295,6 +379,7 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -306,6 +391,9 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Its views' ranges and slots, in a row: what a change looks through,
+    /// with no view to load ([`changed`]).
+    ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -326,7 +414,8 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set =
+            Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), filter: RangeFilter::new(), inner: Mutex::default() });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -351,6 +440,8 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        self.filter.record(framed.range.0, framed.range.1);
+        let range = framed.range;
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -361,6 +452,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -453,7 +545,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -651,10 +743,14 @@ pub(crate) fn changed(start: u64, end: u64) {
     let sets: Vec<Arc<FrameSet>> =
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
+        // (Noted before the view is among the set's, as the range above.)
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &(from, to, slot) in &inner.ranges {
+            if from < end && start < to && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
                 count(N::Cleared);
             }
@@ -2582,4 +2678,60 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     }
     push(out, "stage_changes", CHANGES.lock().unwrap_or_else(|e| e.into_inner()).len());
     push(out, "stage_mines", MINES.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+#[cfg(test)]
+mod range_filter_tests {
+    use super::RangeFilter;
+
+    #[test]
+    fn a_filter_meets_every_range_it_noted_and_nothing_past_its_ends() {
+        let filter = RangeFilter::new();
+        assert!(!filter.may_meet(0, u64::MAX));
+        let noted = [(0x10_0000u64, 0x10_0400u64), (0x20_f000, 0x22_1000), (0x50_0000, 0x57_ffff)];
+        for &(a, b) in &noted {
+            filter.record(a, b);
+        }
+        assert!(!filter.wide.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!filter.may_meet(0x0f_0000, 0x10_0000));
+        assert!(!filter.may_meet(0x57_ffff, 0x60_0000));
+        for &(a, b) in &noted {
+            assert!(filter.may_meet(a, b));
+            assert!(filter.may_meet(a - 16, a + 1));
+            assert!(filter.may_meet(b - 1, b + 16));
+        }
+        let refused = (0x30u64..0x4f).filter(|&block| !filter.may_meet(block << 16, (block + 1) << 16)).count();
+        assert!(refused > 20, "{refused}");
+        filter.record(0x80_0000, 0x90_0000);
+        assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(!filter.may_meet(0x90_0000, 0xa0_0000));
+    }
+
+    #[test]
+    fn a_filter_never_misses_a_range_trying_every_view_meets() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..16 {
+            let filter = RangeFilter::new();
+            let mut ranges = Vec::new();
+            for _ in 0..64 {
+                let start = (next() & 0x0fff_fff0) + 0x1_0000_0000;
+                let end = start + next() % (256 * 1024) + 1;
+                filter.record(start, end);
+                ranges.push((start, end));
+            }
+            for _ in 0..500 {
+                let from = (next() & 0x0fff_fff0) + 0x1_0000_0000;
+                let to = from + next() % (128 * 1024) + 1;
+                if ranges.iter().any(|&(a, b)| a < to && from < b) {
+                    assert!(filter.may_meet(from, to), "{from:#x}..{to:#x}");
+                }
+            }
+        }
+    }
 }

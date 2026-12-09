@@ -169,7 +169,7 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-const OPTIONS: [(&str, &str, &str); 12] = [
+const OPTIONS: [(&str, &str, &str); 13] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
     ("console", "ask", "ask (a choice at every start), x (Xbox Series X) or s (Xbox Series S); hold Shift while starting to choose again"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
@@ -181,6 +181,7 @@ const OPTIONS: [(&str, &str, &str); 12] = [
     ("upscalers", "ask", "DLSS, frame generation and FSR libraries while they are missing: ask (once), skip"),
     ("gpu_watch", "on", "Windows' GPU events added to the game's log (mangrove-logs\\play.log in the game's folder): on or off"),
     ("nvprofile", "ask", "NVIDIA's shader heap setting for mangrove.exe: ask (Windows' administrator prompt while it is not set) or skip"),
+    ("pc_checks", "ask", "Windows settings that slow or close the game (pagefile, GPU scheduling): ask (offer the fix while one is wrong) or skip; the log has them either way"),
     ("switches", "", "more of the layer's switches, LARP_NAME=value separated by commas (only when asked to by whoever made the package)"),
 ];
 
@@ -879,6 +880,64 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
     }
 }
 
+/// The checks of the PC (`pcsetup.rs`): each in the log; while options.ini's `pc_checks` is `ask`
+/// and one with a fix is wrong, a dialog offers the fixes (a refusal with the box ticked sets
+/// `skip`). Nothing is changed without the player's yes.
+fn pc_checks(cache: &Path, opt: &mut Options, say: &mut Say) {
+    use crate::pcsetup::Status;
+    let checks = crate::pcsetup::checks(cache);
+    for check in &checks {
+        say.line(&check.line());
+    }
+    let wrong: Vec<_> = checks.iter().filter(|c| matches!(c.status, Status::Warn | Status::Bad)).collect();
+    let fixes: Vec<_> = wrong.iter().filter_map(|c| c.fix.as_ref()).collect();
+    if fixes.is_empty() || opt.lower("pc_checks") == "skip" || !dialogs() {
+        return;
+    }
+    const FIX: i32 = 2101;
+    const SKIP: i32 = 2102;
+    let admin = fixes.iter().any(|f| f.admin);
+    let restart = fixes.iter().any(|f| f.restart);
+    let will = fixes.iter().map(|f| f.what).collect::<Vec<_>>().join("; ");
+    let links = [
+        (
+            FIX,
+            format!(
+                "Fix now
+This will {will}.{}{}",
+                if admin { " Windows asks for administrator rights." } else { "" },
+                if restart { " Restart Windows afterwards for it to apply." } else { "" }
+            ),
+        ),
+        (SKIP, "Play as it is
+Nothing is changed.".to_owned()),
+    ];
+    let content = wrong.iter().map(|c| format!("{}: {}", c.title, c.detail)).collect::<Vec<_>>().join("
+
+");
+    let (got, never) = choose(
+        APP,
+        "Windows settings that can slow the game or make it close",
+        &content,
+        &links,
+        FIX,
+        Some("Don't ask again (options.ini: pc_checks = ask asks again)"),
+    );
+    if got == Some(FIX) {
+        for fix in fixes {
+            let done = shell_run(
+                if fix.admin { "runas" } else { "open" },
+                fix.program,
+                &fix.args,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+            say.line(&format!("PC check: fix ({}): {done:?}", fix.what));
+        }
+    } else if never {
+        opt.set("pc_checks", "skip", say);
+    }
+}
+
 /// This program with `args`, as administrator (Windows' prompt), hidden; its exit code.
 fn run_as_admin(exe: &Path, args: &str) -> Result<u32, String> {
     shell_run("runas", &exe.to_string_lossy(), args, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE)
@@ -971,7 +1030,7 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         unsafe { FreeConsole() };
     }
     let mut say = Say::new(!explorer);
-    say.line(&format!("{APP} {} in {}", env!("CARGO_PKG_VERSION"), root.display()));
+    say.line(&format!("{APP} {} {} in {}", env!("CARGO_PKG_VERSION"), crate::summary::build_stamp(), root.display()));
     say.line(&match no_dialogs {
         None => "dialogs: shown".to_owned(),
         Some(why) => format!("dialogs: none ({why}): options.ini's choices, no downloads, no administrator prompt"),
@@ -1112,6 +1171,9 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     // 4. NVIDIA's shader heap setting.
     let nv = nvprofile(&exe, &mut opt, &mut say);
     say.line(&format!("NVIDIA shader heap setting for this program: {nv}"));
+
+    // 4b. The PC: every check in the log; the ones with a fix are offered once a start.
+    pc_checks(&cache, &mut opt, &mut say);
 
     // 5. The switches: only these, none taken over from where this was started.
     let mut env: Vec<(String, String)> = Vec::new();
@@ -1337,6 +1399,14 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
         let _ = std::fs::remove_file(&watch_stop);
         let _ = std::fs::remove_file(&watch_log);
+    }
+    // The play in one line, last in the log and in the launcher's: what a tester pastes.
+    let summary = std::fs::read(&log)
+        .ok()
+        .and_then(|bytes| crate::summary::of_log(&String::from_utf8_lossy(&bytes)).line(&crate::summary::build_stamp()));
+    if let Some(summary) = &summary {
+        add(&format!("---- {summary} ----"));
+        say.line(summary);
     }
     say.line(&format!("exit {code:?} after {:.0} s", played.as_secs_f64()));
     if let Some(said) = &said {

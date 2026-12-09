@@ -146,8 +146,9 @@ fn identity(entries: &Path) -> Option<[u8; 32]> {
                 .any(|p| k.starts_with(p))
         })
         // Where the replacements come from is not what they are: their digest is
-        // (`shader_replace::digest`, the same for a folder and the program's own set).
-        .filter(|(k, _)| k != "LARP_SHADER_REPLACE")
+        // (`shader_replace::digest`, the same for a folder and the program's own set). Nor
+        // is the list of those left out: the digest is of the set without them.
+        .filter(|(k, _)| k != "LARP_SHADER_REPLACE" && k != "LARP_SHADER_REPLACE_SKIP")
         .collect();
     switches.sort();
     Some(identity_of(

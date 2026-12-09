@@ -190,8 +190,7 @@ pub fn title() -> Title {
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
     // And no EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` off): on a
@@ -199,20 +198,59 @@ pub fn use_console_timers() {
     // their lowest clocks, as it does a window behind others or minimized.
     // `LARP_HIGH_QOS=0` leaves that to Windows.
     let high_qos = !std::env::var("LARP_HIGH_QOS").is_ok_and(|v| v.trim() == "0");
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-            | if high_qos { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
-        StateMask: 0,
+    // One call a flag: Windows 10 does not know
+    // `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (Windows 11 on) and
+    // refuses a mask that names it, which took the EcoQoS opt-out with it,
+    // so there an Alt+Tabbed run (its pipelines still compiling) was
+    // throttled after all.
+    for flag in power_throttling_flags(high_qos) {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: flag,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `keep` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            );
+        }
+    }
+    // SAFETY: a process-wide timer request.
+    unsafe { timeBeginPeriod(1) };
+}
+
+/// The power-throttling flags [`use_console_timers`] opts the process out
+/// of, one call each: the EcoQoS one (execution speed) unless
+/// `LARP_HIGH_QOS=0`, then the timer resolution one.
+fn power_throttling_flags(high_qos: bool) -> Vec<u32> {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
+    let mut flags = Vec::with_capacity(2);
+    if high_qos {
+        flags.push(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    }
+    flags.push(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    flags
+}
+
+#[cfg(test)]
+mod power_throttling_tests {
+    use super::power_throttling_flags;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+
+    #[test]
+    fn each_flag_is_asked_for_alone() {
+        assert_eq!(
+            power_throttling_flags(true),
+            [PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION]
         );
-        timeBeginPeriod(1);
+        assert_eq!(power_throttling_flags(false), [PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION]);
     }
 }

@@ -20,6 +20,9 @@
 //! program carries a set of its own is told against that set (a line when
 //! they differ: a folder of another build, or of a diagnostics build).
 //!
+//! `LARP_SHADER_REPLACE_SKIP=<hash>[.<stage>],...` leaves the named replacements of the
+//! source out, one by one, and keeps the rest ([`skip_list`]).
+//!
 //! A source holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
 //! the code is replaced: the translation still runs (or comes from the
@@ -304,6 +307,27 @@ fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
+/// `LARP_SHADER_REPLACE_SKIP=<hash>[.<stage>],...`: the replacements left out, every file
+/// of each (its `.dxil`, `.views`, `.interface`), so those programs run the translation and
+/// the rest of the set stays: to tell a fault or a cost that goes with one replacement
+/// without moving files. A hash is the 16 hex digits the layer prints; with a stage
+/// (`vertex`, `pixel`, `compute`, `mesh`) only that one. Unset or empty: none left out.
+/// The set in use is digested without them, as if the files were not there ([`digest`]).
+fn skip_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| parse_skip(&std::env::var("LARP_SHADER_REPLACE_SKIP").unwrap_or_default()))
+}
+
+/// [`skip_list`]'s entries in `text`: comma (or space) separated, lower-cased, empty ones dropped.
+fn parse_skip(text: &str) -> Vec<String> {
+    text.split([',', ' ', ';']).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether the file `name` (`<hash>.<stage>.<extension>`) is one of a replacement `list` leaves out.
+fn skipped_by(name: &str, list: &[String]) -> bool {
+    list.iter().any(|s| name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('.')))
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     SET.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
@@ -321,7 +345,9 @@ pub(crate) fn digest() -> [u8; 32] {
             h.update(b"off");
             return *h.finalize().as_bytes();
         }
-        digest_of(&source().and_then(|source| entries(&source)).unwrap_or_default())
+        let mut entries = source().and_then(|source| entries(&source)).unwrap_or_default();
+        entries.retain(|e| !skipped_by(&e.name, skip_list()));
+        digest_of(&entries)
     })
 }
 
@@ -446,6 +472,23 @@ fn read(source: &Source) -> Result<HashMap<(String, &'static str), File>, String
     let entries = entries(source)?;
     if let Source::Folder { dir, named: true } = source {
         against_carried(dir, &entries);
+    }
+    // `LARP_SHADER_REPLACE_SKIP` ([`skip_list`]): those replacements' files are not read.
+    let list = skip_list();
+    let (left_out, entries): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| skipped_by(&e.name, list));
+    for e in &left_out {
+        tracing::info!(file = %e.path.display(), "shader replacement left out (LARP_SHADER_REPLACE_SKIP); the translation is used");
+    }
+    for s in list {
+        let (hash, stage) = s.split_once('.').unwrap_or((s.as_str(), ""));
+        let named = hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && (stage.is_empty() || STAGES.iter().any(|st| st.0 == stage));
+        if !named {
+            tracing::warn!(entry = %s, "LARP_SHADER_REPLACE_SKIP: not <16 hex digits>[.<vertex|pixel|compute|mesh>]");
+        } else if !left_out.iter().any(|e| skipped_by(&e.name, std::slice::from_ref(s))) {
+            tracing::warn!(entry = %s, "LARP_SHADER_REPLACE_SKIP: the source has no replacement by that name");
+        }
     }
     let (declarations, rest): (Vec<&Entry>, Vec<&Entry>) =
         entries.iter().partition(|e| e.extension() == Some("views"));
@@ -1149,6 +1192,29 @@ mod tests {
         let missing = ["0123456789abcdef.compute.interface", "0123456789abcdef.compute.views", "readme.txt"];
         assert_eq!(found.missing, missing);
         assert_eq!(found.extra, ["fedcba9876543210.pixel.dxil"]);
+    }
+
+    /// `LARP_SHADER_REPLACE_SKIP` leaves out every file of a named replacement, by whole hash
+    /// (and stage when given), and nothing else.
+    #[test]
+    fn a_skip_list_leaves_out_whole_replacements() {
+        assert!(parse_skip("").is_empty());
+        let list = parse_skip(" 0123456789ABCDEF , fedcba9876543210.pixel,,");
+        assert_eq!(list, ["0123456789abcdef", "fedcba9876543210.pixel"]);
+        assert!(skipped_by("0123456789abcdef.compute.dxil", &list));
+        assert!(skipped_by("0123456789abcdef.compute.views", &list));
+        assert!(skipped_by("0123456789abcdef.compute.interface", &list));
+        assert!(skipped_by("fedcba9876543210.pixel.dxil", &list));
+        assert!(!skipped_by("fedcba9876543210.vertex.dxil", &list));
+        assert!(!skipped_by("0123456789abcdef0.compute.dxil", &list));
+        assert!(!skipped_by("123456789abcdef0.compute.dxil", &list));
+        // The digest of a set with one left out is that of the set without its files.
+        let carried = entries(&Source::Embedded(&SET)).unwrap();
+        let mut kept = entries(&Source::Embedded(&SET)).unwrap();
+        kept.retain(|e| !skipped_by(&e.name, &list));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(digest_of(&kept), digest_of(&entries(&Source::Embedded(&SET[3..])).unwrap()));
+        assert_ne!(digest_of(&kept), digest_of(&carried));
     }
 
     /// A folder's file is shown at its path, a carried one under `[built in]`.

@@ -33,10 +33,19 @@ Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 // How much of the plane is laid down (1: all of it), and whether its alpha
 // is taken as 1 (a picture with no coverage of its own, faded over another).
+// With `sdr_over_pq`, an SDR plane drawn over an HDR10 (PQ) picture: its
+// colours turned into PQ, white at `paper_white` nits (`crate::hdr`).
 cbuffer Fade : register(b0) {
     float opacity;
     uint opaque;
+    float paper_white;
+    uint sdr_over_pq;
 };
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -51,6 +60,18 @@ float4 texel(Corner c) : SV_Target {
     float4 t = plane.Sample(stretch, c.uv);
     if (opaque != 0) {
         t.a = 1.0;
+    }
+    if (sdr_over_pq != 0) {
+        // Its colours are weighted by its alpha: taken out before the
+        // curve, put back after.
+        float alpha = saturate(t.a);
+        float3 straight = t.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
+        float3 lin2020 = float3(
+            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b);
+        t = float4(linear_to_pq(lin2020 * paper_white) * alpha, alpha);
     }
     return t * opacity;
 }
@@ -108,11 +129,12 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
-            // `Fade`: the opacity and the opaque flag.
+            // `Fade`: the opacity, the opaque flag, the paper white and
+            // the HDR10 flag.
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
@@ -296,7 +318,11 @@ pub(crate) fn record_in(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        list.SetGraphicsRoot32BitConstants(1, 2, [fade.opacity.to_bits(), u32::from(fade.opaque)].as_ptr().cast(), 0);
+        // A plane blended over the picture on an HDR10 output is the
+        // title's SDR HUD (`crate::hdr`); the picture itself is drawn as it is.
+        let sdr_over_pq = fade.blend && crate::hdr::hdr_active();
+        let constants = [fade.opacity.to_bits(), u32::from(fade.opaque), crate::hdr::paper_white().to_bits(), u32::from(sdr_over_pq)];
+        list.SetGraphicsRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: left as f32,

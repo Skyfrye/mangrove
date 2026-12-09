@@ -327,7 +327,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 }
 
 /// The part of an output `height` lines high that `scale` asks for: the
-/// scale itself, or for 0 the console mode: on a Series S two thirds of
+/// scale itself, or for 0 the console mode: on a Series S half of
 /// each side ([`SERIES_S_SCALE`]), on a Series X the console's render
 /// height's part, at most all.
 fn scale_for(scale: f64, height: i32) -> f64 {
@@ -341,13 +341,14 @@ fn scale_for(scale: f64, height: i32) -> f64 {
 }
 
 /// The Series S's render size in the console mode as a part of its output's,
-/// each side: two thirds (1280x720 at a 1920x1080 output, DLSS's quality).
-/// Its title's own FidelityFX context asks for half (960x544 at 1080p, a
-/// tester's log of 12-07: 40-50 fps, a soft picture); the console mode took
-/// 1440 lines for both consoles from 12-08 (cd5bde3): a Series S at 1080p
-/// rendered 1920x1072, four times the pixels, and that tester's fps fell to
-/// 24-34. The user chose two thirds (12-08).
-const SERIES_S_SCALE: f64 = 2.0 / 3.0;
+/// each side: half, what its title's own FidelityFX context asks for
+/// (960x544 at a 1920x1080 output, DLSS's performance). Two thirds
+/// (1280x720, from 12-08 to 12-10, chosen because half looked soft) put a
+/// tester's 8 GB laptop card over its budget in the first seconds of the
+/// world: 135 ms a frame, where the same PC ran 35 ms at half the day
+/// before. The user took half back (12-10); the Upscaler mode setting has
+/// quality (two thirds) for a card with room.
+const SERIES_S_SCALE: f64 = 0.5;
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;

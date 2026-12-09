@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Rust's allocator in release builds (`memreport.rs`).
+mimalloc.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true

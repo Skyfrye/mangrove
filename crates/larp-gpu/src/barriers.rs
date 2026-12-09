@@ -284,13 +284,61 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether barrier range `sub` (`D3D12_BARRIER_SUBRESOURCE_RANGE`: one
+/// index, or mips, slices and planes from and how many) covers subresource
+/// `subresource` of a texture of `shape` (mips, slices, planes).
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+/// The layout subresource `subresource` of a texture of `shape` has after
+/// the barriers `entries` (range, layout, in recording order) from
+/// `initial`; `None` past its subresources.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -2016,5 +2064,39 @@ mod same_tests {
         assert_eq!(call.kept, [passed[0], passed[2]]);
         assert_eq!(call.orders_indirect, orders);
         assert!(call.kept.iter().any(Global::orders_indirect));
+    }
+}
+
+#[cfg(test)]
+mod copy_source_layout_tests {
+    use super::*;
+
+    #[test]
+    fn copy_source_holds_only_compatible_layouts() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} allows a copy's read");
+        }
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be left for a copy's read");
+        }
+    }
+
+    #[test]
+    fn a_subresource_s_layout_follows_the_barriers_that_cover_it() {
+        // 4 mips x 3 slices x 1 plane.
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2;
+        let mip1_slice2 = 1 + 2 * 4;
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0), Some(LAYOUT_RENDER_TARGET));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0), Some(LAYOUT_COPY_SOURCE));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 3), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
     }
 }

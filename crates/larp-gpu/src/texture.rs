@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -46,8 +47,145 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// How [`alias`] copies into a placed view's texture.
+enum AliasPlan {
+    /// One `CopyResource` from texture to texture: the two have the same
+    /// shape and formats of one cast family ([`direct_copy_compatible`]).
+    Direct,
+    /// Two copies through a buffer, for formats of different families.
+    Through(Through),
+}
+
+/// The copy plans of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+
+/// `LARP_ALIAS_DIRECT=1` (off by default; read once): [`alias`] copies a
+/// texture into a view placed in its memory whose format is of the same cast
+/// family with one `CopyResource`, card to card, instead of through a buffer
+/// (two copies, the bytes moved twice, and two barriers on the buffer).
+/// Ported from skuza-oss/vodka fb9c548, where it was a prototype for A/B
+/// runs; not tried on a card here.
+fn alias_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ALIAS_DIRECT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_ALIAS_DIRECT=1: views placed in another format of one cast family are copied card to card");
+        }
+        on
+    })
+}
+
+/// The cast family of a colour or block format: formats of one family can be
+/// copied into each other with `CopyResource` (the D3D12 rule: the same
+/// typeless group). None for any other format, depth formats among them
+/// (the host does not copy between depth and colour textures so).
+fn cast_family(format: DXGI_FORMAT) -> Option<u8> {
+    Some(match format {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => 1,
+        DXGI_FORMAT_R32G32B32_TYPELESS
+        | DXGI_FORMAT_R32G32B32_FLOAT
+        | DXGI_FORMAT_R32G32B32_UINT
+        | DXGI_FORMAT_R32G32B32_SINT => 2,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT => 3,
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_SINT => 4,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_UINT => 5,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT => 6,
+        DXGI_FORMAT_R16G16_TYPELESS
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT => 7,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT => 8,
+        DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT => 9,
+        DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => 10,
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R8_SNORM | DXGI_FORMAT_R8_SINT => 11,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 12,
+        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => 13,
+        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => 14,
+        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => 15,
+        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => 16,
+        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => 17,
+        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => 18,
+        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => 19,
+        _ => return None,
+    })
+}
+
+/// Whether `a` and `b` can be copied into each other with one
+/// `CopyResource`: the same dimension, size, levels, layers and samples, and
+/// formats of one cast family ([`cast_family`]).
+fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && cast_family(a.Format).is_some_and(|family| cast_family(b.Format) == Some(family))
+}
+
+#[cfg(test)]
+mod alias_direct_tests {
+    use super::*;
+
+    fn texture(format: DXGI_FORMAT, width: u64, levels: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn formats_of_one_family_and_one_shape_copy_directly() {
+        let a = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 1);
+        assert!(direct_copy_compatible(&a, &texture(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 64, 1)));
+        assert!(direct_copy_compatible(&a, &texture(DXGI_FORMAT_R8G8B8A8_UINT, 64, 1)));
+        assert!(direct_copy_compatible(&texture(DXGI_FORMAT_R32_FLOAT, 64, 1), &texture(DXGI_FORMAT_R32_UINT, 64, 1)));
+    }
+
+    #[test]
+    fn other_families_shapes_or_depth_go_through_a_buffer() {
+        let a = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 1);
+        // One texel width, other families: through the buffer.
+        assert!(!direct_copy_compatible(&a, &texture(DXGI_FORMAT_R32_FLOAT, 64, 1)));
+        assert!(!direct_copy_compatible(&a, &texture(DXGI_FORMAT_B8G8R8A8_UNORM, 64, 1)));
+        assert!(!direct_copy_compatible(&a, &texture(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 1)));
+        assert!(!direct_copy_compatible(&a, &texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 2)));
+        assert!(!direct_copy_compatible(&texture(DXGI_FORMAT_D32_FLOAT, 64, 1), &texture(DXGI_FORMAT_R32_FLOAT, 64, 1)));
+        assert!(!direct_copy_compatible(&texture(DXGI_FORMAT_R11G11B10_FLOAT, 64, 1), &texture(DXGI_FORMAT_R11G11B10_FLOAT, 64, 1)));
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -60,8 +198,6 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
-    const COPY_DEST: u32 = 0x400;
-    const COPY_SOURCE: u32 = 0x800;
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -69,14 +205,29 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+            Some(plan) => plan.clone(),
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                if alias_direct() && direct_copy_compatible(&of_from, &of_to) {
+                    tracing::debug!(
+                        view = ?placed,
+                        texture = ?source,
+                        width = of_from.Width,
+                        height = of_from.Height,
+                        written_as = of_from.Format.0,
+                        read_as = of_to.Format.0,
+                        "alias copies: a view placed in the memory of a texture the host writes, in a format of the same \
+                         family, is read from that texture by one copy on the card (LARP_ALIAS_DIRECT)"
+                    );
+                    let plan = Arc::new(AliasPlan::Direct);
+                    map.insert(placed as usize, plan.clone());
+                    return alias_copy(list, placed, source, from, to, &plan);
+                }
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -146,15 +297,22 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
+                let plan = Arc::new(AliasPlan::Through(Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
-                });
-                map.insert(placed as usize, through.clone());
-                through
+                }));
+                map.insert(placed as usize, plan.clone());
+                plan
             }
         }
     };
+    alias_copy(list, placed, source, from, to, &plan)
+}
+
+/// [`alias`]'s copy by `plan`, when the list's use asks for one.
+fn alias_copy(list: &HostList, placed: This, source: This, from: &ID3D12Resource, to: &ID3D12Resource, plan: &AliasPlan) -> bool {
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
@@ -167,6 +325,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    let through = match plan {
+        AliasPlan::Direct => {
+            crate::formatviews::add(crate::formatviews::N::Copies, 1);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("alias copy of {source:?} into {placed:?}, card to card"));
+            // SAFETY: an open list and live textures of one shape and cast
+            // family; the source in a layout that holds a copy's read and
+            // the view's texture in the common layout, as for the copies
+            // through a buffer below.
+            unsafe { list.list.CopyResource(to, from) };
+            return true;
+        }
+        AliasPlan::Through(through) => through,
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },

@@ -3669,8 +3669,11 @@ impl Module {
             old += 1;
             used[old - 1]
         });
+        // Every instruction, those that left their block too, whose stale
+        // number an earlier pass may have left past the end of `used`:
+        // looked up, not indexed (as in `drop_unused_functions`).
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize) == Some(&true) => V::Global(new[g as usize]),
             v => v,
         };
         for inst in &mut self.insts {
@@ -3721,10 +3724,12 @@ impl Module {
         // (their functions' numbers changed)
         self.dx_ops.clear();
         // Instructions that left their block keep a stale number: nothing
-        // reads them again.
+        // reads them again. One left by an earlier pass may name a function
+        // past the end of `used` (the list was shorter then): looked up, not
+        // indexed, or a second pass over the module panicked here.
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
+                && used.get(*f as usize) == Some(&true)
             {
                 *f = new[*f as usize];
             }
@@ -3763,6 +3768,28 @@ mod tests {
         m.function("main", main_ty, None, true);
         let b = m.new_block();
         Kit { m, b, reads, writes }
+    }
+
+    /// A call that left its block keeps the function number it had; one an earlier pass left
+    /// names a function past the end of the list now. Dropping the unused functions again
+    /// leaves it as it is (it panicked on the out-of-range number) and renumbers the live ones.
+    #[test]
+    fn dropping_functions_again_passes_a_stale_number_out_of_range() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let one = m.i32(1);
+        m.call(b, reads, vec![one, one]);
+        let V::Inst(dead) = m.call(b, writes, vec![one, one]) else { unreachable!() };
+        m.blocks[b].body.retain(|&i| i != dead);
+        if let Op::Call(f, _) = &mut m.insts[dead as usize].op {
+            *f = 99;
+        }
+        m.terminate(b, Term::Ret);
+        m.drop_unused_functions();
+        assert!(m.funcs.iter().all(|f| f.name != "dx.op.bufferStore.i32"));
+        assert!(matches!(m.insts[dead as usize].op, Op::Call(99, _)));
+        let live = m.blocks[b].body[0];
+        let Op::Call(f, _) = m.insts[live as usize].op else { panic!("the read") };
+        assert_eq!(m.funcs[f as usize].name, "dx.op.bufferLoad.i32");
     }
 
     /// A loop that leaves the program at its iteration limit (`one_loop_exit`) gets one block

@@ -58,7 +58,8 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
+/// our bit for it. Not given to the title: guide, paddles, misc, and the
+/// touchpad unless asked ([`touchpad_view`]).
 const BUTTONS: [(c_int, u32); 14] = [
     (0, A), // south
     (1, B), // east
@@ -75,6 +76,24 @@ const BUTTONS: [(c_int, u32); 14] = [
     (13, LEFT),
     (14, RIGHT),
 ];
+/// SDL's touchpad click (`SDL_GAMEPAD_BUTTON_TOUCHPAD`, a PlayStation
+/// pad's): View, as Back is, with `LARP_TOUCHPAD_VIEW=1` ([`touchpad_view`]).
+const TOUCHPAD: c_int = 20;
+
+/// `LARP_TOUCHPAD_VIEW=1` (off by default): a DualSense or DualShock 4's
+/// touchpad click is the View button (the phone, the map), where the
+/// console's PlayStation layouts put it; off, it is not given to the title.
+fn touchpad_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TOUCHPAD_VIEW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Our button bits of the SDL buttons `pressed` says are down; the
+/// touchpad's click too when `touchpad` (View).
+fn buttons_from(touchpad: bool, mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    let buttons = BUTTONS.iter().filter(|&&(button, _)| pressed(button)).fold(0, |all, (_, bit)| all | bit);
+    if touchpad && pressed(TOUCHPAD) { buttons | VIEW } else { buttons }
+}
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -335,10 +354,7 @@ impl Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: buttons_from(touchpad_view(), |button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -575,5 +591,20 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod touchpad_tests {
+    use super::*;
+
+    #[test]
+    fn the_touchpad_is_view_only_when_asked() {
+        assert_eq!(buttons_from(true, |b| b == TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(false, |b| b == TOUCHPAD), 0);
+        assert_eq!(buttons_from(true, |b| b == 4), VIEW);
+        assert_eq!(buttons_from(true, |b| b == 0 || b == 6 || b == TOUCHPAD), A | MENU | VIEW);
+        // Guide, misc and paddles stay unmapped.
+        assert_eq!(buttons_from(true, |b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
     }
 }

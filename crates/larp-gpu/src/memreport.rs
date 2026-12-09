@@ -468,9 +468,88 @@ fn tables(t: f64) {
 /// Counted from when the report starts: blocks made before and freed after
 /// take their bytes off, so the figures are a level from then on, whose
 /// growth is what they say.
+/// The allocator behind Rust's allocations in this build, for the log.
+pub fn allocator() -> &'static str {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if counting::system_asked() { "the system's heap (LARP_ALLOCATOR=system)" } else { "mimalloc (LARP_ALLOCATOR=system for the system's heap)" }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        "the system's heap, counted (a diagnostics build)"
+    }
+}
+
 #[cfg(not(feature = "diagnostics"))]
 mod counting {
     use std::alloc::{GlobalAlloc, Layout, System};
+
+    /// What stands behind the counting: Microsoft's mimalloc (MIT, built from
+    /// source, no malloc override), whose per-thread heaps keep the pipeline
+    /// workers and the recording threads off the system heap's locks; the
+    /// system's heap with `LARP_ALLOCATOR=system`. Only Rust's allocations go
+    /// through it: the title's CRT, D3D12 and the driver keep their own.
+    /// After skuza-oss/vodka efcd2ae, which made mimalloc its allocator.
+    struct Backend;
+    static BACKEND: Backend = Backend;
+
+    /// Whether `LARP_ALLOCATOR=system` is set, read once without allocating
+    /// (this runs inside the first allocation).
+    pub(super) fn system_asked() -> bool {
+        use std::sync::atomic::AtomicU8;
+        static ASKED: AtomicU8 = AtomicU8::new(0);
+        match ASKED.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+                }
+                const NAME: [u16; 15] = {
+                    let text = b"LARP_ALLOCATOR\0";
+                    let mut wide = [0u16; 15];
+                    let mut i = 0;
+                    while i < 15 {
+                        wide[i] = text[i] as u16;
+                        i += 1;
+                    }
+                    wide
+                };
+                let mut value = [0u16; 8];
+                // SAFETY: a terminated name and a buffer of the size told.
+                let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), value.len() as u32) } as usize;
+                let system = n == 6 && value[..6].iter().zip(b"system").all(|(&w, &c)| w == c as u16 || w == c.to_ascii_uppercase() as u16);
+                ASKED.store(if system { 2 } else { 1 }, Relaxed);
+                system
+            }
+        }
+    }
+
+    // SAFETY: every call goes to one allocator unchanged, the same one for
+    // the whole run (the choice is made at the first call).
+    unsafe impl GlobalAlloc for Backend {
+        #[inline]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { if system_asked() { System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } }
+        }
+        #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { if system_asked() { System.alloc_zeroed(layout) } else { mimalloc::MiMalloc.alloc_zeroed(layout) } }
+        }
+        #[inline]
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract, passed on; the block is this allocator's.
+            unsafe { if system_asked() { System.dealloc(at, layout) } else { mimalloc::MiMalloc.dealloc(at, layout) } }
+        }
+        #[inline]
+        unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on; the block is this allocator's.
+            unsafe { if system_asked() { System.realloc(at, layout, size) } else { mimalloc::MiMalloc.realloc(at, layout, size) } }
+        }
+    }
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed};
 
     pub(super) static ON: AtomicBool = AtomicBool::new(false);
@@ -535,7 +614,7 @@ mod counting {
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             // SAFETY: the caller's contract, passed on.
-            let at = unsafe { System.alloc(layout) };
+            let at = unsafe { BACKEND.alloc(layout) };
             if !at.is_null() {
                 count(layout.size(), true);
                 stacks::made(at, layout.size());
@@ -545,7 +624,7 @@ mod counting {
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             // SAFETY: the caller's contract, passed on.
-            let at = unsafe { System.alloc_zeroed(layout) };
+            let at = unsafe { BACKEND.alloc_zeroed(layout) };
             if !at.is_null() {
                 count(layout.size(), true);
                 stacks::made(at, layout.size());
@@ -557,13 +636,13 @@ mod counting {
             count(layout.size(), false);
             stacks::freed(at, layout.size());
             // SAFETY: the caller's contract, passed on.
-            unsafe { System.dealloc(at, layout) };
+            unsafe { BACKEND.dealloc(at, layout) };
         }
 
         unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             stacks::freed(at, layout.size());
             // SAFETY: the caller's contract, passed on.
-            let moved = unsafe { System.realloc(at, layout, size) };
+            let moved = unsafe { BACKEND.realloc(at, layout, size) };
             if !moved.is_null() {
                 count(layout.size(), false);
                 count(size, true);

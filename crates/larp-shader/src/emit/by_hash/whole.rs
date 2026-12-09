@@ -317,4 +317,14 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint and glass). Both run in their stripped forms on a host of 32-lane
+    // waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), and their masks come out in 4x4
+    // stair-steps: small square blocks in the reflections on paint and glass. Run as the console
+    // runs them, every skip kept and the two host waves exchanging, the squares were gone in every
+    // capture of larp-frontier 96e6ddc (RTX 4080, native Windows D3D12; from the GitHub larp
+    // project's PR #4059). Of [`ssr_wave_wide`]: off unless LARP_SSR_WAVE_WIDE=1 until a run here
+    // shows no hang (an exchange form with skips kept waits at its group barriers).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

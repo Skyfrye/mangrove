@@ -1855,6 +1855,36 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// [`Shadow::refresh`] with the list's deferred work already locked
+    /// (`HostList::refresh_batch`), where that is all it does: false, and
+    /// nothing done, for a copy whose card buffer is the layer's and that a
+    /// buffer object stands behind (or the fed heap, in diagnostics builds,
+    /// whose check notes the read), whose ask ([`Shadow::owned_use`]) takes
+    /// the list's locks itself; the caller asks those with
+    /// [`Shadow::refresh`] once the batch is over.
+    pub(crate) fn refresh_in(
+        self: &Arc<Self>,
+        batch: &mut crate::host::RefreshBatch<'_>,
+        address: u64,
+        len: u64,
+        ask: crate::askwhy::Ask,
+    ) -> bool {
+        if self.owned {
+            if self.uploaded.is_some() || cfg!(feature = "diagnostics") && self.fed {
+                return false;
+            }
+            batch.hold(self);
+            #[cfg(feature = "diagnostics")]
+            crate::regions::kept(address as usize, len.min(self.start + self.len - address) as usize);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (address, len, ask);
+            return true;
+        }
+        let len = len.min(self.start + self.len - address);
+        batch.refresh(self, address as usize, len as usize, ask);
+        true
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,

@@ -722,7 +722,7 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
@@ -938,6 +938,42 @@ pub(crate) fn presented() -> u64 {
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
 /// state.
+/// The colour space of an HDR10 plane: PQ, BT.2020
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+const HDR10_COLOUR_SPACE: u32 = 12;
+
+/// On an HDR10 output (`crate::hdr`), when a plane after the first is the
+/// title's HDR10 picture: that picture, and the other planes to lay over
+/// it in order. `None` otherwise: the first plane is the base, as always.
+///
+/// # Safety
+/// `params` points at `planes` plane descriptions, each listing `count`
+/// resources.
+unsafe fn hdr_base(
+    params: *const Plane,
+    planes: u32,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>)> {
+    if !crate::hdr::hdr_active() || params.is_null() || planes < 2 {
+        return None;
+    }
+    // SAFETY: as the caller promises.
+    let all = unsafe { std::slice::from_raw_parts(params, planes as usize) };
+    let base = all.iter().position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())?;
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    let (texture, _) = crate::resource::host_side(unsafe { *all[base].resources })?;
+    let over = all
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| i != base && p.count > 0 && !p.resources.is_null())
+        // SAFETY: each plane lists `count` resources.
+        .filter_map(|(_, p)| crate::resource::host_copy(unsafe { *p.resources }))
+        .collect();
+    Some((texture, over))
+}
+
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -1031,6 +1067,15 @@ extern "system" fn present(
                     .flatten()
             })
             .collect();
+        let shown_first = (texture.clone(), over);
+        // On an HDR10 output the title may give its SDR HUD plane first and
+        // its HDR10 picture (colour space 12, PQ BT.2020) after: the
+        // picture is the base, the HUD laid over it.
+        // SAFETY: the title passes `planes` plane descriptions.
+        let (texture, over) = match unsafe { hdr_base(plane_parameters, planes) } {
+            Some(both) => both,
+            None => shown_first,
+        };
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);

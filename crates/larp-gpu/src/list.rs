@@ -272,6 +272,11 @@ unsafe impl Send for Idle {}
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// Whether [`IDLE`] holds its most lists, set and cleared under its lock:
+/// a list given back while it is full is let go with no lock taken (a
+/// hundred a frame). The keeping still checks both limits under the lock
+/// (skuza-oss/vodka 354bac4).
+static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -300,6 +305,9 @@ fn spare_state() -> crate::draw::State {
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
+    if idle.0.len() < IDLE_MOST.0 {
+        IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
+    }
     idle.1 -= bytes;
     Some(list)
 }
@@ -346,7 +354,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -359,6 +367,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+            if idle.0.len() >= IDLE_MOST.0 {
+                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+            }
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -1529,9 +1540,22 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    let texture = &copy.texture;
+    // `LARP_COPY_SOURCE_BRACKET=1`: the title's copy on the console needs
+    // no copy-source layout, and it may not move the texture into one: a
+    // texture of the title's own in a layout that does not allow a copy's
+    // read is taken to it around the copy and back; in one that does, the
+    // copy waits for the card's earlier writes (and AMD's compression) by
+    // a global barrier on either side.
+    let bracketed = copy_source_bracket() && copy.rest().is_none();
+    let bracket = bracketed
+        .then(|| list.layout_of_now(&copy, subresource))
+        .flatten()
+        .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+        .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE));
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -1539,6 +1563,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to, _]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(to));
+    } else if bracketed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1554,8 +1583,28 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    if let Some([_, back]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(back));
+    } else if bracketed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
     list.keep(buffer);
     true
+}
+
+/// `LARP_COPY_SOURCE_BRACKET=1` (off by default): [`copy_into_block`]
+/// takes a texture of the title's own to a copy-source layout around a
+/// readback copy, or waits for the card's writes, for in-game phone photos
+/// that came out black on AMD cards.
+fn copy_source_bracket() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_SOURCE_BRACKET").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("readback copies: title textures taken to a copy-source layout around them (LARP_COPY_SOURCE_BRACKET=1)");
+        }
+        on
+    })
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments

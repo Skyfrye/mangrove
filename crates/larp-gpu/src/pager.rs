@@ -191,9 +191,8 @@ fn auto_stream_budget(asked: u64, process: u64, physical: u64) -> u64 {
     (process.min(physical) / 3) & !0xFFFF
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio; with `LARP_AUTO_STREAM_BUDGET=1` and none asked, one for a card under 10 GiB
+/// The budget the launch asked for (`larp run --stream-budget`) lowers
+/// the title's category budgets in its ratio to the pool's; with `LARP_AUTO_STREAM_BUDGET=1` and none asked, one for a card under 10 GiB
 /// ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
@@ -206,6 +205,15 @@ fn auto_stream_budget(asked: u64, process: u64, physical: u64) -> u64 {
 /// priority owners of a category that is over its budget, and a hand-out
 /// past the pool's is refused. Lowering the pool's alone would refuse
 /// loads without telling the fit what to thin, hence the categories.
+///
+/// Only the categories are lowered; the pool's own budget stays the
+/// title's. The pool also admits the loads the fit cannot thin, among
+/// them what a map or the phone needs to open: lowered to the card's
+/// target, those were refused again and again even after the categories
+/// had been thinned, and the phone and map screens stayed black or late
+/// and clothes and world textures stayed blurry. The pool is the title's
+/// count of host memory, not the card's: what the card holds still obeys
+/// the layer's own card budget (larpcity/larp #2411).
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -253,21 +261,26 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scaled_category(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
+        "streamed memory: the title's category budgets lowered in the ratio of {} MB ({}) to its pool's {} MB, from {} MB to {} MB; the pool's own budget stays the title's",
         asked >> 20,
         source,
+        own >> 20,
         mb(0),
         mb(1)
     );
+}
+
+/// A category budget `budget` lowered in the ratio of the target `asked` to
+/// the title's pool budget `own` (`asked < own`), a multiple of 64 KiB as
+/// the title counts ([`lower_budget`]).
+fn scaled_category(budget: u64, asked: u64, own: u64) -> u64 {
+    ((u128::from(budget) * u128::from(asked) / u128::from(own.max(1))) as u64) & !0xFFFF
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1089,7 +1102,17 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod auto_stream_budget_tests {
-    use super::auto_stream_budget;
+    use super::{auto_stream_budget, scaled_category};
+
+    #[test]
+    fn categories_are_lowered_in_the_target_s_ratio_to_the_pool() {
+        // The title's 3977 MB pool, a 2416 MB target: a 1000 MB category to 607.5 MB, by 64 KiB.
+        let (own, asked) = (3977u64 << 20, 2416u64 << 20);
+        assert_eq!(scaled_category(1000 << 20, asked, own), ((1000u64 << 20) * asked / own) & !0xFFFF);
+        assert_eq!(scaled_category(1000 << 20, asked, own) % 0x10000, 0);
+        assert!(scaled_category(1000 << 20, asked, own) < 1000 << 20);
+        assert_eq!(scaled_category(0, asked, own), 0);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

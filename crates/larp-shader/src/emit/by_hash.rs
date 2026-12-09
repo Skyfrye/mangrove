@@ -477,11 +477,26 @@ fn classifier_wave_wide() -> bool {
 /// CS_RTConstantCostShadowsTileClassificationNormalCones, of [`classifier_wave_wide`].
 const CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
 
+/// `LARP_SSR_WAVE_WIDE=1`: the screen-space reflections' ray pre-passes ([`SSR_PRE_PASSES`])
+/// run whole, as the console runs them, instead of stripped (their 4x4 squares in reflections
+/// on car paint and glass). Off by default until a run here shows no hang. Not one of
+/// [`crate::SWITCHES`]: the entry, in or out, is in those programs' own keys ([`rules_for`]).
+fn ssr_wave_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SSR_WAVE_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, of [`ssr_wave_wide`].
+const SSR_PRE_PASSES: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b];
+
 fn rule_of(h: u64) -> Option<Rule> {
     if !wave_wide_rules_on() && WHOLE_1691.contains(&h) {
         return None;
     }
     if h == CLASSIFIER && !classifier_wave_wide() {
+        return None;
+    }
+    if SSR_PRE_PASSES.contains(&h) && !ssr_wave_wide() {
         return None;
     }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
@@ -682,6 +697,15 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    #[test]
+    fn ssr_pre_passes_are_stripped_by_default() {
+        assert!(!ssr_wave_wide());
+        for h in SSR_PRE_PASSES {
+            assert!(WHOLE.iter().any(|e| e.0 == h && e.1 == Rule::WaveWide));
+            assert_eq!(rule_of(h), None, "{h:016x} must stay stripped by default");
         }
     }
 

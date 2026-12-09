@@ -234,10 +234,40 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, keeps the pipelines compiled this run for the
+/// next (as a closed window does, `lifecycle`; the title's own quit came
+/// here and lost them), then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
+}
+
+/// Keeps the pipelines compiled this run for the next when the console
+/// window the process runs in ends it: Ctrl+C, Ctrl+Break or its close
+/// button, after which Windows' own handler ends the process without the
+/// title's exit or a window close (`lifecycle`). Call once, at the start.
+pub fn save_pipelines_on_console_close() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    extern "system" fn on_console_event(event: u32) -> i32 {
+        if saves_on_console_event(event) {
+            larp_gpu::pipeline::save_pipeline_cache();
+        }
+        // Not handled: the next handler (Windows' own) ends the process.
+        0
+    }
+    // SAFETY: a handler of the callback's type, for the process's life.
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+}
+
+/// Whether a console control event ends the process: `CTRL_C_EVENT` (0),
+/// `CTRL_BREAK_EVENT` (1) and `CTRL_CLOSE_EVENT` (2); not logoff or
+/// shutdown, which a process with a window is not sent.
+fn saves_on_console_event(event: u32) -> bool {
+    event <= 2
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -627,5 +657,19 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod console_close_tests {
+    use super::saves_on_console_event;
+
+    #[test]
+    fn ctrl_c_break_and_close_save_the_pipelines() {
+        assert!(saves_on_console_event(0));
+        assert!(saves_on_console_event(1));
+        assert!(saves_on_console_event(2));
+        assert!(!saves_on_console_event(5));
+        assert!(!saves_on_console_event(6));
     }
 }

@@ -493,7 +493,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales: console (Series S: two thirds of each side; Series X, the console's own: 1440 lines, all of a 1440p or smaller output, DLAA, 0.667 of 4K); or each side as a part of the output's: native 1 (DLSS as anti-aliasing alone, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales: console (Series S: half of each side, its own; Series X, the console's own: 1440 lines, all of a 1440p or smaller output, DLAA, 0.667 of 4K); or each side as a part of the output's: native 1 (DLSS as anti-aliasing alone, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("console", 0.0),

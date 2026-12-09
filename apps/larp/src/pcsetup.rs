@@ -1,0 +1,434 @@
+//! Checks of the PC before the game starts: the Windows settings and running programs the usual
+//! crashes and slowdowns come from (pagefile, hardware GPU scheduling, driver age, overlays and controller remappers, RAM and disk),
+//! each with its fix where one can be applied from here. The launcher (`play.rs`) writes every
+//! check to its log, so a tester's log says how the PC is set, and asks before any fix.
+//!
+//! After the PC Setup page of skuza-oss/vodka's launcher (`launcher/src-tauri/src/pcsetup.rs`,
+//! GPL-3.0), written again for this launcher: the same checks, thresholds and registry values.
+//! Read through `reg.exe` and `tasklist.exe`, which every Windows has.
+
+use std::os::windows::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// `CREATE_NO_WINDOW`.
+const NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    Warn,
+    Bad,
+    /// Could not be read.
+    Unknown,
+}
+
+/// A change that puts a check right: `program` with `args`, as administrator or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    /// What the change is, for the dialog.
+    pub what: &'static str,
+    pub program: &'static str,
+    pub args: String,
+    /// Windows asks for administrator rights.
+    pub admin: bool,
+    /// It takes effect after a restart of Windows.
+    pub restart: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub status: Status,
+    pub detail: String,
+    pub fix: Option<Fix>,
+}
+
+impl Check {
+    fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Check {
+        Check { id, title, status, detail: detail.into(), fix: None }
+    }
+
+    fn fix(mut self, fix: Fix) -> Check {
+        if matches!(self.status, Status::Warn | Status::Bad) {
+            self.fix = Some(fix);
+        }
+        self
+    }
+
+    /// One line for the log.
+    pub fn line(&self) -> String {
+        let status = match self.status {
+            Status::Ok => "ok",
+            Status::Warn => "warning",
+            Status::Bad => "problem",
+            Status::Unknown => "not read",
+        };
+        format!("PC check: {}: {status}: {}", self.title, self.detail)
+    }
+}
+
+/// What the checks go by.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    /// Hardware adapters (not Windows' software one).
+    pub adapters: u32,
+    /// The PCI vendor of the adapter with the most memory of its own (0x10de NVIDIA).
+    pub vendor: u32,
+    /// Its user-mode driver's version, as DXGI gives it.
+    pub driver: Option<u64>,
+    /// The PC's memory in GB (0: not read).
+    pub ram_gb: f64,
+}
+
+const NVIDIA: u32 = 0x10de;
+
+/// The oldest NVIDIA driver without a warning (DLSS 4 and frame generation, fewer driver resets).
+const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+
+const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+const GRAPHICS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+
+/// `program`'s standard output; no standard handle of this process's is given to it (after
+/// `FreeConsole` they are stale).
+fn run(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The data of value `name` under `key` as `reg query` prints it.
+fn reg_value(key: &str, name: &str) -> Option<String> {
+    parse_reg_value(&run("reg.exe", &["query", key, "/v", name])?, name)
+}
+
+fn parse_reg_value(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(name)?.trim_start();
+        let (kind, data) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        kind.starts_with("REG_").then(|| data.trim().to_owned())
+    })
+}
+
+fn dword(data: &str) -> Option<u32> {
+    u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Lower-case image names of the running processes.
+fn processes() -> Vec<String> {
+    run("tasklist.exe", &["/FO", "CSV", "/NH"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
+        .collect()
+}
+
+/// The PC's adapters, driver and memory.
+pub fn facts() -> Facts {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface as _;
+    let mut facts = Facts::default();
+    // SAFETY: DXGI's own calls.
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            let mut most = 0u64;
+            for i in 0..8 {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                facts.adapters += 1;
+                let memory = desc.DedicatedVideoMemory as u64;
+                if facts.adapters == 1 || memory > most {
+                    most = memory;
+                    facts.vendor = desc.VendorId;
+                    facts.driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+                }
+            }
+        }
+    }
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        rest: [u64; 6],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus { length: size_of::<MemoryStatus>() as u32, load: 0, total_phys: 0, rest: [0; 6] };
+    // SAFETY: the structure is `MEMORYSTATUSEX`, its length set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        facts.ram_gb = status.total_phys as f64 / (1u64 << 30) as f64;
+    }
+    facts
+}
+
+/// GB free for this user on the drive of `path`.
+fn free_gb(path: &Path) -> Option<f64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: a terminated string and one output; the others may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free as f64 / (1u64 << 30) as f64)
+}
+
+/// NVIDIA's version (572.16) from the user-mode driver's (32.0.15.7216).
+fn nvidia_version(umd: u64) -> (u32, u32) {
+    let c = ((umd >> 16) & 0xffff) as u32;
+    let d = (umd & 0xffff) as u32;
+    let joined = (c % 10) * 10000 + d;
+    (joined / 100, joined % 100)
+}
+
+/// How the pagefile is set, from the `PagingFiles` value.
+#[derive(Debug, PartialEq, Eq)]
+enum Pagefile {
+    /// No pagefile.
+    None,
+    /// Windows sizes it.
+    Managed,
+    /// A fixed largest size in MB, the largest of the files.
+    Custom(u64),
+}
+
+fn parse_pagefile(data: &str) -> Pagefile {
+    let mut largest = None;
+    // `reg query` prints the strings of a REG_MULTI_SZ with `\0` between them.
+    for entry in data.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
+        let numbers: Vec<u64> = entry.split_whitespace().skip(1).filter_map(|n| n.parse().ok()).collect();
+        match numbers.as_slice() {
+            [] | [0, 0] | [0] => return Pagefile::Managed,
+            [.., max] => largest = Some(largest.unwrap_or(0).max(*max)),
+        }
+    }
+    largest.map_or(Pagefile::None, Pagefile::Custom)
+}
+
+fn check_pagefile(facts: &Facts) -> Check {
+    let title = "Windows pagefile";
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let fix = Fix {
+        what: "set the pagefile to System managed",
+        program: "reg.exe",
+        args: format!("add \"{MEMORY_KEY}\" /v PagingFiles /t REG_MULTI_SZ /d \"{drive}\\pagefile.sys 0 0\" /f"),
+        admin: true,
+        restart: true,
+    };
+    match reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d)) {
+        Some(Pagefile::Managed) => Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory."),
+        // A fixed size at least the PC's RAM (16 GB or more) holds what the game commits.
+        Some(Pagefile::Custom(mb)) if mb >= ((facts.ram_gb.max(16.0) * 1024.0) as u64) => {
+            Check::new("pagefile", title, Status::Ok, format!("Custom, up to {} GB.", mb / 1024))
+        }
+        Some(Pagefile::Custom(mb)) => Check::new(
+            "pagefile",
+            title,
+            Status::Bad,
+            format!("Custom and small (up to {} GB): shader compiling and the game can close without a message when it runs out.", mb / 1024),
+        )
+        .fix(fix),
+        Some(Pagefile::None) => Check::new("pagefile", title, Status::Bad, "Turned off. The game needs one: it is likely to close without a message.").fix(fix),
+        None => Check::new("pagefile", title, Status::Unknown, "Could not be read."),
+    }
+}
+
+fn check_driver(facts: &Facts) -> Option<Check> {
+    if facts.vendor != NVIDIA {
+        return None;
+    }
+    let (major, minor) = nvidia_version(facts.driver?);
+    let title = "NVIDIA driver";
+    let detail = format!("Version {major}.{minor:02}.");
+    Some(if (major, minor) >= MIN_NVIDIA_DRIVER {
+        Check::new("driver", title, Status::Ok, detail)
+    } else {
+        Check::new(
+            "driver",
+            title,
+            Status::Warn,
+            format!("{detail} Older than {}.{:02}: update it for DLSS 4, frame generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+        )
+    })
+}
+
+/// On a PC with two GPUs the layer picks the faster one itself (`larp-gpu` asks DXGI for the
+/// adapters by high performance first), so Windows' per-program GPU preference, which vodka's
+/// launcher sets, changes nothing here: said in the log, no fix.
+fn check_gpus(facts: &Facts) -> Option<Check> {
+    (facts.adapters >= 2).then(|| Check::new("gpus", "GPUs", Status::Ok, format!("{} in this PC: the game runs on the fastest one.", facts.adapters)))
+}
+
+fn check_hags(facts: &Facts) -> Option<Check> {
+    if facts.vendor != NVIDIA {
+        return None;
+    }
+    let title = "Hardware-accelerated GPU scheduling";
+    Some(match reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d)) {
+        Some(2) => Check::new("hags", title, Status::Ok, "On (DLSS frame generation needs it)."),
+        _ => Check::new("hags", title, Status::Warn, "Off: DLSS frame generation cannot run without it.").fix(Fix {
+            what: "turn on hardware-accelerated GPU scheduling",
+            program: "reg.exe",
+            args: format!("add \"{GRAPHICS_KEY}\" /v HwSchMode /t REG_DWORD /d 2 /f"),
+            admin: true,
+            restart: true,
+        }),
+    })
+}
+
+const REMAPPERS: &[(&str, &str)] = &[
+    ("ds4windows.exe", "DS4Windows"),
+    ("dsx.exe", "DSX"),
+    ("rewasd.exe", "reWASD"),
+    ("rewasdengine.exe", "reWASD"),
+    ("x360ce.exe", "x360ce"),
+    ("joytokey.exe", "JoyToKey"),
+    ("antimicrox.exe", "AntiMicroX"),
+];
+const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
+
+fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
+    found.dedup();
+    found
+}
+
+fn check_remappers(procs: &[String]) -> Check {
+    let title = "Controller remappers";
+    let found = running(REMAPPERS, procs);
+    if found.is_empty() {
+        Check::new("remappers", title, Status::Ok, "None running.")
+    } else {
+        Check::new(
+            "remappers",
+            title,
+            Status::Warn,
+            format!(
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Xbox, PlayStation and most pads are read directly).",
+                found.join(", ")
+            ),
+        )
+    }
+}
+
+fn check_overlays(procs: &[String]) -> Check {
+    let title = "Overlays";
+    let found = running(OVERLAYS, procs);
+    if found.is_empty() {
+        Check::new("overlays", title, Status::Ok, "None running.")
+    } else {
+        Check::new(
+            "overlays",
+            title,
+            Status::Warn,
+            format!("{} running: its overlay can crash frame generation or cost frames. Close it if you have problems.", found.join(", ")),
+        )
+    }
+}
+
+fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
+    let title = "Memory and disk";
+    let mut notes = Vec::new();
+    let mut status = Status::Ok;
+    if facts.ram_gb > 0.0 {
+        if facts.ram_gb < 15.0 {
+            status = Status::Warn;
+            notes.push(format!("{:.0} GB of RAM: the game needs 16 GB or more; keep the pagefile System managed and close other programs.", facts.ram_gb));
+        } else {
+            notes.push(format!("{:.0} GB of RAM.", facts.ram_gb));
+        }
+    }
+    if let Some(free) = free_gb(cache_dir) {
+        if free < 20.0 {
+            status = Status::Warn;
+            notes.push(format!("Only {free:.0} GB free on the shader cache's drive: keep at least 20 GB free."));
+        } else {
+            notes.push(format!("{free:.0} GB free on the shader cache's drive."));
+        }
+    }
+    if notes.is_empty() {
+        status = Status::Unknown;
+        notes.push("Could not be read.".to_owned());
+    }
+    Check::new("memory", title, status, notes.join(" "))
+}
+
+/// Every check, for a shader cache in `cache_dir`.
+pub fn checks(cache_dir: &Path) -> Vec<Check> {
+    let facts = facts();
+    let procs = processes();
+    let mut checks = vec![check_pagefile(&facts)];
+    checks.extend(check_gpus(&facts));
+    checks.extend(check_driver(&facts));
+    checks.extend(check_hags(&facts));
+    checks.push(check_remappers(&procs));
+    checks.push(check_overlays(&procs));
+    checks.push(check_memory(&facts, cache_dir));
+    checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagefile_values_are_read() {
+        assert_eq!(parse_pagefile(r"?:\pagefile.sys"), Pagefile::Managed);
+        assert_eq!(parse_pagefile(r"C:\pagefile.sys 0 0"), Pagefile::Managed);
+        assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
+        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
+        assert_eq!(parse_pagefile(""), Pagefile::None);
+    }
+
+    #[test]
+    fn registry_values_are_read() {
+        let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
+        assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
+        assert_eq!(dword("0x2"), Some(2));
+        assert_eq!(parse_reg_value(text, "Other"), None);
+        // An empty value still has its kind.
+        let empty = "\r\nHKEY_LOCAL_MACHINE\\...\\Memory Management\r\n    PagingFiles    REG_MULTI_SZ    \r\n";
+        assert_eq!(parse_reg_value(empty, "PagingFiles").as_deref(), Some(""));
+        // A longer name that starts with the one asked for is not it.
+        let longer = "    PagingFilesOld    REG_MULTI_SZ    x\r\n";
+        assert_eq!(parse_reg_value(longer, "PagingFiles"), None);
+    }
+
+    #[test]
+    fn nvidia_versions_are_read() {
+        // 32.0.15.7216 is 572.16.
+        let umd = (32u64 << 48) | (15 << 16) | 7216;
+        assert_eq!(nvidia_version(umd), (572, 16));
+        // 32.0.15.9144 is 591.44.
+        assert_eq!(nvidia_version((32u64 << 48) | (15 << 16) | 9144), (591, 44));
+    }
+
+    #[test]
+    fn a_fix_is_kept_only_for_a_fault() {
+        let fix = Fix { what: "x", program: "reg.exe", args: String::new(), admin: false, restart: false };
+        assert!(Check::new("a", "A", Status::Ok, "").fix(fix.clone()).fix.is_none());
+        assert!(Check::new("a", "A", Status::Warn, "").fix(fix).fix.is_some());
+    }
+
+    #[test]
+    fn running_programs_are_named_once() {
+        let procs = vec!["rewasd.exe".to_owned(), "rewasdengine.exe".to_owned(), "explorer.exe".to_owned()];
+        assert_eq!(running(REMAPPERS, &procs), vec!["reWASD"]);
+        assert!(running(OVERLAYS, &procs).is_empty());
+    }
+}
