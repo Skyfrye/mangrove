@@ -1083,6 +1083,22 @@ const LASTS_SHIFT: u32 = 27;
 /// list put again ([`State::stand`]).
 const UNBUILT: u32 = 1 << 24;
 
+/// Diagnostic probe `LARP_PROBE_NO_DRAWS=1`: every graphics draw, indirect
+/// draw and mesh dispatch is dropped before any of the layer's per-draw work
+/// (compute dispatches still run). Nothing is drawn: it measures the frame
+/// with the layer's per-draw cost taken out of the title's recording, the
+/// most that making that cost cheaper could give. Said once when on.
+fn probe_no_draws() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_PROBE_NO_DRAWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("LARP_PROBE_NO_DRAWS=1: every draw is dropped before the layer's work for it (a measurement, nothing is drawn)");
+        }
+        on
+    });
+    *ON
+}
+
 /// `LARP_TABLE_LAZY=1`: a list's build leaves the entries its stage does not
 /// read for their first read ([`UNBUILT`]). Said once when on.
 fn table_lazy() -> bool {
@@ -1620,6 +1636,51 @@ fn table_constants_elsewhere(list: &HostList, memo: &mut Memo, address: u64, siz
 /// or through their raw views.
 pub(crate) static TABLE_CBVS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Binds through [`table_cbv_at`] so far (counted as [`TABLE_CBVS`] are).
+static CBV_BINDS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The thread's own counts of [`TABLE_CBVS`] (0..7) and [`CBV_BINDS`] (7)
+    /// not yet added to the shared ones.
+    static CBV_COUNTS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+/// Adds one to `TABLE_CBVS[which]` (`which` below 7) or to [`CBV_BINDS`]
+/// (7) through the thread's own counts, added to the shared ones every
+/// 1024th: the recording threads wrote the same cache line on every bind
+/// (12-10: the lighting phase recorded 1.6 to 1.8 times slower with the 8
+/// recording threads busy than alone). The binds' line is said once in
+/// 2^21 binds, as before.
+fn cbv_count(which: usize) {
+    CBV_COUNTS.with(|c| {
+        let mut n = c.get();
+        n[which] += 1;
+        if n[which] >= 1024 {
+            let by = u64::from(n[which]);
+            n[which] = 0;
+            if which == 7 {
+                let before = CBV_BINDS.fetch_add(by, Ordering::Relaxed);
+                if before >> 21 != (before + by) >> 21 || before == 0 {
+                    let [fed, elsewhere, null, other, short, srv_fed, srv_raw] = TABLE_CBVS.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        fed,
+                        elsewhere,
+                        null,
+                        other,
+                        short,
+                        srv_fed,
+                        srv_raw,
+                        "table constant views read as root constant buffers so far (counted by 1024 a thread)"
+                    );
+                }
+            } else {
+                TABLE_CBVS[which].fetch_add(by, Ordering::Relaxed);
+            }
+        }
+        c.set(n);
+    });
+}
+
 /// Where a draw reads a table's constant view of `size` bytes at `address`
 /// as a root constant buffer whose reads end at byte `end` of the view: the
 /// address to bind, on 256 bytes, and the rows of 16 bytes it begins before
@@ -1629,23 +1690,10 @@ pub(crate) static TABLE_CBVS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Zeros for a null view, or where its reads would pass its buffer's end.
 fn table_cbv_at(list: &HostList, memo: &mut Memo, address: u64, size: u32, end: u32) -> Option<(u64, u32)> {
     let zeros = |which: usize| {
-        TABLE_CBVS[which].fetch_add(1, Ordering::Relaxed);
+        cbv_count(which);
         crate::shadow::zeros().map(|gpu| (gpu, 0))
     };
-    static BINDS: AtomicU64 = AtomicU64::new(0);
-    if BINDS.fetch_add(1, Ordering::Relaxed) % (1 << 21) == 1 << 16 {
-        let [fed, elsewhere, null, other, short, srv_fed, srv_raw] = TABLE_CBVS.each_ref().map(|n| n.load(Ordering::Relaxed));
-        tracing::info!(
-            fed,
-            elsewhere,
-            null,
-            other,
-            short,
-            srv_fed,
-            srv_raw,
-            "table constant views read as root constant buffers so far"
-        );
-    }
+    cbv_count(7);
     if address == 0 || size == 0 || crate::shadow::in_null_page(address) {
         return zeros(2);
     }
@@ -1661,7 +1709,7 @@ fn table_cbv_at(list: &HostList, memo: &mut Memo, address: u64, size: u32, end: 
             && shadow.room(address) >= reach
         {
             memo.hold_fed(list, shadow, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            TABLE_CBVS[0].fetch_add(1, Ordering::Relaxed);
+            cbv_count(0);
             return Some((gpu - bias, (bias >> 4) as u32));
         }
     }
@@ -1671,7 +1719,7 @@ fn table_cbv_at(list: &HostList, memo: &mut Memo, address: u64, size: u32, end: 
             let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
             if offset + reach <= width && (base + offset).is_multiple_of(256) {
                 list.keep(&buffer);
-                TABLE_CBVS[1].fetch_add(1, Ordering::Relaxed);
+                cbv_count(1);
                 return Some((base + offset, 0));
             }
             zeros(4)
@@ -1723,7 +1771,7 @@ impl State {
 /// `larp_shader::emit::TABLE_SRV_RAW`.
 fn table_srv_cbv_at(list: &HostList, memo: &mut Memo, handle: u64, end: u32) -> Option<(u64, u32)> {
     let raw = || {
-        TABLE_CBVS[6].fetch_add(1, Ordering::Relaxed);
+        cbv_count(6);
         crate::shadow::zeros().map(|gpu| (gpu, larp_shader::emit::TABLE_SRV_RAW))
     };
     let Some((address, size)) =
@@ -1745,7 +1793,7 @@ fn table_srv_cbv_at(list: &HostList, memo: &mut Memo, handle: u64, end: u32) -> 
             && shadow.room(address) >= reach
         {
             memo.hold_fed(list, shadow, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            TABLE_CBVS[5].fetch_add(1, Ordering::Relaxed);
+            cbv_count(5);
             return Some((gpu - bias, (bias >> 4) as u32));
         }
     }
@@ -4108,7 +4156,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if probe_no_draws() || crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
         let Some(p) = ({ let _s = crate::submitzones::slow("prepare: host_pipeline"); crate::pipeline::host_pipeline(self.pipeline as This) }) else {
@@ -4495,7 +4543,7 @@ impl State {
                     }
                     // (a record of another kind of view, or none: zeros)
                     _ => {
-                        TABLE_CBVS[3].fetch_add(1, Ordering::Relaxed);
+                        cbv_count(3);
                         crate::shadow::zeros().map(|gpu| (gpu, 0))
                     }
                 };
@@ -7825,6 +7873,9 @@ impl State {
         count: Option<u64>,
     ) -> IndirectOutcome {
         // Skip before the argument clamp can mutate the indirect buffer.
+        if kind != 2 && probe_no_draws() {
+            return IndirectOutcome::Skipped("LARP_PROBE_NO_DRAWS");
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);

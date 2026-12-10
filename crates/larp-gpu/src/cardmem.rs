@@ -301,7 +301,7 @@ fn texture_drop_asked() -> u32 {
 /// The system's budget under which frame generation takes a texture level
 /// more ([`texture_drop`]): 8 GB cards and laptops' (a 12 GB card's budget
 /// is about 11.5 GB).
-const SMALL_CARD: u64 = 10 << 30;
+pub(crate) const SMALL_CARD: u64 = 10 << 30;
 /// Whether the system's budget at the last look was under [`SMALL_CARD`].
 static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether Streamline said frame generation had no room on the card.
@@ -441,7 +441,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });
