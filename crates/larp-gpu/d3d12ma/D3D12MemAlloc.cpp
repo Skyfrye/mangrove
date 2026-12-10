@@ -5813,6 +5813,8 @@ public:
     // To be used only while the m_Mutex is locked. Used during defragmentation.
     NormalBlock* GetBlock(size_t index) const { return m_Blocks[index]; }
     D3D12MA_RW_MUTEX& GetMutex() { return m_Mutex; }
+    // (larp's addition, for Pool::LarpSortBlocksByFreeSize: to be used only while the m_Mutex is locked.)
+    void LarpSortByFreeSize() { SortByFreeSize(); }
 
     HRESULT CreateMinBlocks();
     bool IsEmpty();
@@ -10162,6 +10164,14 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+void Pool::LarpSortBlocksByFreeSize()
+{
+    // (larp's addition: see D3D12MemAlloc.h.)
+    BlockVector* const blockVector = m_Pimpl->GetBlockVector();
+    MutexLockWrite lock(blockVector->GetMutex(), m_Pimpl->GetAllocator()->UseMutex());
+    blockVector->LarpSortByFreeSize();
 }
 
 void Pool::SetName(LPCWSTR Name)

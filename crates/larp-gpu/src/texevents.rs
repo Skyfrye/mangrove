@@ -95,11 +95,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+
+pub(crate) mod compact;
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
@@ -430,9 +432,18 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its bytes on the card, once made (`None` outside:
+    /// not made yet); `None` inside: the host had no memory for it. Behind a
+    /// lock, not a once-cell: the heaps' compaction ([`compact`],
+    /// `LARP_TEXHEAP_COMPACT=1`) puts a copy of it in another heap in its
+    /// place.
+    made: RwLock<Option<Option<MadeTexture>>>,
+    /// Bumped at every drain that copies into it ([`Hosted::written`]): a
+    /// copy of it made for the compaction is put in its place only if no
+    /// write came after the copy was recorded.
+    writes: AtomicU64,
+    /// A copy of it for the compaction is on the card ([`compact`]).
+    relocating: AtomicBool,
     /// Serializes creation between speculative [`Hosted::try_precreate`] and
     /// authoritative [`Hosted::texture`] so at most one D3D12MA allocation
     /// runs per `Hosted` and a successful pre-create can never be raced or
@@ -471,6 +482,16 @@ pub(crate) struct Hosted {
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
+
+/// A registry texture as made: the texture, its bytes on the card, and the
+/// heap it was cut from with its pool ([`compact`]: 0 and
+/// [`compact::NO_POOL`] where it is not tracked).
+pub(crate) struct MadeTexture {
+    texture: ID3D12Resource,
+    bytes: u64,
+    heap: u64,
+    pool: u8,
+}
 
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
@@ -513,37 +534,47 @@ pub(crate) enum Maker {
 
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
 /// caching a transient `None` failure. Returns `true` only when this call
-/// installed the value.
+/// installed the value. (`cell` is set once: `None` outside until then; a
+/// set value is only ever replaced by [`compact`].)
 fn try_init_non_caching<T>(
-    cell: &OnceLock<Option<T>>,
+    cell: &RwLock<Option<Option<T>>>,
     lock: &Mutex<()>,
     make: impl FnOnce() -> Option<T>,
 ) -> bool {
-    if cell.get().is_some() {
+    if cell.read().unwrap_or_else(|e| e.into_inner()).is_some() {
         return false;
     }
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cell.get().is_some() {
+    if cell.read().unwrap_or_else(|e| e.into_inner()).is_some() {
         return false;
     }
     let Some(val) = make() else {
         return false;
     };
-    cell.set(Some(val)).is_ok()
+    *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(Some(val));
+    true
 }
 
 /// Authoritatively populates `cell` under `lock` (caching `None` on failure),
-/// serialized against [`try_init_non_caching`].
-fn get_or_init_serialized<'a, T>(
-    cell: &'a OnceLock<Option<T>>,
+/// serialized against [`try_init_non_caching`]; what `read` gives of the
+/// value (made by this call or before).
+fn get_or_init_serialized<T, R>(
+    cell: &RwLock<Option<Option<T>>>,
     lock: &Mutex<()>,
     make: impl FnOnce() -> Option<T>,
-) -> &'a Option<T> {
-    if let Some(existing) = cell.get() {
-        return existing;
+    read: impl Fn(&Option<T>) -> R,
+) -> R {
+    if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return read(existing);
     }
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cell.get_or_init(make)
+    if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return read(existing);
+    }
+    let made = make();
+    let r = read(&made);
+    *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    r
 }
 
 impl Hosted {
@@ -555,7 +586,9 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: RwLock::new(None),
+            writes: AtomicU64::new(0),
+            relocating: AtomicBool::new(false),
             make_lock: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
@@ -612,44 +645,63 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        get_or_init_serialized(&self.made, &self.make_lock, || {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
+    /// the host had no memory for it, and has none at any later ask. A
+    /// reference of its own: the compaction may put another in its place
+    /// later ([`compact`]), and this one stays alive while it is held.
+    pub(crate) fn texture(self: &Arc<Self>, by: Maker) -> Option<ID3D12Resource> {
+        let mut joined = None;
+        let texture = get_or_init_serialized(
+            &self.made,
+            &self.make_lock,
+            || {
+                let made = self.make_texture()?;
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+                joined = Some((made.heap, made.pool, made.bytes));
+                Some(made)
+            },
+            |made| made.as_ref().map(|m| m.texture.clone()),
+        );
+        if let Some((heap, pool, bytes)) = joined {
+            compact::joined(self, heap, pool, bytes);
+        }
+        texture
+    }
+
+    /// A host texture for it, counted made ([`ALIVE`], [`MADE`]); `None`
+    /// counted not made.
+    fn make_texture(&self) -> Option<MadeTexture> {
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let host = crate::host::host()?;
+        let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+            NOT_MADE.fetch_add(1, Relaxed);
+            return None;
+        };
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        let (heap, pool) = compact::placed(&texture, &made, bytes);
+        Some(MadeTexture { texture, bytes, heap, pool })
     }
 
     /// Speculatively pre-creates the host texture off the submit thread
@@ -661,11 +713,11 @@ impl Hosted {
     /// trim), `self.made` stays uninitialized and `NOT_MADE` is not incremented,
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
     /// can still retry once memory frees up.
-    pub(crate) fn try_precreate(&self) -> bool {
+    pub(crate) fn try_precreate(self: &Arc<Self>) -> bool {
         if !precreate_on() {
             return false;
         }
-        let mut installed_bytes = 0u64;
+        let mut joined = None;
         let installed = try_init_non_caching(&self.made, &self.make_lock, || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
             let host = crate::host::host()?;
@@ -687,10 +739,11 @@ impl Hosted {
                      footprints were worked out from (said once; counted)"
                 );
             }
-            installed_bytes = bytes;
-            Some((texture, bytes))
+            let (heap, pool) = compact::placed(&texture, &made, bytes);
+            joined = Some((heap, pool, bytes));
+            Some(MadeTexture { texture, bytes, heap, pool })
         });
-        if installed {
+        if installed && let Some((heap, pool, installed_bytes)) = joined {
             ALIVE[0].fetch_add(1, Relaxed);
             ALIVE[1].fetch_add(installed_bytes, Relaxed);
             let sized = &ALIVE_BY[size_class(installed_bytes)];
@@ -698,23 +751,30 @@ impl Hosted {
             sized[1].fetch_add(installed_bytes, Relaxed);
             MADE[self.kind].fetch_add(1, Relaxed);
             MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
+            compact::joined(self, heap, pool, installed_bytes);
         }
         installed
     }
 
-    /// The texture if it was made.
-    pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+    /// The texture if it was made (a reference of its own, as
+    /// [`Hosted::texture`]'s).
+    pub(crate) fn made(&self) -> Option<ID3D12Resource> {
+        self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().map(|m| m.texture.clone())
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.as_ref().map(|m| m.bytes)
     }
 
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        matches!(self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref(), Some(None))
+    }
+
+    /// A drain recorded a copy into it ([`Hosted::writes`]).
+    pub(crate) fn written(&self) {
+        self.writes.fetch_add(1, Relaxed);
     }
 
     /// An entry of the registry holds it from now on.
@@ -756,7 +816,11 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some(Some(MadeTexture { texture, bytes, heap, pool })) = self.made.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+        else {
+            return;
+        };
+        compact::left(std::ptr::from_ref(self) as usize, heap, pool, bytes);
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -5520,26 +5584,32 @@ pub mod mips {
 #[cfg(test)]
 mod precreate_tests {
     use super::{get_or_init_serialized, try_init_non_caching};
-    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+    use std::sync::{Arc, Barrier, Mutex, RwLock};
+
+    type Cell = RwLock<Option<Option<u32>>>;
+
+    fn get(cell: &Cell) -> Option<Option<u32>> {
+        *cell.read().unwrap()
+    }
 
     #[test]
     fn transient_failure_does_not_poison_oncelock() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let cell: Cell = RwLock::new(None);
         let lock = Mutex::new(());
         assert!(!try_init_non_caching(&cell, &lock, || None));
         // Must remain uninitialized so `unmade()` stays false and a later
         // authoritative `get_or_init_serialized` can still succeed once VRAM frees up.
-        assert!(cell.get().is_none());
-        let val = get_or_init_serialized(&cell, &lock, || Some(42));
-        assert_eq!(*val, Some(42));
+        assert!(get(&cell).is_none());
+        let val = get_or_init_serialized(&cell, &lock, || Some(42), |v| *v);
+        assert_eq!(val, Some(42));
     }
 
     #[test]
     fn successful_precreate_installs_once_without_overwriting() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let cell: Cell = RwLock::new(None);
         let lock = Mutex::new(());
         assert!(try_init_non_caching(&cell, &lock, || Some(7)));
-        assert_eq!(cell.get(), Some(&Some(7)));
+        assert_eq!(get(&cell), Some(Some(7)));
         // Second call sees cell already populated and returns false without
         // invoking the closure or overwriting the value.
         let mut called = false;
@@ -5548,12 +5618,12 @@ mod precreate_tests {
             Some(99)
         }));
         assert!(!called);
-        assert_eq!(cell.get(), Some(&Some(7)));
+        assert_eq!(get(&cell), Some(Some(7)));
     }
 
     #[test]
     fn concurrent_precreate_and_authoritative_none_ends_with_some() {
-        let state = Arc::new((OnceLock::<Option<u32>>::new(), Mutex::new(())));
+        let state = Arc::new((Cell::new(None), Mutex::new(())));
         let entered = Arc::new(Barrier::new(2));
 
         let s_pre = state.clone();
@@ -5570,16 +5640,21 @@ mod precreate_tests {
         entered.wait();
         // Concurrent authoritative caller whose allocation would fail (`None`)
         // must wait on `make_lock` and observe `Some(42)` without running its
-        // closure or poisoning `OnceLock` with `Some(None)`.
+        // closure or poisoning the cell with `Some(None)`.
         let mut auth_ran = false;
-        let got = get_or_init_serialized(&state.0, &state.1, || {
-            auth_ran = true;
-            None
-        });
+        let got = get_or_init_serialized(
+            &state.0,
+            &state.1,
+            || {
+                auth_ran = true;
+                None
+            },
+            |v| *v,
+        );
         assert!(pre.join().unwrap());
         assert!(!auth_ran);
-        assert_eq!(*got, Some(42));
-        assert_eq!(state.0.get(), Some(&Some(42)));
+        assert_eq!(got, Some(42));
+        assert_eq!(get(&state.0), Some(Some(42)));
     }
 }
 

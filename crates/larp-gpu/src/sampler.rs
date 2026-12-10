@@ -88,8 +88,10 @@ impl Fields {
 /// to work with. Ported from larp-frontier 6d88d32 (by way of larp-xmem
 /// 255065e and a fork of the GitHub larp project, 6c72989).
 fn level_bias(first: f32, second: f32) -> f32 {
-    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
-    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction; its low end
+    /// is the console's, whose render sizes never go under half. The
+    /// layer's (a third: -2.58) are taken as the title asks, to -4.
+    const SECOND: (f32, f32) = (-4.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
     let second = if second_bias_on() { number(second).clamp(SECOND.0, SECOND.1) } else { 0.0 };
     (number(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
@@ -107,6 +109,15 @@ fn second_bias_on() -> bool {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let mut bias = level_bias(f(11), f(12));
+    let mipped = words[3] == 2 && (words[2] == 1 || words[2] == 3);
+    if mipped {
+        probe(f(11), f(12));
+        let extra = upscale_bias();
+        if extra != 0.0 && f(12) == 0.0 {
+            bias = (bias + extra).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        }
+    }
     Fields {
         mag: words[1],
         min: words[2],
@@ -115,12 +126,69 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12)),
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+
+/// The upscaler's bias the layer adds (`LARP_MIP_BIAS`), as f32 bits:
+/// `auto` takes `log2` of the render width over the output's at the
+/// title's frame reset ([`upscaled`]); a number is taken as it is; unset or
+/// `0` none. Added only to mipmapped bilinear or anisotropic samplers the
+/// title gave no secondary (upscaler) bias of its own.
+static UPSCALE_BIAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn mode() -> Option<Option<f32>> {
+    static MODE: std::sync::OnceLock<Option<Option<f32>>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_MIP_BIAS").ok().as_deref().map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("auto") => Some(None),
+        Some(t) => t.parse::<f32>().ok().filter(|v| v.is_finite() && *v != 0.0).map(Some),
+        None => None,
+    })
+}
+
+/// The title's render and output widths at its frame reset.
+pub fn upscaled(render: i32, output: i32) {
+    let bias = match mode() {
+        Some(Some(v)) => v,
+        Some(None) if render > 0 && output > 0 && render < output => (render as f32 / output as f32).log2(),
+        _ => 0.0,
+    };
+    let was = UPSCALE_BIAS.swap(bias.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    if was != bias.to_bits() {
+        tracing::info!(render, output, bias, "samplers: the layer's upscaler mip bias (LARP_MIP_BIAS)");
+    }
+}
+
+fn upscale_bias() -> f32 {
+    f32::from_bits(UPSCALE_BIAS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Says (info) each new pair of the title's biases on mipmapped samplers,
+/// with how many such samplers were made, for telling whether its upscaler
+/// bias reaches them.
+fn probe(first: f32, second: f32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static MADE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    MADE[usize::from(second != 0.0)].fetch_add(1, Relaxed);
+    let pair = u64::from(first.to_bits()) << 32 | u64::from(second.to_bits());
+    if LAST.swap(pair, Relaxed) != pair {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 40 {
+            tracing::info!(
+                first,
+                second,
+                without = MADE[0].load(Relaxed),
+                with = MADE[1].load(Relaxed),
+                "samplers: a mipmapped sampler with the title's biases (second: its upscaler's)"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +216,8 @@ mod tests {
 
     #[test]
     fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
-        assert_eq!(level_bias(0.0, -2.585), -2.0);
+        assert_eq!(level_bias(0.0, -2.585), -2.585);
+        assert_eq!(level_bias(0.0, -5.0), -4.0);
         assert_eq!(level_bias(0.0, 3.0), 1.9375);
         assert_eq!(level_bias(-15.0, -2.0), -16.0);
         assert_eq!(level_bias(15.0, 1.0), 15.99);

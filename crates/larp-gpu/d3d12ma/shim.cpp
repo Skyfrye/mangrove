@@ -1,5 +1,6 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
+// released but for one addition, `Pool::LarpSortBlocksByFreeSize`; LICENSE.txt, NOTICES.txt), as C functions for
+// `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
 // may hold (textures that are targets, and those that are not: as the lowest heap tier wants them),
@@ -181,5 +182,85 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+}
+
+// Compaction of the pools' heaps (`larp_gpu::texevents::compact`, `LARP_TEXHEAP_COMPACT=1`): a port of part 1 of
+// larpcity/larp PR #5238 (Dilim0n, "incremental texheap compaction"), adapted. A heap goes back to the system only
+// when it is empty, and a few live textures in an otherwise empty heap keep all of it: they are copied into the free
+// space of the other heaps and the copy shown in their place, and the heap empties.
+
+// The heap `texture` (one of `larp_d3d12ma_texture`'s or `larp_d3d12ma_relocate`'s) was cut from: 0 for a texture
+// that is not the allocator's. The piece is the texture's private data.
+extern "C" UINT64 larp_d3d12ma_heap_of(ID3D12Resource* texture) {
+    D3D12MA::Allocation* piece = nullptr;
+    UINT size = sizeof(piece);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &piece)) || !piece || size != sizeof(piece)) return 0;
+    const UINT64 heap = reinterpret_cast<UINT64>(piece->GetHeap());
+    // (GetPrivateData took a reference for us.)
+    piece->Release();
+    return heap;
+}
+
+// A texture of `desc` (the description of the texture it replaces, with that texture's placement alignment: 4 KiB
+// for one of the pool of small textures, so the two take the same bytes and `CopyResource` copies one into the
+// other) in `state`, placed in a heap there is of its pool other than `avoid` (the heap being emptied): never a heap
+// made for it (`NEVER_ALLOCATE`), and the fullest heap with room first (`STRATEGY_MIN_MEMORY`; the allocator looks
+// at its heaps from the least free). E_FAIL where the only room was in `avoid`. Not for targets.
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                                          D3D12_RESOURCE_STATES state, UINT64 avoid, ID3D12Resource** texture,
+                                          UINT64* bytes, UINT64* heap) {
+    *texture = nullptr;
+    *bytes = 0;
+    *heap = 0;
+    if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        return E_INVALIDARG;
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
+    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes > heaps->block) return E_INVALIDARG;
+    const bool on_small = desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (on_small && info.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) return E_INVALIDARG;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[on_small ? 2 : 0];
+    in.Flags = (D3D12MA::ALLOCATION_FLAGS)(D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY);
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    if (FAILED(hr)) return hr;
+    ID3D12Heap* const got = piece->GetHeap();
+    if (!got || reinterpret_cast<UINT64>(got) == avoid) {
+        piece->Release();
+        return E_FAIL;
+    }
+    hr = device->CreatePlacedResource(got, piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    // The texture holds the piece now; where it does not, this gives the piece back.
+    piece->Release();
+    if (FAILED(hr)) {
+        if (*texture) (*texture)->Release();
+        *texture = nullptr;
+        return hr;
+    }
+    *bytes = info.SizeInBytes;
+    *heap = reinterpret_cast<UINT64>(got);
+    return S_OK;
+}
+
+// The heaps of the pools of textures that are no targets and of those on 4 KiB, sorted by their free space, least
+// first: the order the allocator looks at them in for a piece, which it keeps only roughly (one swap at each free).
+// Before a batch of `larp_d3d12ma_relocate`: the heap being emptied, the one with the most free space, is then looked
+// at last, and the copies go to it only where no other heap has room.
+extern "C" void larp_d3d12ma_sort(Heaps* heaps) {
+    heaps->pools[0]->LarpSortBlocksByFreeSize();
+    heaps->pools[2]->LarpSortBlocksByFreeSize();
+}
+
+// Per pool ([0] textures that are no targets, [1] targets, [2] textures on 4 KiB): its heaps, their bytes, and the
+// bytes of the pieces taken in them (a pass over the heaps: for a decision now and then, not a texture).
+extern "C" void larp_d3d12ma_pool_stats(Heaps* heaps, UINT64* blocks, UINT64* block_bytes, UINT64* taken) {
+    for (int i = 0; i < 3; ++i) {
+        D3D12MA::Statistics s = {};
+        heaps->pools[i]->GetStatistics(&s);
+        blocks[i] = s.BlockCount;
+        block_bytes[i] = s.BlockBytes;
+        taken[i] = s.AllocationBytes;
     }
 }

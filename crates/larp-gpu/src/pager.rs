@@ -88,8 +88,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -723,17 +724,19 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    /// Returns the longest run of free slots the page then has, by its
+    /// class, for the refusal back-off's wake-up ([`notify_freed`]).
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -748,7 +751,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return FreedSlots::default();
                 }
             }
         }
@@ -760,7 +763,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return FreedSlots::default();
         }
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
@@ -769,7 +772,7 @@ impl State {
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
-            return;
+            return FreedSlots::single(s.gpu, longest_free(s.used).1);
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -780,6 +783,7 @@ impl State {
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
+        FreedSlots::single(s.gpu, MAX_REUSABLE_SLOTS as u32)
     }
 }
 
@@ -793,6 +797,257 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+// The refusal back-off: a port of larpcity/larp #3746 as skuza-oss/vodka
+// carries it (bcda79bd, "pager backoff"), by hand onto this allocator.
+//
+// The title's streaming threads retry a refused hand-out at once, in a loop:
+// with the pool full (its budget, or no room or slots of the size in the
+// arena) each retry takes the title's pager lock and the state's and is
+// refused again, until something is given back. A thread refused
+// [`REFUSAL_SPIN_THRESHOLD`] times in a row with nothing given back between
+// then waits, with no lock held, until a release that could satisfy it
+// ([`notify_freed`]: the pool's use fell, or a small page of its class has a
+// free run as long as it asks) or [`REFUSAL_BACKOFF`] at most. Short bursts
+// are not slowed; a hand-out that succeeds clears the thread's streaks.
+// `LARP_PAGER_BACKOFF=0` turns it off.
+
+/// The longest run of slots a small page already counted can hand out: a
+/// chunk of 16 slots needs a page of its own, from the budget.
+const MAX_REUSABLE_SLOTS: usize = 15;
+const REFUSAL_KINDS: usize = 1 + 2 * MAX_REUSABLE_SLOTS;
+/// Refusals in a row, with nothing given back, before a thread waits.
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// The longest wait for a release.
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Refused hand-outs since the start, and the back-off's waits: in all,
+/// those a release ended before their time, and their nanoseconds.
+static REFUSALS: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAITS_WOKEN: AtomicU64 = AtomicU64::new(0);
+static WAITED_NS: AtomicU64 = AtomicU64::new(0);
+
+fn backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PAGER_BACKOFF").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The longest run of free slots a release left in a small page, by the
+/// page's class (CPU or GPU).
+#[derive(Clone, Copy, Default)]
+struct FreedSlots {
+    cpu_run: u32,
+    gpu_run: u32,
+}
+
+impl FreedSlots {
+    fn single(gpu: bool, run: u32) -> Self {
+        if gpu { Self { cpu_run: 0, gpu_run: run } } else { Self { cpu_run: run, gpu_run: 0 } }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.cpu_run = self.cpu_run.max(other.cpu_run);
+        self.gpu_run = self.gpu_run.max(other.gpu_run);
+    }
+}
+
+/// A count of releases for each of `N` kinds of wait, and the one condition
+/// variable the waiters of all of them sleep on.
+struct FreeSignal<const N: usize> {
+    generations: [AtomicU64; N],
+    waiters: [AtomicUsize; N],
+    wait: (Mutex<()>, Condvar),
+}
+
+impl<const N: usize> FreeSignal<N> {
+    const fn new() -> Self {
+        Self {
+            generations: [const { AtomicU64::new(0) }; N],
+            waiters: [const { AtomicUsize::new(0) }; N],
+            wait: (Mutex::new(()), Condvar::new()),
+        }
+    }
+
+    fn epoch(&self, idx: usize) -> u64 {
+        self.generations[idx].load(Ordering::Acquire)
+    }
+
+    /// A release for the kinds `0..count`: their counts move on, and their
+    /// waiters, if any, are woken.
+    fn notify_up_to(&self, count: usize) {
+        let limit = count.min(N);
+        if limit == 0 {
+            return;
+        }
+        for g in &self.generations[..limit] {
+            g.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
+            // Taken so that a waiter between its check and its sleep is
+            // asleep before the notice.
+            drop(self.wait.0.lock().unwrap_or_else(|e| e.into_inner()));
+            self.wait.1.notify_all();
+        }
+    }
+
+    /// Sleeps until kind `idx`'s count leaves `epoch`, or `backoff`; true if
+    /// a release ended it.
+    fn wait(&self, idx: usize, epoch: u64, backoff: Duration) -> bool {
+        let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _waiter = WaiterGuard::enter(&self.waiters[idx]);
+        if self.generations[idx].load(Ordering::SeqCst) != epoch {
+            return true;
+        }
+        let (_guard, timeout) = self
+            .wait
+            .1
+            .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+            .unwrap_or_else(|e| e.into_inner());
+        !timeout.timed_out()
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+static BUDGET_FREE: FreeSignal<1> = FreeSignal::new();
+static CPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+static GPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+
+/// What a refused hand-out waits for: the pool's use to fall (a block, a
+/// new small page, the title's estimate), or a free run of `n` slots in a
+/// small page of its class.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalKind {
+    Budget,
+    CpuSlots(u32),
+    GpuSlots(u32),
+}
+
+impl RefusalKind {
+    /// The kind for a map refused at its chunk of `size` bytes.
+    fn for_failed_chunk(size: u64, gpu: bool) -> Self {
+        if size >= BIG {
+            return Self::Budget;
+        }
+        let slots = slots_for(size);
+        if slots > MAX_REUSABLE_SLOTS as u32 {
+            return Self::Budget;
+        }
+        if gpu { Self::GpuSlots(slots) } else { Self::CpuSlots(slots) }
+    }
+
+    fn slot_index(n: u32) -> usize {
+        (n as usize).saturating_sub(1).min(MAX_REUSABLE_SLOTS - 1)
+    }
+
+    fn spin_index(self) -> usize {
+        match self {
+            Self::Budget => 0,
+            Self::CpuSlots(n) => 1 + Self::slot_index(n),
+            Self::GpuSlots(n) => 1 + MAX_REUSABLE_SLOTS + Self::slot_index(n),
+        }
+    }
+
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Budget => BUDGET_FREE.epoch(0),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+        }
+    }
+
+    fn wait(self, epoch: u64, backoff: Duration) -> bool {
+        match self {
+            Self::Budget => BUDGET_FREE.wait(0, epoch, backoff),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.wait(Self::slot_index(n), epoch, backoff),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.wait(Self::slot_index(n), epoch, backoff),
+        }
+    }
+}
+
+/// After a release, with no lock held: one that lowered the pool's use
+/// wakes every kind; one that only freed slots, the slot kinds of runs up to
+/// the longest it left.
+fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
+    if freed_budget {
+        BUDGET_FREE.notify_up_to(1);
+        CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+    } else {
+        CPU_SLOT_FREE.notify_up_to(freed_slots.cpu_run as usize);
+        GPU_SLOT_FREE.notify_up_to(freed_slots.gpu_run as usize);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::RefCell<[RefusalSpin; REFUSAL_KINDS]> =
+        const { std::cell::RefCell::new([RefusalSpin { epoch: 0, streak: 0 }; REFUSAL_KINDS]) };
+    static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reset_refusal_spin() {
+    if REFUSAL_SPIN_ACTIVE.replace(false) {
+        REFUSAL_SPIN.with(|cell| cell.borrow_mut().iter_mut().for_each(|spin| spin.streak = 0));
+    }
+}
+
+/// Counts the refusal in this thread's streak for its kind; past
+/// [`REFUSAL_SPIN_THRESHOLD`] with nothing given back since the streak
+/// began, waits for a release, `backoff` at most. With no lock held.
+/// True if it waited.
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> bool {
+    if backoff.is_zero() {
+        return false;
+    }
+    let epoch = kind.epoch();
+    let should_wait = REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[kind.spin_index()];
+        if spin.streak == 0 || spin.epoch != epoch {
+            *spin = RefusalSpin { epoch, streak: 1 };
+            false
+        } else {
+            spin.streak = spin.streak.saturating_add(1);
+            spin.streak > REFUSAL_SPIN_THRESHOLD
+        }
+    });
+    REFUSAL_SPIN_ACTIVE.set(true);
+    if !should_wait {
+        return false;
+    }
+    let start = Instant::now();
+    let woken = kind.wait(epoch, backoff);
+    WAITS.fetch_add(1, Relaxed);
+    WAITS_WOKEN.fetch_add(u64::from(woken), Relaxed);
+    WAITED_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    true
+}
+
+fn backoff_refusal(kind: RefusalKind) {
+    if backoff_on() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -803,6 +1058,33 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
+    // SAFETY: by the contract.
+    let result = unsafe { alloc_map_locked(&t, map) };
+    // The back-off waits with no lock held: the title's and the state's
+    // (dropped at the end of `alloc_map_locked`) are free for the frees that
+    // end it.
+    drop(t);
+    match result {
+        Ok(()) => {
+            reset_refusal_spin();
+            true
+        }
+        Err(kind) => {
+            REFUSALS.fetch_add(1, Relaxed);
+            if let Some(kind) = kind {
+                backoff_refusal(kind);
+            }
+            false
+        }
+    }
+}
+
+/// [`alloc_map`] with the title's lock held: the refusal's kind for the
+/// back-off on a refusal (none for one the back-off has nothing to wait for).
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Result<(), Option<RefusalKind>> {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -824,19 +1106,19 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         add(REFUSED_BUDGET, 1);
-        return false;
+        return Err(Some(RefusalKind::Budget));
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
+        return Err(None);
     };
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -846,6 +1128,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
+        let kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         for i in (0..done).rev() {
@@ -853,14 +1136,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
         add(REFUSED_MAPS, 1);
-        return false;
+        return Err(Some(kind));
     }
     for i in 0..count {
         let s = size(i);
@@ -876,7 +1159,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    true
+    Ok(())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -904,12 +1187,14 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    let used_before = t.used();
+    let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept);
+        freed_slots.merge(trim(st, &t, at, size, kept));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -924,7 +1209,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk"));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -938,24 +1223,29 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    let freed_budget = t.used() < used_before;
+    drop(g);
+    drop(t);
+    notify_freed(freed_budget, freed_slots);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+/// Returns the longest free run of slots it left, as [`State::unslot`].
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         let Some(b) = st.blocks.get(&page).copied() else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
@@ -965,12 +1255,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
                  chunk is kept whole",
                 1u32 << b.order
             ));
-            return;
+            return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
         }
-        return;
+        return FreedSlots::default();
     }
     // A chunk of slots: the slots past the kept ones go back. Under 61441
     // bytes the title's own arithmetic would also give back a range of
@@ -984,8 +1274,9 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
     }
+    FreedSlots::default()
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1036,6 +1327,30 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// The refusals and the back-off's waits since the start, at most every 5 s
+/// and only once a hand-out was refused.
+fn backoff_line() {
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let refusals = REFUSALS.load(Relaxed);
+    if refusals == 0 {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|(at, n)| n == refusals || at.elapsed() < Duration::from_secs(5)) {
+        return;
+    }
+    *last = Some((Instant::now(), refusals));
+    drop(last);
+    let waits = WAITS.load(Relaxed);
+    tracing::info!(
+        "streamed memory: hand-outs refused since the start {refusals}; refusal back-off {} (LARP_PAGER_BACKOFF): \
+         {waits} waits, {} of them ended by a release, {:.1} ms waited in all",
+        if backoff_on() { "on" } else { "off" },
+        WAITS_WOKEN.load(Relaxed),
+        WAITED_NS.load(Relaxed) as f64 / 1e6,
+    );
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1043,6 +1358,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    backoff_line();
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
@@ -1103,6 +1419,12 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod auto_stream_budget_tests {
     use super::{auto_stream_budget, scaled_category};
+    use super::{
+        backoff_refusal_with, notify_freed, reset_refusal_spin, FreedSlots, RefusalKind, BUDGET_FREE,
+        REFUSAL_SPIN_THRESHOLD,
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn categories_are_lowered_in_the_target_s_ratio_to_the_pool() {
@@ -1132,5 +1454,58 @@ mod auto_stream_budget_tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    // The refusal back-off (larpcity/larp #3746, as skuza-oss/vodka bcda79bd ports it). The
+    // tests share the signals: one at a time.
+    static BACKOFF_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn refusal_backoff_waits_only_past_a_streak_and_a_release_or_success_restarts_it() {
+        let _serial = BACKOFF_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = RefusalKind::GpuSlots(3);
+        let long = Duration::from_millis(30);
+        reset_refusal_spin();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert!(!backoff_refusal_with(kind, long), "a short burst does not wait");
+        }
+        let start = Instant::now();
+        assert!(backoff_refusal_with(kind, long), "past the streak it waits");
+        assert!(start.elapsed() >= Duration::from_millis(20), "with no release, until the back-off ends");
+        // A hand-out that succeeded restarts the streak.
+        reset_refusal_spin();
+        assert!(!backoff_refusal_with(kind, long));
+        for _ in 1..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(kind, long);
+        }
+        // A release of a long enough run restarts it too; one too short does not.
+        notify_freed(false, FreedSlots::single(true, 2));
+        assert!(backoff_refusal_with(kind, Duration::from_millis(1)), "a run of 2 frees nothing for 3");
+        notify_freed(false, FreedSlots::single(true, 3));
+        assert!(!backoff_refusal_with(kind, long), "a run of 3 does");
+        // Another kind's streak is its own.
+        assert!(!backoff_refusal_with(RefusalKind::Budget, long));
+        reset_refusal_spin();
+    }
+
+    #[test]
+    fn refusal_backoff_wakes_at_a_release() {
+        let _serial = BACKOFF_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let waiter = std::thread::spawn(|| {
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(RefusalKind::Budget, Duration::from_secs(5));
+            }
+            let start = Instant::now();
+            backoff_refusal_with(RefusalKind::Budget, Duration::from_secs(5));
+            start.elapsed()
+        });
+        // Released until the waiter is asleep and woken (a notice before it sleeps restarts its streak).
+        while BUDGET_FREE.waiters[0].load(Ordering::SeqCst) == 0 && !waiter.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        notify_freed(true, FreedSlots::default());
+        let waited = waiter.join().expect("the waiter");
+        assert!(waited < Duration::from_secs(1), "a release wakes it (waited {waited:?})");
+        assert_eq!(BUDGET_FREE.waiters[0].load(Ordering::SeqCst), 0);
     }
 }

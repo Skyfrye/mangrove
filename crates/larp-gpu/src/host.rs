@@ -256,7 +256,7 @@ fn tex_record_worker() {
             .iter()
             .map(|u| &u.hosted)
             .filter(|h| seen.insert(std::sync::Arc::as_ptr(h) as usize))
-            .filter_map(|h| Some((h.clone(), h.texture(crate::texevents::Maker::Thread)?.clone())))
+            .filter_map(|h| Some((h.clone(), h.texture(crate::texevents::Maker::Thread)?)))
             .collect();
         // In the shader-read state: those drained, and those of lists made
         // ahead that run before this one.
@@ -280,7 +280,7 @@ fn tex_record_worker() {
                     let Some(texture) = upload.hosted.made() else { continue };
                     for (subresource, footprint) in copies {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(texture),
+                            pResource: std::mem::transmute_copy(&texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                         };
@@ -8127,6 +8127,8 @@ impl Host {
             self.texture_drain(number, drained);
         }
         drop(recorded);
+        // After the drain's copies into the textures.
+        self.texheap_compact(number);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -8141,7 +8143,7 @@ impl Host {
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
+                && crate::descriptor::unmake_shown(handle, &texture)
             {
                 crate::slotfree::nulled(
                     handle,
@@ -8152,6 +8154,69 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+    }
+
+    /// [`Host::texture_send`]'s part for the heaps' compaction
+    /// (`crate::texevents::compact`, `LARP_TEXHEAP_COMPACT=1`; port of
+    /// larpcity/larp PR #5238 part 1): copies finished are put in place, and
+    /// one list copies the next textures out of the heap being emptied into
+    /// textures in the other heaps, ahead of submission `number`, while the
+    /// old ones stay shown.
+    fn texheap_compact(&self, number: u64) {
+        let planned = crate::texevents::compact::tick(number);
+        if planned.is_empty() {
+            return;
+        }
+        let _zone = larp_tracy::zone!("texheap compaction: copies");
+        self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+        let Some((lease, list)) = self.small_list() else {
+            crate::texevents::compact::abort(planned);
+            return;
+        };
+        let read = crate::texevents::shader_read();
+        let to_source: Vec<D3D12_RESOURCE_BARRIER> =
+            planned.iter().map(|p| transition(&p.old, read, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
+        let to_read: Vec<D3D12_RESOURCE_BARRIER> = planned
+            .iter()
+            .flat_map(|p| {
+                [
+                    transition(&p.old, D3D12_RESOURCE_STATE_COPY_SOURCE, read),
+                    transition(&p.new, D3D12_RESOURCE_STATE_COPY_DEST, read),
+                ]
+            })
+            .collect();
+        crate::cardzones::layer(&list, true, "layer: texture heaps' compaction");
+        // SAFETY: the list's last submission finished; both textures of each
+        // copy are held by `planned` until it is put in place or let go
+        // (through `retire`).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                list.ResourceBarrier(&to_source);
+                for p in &planned {
+                    list.CopyResource(&p.new, &p.old);
+                }
+                list.ResourceBarrier(&to_read);
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(error = %e, "texheap compaction: the copies could not be sent: none put in place (said once)");
+            });
+            // (The list is let go unused: its allocator stays leased.)
+            crate::texevents::compact::abort(planned);
+            return;
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        crate::texevents::compact::commit(number, planned);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -8176,11 +8241,11 @@ impl Host {
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
+            let textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, ID3D12Resource)> = drained
                 .uploads
                 .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                .map(|u| &u.hosted)
+                .filter(|h| seen.insert(std::sync::Arc::as_ptr(h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -8203,7 +8268,7 @@ impl Host {
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
                             let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
+                                pResource: std::mem::transmute_copy(&texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                             };
@@ -8232,6 +8297,9 @@ impl Host {
             }
             for (h, _) in &textures {
                 h.set_sent(number);
+                // (A copy of it for the heaps' compaction recorded before
+                // this one is not put in its place.)
+                h.written();
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
@@ -8285,7 +8353,7 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let texture = hosted.texture(crate::texevents::Maker::Drain)?;
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -8383,6 +8451,9 @@ impl Host {
         }
         for s in &seen {
             s.hosted.drained();
+            // (Written or read: a copy of it for the heaps' compaction
+            // recorded before this list is not put in its place.)
+            s.hosted.written();
         }
         for (handle, hosted) in &shows {
             hosted.set_sent(number);

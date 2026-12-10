@@ -1051,6 +1051,47 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// `LARP_BIND_PREFETCH=1`: at a bind, before any of its stages, the records
+/// of the view tables its stages read are asked into the cache together
+/// ([`prefetch_tables`]): a list's build and walk read them one by one, each a
+/// wait on memory when another thread filled the table (the pieces' threads,
+/// `LARP_DEFER`). Said once when on.
+fn bind_prefetch() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_BIND_PREFETCH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_BIND_PREFETCH=1: a bind asks the records of its stages' view tables into the cache first");
+        }
+        on
+    });
+    *ON
+}
+
+/// The records of the view tables `p`'s stages read, from `roots`, asked
+/// into the cache ([`bind_prefetch`]): of each table, the entries its stage
+/// names and at least the first 8, at most 64. A hint only: nothing is read.
+fn prefetch_tables(p: &HostPipeline, roots: &[Root]) {
+    #[cfg(target_arch = "x86_64")]
+    for stage in &p.stages {
+        if !stage.plan.lists {
+            continue;
+        }
+        for tp in &stage.plan.tables {
+            let Some(&Root::Table(table)) = roots.get(usize::from(tp.slot)) else {
+                continue;
+            };
+            let end = table.saturating_add(tp.named.len().clamp(8, 64) as u64 * 32);
+            let mut at = table & !63;
+            while at < end {
+                // SAFETY: a prefetch is a hint; it reads nothing and faults on
+                // no address.
+                unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at as *const i8) };
+                at += 64;
+            }
+        }
+    }
+}
+
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
@@ -1102,17 +1143,38 @@ fn probe_no_draws() -> bool {
     *ON
 }
 
-/// `LARP_TABLE_LAZY=1`: a list's build leaves the entries its stage does not
-/// read for their first read ([`UNBUILT`]). Said once when on.
+/// `LARP_TABLE_LAZY` (on unless `0`; on by default since bind-memo 12-10,
+/// 5.43 -> 4.85-4.97 us per pooled indirect execute at third res): a list's
+/// build leaves the entries its stage does not read for their first read
+/// ([`UNBUILT`]). Said once when on.
 fn table_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_TABLE_LAZY").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("LARP_TABLE_LAZY").map_or(true, |v| v.trim() != "0");
         if on {
             tracing::info!(
                 "LARP_TABLE_LAZY=1: a table list's build leaves the entries its stage does not read for their first read \
                  (port-gellhorn 0da838f)"
             );
+        }
+        on
+    })
+}
+
+/// `LARP_TABLE_LAZY_BYTES` (on unless `0`, with [`table_lazy`]; on by default
+/// since bind-memo 12-10: 4.85-4.97 -> 4.65 us per pooled indirect execute at
+/// third res, captures clean): an entry
+/// its build's stage does not read is left for its first read before the
+/// look for bytes named by their place ([`bytes_word`]: the view's record,
+/// its carried bytes, the heap view and the fed copy), not after it; the
+/// first read looks for them, as the build would have. Most entries left so
+/// are never read in the list. Said once when on.
+fn table_lazy_bytes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = table_lazy() && std::env::var("LARP_TABLE_LAZY_BYTES").map_or(true, |v| v.trim() != "0");
+        if on {
+            tracing::info!("LARP_TABLE_LAZY_BYTES=1: entries a list's stage does not read are left before the look for bytes by place");
         }
         on
     })
@@ -3426,25 +3488,25 @@ impl State {
     }
 
     /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// the offset of `address` in `list`'s upload memory that holds the
+    /// block's bytes, and its host GPU address (no hold of the buffer taken
+    /// per view: the block keeps it; skuza-oss/vodka fd38bcce). The bytes
+    /// are filled when the list is submitted, once per block and host list.
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -4505,6 +4567,9 @@ impl State {
             once!("draw: a pipeline's depth bias not set, the host list is no ID3D12GraphicsCommandList9");
         }
         self.host_bias = step.has;
+        if bind_prefetch() {
+            prefetch_tables(p, if compute { &self.compute } else { &self.graphics });
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -4740,7 +4805,7 @@ impl State {
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
@@ -4918,7 +4983,7 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((offset, gpu)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -6550,11 +6615,15 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             // Reused across tables and draws (upstream 5c43fe6): no allocation per table.
+            // (None when the program takes no entry as a slot alone: no walk
+            // of the list's byte-named entries.)
             viewed.clear();
+            let any_slot = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
             viewed.extend(
                 built
                     .bytes
                     .iter()
+                    .take(if any_slot { usize::MAX } else { 0 })
                     .filter(|&&k| {
                         let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                         (table_plan.every_slot || slot) && reads.has(k)
@@ -6802,6 +6871,7 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let lazy = table_lazy();
+            let lazy_bytes = table_lazy_bytes();
             let (mut carried, mut next_bytes) = (0u64, 0);
             built.found.clear();
             if from_before {
@@ -6846,14 +6916,22 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, &mut self.memo, handle(k))) {
+                let unread = lazy && kept.is_none() && !reads.has(k);
+                // (`LARP_TABLE_LAZY_BYTES`: an unread entry's bytes are
+                // looked for at its first read.)
+                let bytes = if unread && lazy_bytes {
+                    None
+                } else {
+                    title(k).and_then(|_| bytes_word(list, host, &mut self.memo, handle(k)))
+                };
+                let entry = match bytes {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     // Not read by this stage: found at its first read
                     // ([`UNBUILT`]); its word stays as it was, unread.
-                    None if lazy && kept.is_none() && !reads.has(k) => {
+                    None if unread => {
                         tablefill::add(N::Anew, 1);
                         tablefill::add(N::AnewUnread, 1);
                         built.at[k as usize] = i as u16 + 1;
@@ -6903,8 +6981,10 @@ impl State {
             let mut changed = false;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
-                // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&k) {
+                // (Bytes named by their place lie there for the run. An
+                // entry left for its first read, which may name bytes so
+                // under `LARP_TABLE_LAZY_BYTES`, is found there.)
+                if built.bytes.contains(&k) || (*e & UNBUILT != 0 && table_lazy_bytes()) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -6978,7 +7058,22 @@ impl State {
             worked += 1;
             if e & UNBUILT != 0 {
                 tablefill::add(N::BuiltAtRead, 1);
-                let entry = state.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), true, None)?;
+                // (`LARP_TABLE_LAZY_BYTES`: bytes named by their place first,
+                // as at a build; kept in the entries' order.)
+                let bytes = if table_lazy_bytes() {
+                    title(k).and_then(|_| bytes_word(list, host, &mut state.memo, handle(k)))
+                } else {
+                    None
+                };
+                let entry = match bytes {
+                    Some(word) => {
+                        let at = &built.at;
+                        let place = built.bytes.partition_point(|&b| usize::from(at[b as usize]) <= i);
+                        built.bytes.insert(place, k);
+                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                    }
+                    None => state.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), true, None)?,
+                };
                 rebuilt |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 let new_e = walked(e & !UNBUILT, &entry);
@@ -7277,8 +7372,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
+        use crate::tablefill::{N as TN, add as tadd};
+        if !read {
+            tadd(TN::EntryUnread, 1);
+        }
         if title.is_none() {
             count(null_kind);
+            tadd(TN::EntryOther, 1);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
@@ -7299,6 +7399,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
+                tadd(TN::EntryQuick, 1);
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -7362,6 +7463,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
+                    tadd(TN::EntryTaken, 1);
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -7378,6 +7480,7 @@ impl State {
                     let steady = after(&view, None);
                     count(single_kind);
                     as_constants();
+                    tadd(TN::EntryOther, 1);
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
@@ -7390,7 +7493,10 @@ impl State {
                 view
             }
         };
-        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+        let constants = |word: u32| {
+            tadd(TN::EntryConstants, 1);
+            Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place })
+        };
         // A constant view's place, kept: its bytes were asked for when it was
         // made.
         if matches!(view, Some(View::Constant(..)))
@@ -7438,6 +7544,7 @@ impl State {
                 }
                 None => {
                     count(null_kind);
+                    tadd(TN::EntryOther, 1);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
             },
@@ -7456,11 +7563,13 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
+                tadd(TN::EntryOther, 1);
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
                 count(null_kind);
+                tadd(TN::EntryOther, 1);
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }

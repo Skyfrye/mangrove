@@ -63,6 +63,51 @@ fn set_event(event: usize) {
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
 
+type WakeAddress = unsafe extern "system" fn(*const c_void);
+type WaitAddress = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+
+/// `WaitOnAddress` / `WakeByAddressAll`, if the system has them
+/// (larpcity/larp #4477).
+fn address_wait() -> (Option<WaitAddress>, Option<WakeAddress>) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    static API: std::sync::OnceLock<(Option<WaitAddress>, Option<WakeAddress>)> = std::sync::OnceLock::new();
+    *API.get_or_init(|| {
+        let name = windows::core::w!("api-ms-win-core-synch-l1-2-0.dll");
+        // SAFETY: NUL-terminated names; a loaded API set stays loaded.
+        unsafe {
+            let mut module = GetModuleHandleW(name.as_ptr());
+            if module.is_null() {
+                module = LoadLibraryW(name.as_ptr());
+            }
+            if module.is_null() {
+                return (None, None);
+            }
+            type Procedure = unsafe extern "system" fn() -> isize;
+            (
+                GetProcAddress(module, c"WaitOnAddress".as_ptr().cast()).map(|p| std::mem::transmute::<Procedure, WaitAddress>(p)),
+                GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast()).map(|p| std::mem::transmute::<Procedure, WakeAddress>(p)),
+            )
+        }
+    })
+}
+
+/// Waits until the value at `addr` differs from `*cmp` or `timeout_ms`
+/// passes (a sleep where the system has no address waits); true if woken.
+///
+/// # Safety
+///
+/// `addr` and `cmp` are valid, aligned and readable for `size` bytes (1, 2,
+/// 4 or 8) for the whole call.
+pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    if let Some(wait) = address_wait().0 {
+        // SAFETY: by contract.
+        unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        false
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -182,6 +227,10 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    if let Some(wake) = address_wait().1 {
+        // SAFETY: the live value's address, a key for the threads waiting on it.
+        unsafe { wake((&raw const fence.value).cast()) };
+    }
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

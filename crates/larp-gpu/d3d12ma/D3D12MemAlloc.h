@@ -1019,6 +1019,11 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
+    /** rief (larp's addition, `shim.cpp`) Sorts the pool's heaps by their free space, least first, as the
+    allocator looks at them for a new allocation: it keeps them only roughly in that order (one swap at each free).
+    */
+    void LarpSortBlocksByFreeSize();
+
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
     Internal copy of the string is made, so the memory pointed by the argument can be

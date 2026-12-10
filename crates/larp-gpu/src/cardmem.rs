@@ -160,10 +160,9 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let system = emulated_system(system);
+        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     if let Some(f) = l.figures {
@@ -313,6 +312,35 @@ fn texture_drop_asked() -> u32 {
 /// more ([`texture_drop`]): 8 GB cards and laptops' (a 12 GB card's budget
 /// is about 11.5 GB).
 pub(crate) const SMALL_CARD: u64 = 10 << 30;
+
+/// `LARP_EMULATE_CARD_MB=<n>` (a test switch): the system's budget is taken
+/// as n MB where it is larger, so that a large card's run budgets, drops
+/// levels and sizes the texture heaps as a card of that budget does (an
+/// 8 GB laptop's is about 7142: `LARP_EMULATE_CARD_MB=7142`). Unlike
+/// `--card-budget` it makes the card a small one ([`SMALL_CARD`]). The
+/// card's use stays the real card's: nothing is moved out to the PC's
+/// memory here, so frame times are not an 8 GB card's. Said once.
+fn emulated() -> Option<u64> {
+    static MB: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        let mb = std::env::var("LARP_EMULATE_CARD_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb >= 1024)?;
+        tracing::info!(
+            "card memory: LARP_EMULATE_CARD_MB={mb}: the system's budget is taken as {mb} MB where it is larger (a test of a smaller card; the card's use is still this card's)"
+        );
+        Some(mb << 20)
+    });
+    *MB
+}
+
+/// The system's budget `system`, or [`emulated`]'s where that is lower.
+pub(crate) fn emulated_system(system: u64) -> u64 {
+    emulated().map_or(system, |e| system.min(e))
+}
+
+/// Whether a card whose system budget is `system` is a small one
+/// ([`SMALL_CARD`]), with [`emulated`].
+pub(crate) fn small_system(system: u64) -> bool {
+    emulated_system(system) < SMALL_CARD
+}
 /// Whether the system's budget at the last look was under [`SMALL_CARD`].
 static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether Streamline said frame generation had no room on the card.

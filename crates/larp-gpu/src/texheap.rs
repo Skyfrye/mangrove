@@ -59,6 +59,19 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_heap_of(texture: *mut c_void) -> u64;
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        avoid: u64,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        heap: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_sort(heaps: *mut c_void);
+    fn larp_d3d12ma_pool_stats(heaps: *mut c_void, blocks: *mut u64, block_bytes: *mut u64, taken: *mut u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -93,7 +106,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let asked = std::env::var("LARP_TEXHEAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-            let small = host.video_memory().is_some_and(|[budget, ..]| budget < crate::cardmem::SMALL_CARD);
+            let small = host.video_memory().is_some_and(|[budget, ..]| crate::cardmem::small_system(budget));
             let size = match asked {
                 Some(mb) if (4..=256).contains(&mb) => mb << 20,
                 _ if small => SMALL_BLOCK,
@@ -210,4 +223,70 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// The heap of the allocator's that `texture` was cut from (its identity,
+/// for `crate::texevents` `compact`); 0 for a texture that is not one of
+/// the allocator's. A call into the runtime (the texture's private data):
+/// once a texture.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
+    // SAFETY: a live texture; the shim reads its private data only.
+    unsafe { larp_d3d12ma_heap_of(texture.as_raw()) }
+}
+
+/// A texture of `desc` (the description, placement alignment included, of
+/// the texture it is to replace) in the copy destination state, cut from
+/// the free space of a heap there is of the same pool other than `avoid`:
+/// with its bytes and its heap. `None`: no such room (no heap is made for
+/// it), a target, or a texture larger than a heap. For the heaps'
+/// compaction (`crate::texevents` `compact`; port of larpcity/larp PR
+/// #5238 part 1); not counted with the placed textures.
+pub(crate) fn relocate(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    avoid: u64,
+) -> Option<(ID3D12Resource, u64, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut heap) = (0u64, 0u64);
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description; the out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
+            avoid,
+            &mut texture,
+            &mut bytes,
+            &mut heap,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    // SAFETY: a reference the call gave us.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes, heap))
+}
+
+/// Per pool (`[0]` textures that are no targets, `[1]` targets, `[2]` those
+/// on 4 KiB): its heaps' count and bytes, and the bytes of the pieces taken
+/// in them. `None` before the first texture. A pass over the heaps.
+pub(crate) fn pool_stats() -> Option<[[u64; 3]; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut blocks, mut bytes, mut taken) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+    // SAFETY: the allocator is live; three of each, ours.
+    unsafe { larp_d3d12ma_pool_stats(allocator.0, blocks.as_mut_ptr(), bytes.as_mut_ptr(), taken.as_mut_ptr()) };
+    Some(std::array::from_fn(|i| [blocks[i], bytes[i], taken[i]]))
+}
+
+/// Sorts the heaps of the pools a relocation cuts from by their free space,
+/// least first, as the allocator looks at them (it keeps them only roughly
+/// so): before a batch of [`relocate`], so that the heap being emptied is
+/// looked at last.
+pub(crate) fn sort_for_relocation() {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    // SAFETY: the allocator is live.
+    unsafe { larp_d3d12ma_sort(allocator.0) };
 }

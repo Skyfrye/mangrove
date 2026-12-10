@@ -323,7 +323,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let (w, h) = (side(width), side(height));
+    crate::sampler::upscaled(w, width);
+    (w, h)
 }
 
 /// The part of an output `height` lines high that `scale` asks for: the

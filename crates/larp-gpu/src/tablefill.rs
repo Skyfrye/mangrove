@@ -330,6 +330,16 @@ pub(crate) enum N {
     Anew,
     AnewUnread,
     BuiltAtRead,
+    /// What the builds' and walks' finds of an entry (`State::list_entry`)
+    /// came to: a staged slot the list named and made readable already (one
+    /// load), a staged slot taken (found or made), a constant view's place,
+    /// another (a single slot, the null slot); and the finds for a stage
+    /// that does not read the entry.
+    EntryQuick,
+    EntryTaken,
+    EntryConstants,
+    EntryOther,
+    EntryUnread,
     /// Diagnostics builds' check: carried entries
     /// whose word was found again as a build finds it, and those found
     /// another.
@@ -463,6 +473,13 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         carry_check_text(v),
+    ) + &format!(
+        "; entries found: {:.0} by the list's named slot, {:.0} taken, {:.0} constants, {:.0} other ({:.0} not read by the stage)",
+        at(N::EntryQuick),
+        at(N::EntryTaken),
+        at(N::EntryConstants),
+        at(N::EntryOther),
+        at(N::EntryUnread),
     )
 }
 

@@ -4,6 +4,119 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The title's fence wait ([`fence_wait`]): the original, the default
+/// comparison helper's address, and counts.
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FENCE_DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FENCE_WAIT_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Ported from larpcity/larp #4477 (25234f61): the title waits on a fence
+/// value by spinning a core (12-10: the frame-latency limiter's wait on the
+/// card at native, about 1.4 ms a frame, beside the recording threads).
+/// The detour keeps the title's comparison, spins 64 times, then blocks on
+/// the value's address (`WaitOnAddress`, woken by our fence's set, 1 ms
+/// timeout); a wait it does not know goes to the original.
+/// `LARP_OPT_FENCE_WAIT=0` leaves it out.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_OPT_FENCE_WAIT").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: no fence wait for this build");
+        return;
+    };
+    FENCE_DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known; the title has
+    // not started.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG)
+    } {
+        Ok(()) => tracing::info!("hook: the title's fence wait blocks instead of spinning (LARP_OPT_FENCE_WAIT=0 off)"),
+        Err(error) => tracing::warn!(%error, "hook: could not install the title's fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// The title's wrapping comparison.
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const std::ffi::c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    use std::sync::atomic::AtomicU64;
+    let count = |i: usize| {
+        let n = FENCE_WAIT_COUNTS[i].fetch_add(1, Ordering::Relaxed) + 1;
+        if i == 3 && (n == 1 || n.is_power_of_two() && n >= 1024) {
+            let [fast, spun, fallback, woken, timeouts] = FENCE_WAIT_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            tracing::info!(fast, spun, fallback, woken, timeouts, "hook: the title's fence waits so far");
+        }
+    };
+    let fallback = || {
+        count(2);
+        type Original = extern "system" fn(*const std::ffi::c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor.
+    let d = unsafe { &*desc };
+    if d.context != 0 || d.compare != FENCE_DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const std::ffi::c_void) -> u64;
+    // SAFETY: the title's live fence object: its address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword for the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        return count(0);
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            return count(1);
+        }
+    }
+    loop {
+        // SAFETY: an aligned live qword and a local of the same size.
+        let woken = unsafe { larp_gpu::fence::wait_on_address(addr as *const _, (&raw const observed).cast(), 8, 1) };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            return count(3);
+        }
+        if !woken {
+            count(4);
+        }
+    }
+}
+
 /// The retail build the tint lookup's addresses are of ([`tint_lookup_exit`]).
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
