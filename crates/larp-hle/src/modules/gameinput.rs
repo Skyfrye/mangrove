@@ -47,6 +47,7 @@ pub(crate) fn script_playing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|p| !p.is_empty()))
 }
+mod latch;
 mod script;
 mod sdl;
 mod stats;
@@ -562,7 +563,12 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The mouse and keyboard's presses, each held until the title reads it.
+    latch: latch::Latch,
 }
+
+/// The newest pad reading the title has taken as current (its sequence).
+static SEEN_PAD: AtomicU64 = AtomicU64::new(0);
 
 pub struct Hub {
     object: Object,
@@ -613,6 +619,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                latch: latch::Latch::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -738,9 +745,32 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        // Each press and release of the keys and mouse held until the title has read it
+        // (`latch`): a click shorter than a frame is not lost at a low frame rate.
+        let typed = self.latched(typed);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        self.latch.stamp(self.slots[PAD].sequence);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// `typed` (the keys' and mouse's pad) with its buttons and triggers as the latch gives them.
+    fn latched(&mut self, typed: PadState) -> PadState {
+        let raw = latch::word(typed.buttons, typed.left_trigger, typed.right_trigger);
+        let saved = self.latch.saved;
+        let out = self.latch.step(raw, SEEN_PAD.load(Ordering::Relaxed), Instant::now());
+        if self.latch.saved != saved && (self.latch.saved.is_power_of_two() || self.latch.saved % 100 == 0) {
+            tracing::info!(
+                presses = self.latch.saved,
+                "mouse and keyboard: a press let go before the title read it was held for its next read (a click shorter than a frame)"
+            );
+        }
+        PadState {
+            buttons: out & !(latch::LT_BIT | latch::RT_BIT),
+            left_trigger: latch::trigger(typed.left_trigger, out & latch::LT_BIT != 0),
+            right_trigger: latch::trigger(typed.right_trigger, out & latch::RT_BIT != 0),
+            ..typed
+        }
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -896,6 +926,11 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
+    if let Some(r) = found
+        && matches!(r.value, Value::Pad(_))
+    {
+        SEEN_PAD.fetch_max(r.sequence, Ordering::Relaxed);
+    }
     hand(out, found)
 }
 

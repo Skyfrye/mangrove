@@ -15064,7 +15064,7 @@ impl Host {
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::debug!(
+            tracing::info!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
                  the card's and {} MB of the PC's shared memory were in use",
                 last[0] >> 20,
@@ -15099,6 +15099,19 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Tells the system how much of the card's own memory this process
+    /// cannot go without (`IDXGIAdapter3::SetVideoMemoryReservation`): the
+    /// budget of a process that is not in front is held at that much, so
+    /// less of what is on the card is moved out to the PC's memory while
+    /// another window is in front. False where the system refuses.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return false;
+        };
+        // SAFETY: a plain call that sets a figure of this process.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }.is_ok()
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -15685,6 +15698,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if matches!(message, WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED)
         && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
     {
+        if message == WM_ACTIVATE {
+            crate::cardmem::front(wparam & 0xFFFF != 0);
+        }
         follow_letterbox(HWND(hwnd), message, wparam);
         return false;
     }

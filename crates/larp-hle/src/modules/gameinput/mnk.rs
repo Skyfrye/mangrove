@@ -706,15 +706,22 @@ fn on_rim(v: [f32; 2]) -> [f32; 2] {
 /// Where the player is, from the title's state: on a menu (its menus, map,
 /// pause and loading screens), else by the seat, else on foot (aiming with
 /// `aiming`).
+///
+/// A passenger (a mission's ride, a gunner's seat) aims and shoots as on
+/// foot: the triggers are free of driving there, so the title aims on LT and
+/// shoots on RT, and the left mouse button must be RT, not the driver's
+/// drive-by RB (`[Vehicle]`), with which mouse fire did nothing in a
+/// passenger seat. Darner's mouse (passenger: left RT, right LT) and the
+/// vodka fork (only the driver's seat drives) do the same.
 fn context_of(menu: bool, seat: Seat, aiming: bool) -> Context {
     if menu {
         return Context::Menu;
     }
     match seat {
         Seat::AircraftPilot => Context::Aircraft,
-        Seat::Driver | Seat::Passenger => Context::Vehicle,
-        Seat::None if aiming => Context::Aiming,
-        Seat::None => Context::OnFoot,
+        Seat::Driver => Context::Vehicle,
+        Seat::None | Seat::Passenger if aiming => Context::Aiming,
+        Seat::None | Seat::Passenger => Context::OnFoot,
     }
 }
 
@@ -762,7 +769,36 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     let live = !MENU_OPEN.load(Relaxed) && !hwnd.is_null() && pid == std::process::id();
+    // The mouse buttons held now, a bit per virtual key, as the player's
+    // primary and secondary (`GetAsyncKeyState` reads them unswapped).
+    // SAFETY: plain Win32 queries.
+    let physical = logical_buttons(
+        [1u8, 2, 4, 5, 6]
+            .into_iter()
+            .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
+            .fold(0u32, |v, vk| v | 1 << vk),
+        unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0,
+    );
+    let fire_keys = &b.table(Context::OnFoot).axes[1];
+    let fire_down = fire_keys.iter().any(|&k| {
+        keys.iter().any(|p| model::overlaps(k, p.virtual_key))
+            || (k < 8 && (physical | LATCHED.load(Relaxed)) & (1 << k) != 0)
+    });
+    let fire_pressed = FIRE_HELD.swap(fire_down, Relaxed) != fire_down && fire_down;
+    note_capture(live && crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none(), live, now);
     if !live {
+        if fire_pressed {
+            fire_lost(
+                now,
+                if MENU_OPEN.load(Relaxed) {
+                    Some("F10's menu is open (it takes the input)".into())
+                } else if cursor_over_ours() {
+                    Some("the game window does not have the focus (another window is in front, the click is its)".into())
+                } else {
+                    None
+                },
+            );
+        }
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
@@ -807,23 +843,24 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             cursor = Some((delta, elapsed));
             m.last = Some(now);
         }
-        // The mouse buttons held now, a bit per virtual key.
-        // SAFETY: plain Win32 queries.
-        let physical = [1u8, 2, 4, 5, 6]
-            .into_iter()
-            .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
-            .fold(0u32, |v, vk| v | 1 << vk);
         // On the title's menus and map the mouse is theirs (`menumouse`): its
         // buttons and wheel are not the bindings'. Back in the world, a button
-        // still held from a menu's click does nothing until let go.
+        // still held from a menu's click does nothing until let go; not after
+        // a menu state shorter than [`UI_BLIP`] (no click was the menu's
+        // there): a held fire goes on through a blink of the title's flags.
         let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
+        let mut ui_since = UI_SINCE.lock().unwrap_or_else(|e| e.into_inner());
         if ui != UiMode::None && !was_ui {
             forget_buttons();
             *wheel() = Wheel::default();
+            *ui_since = Some(now);
         } else if ui == UiMode::None && was_ui {
-            SWALLOWED.store(physical, Relaxed);
+            if swallow_after_ui(ui_since.take(), now) {
+                SWALLOWED.store(physical, Relaxed);
+            }
             forget_buttons();
         }
+        drop(ui_since);
         let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
         ui_pad = super::menumouse::pad(ui, physical);
         static START: OnceLock<Instant> = OnceLock::new();
@@ -860,12 +897,18 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             let new = swallowed_at_change(b.table(prev), b.table(ctx), &held_keys);
             if matches!((prev, ctx), (Context::OnFoot, Context::Aiming) | (Context::Aiming, Context::OnFoot)) {
                 tracing::debug!(from = ?prev, to = ?ctx, "mouse and keyboard: context");
-            } else {
+            } else if let Some(skipped) = log_gate(&CONTEXT_LOG, now) {
+                // Why a menu (the title's flag the layer read), and whether the title's
+                // look still ran (a menu read while the title plays: the look runs on).
+                let why = if ctx == Context::Menu { menu_why(ui) } else { "" };
                 tracing::info!(
                     from = ?prev,
                     to = ?ctx,
                     ?seat,
+                    why,
+                    look_ran_ms_ago = ?crate::mouselook::look_ran_ms_ago(),
                     held_ignored = ?new.iter().map(|k| model::key_name(*k)).collect::<Vec<_>>(),
+                    skipped,
                     "mouse and keyboard: context"
                 );
             }
@@ -878,6 +921,39 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         tracing::info!(context = ?ctx, ?seat, "mouse and keyboard: first context");
     }
     poll.context = Some(ctx);
+    // Fire pressed where it does nothing: why, for the log.
+    if fire_pressed {
+        let fire_key = fire_keys.iter().copied().find(|&k| pressed.iter().any(|p| model::overlaps(k, *p)));
+        // A click on a real menu is the menu's: logged only where the menu may be a
+        // flag read in play (the title's look still running, or a flag not of a
+        // pause or the map).
+        let menu_in_play = || {
+            let why = menu_why(ui);
+            crate::mouselook::look_ran_ms_ago().is_some_and(|ms| ms <= 500)
+                || !matches!(why, "pause_menu" | "frontend" | "user_pause" | "menu_pause" | "map" | "no_local_player")
+        };
+        let why = if ui != UiMode::None {
+            menu_in_play().then(|| {
+                format!("the title's {} has the mouse ({})", if ui == UiMode::Map { "map" } else { "menu" }, menu_why(ui))
+            })
+        } else if ctx == Context::Menu {
+            menu_in_play().then(|| format!("the menu context ({})", menu_why(ui)))
+        } else {
+            match fire_key {
+                None => Some("the fire button is held from a menu, ignored until let go".into()),
+                Some(k) if poll.swallowed.contains(&k) => {
+                    Some(format!("{} is held from before a change of context, ignored until let go", model::key_name(k)))
+                }
+                Some(k) if b.table(ctx).outputs(k) == Outputs::default() => {
+                    Some(format!("{} is bound to nothing in {ctx:?}", model::key_name(k)))
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(why) = why {
+            fire_lost_in(now, why, ctx, seat, ui);
+        }
+    }
     drop(poll);
     let held = |vk: u8| held_keys.iter().any(|p| model::overlaps(vk, *p));
     let t = b.table(ctx);
@@ -1092,6 +1168,131 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
 
 /// The mouse was the menus' at the last poll.
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
+/// Since when the mouse has been the menus'.
+static UI_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// A menu state shorter than this lets a held mouse button go on in the world.
+const UI_BLIP: Duration = Duration::from_millis(150);
+
+/// Whether the mouse buttons held as the menus (since `since`) let the mouse
+/// go at `now` are ignored until let go: only after a menu that lasted, where
+/// the click was the menu's; not after a blink of the title's flags, where a
+/// held fire is the player's in the world.
+fn swallow_after_ui(since: Option<Instant>, now: Instant) -> bool {
+    since.is_none_or(|t| now.saturating_duration_since(t) >= UI_BLIP)
+}
+
+/// The mouse buttons as the player's primary and secondary: with the
+/// buttons swapped in Windows (a left-handed mouse) the physical right one is
+/// `Mouse1`, as the window's messages already have it.
+fn logical_buttons(physical: u32, swapped: bool) -> u32 {
+    if !swapped {
+        return physical;
+    }
+    let (left, right) = (physical & (1 << 1), physical & (1 << 2));
+    (physical & !(0b110)) | (left << 1) | (right >> 1)
+}
+
+/// A fire key (RT on foot: `Mouse1`) held at the last poll.
+static FIRE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// One log line per `LOG_GAP` at most per gate; the lines left out are
+/// counted into the next one.
+const LOG_GAP: Duration = Duration::from_millis(250);
+const FIRE_LOG_GAP: Duration = Duration::from_secs(2);
+static CONTEXT_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+static CAPTURE_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+static FIRE_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+/// Whether a line may go out now (`Some`: the lines left out since the last).
+fn log_gate(gate: &Mutex<(Option<Instant>, u32)>, now: Instant) -> Option<u32> {
+    log_gate_gap(gate, now, LOG_GAP)
+}
+
+fn log_gate_gap(gate: &Mutex<(Option<Instant>, u32)>, now: Instant, gap: Duration) -> Option<u32> {
+    let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0.is_some_and(|t| now.saturating_duration_since(t) < gap) {
+        g.1 = g.1.saturating_add(1);
+        return None;
+    }
+    g.0 = Some(now);
+    Some(std::mem::take(&mut g.1))
+}
+
+/// Why the layer reads a menu now: the title's flag or screen (`map`,
+/// `frontend`, `user_pause`, `menu_pause`, `sys_pause`, `no_local_player`,
+/// `pause_menu`, `shop_menu`, `extra_pause`, `modal`), or `?`.
+fn menu_why(ui: UiMode) -> &'static str {
+    if ui == UiMode::Map || crate::mouselook::map_active() {
+        return "map";
+    }
+    crate::mouselook::title_paused().unwrap_or("?")
+}
+
+/// The mouse captured for the look (`captured`) at the last poll.
+static CAPTURE_WAS: AtomicBool = AtomicBool::new(false);
+
+/// A change of the mouse's capture for the look, logged when a menu did not
+/// make it (a menu's is the context line's): the focus, F10.
+fn note_capture(captured: bool, live: bool, now: Instant) {
+    if CAPTURE_WAS.swap(captured, Relaxed) == captured {
+        return;
+    }
+    let why = if captured {
+        "the mouse aims again"
+    } else if MENU_OPEN.load(Relaxed) {
+        "the mouse is let go: F10's menu"
+    } else if !live {
+        "the mouse is let go: the game window lost the focus"
+    } else {
+        return;
+    };
+    if let Some(skipped) = log_gate(&CAPTURE_LOG, now) {
+        tracing::info!(skipped, "mouse and keyboard: {why}");
+    }
+}
+
+/// The cursor is over a window of this process.
+fn cursor_over_ours() -> bool {
+    let mut at = POINT { x: 0, y: 0 };
+    let mut pid = 0;
+    // SAFETY: plain Win32 queries.
+    unsafe {
+        if wm::GetCursorPos(&mut at) == 0 {
+            return false;
+        }
+        let w = wm::WindowFromPoint(at);
+        if w.is_null() {
+            return false;
+        }
+        wm::GetWindowThreadProcessId(w, &mut pid);
+    }
+    pid == std::process::id()
+}
+
+/// Fire pressed while the game window is not the input's: why (`None`: not
+/// the game's click).
+fn fire_lost(now: Instant, why: Option<String>) {
+    if let Some(why) = why
+        && let Some(skipped) = log_gate_gap(&FIRE_LOG, now, FIRE_LOG_GAP)
+    {
+        tracing::info!(skipped, "mouse and keyboard: fire pressed, nothing shoots: {why}");
+    }
+}
+
+/// Fire pressed where it does nothing in the world: why, and where.
+fn fire_lost_in(now: Instant, why: String, ctx: Context, seat: Seat, ui: UiMode) {
+    if let Some(skipped) = log_gate_gap(&FIRE_LOG, now, FIRE_LOG_GAP) {
+        tracing::info!(
+            context = ?ctx,
+            ?seat,
+            ?ui,
+            look_ran_ms_ago = ?crate::mouselook::look_ran_ms_ago(),
+            wheel = crate::mouselook::radial_wheel_active(),
+            skipped,
+            "mouse and keyboard: fire pressed, nothing shoots: {why}"
+        );
+    }
+}
 /// Mouse buttons held since a menu let the mouse go: ignored until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 
@@ -1719,7 +1920,14 @@ mod tests {
     fn the_context_follows_the_title() {
         assert_eq!(context_of(true, Seat::Driver, true), Context::Menu);
         assert_eq!(context_of(false, Seat::Driver, false), Context::Vehicle);
-        assert_eq!(context_of(false, Seat::Passenger, true), Context::Vehicle);
+        // A passenger aims and shoots as on foot (the mouse's left button is RT there).
+        assert_eq!(context_of(false, Seat::Passenger, true), Context::Aiming);
+        assert_eq!(context_of(false, Seat::Passenger, false), Context::OnFoot);
+        let c = defaults();
+        let ctx = context_of(false, Seat::Passenger, false);
+        assert_eq!(c.table(ctx).outputs(1).axes, 1 << 1, "Mouse1: RT as a passenger");
+        assert_eq!(c.table(context_of(false, Seat::Passenger, true)).outputs(2).axes, 1, "Mouse2: LT as a passenger");
+        assert_eq!(c.table(context_of(false, Seat::Driver, false)).outputs(1).buttons, RIGHT_SHOULDER, "the driver's drive-by");
         assert_eq!(context_of(false, Seat::AircraftPilot, false), Context::Aircraft);
         assert_eq!(context_of(false, Seat::None, false), Context::OnFoot);
         assert_eq!(context_of(false, Seat::None, true), Context::Aiming);
@@ -1870,5 +2078,44 @@ mod tests {
         let (right, left) = d.step(MouseOn::RightStick, false, [true, false], (0, -400), 400.0);
         assert!(near(right, [0.0, 1.0]) && left.is_none(), "{right:?} {left:?}");
         assert_eq!(d.step(MouseOn::Look, false, [false; 2], (5, 5), 400.0), (None, None));
+    }
+
+    #[test]
+    fn a_swapped_mouse_reads_as_the_players_primary_and_secondary() {
+        let (l, r, m) = (1u32 << 1, 1u32 << 2, 1u32 << 4);
+        assert_eq!(logical_buttons(l | m, false), l | m);
+        assert_eq!(logical_buttons(r, true), l, "the physical right is Mouse1 for a left hand");
+        assert_eq!(logical_buttons(l | m, true), r | m);
+        assert_eq!(logical_buttons(l | r, true), l | r);
+    }
+
+    #[test]
+    fn a_held_fire_goes_on_through_a_blink_of_a_menu_but_not_after_one() {
+        let t0 = Instant::now();
+        assert!(!swallow_after_ui(Some(t0), t0 + Duration::from_millis(40)), "a blink: the hold is the world's");
+        assert!(swallow_after_ui(Some(t0), t0 + UI_BLIP), "a menu that lasted: its click is ignored until let go");
+        assert!(swallow_after_ui(None, t0));
+    }
+
+    #[test]
+    fn the_log_gates_count_what_they_leave_out() {
+        let gate = Mutex::new((None, 0));
+        let t0 = Instant::now();
+        assert_eq!(log_gate(&gate, t0), Some(0));
+        assert_eq!(log_gate(&gate, t0 + Duration::from_millis(10)), None);
+        assert_eq!(log_gate(&gate, t0 + Duration::from_millis(20)), None);
+        assert_eq!(log_gate(&gate, t0 + LOG_GAP + Duration::from_millis(1)), Some(2));
+    }
+
+    #[test]
+    fn the_left_button_shoots_in_every_context_of_play() {
+        // RT on foot, aiming and as a passenger; RB (drive-by) at the wheel: never nothing.
+        let c = defaults();
+        for ctx in [Context::OnFoot, Context::Aiming, Context::Vehicle, Context::Aircraft] {
+            assert_ne!(c.table(ctx).outputs(1), Outputs::default(), "{ctx:?}");
+        }
+        for (seat, aiming) in [(Seat::None, false), (Seat::None, true), (Seat::Passenger, false), (Seat::Passenger, true)] {
+            assert_eq!(c.table(context_of(false, seat, aiming)).outputs(1).axes, 1 << 1, "{seat:?} {aiming}");
+        }
     }
 }

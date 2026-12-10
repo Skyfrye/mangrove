@@ -240,7 +240,25 @@ fn pressure(f: Figures) {
         return;
     }
     let at = *since.get_or_insert_with(Instant::now);
-    if at.elapsed() < PRESSURE_AFTER || texture_drop() >= MOST_PRESSURE_DROP {
+    if at.elapsed() < PRESSURE_AFTER {
+        return;
+    }
+    if texture_drop() >= MOST_PRESSURE_DROP {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                "card memory: over the budget for {} s with the streamed textures at their lowest level: nothing more \
+                 to take off{} (said once)",
+                PRESSURE_AFTER.as_secs(),
+                if crate::dlssfg::generated_each() > 0 {
+                    "; frame generation is on and takes up to 1 GB of the card: off, it frees that"
+                } else {
+                    ""
+                }
+            );
+        }
         return;
     }
     let level = PRESSURE_DROP.fetch_add(1, Relaxed) + 1;
@@ -447,6 +465,140 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+/// Whether the shown window is the active one ([`front`]).
+static FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// A change the account's line follows at once ([`second`]).
+static LINE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shown window became the active one or stopped being it (its
+/// procedure's `WM_ACTIVATE`): said with the card's memory at that moment,
+/// and the account's line follows. With another window in front the system
+/// cuts this process's budget and may move what it has on the card out to
+/// the PC's memory; a tester's 8 GB laptop at its budget ran at 5 to 7 fps
+/// from an Alt+Tab on (12-10), and the log had neither the moment nor the
+/// figures.
+pub(crate) fn front(active: bool) {
+    if FRONT.swap(active, Relaxed) == active {
+        return;
+    }
+    LINE_ASKED.store(true, Relaxed);
+    let state = if active { "in front again" } else { "no longer in front" };
+    match crate::host::host().and_then(|h| h.video_memory_groups()) {
+        Some([own, shared]) => tracing::info!(
+            "window: the game is {state}; the card's own memory in use {} MB of a budget of {} MB ({} MB reserved), the \
+             PC's shared with the card in use {} MB",
+            own[1] >> 20,
+            own[0] >> 20,
+            own[3] >> 20,
+            shared[1] >> 20
+        ),
+        None => tracing::info!("window: the game is {state}"),
+    }
+}
+
+/// What [`reserve`] asked the system to hold, in bytes (0: nothing yet),
+/// and how often it asked.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+static RESERVE_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves the card's own memory the system lets this process reserve
+/// (`own`: the budget, the use, what can be reserved and what is), so its
+/// budget is held at that while another window is in front and less of
+/// what is on the card is moved out. Asked once, and again (every tenth
+/// second, 20 times at most) while the system reports less than was
+/// asked. `LARP_CARD_RESERVE=0` reserves nothing.
+fn reserve(own: [u64; 4]) {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_CARD_RESERVE").is_ok_and(|v| v.trim() == "0"));
+    if *OFF {
+        return;
+    }
+    let [_, _, available, reserved] = own;
+    let asked = RESERVED.load(Relaxed);
+    let want = if asked == 0 { available } else { asked };
+    if want == 0 || (asked != 0 && reserved >= asked) {
+        return;
+    }
+    let asks = RESERVE_ASKS.fetch_add(1, Relaxed);
+    if asked != 0 && (asks % 10 != 0 || asks > 200) {
+        return;
+    }
+    let held = crate::host::host().is_some_and(|h| h.reserve_video_memory(want));
+    if asked == 0 {
+        if held {
+            RESERVED.store(want, Relaxed);
+            tracing::info!(
+                "card memory: {} MB reserved for when the game is not in front (LARP_CARD_RESERVE=0: none)",
+                want >> 20
+            );
+        } else {
+            // Not asked again: the system refuses reservations here.
+            RESERVED.store(u64::MAX, Relaxed);
+            tracing::info!("card memory: the system refused a reservation of {} MB", want >> 20);
+        }
+    }
+}
+
+/// The least of the PC's shared memory in use beyond the layer's own
+/// there, and how far over it the use stood when last said.
+static MOVED_LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static MOVED_SAID: AtomicU64 = AtomicU64::new(0);
+/// The step of [`MOVED_SAID`].
+const MOVED_STEP: u64 = 256 << 20;
+
+/// Once a second, with the system's figures (`Host::video_memory_groups`)
+/// and the bytes the layer itself keeps in the PC's memory: reserves
+/// ([`reserve`]) and watches what the system moved off the card. The PC's
+/// shared memory in use beyond the layer's own is the driver's and what
+/// the system moved out; when that rises by [`MOVED_STEP`] over its least
+/// it is said (and when it comes back). True: the account's line is due
+/// now (a move, or the window's change of [`front`]).
+pub(crate) fn second(groups: Option<[[u64; 4]; 2]>, own_in_pc: u64) -> bool {
+    let asked = LINE_ASKED.swap(false, Relaxed);
+    let Some([own, shared]) = groups else {
+        return asked;
+    };
+    reserve(own);
+    let beyond = shared[1].saturating_sub(own_in_pc);
+    let least = MOVED_LEAST.fetch_min(beyond, Relaxed).min(beyond);
+    let over = beyond - least;
+    let said = MOVED_SAID.load(Relaxed);
+    let front = if FRONT.load(Relaxed) { "in front" } else { "not in front" };
+    if over >= said + MOVED_STEP {
+        MOVED_SAID.store(over, Relaxed);
+        tracing::warn!(
+            "card memory: the system moved about {} MB of the game's off the card into the PC's memory (every frame \
+             reads it over the bus: the card's time a frame rises); the card's own in use {} MB of a budget of {} MB, \
+             the PC's shared {} MB; the game is {front}; streamed textures {} of {} levels below{}",
+            over >> 20,
+            own[1] >> 20,
+            own[0] >> 20,
+            shared[1] >> 20,
+            texture_drop(),
+            MOST_PRESSURE_DROP,
+            if crate::dlssfg::generated_each() > 0 {
+                "; frame generation is on and takes up to 1 GB of the card: off, it frees that"
+            } else {
+                ""
+            }
+        );
+        return true;
+    }
+    if said != 0 && over + MOVED_STEP <= said {
+        MOVED_SAID.store(over, Relaxed);
+        tracing::info!(
+            "card memory: {} MB of what the system had moved off the card is back ({} MB still out); the card's own \
+             in use {} MB of a budget of {} MB; the game is {front}",
+            (said - over) >> 20,
+            over >> 20,
+            own[1] >> 20,
+            own[0] >> 20
+        );
+        return true;
+    }
+    asked
 }
 
 #[cfg(test)]

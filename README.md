@@ -60,13 +60,15 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
 - **[vodka](https://github.com/skuza-oss/vodka)** by skuza-oss and its contributors (GPL-3.0), another fork of
   the same base: 13 of its hand-written replacement shaders and its ray-tracing structure mark, its heap-pass and
   bind-path savings, the launcher's PC checks, and its fixes for XMA decoding, Windows 10 power throttling,
-  pipelines kept at exit, the stream budget, borderless letterboxing, HDR, mods and touchpad (ported by hand, each
+  pipelines kept at exit, the stream budget, borderless letterboxing, HDR, mods, touchpad and the passenger seat's
+  mouse buttons (ported by hand, each
   commit names its source). Its choice of **[mimalloc](https://github.com/microsoft/mimalloc)** (Microsoft, MIT) as
   the allocator is taken too.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only) was used as a reference for
   how the same title behaves under another layer. Fixes inspired by it were written anew.
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its contributors (GPL-3.0) is the source of
-  the mouse and keyboard support: the bindings, the 1:1 look hook and the map and menu hooks.
+  the mouse and keyboard support: the bindings, the 1:1 look hook, the map and menu hooks and the passenger
+  seat's mouse buttons.
 - **[iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue)** by neverresetbr (commit `2cee0d1`; no
   licence published, use accepted by the maintainer on 28 November 2026) is the design of the PC key icons. The
   icons are made on the player's PC from their own game files (`larp pc-icons`); none are in this repository.

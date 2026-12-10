@@ -103,6 +103,10 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 /// then took only the counts since the first, and the turn came out uneven
 /// (user, 2026-12-08: "the mouse camera feels weird").
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// When the title's look last ran at all (µs since start; 0: never), for the
+/// mouse-and-keyboard diagnostics: a look that runs while the layer reads a
+/// menu is the title in play.
+static LOOK_RAN_US: AtomicU64 = AtomicU64::new(0);
 static LATCH: std::sync::Mutex<(usize, u64, i32, i32, Option<u32>)> = std::sync::Mutex::new((0, 0, 0, 0, None));
 /// Second-camera looks since the last count line: within [`BLEND_US`]; later
 /// but in the same frame (shared by the engine clock, split by the window
@@ -263,6 +267,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    LOOK_RAN_US.store(now_us(), Ordering::Relaxed);
     if ON_STICK.load(Ordering::Relaxed) {
         // The camera holds: no mouse, and none of the stick the mouse moves now.
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -418,6 +423,12 @@ pub fn add_script_counts(dx: i32, dy: i32) {
     if (dx != 0 || dy != 0) && !ON_STICK.load(Ordering::Relaxed) {
         vehicle::note_mouse_motion();
     }
+}
+
+/// How long ago (ms) the title's look last ran; `None`: never (or no hook).
+pub fn look_ran_ms_ago() -> Option<u64> {
+    let at = LOOK_RAN_US.load(Ordering::Relaxed);
+    (at != 0).then(|| now_us().saturating_sub(at) / 1000)
 }
 
 /// Whether the mouse is captured for the look now.

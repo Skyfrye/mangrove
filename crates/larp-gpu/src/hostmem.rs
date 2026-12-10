@@ -385,6 +385,8 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
+/// How often it is written at INFO where `LARP_MEM_LOG` is not set.
+const EVERY_UNASKED: Duration = Duration::from_secs(60);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -393,11 +395,15 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// `LARP_MEM_LOG`: emit the host-memory pool breakdown at `INFO` level every
-/// `n` seconds (`1` = 30 s, `<n>` = `n.max(5)` s; unset or `0` = DEBUG-only).
+/// `n` seconds (`1` = 30 s, `<n>` = `n.max(5)` s; `0` = DEBUG-only). Unset:
+/// every [`EVERY_UNASKED`], so a tester's log has where the card's memory
+/// went.
 fn info_every_ms() -> Option<u64> {
     static CADENCE: OnceLock<Option<u64>> = OnceLock::new();
     *CADENCE.get_or_init(|| {
-        let v = std::env::var("LARP_MEM_LOG").ok()?;
+        let Ok(v) = std::env::var("LARP_MEM_LOG") else {
+            return Some(EVERY_UNASKED.as_millis() as u64);
+        };
         let n = v.trim().parse::<u64>().ok()?;
         if n == 0 {
             return None;
@@ -413,21 +419,25 @@ fn info_every_ms() -> Option<u64> {
 pub(crate) fn second() {
     let info_ms = info_every_ms();
     let debug_on = tracing::enabled!(tracing::Level::DEBUG);
-    if info_ms.is_none() && !debug_on {
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    // The reservation and the watch of what the system moved off the card
+    // (`crate::cardmem::second`): a move, or the window going out of front
+    // or coming back, writes the line at once and at INFO.
+    let asked = crate::cardmem::second(groups, self::now().total(Place::Pc));
+    if info_ms.is_none() && !debug_on && !asked {
         return;
     }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     let cadence = info_ms.unwrap_or(EVERY.as_millis() as u64);
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + cadence {
+    if !passed && !asked && now < WRITTEN.load(Ordering::Relaxed) + cadence {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed, info_ms.is_some());
+    line(groups, passed, info_ms.is_some() || asked || passed);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

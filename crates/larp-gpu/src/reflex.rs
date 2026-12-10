@@ -151,9 +151,24 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode to give the driver: the one asked for, and on at the least
+/// while DLSS generates frames. DLSS-G takes no frame with Reflex off
+/// (`eDLSSGStatusFailReflexNotDetectedAtRuntime`, "sl.reflex must be
+/// enabled and active"): with the mode off by default since 12-09, a
+/// tester's frame generation reported that status on two frames of three
+/// (12-10).
+fn wanted() -> u8 {
+    let asked = WANTED.load(Relaxed);
+    if asked == Mode::Off as u8 && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)) {
+        Mode::On as u8
+    } else {
+        asked
+    }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -176,7 +191,7 @@ enum Backend {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
