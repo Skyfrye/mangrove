@@ -347,6 +347,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 },
             },
         },
+        // desktop (or 0), or hertz.
+        Target::RefreshRate => match text.trim() {
+            t if t.eq_ignore_ascii_case("desktop") || t == "0" => Some(0.0),
+            t => match t.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == ' ').parse::<u32>() {
+                Ok(n) if (24..=1000).contains(&n) => Some(f64::from(n)),
+                _ => None,
+            },
+        },
         // On or off, or 1 / 0.
         Target::DepthOfField => match text.trim() {
             "0" => Some(0.0),
@@ -390,6 +398,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::DepthOfField => larp_gpu::pipeline::set_depth_of_field(value == Some(1.0)),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
+        Target::RefreshRate => crate::refresh::ask(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => {}
     }
 }
@@ -406,6 +415,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DepthOfField => larp_gpu::pipeline::depth_of_field_status(),
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
+        Target::RefreshRate => crate::refresh::status(),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => String::new(),
     }
 }
@@ -949,7 +959,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DepthOfField
-            | Target::DlssPreset => None,
+            | Target::DlssPreset
+            | Target::RefreshRate => None,
         }
     }
 }
@@ -984,7 +995,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DepthOfField
-            | Target::DlssPreset => {}
+            | Target::DlssPreset
+            | Target::RefreshRate => {}
         }
     }
 }

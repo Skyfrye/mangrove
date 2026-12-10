@@ -621,6 +621,101 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// [`unwind_into`] for a sampled thread (`LARP_PROFILE`), which may be
+/// anywhere: each step is checked before the unwinder reads the stack by
+/// it, as a wrong one faulted inside `RtlVirtualUnwind` (reading 0xfd,
+/// 12-10): a function entry must cover the address, in its image, with its
+/// unwind data inside the image; an address without one is taken as a
+/// leaf's only at the first frame, and a return address found so must
+/// follow a call; the stack pointer must rise inside the stack. It stops at
+/// the first step that fails.
+pub(crate) fn unwind_sampled(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut header = null_mut();
+        // SAFETY: a lookup of the image holding an address, if any.
+        let base = unsafe { RtlPcToFileHeader(context.Rip as *const _, &mut header) } as usize;
+        if base == 0 {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            if frames.len() > 1 {
+                break;
+            }
+            // SAFETY: `rsp` is inside this thread's stack.
+            let rip = unsafe { (rsp as *const u64).read() };
+            if !after_call(rip) {
+                break;
+            }
+            context.Rip = rip;
+            context.Rsp += 8;
+        } else {
+            // SAFETY: an entry the lookup returned, three words.
+            let (begin, end, data) = unsafe { ((*entry).BeginAddress, (*entry).EndAddress, (*entry).Anonymous.UnwindData) };
+            let rva = (context.Rip as usize).wrapping_sub(image as usize);
+            let size = image_size(image as usize);
+            if image as usize != base || !(begin as usize <= rva && rva < end as usize) || data as usize + 4 > size {
+                break;
+            }
+            let (mut handler_data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`, checked above; the context
+            // is our copy.
+            unsafe {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, context, &mut handler_data, &mut frame, null_mut())
+            };
+            if (context.Rsp as usize) <= rsp || context.Rsp as usize + 8 > high {
+                break;
+            }
+        }
+        if context.Rip == 0 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
+/// The image's size by its headers (0 if they do not read as an image's).
+fn image_size(base: usize) -> usize {
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: the headers of a loaded image (`RtlLookupFunctionEntry`'s base).
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5a4d {
+            return 0;
+        }
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        if (nt as *const u32).read_unaligned() != 0x4550 {
+            return 0;
+        }
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
+/// Whether `rip` is in a loaded image, right after a call instruction
+/// (`call rel32`, or a `call` through a register or memory, `FF /2`).
+fn after_call(rip: u64) -> bool {
+    let mut header = null_mut();
+    // SAFETY: a lookup of the image holding an address, if any.
+    let base = unsafe { RtlPcToFileHeader(rip as *const _, &mut header) } as usize;
+    let at = rip as usize;
+    if base == 0 || at < base + 0x1000 || at >= base + image_size(base) {
+        return false;
+    }
+    // SAFETY: the 7 bytes before `rip`, inside its image past the headers.
+    let b = unsafe { ((at - 7) as *const [u8; 7]).read_unaligned() };
+    b[2] == 0xe8 || (0..6).any(|k| b[k] == 0xff && (b[k + 1] >> 3) & 7 == 2 && 7 - k >= 2)
+}
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn RtlPcToFileHeader(pc: *const core::ffi::c_void, base: *mut *mut core::ffi::c_void) -> *mut core::ffi::c_void;

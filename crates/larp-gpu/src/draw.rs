@@ -1150,7 +1150,9 @@ fn probe_no_draws() -> bool {
 fn table_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_TABLE_LAZY").map_or(true, |v| v.trim() != "0");
+        // Off by default since 12-10: with DLSS frame generation the user saw blinking textures and shadows and
+        // a black bar for a second (fg60); off (fglazy0) cleared them, 26.9 ms against 27.0 ms. =1 turns it on.
+        let on = std::env::var("LARP_TABLE_LAZY").map_or(false, |v| v.trim() == "1");
         if on {
             tracing::info!(
                 "LARP_TABLE_LAZY=1: a table list's build leaves the entries its stage does not read for their first read \
@@ -3841,6 +3843,10 @@ impl State {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         self.targets_viewed(list);
+        // The colour before transparency, for DLSS Ray Reconstruction.
+        if self.targets.len() == 1 && self.depth != 0 && crate::rr::taking_before_transparency() {
+            crate::rr::before_transparency(list, self.targets[0], self.depth);
+        }
     }
 
     /// The targets the title set last, set on `list`: host views of the
@@ -4302,7 +4308,7 @@ impl State {
         { let _s = crate::submitzones::slow("prepare: targets_used"); self.targets_used(list); }
         // The G-buffer's targets, for DLSS Ray Reconstruction's guides.
         if crate::pipeline::rr_role(self.pipeline as This) == crate::rr::GBUFFER {
-            crate::rr::gbuffer_drawn(&self.target_views);
+            crate::rr::gbuffer_drawn(&self.target_views, self.depth);
         }
         #[cfg(feature = "diagnostics")]
         {

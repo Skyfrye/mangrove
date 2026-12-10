@@ -16,6 +16,7 @@ pub mod modules;
 pub mod mouselook;
 mod registry;
 pub mod rainrange;
+pub mod refresh;
 pub mod runtime;
 pub mod settings;
 

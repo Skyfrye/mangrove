@@ -76,7 +76,9 @@
 //! answers then ([`start`]); each by its own switch (`LARP_DLSS_RR_RAW_*`,
 //! [`RAW`]):
 //!
-//! - `reflections` (held by default): `CS_TemporalResolve2_Opaque`
+//! - `reflections` (kept by default since 12-10: held, fewer samples
+//!   reached Ray Reconstruction and motion showed more artifacts):
+//!   `CS_TemporalResolve2_Opaque`
 //!   (`71883e40620a567a`): the opaque reflections become a 5x5
 //!   distance-weighted mean of this frame's traced and screen-space samples.
 //! - `glass` (kept by default): `CS_TemporalResolve1_Alpha`
@@ -176,7 +178,11 @@ const RAW: [Raw; 4] = [
         program: REFLECTIONS_RESOLVE,
         title: "CS_TemporalResolve2_Opaque",
         hold: "0_1032@628=0",
-        default: true,
+        // Kept since 12-10: held, Ray Reconstruction got this frame's
+        // samples alone (a quarter of the pixels traced, on a
+        // checkerboard) and showed more ghosting and artifacts in motion
+        // (walks rrd50/rrhit0 against rrnone50, the user's eyes).
+        default: false,
     },
     Raw {
         name: "glass",
@@ -523,9 +529,12 @@ static LAST_NOTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// moves, and a set of three after it, before the upscale the guides are
 /// made at; held to this frame alone, the guides could take the three's
 /// (its first two targets are the six's, its third an `R16G16_FLOAT`).
-pub(crate) fn gbuffer_drawn(views: &[RtvRecord]) {
+pub(crate) fn gbuffer_drawn(views: &[RtvRecord], depth: usize) {
     if views.len() < 3 || views[0].resource.is_null() {
         return;
+    }
+    if views.len() >= 6 && depth != 0 {
+        GBUFFER_DEPTH.store(depth, Relaxed);
     }
     let frame = crate::frame::current();
     let key = [frame, views[0].resource as u64, views.len() as u64];
@@ -1542,6 +1551,176 @@ pub(crate) fn status_elsewhere() -> String {
 /// Guide passes that had the G-buffer, since the start.
 static WITH_GBUFFER_EVER: AtomicU64 = AtomicU64::new(0);
 
+// The colour before transparency (`DLSSD.ColorBeforeTransparency`, with
+// the upscaler's colour as `DLSSD.ColorAfterTransparency`), after
+// rickestrickster/larp's `dlssrr.rs` (GPL; its `snapshot_before_transparency`):
+// what glass, particles and other forward draws add over the lit opaque
+// scene is told apart, so Ray Reconstruction does not take them into the
+// history of the surfaces behind (ghosting and smears in motion). Taken by
+// a copy of the title's colour target at the first draw after an
+// evaluation that sets a single target with the G-buffer's depth (the
+// title's forward and transparent passes; its deferred programs set six
+// and its lighting is compute). Bound only where the copy's texture is the
+// one the upscaler is given as its colour. Off by default
+// (`LARP_DLSS_RR_TRANSPARENCY=1` on): in rrbt50 (12-10) 40-80 % of the
+// evaluations found a copy, and the copy is not tied to the evaluation's
+// own frame (the recording threads can take the next frame's first); it
+// wants a frame match before it is on.
+
+/// The G-buffer's depth (the title's resource) of its main set of six.
+static GBUFFER_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// Set at each evaluation: the next single-target draw with the G-buffer's
+/// depth is copied.
+static BEFORE_ARMED: AtomicBool = AtomicBool::new(false);
+/// The last copy: the host texture it was taken from (raw) and ours.
+static BEFORE_TAKEN: Mutex<Option<(usize, ID3D12Resource)>> = Mutex::new(None);
+/// Our textures (two, taken in turn), by the size and format they were made for.
+static BEFORE_POOL: Mutex<Option<(u64, u32, i32, [ID3D12Resource; 2])>> = Mutex::new(None);
+static BEFORE_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Copies taken, bound at an evaluation, and evaluations without one (or
+/// with one of another texture).
+static BEFORE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn before_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| var("LARP_DLSS_RR_TRANSPARENCY").and_then(|v| parse_switch(&v)).unwrap_or(false))
+}
+
+/// Whether a draw setting a single target with a depth should be offered
+/// to [`before_transparency`] (one load; true only while Ray
+/// Reconstruction evaluates).
+#[inline]
+pub(crate) fn taking_before_transparency() -> bool {
+    BEFORE_ARMED.load(Relaxed)
+}
+
+/// The title set `color` (its resource) as its only target with `depth`:
+/// the first such set with the G-buffer's depth after an evaluation is
+/// copied into a texture of ours, recorded here in `list`.
+pub(crate) fn before_transparency(list: &HostList, color: usize, depth: usize) {
+    use windows::core::Interface;
+    if depth != GBUFFER_DEPTH.load(Relaxed) {
+        return;
+    }
+    let Some(texture) = crate::resource::host_resource(color as This) else { return };
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let format = match desc.Format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        _ => return,
+    };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1
+        || desc.SampleDesc.Count != 1
+    {
+        return;
+    }
+    let Some(host_texture) = crate::resource::host_copy(color as This) else { return };
+    let Some(layout) = list
+        .stated_layout(&host_texture)
+        .or_else(|| list.layout_of_now(&host_texture, 0))
+        .filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED)
+    else {
+        return;
+    };
+    // One copy for each evaluation.
+    if !BEFORE_ARMED.swap(false, Relaxed) {
+        return;
+    }
+    let Some(device) = crate::host::host().map(|h| &h.device) else { return };
+    let snap = {
+        let mut pool = BEFORE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.as_ref().is_none_or(|p| (p.0, p.1, p.2) != (desc.Width, desc.Height, format.0)) {
+            let size = [desc.Width as u32, desc.Height];
+            let made = (|| Some([0, 1].map(|_| copy_texture(device, size, format)).into_iter().collect::<Option<Vec<_>>>()?))();
+            let Some(made) = made.and_then(|v| <[ID3D12Resource; 2]>::try_from(v).ok()) else { return };
+            *pool = Some((desc.Width, desc.Height, format.0, made));
+        }
+        let at = BEFORE_NEXT.fetch_add(1, Relaxed) % 2;
+        pool.as_ref().map(|p| p.3[at].clone())
+    };
+    let Some(snap) = snap else { return };
+    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [into, out] = crate::barriers::copied_into(&snap);
+    crate::barriers::record_textures(&list.list, &[to, into]);
+    // SAFETY: an open list; the source in a copy-source layout, ours a copy's
+    // destination; same size, one level, formats of one family.
+    unsafe { list.list.CopyResource(&snap, texture) };
+    crate::barriers::record_textures(&list.list, &[back, out]);
+    list.keep(&snap);
+    list.hold(Box::new(host_texture));
+    *BEFORE_TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((texture.as_raw() as usize, snap));
+    if BEFORE_COUNTS[0].fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            size = format_args!("{}x{}", desc.Width, desc.Height),
+            format = desc.Format.0,
+            "DLSS Ray Reconstruction: the colour before transparency taken (the first draw with one target and \
+             the G-buffer's depth after an evaluation)"
+        );
+    }
+}
+
+/// At an evaluation with `color` (the host texture, raw) as its colour:
+/// the copy taken before transparency if it is of that texture. Arms the
+/// next copy.
+pub(crate) fn before_transparency_for(color: *mut core::ffi::c_void) -> Option<ID3D12Resource> {
+    if !before_wanted() {
+        return None;
+    }
+    BEFORE_ARMED.store(true, Relaxed);
+    let taken = BEFORE_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match taken {
+        Some((source, snap)) if source == color as usize => {
+            if BEFORE_COUNTS[1].fetch_add(1, Relaxed) == 0 {
+                tracing::info!("DLSS Ray Reconstruction: the colour before transparency given (DLSSD.ColorBeforeTransparency)");
+            }
+            Some(snap)
+        }
+        other => {
+            if BEFORE_COUNTS[2].fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    copied_from_another = other.is_some(),
+                    "DLSS Ray Reconstruction: an evaluation without the colour before transparency (said once; counted)"
+                );
+            }
+            None
+        }
+    }
+}
+
+fn copy_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(size[0].max(1)),
+        Height: size[1].max(1),
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture, in the common layout.
+    let result = unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    match (result, made) {
+        (Ok(()), Some(t)) => {
+            crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &t);
+            Some(t)
+        }
+        (result, _) => {
+            tracing::warn!("DLSS Ray Reconstruction: no texture for the colour before transparency ({result:?})");
+            None
+        }
+    }
+}
+
 /// The report's line (diagnostics builds), once guides were made.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
@@ -1589,6 +1768,7 @@ fn note_progress() {
         hit_lag = ?HIT_LAG.each_ref().map(take),
         glass_passes = take(&GLASS_PASSES),
         with_glass = take(&WITH_GLASS),
+        before_transparency_taken_given_missed = ?BEFORE_COUNTS.each_ref().map(take),
         "DLSS Ray Reconstruction: since the last such line"
     );
 }
@@ -1611,7 +1791,7 @@ mod tests {
     #[test]
     fn raw_switches() {
         let none = |_: &str| None;
-        assert_eq!(raw_from(None, none), [true, false, false, false]);
+        assert_eq!(raw_from(None, none), [false; 4]);
         assert_eq!(raw_from(Some("all"), none), [true; 4]);
         assert_eq!(raw_from(Some("none"), none), [false; 4]);
         assert_eq!(raw_from(Some("gi, glass"), none), [false, true, true, false]);

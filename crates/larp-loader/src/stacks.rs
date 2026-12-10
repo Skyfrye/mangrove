@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, THREAD_SET_INFORMATION, GetThreadDescription, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_sampled};
 
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now). Also starts the
@@ -173,7 +173,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             return (frames, (info.priority, info.base_priority));
         }
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            unwind_sampled(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }

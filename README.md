@@ -54,6 +54,8 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
   the vehicle seat reading.
 - **[protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod)** by Sweet-Victory
   (GPL-3.0-or-later), built in from its source as `crates/larp-protagonist-swap`, with the names it credits.
+- **[larp](https://github.com/rickestrickster/larp)** by rickestrickster (GPL): the DLSS Ray Reconstruction
+  colour-before-transparency input (off by default) and keeping the title's reflection denoiser under it.
 - **[Kerosene](https://github.com/ACDevkit/Kerosene)** by ACDevkit (MIT) and
   **[first-person-native](https://github.com/ChuangHoward902/first-person-native)** by ChuangHoward902 (MIT): the
   camera fields and the call behind first person.

@@ -414,6 +414,31 @@ pub(crate) fn written_by_compute(texture: &ID3D12Resource) -> [Texture; 2] {
     ]
 }
 
+/// The two barriers around a copy into `texture` (ours, resting in the
+/// common layout): to the copy's destination and back.
+pub(crate) fn copied_into(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    [
+        Texture {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+            layout: [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COPY_DEST, ACCESS_COMMON],
+            layout: [LAYOUT_COPY_DEST, LAYOUT_COMMON],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    ]
+}
+
 /// The two barriers around a compute pass of the layer's that writes the
 /// first subresource of `texture` where it stands in the unordered access
 /// layout (the title's upscaler output, written by NGX just before): what

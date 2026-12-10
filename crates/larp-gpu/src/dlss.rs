@@ -1602,6 +1602,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // The card's time of NGX's passes (its evaluation, and a feature made
+        // on this list) in a stretch of its own: unmarked, it went to the
+        // title's dispatch ahead of it. On 12-10 the ~0.7 ms of CS_MainBlur
+        // (03c01507) in LARP_CARD_TIMES was DLSS's 14 passes; the blur's own
+        // dispatch is ~30 us in Nsight.
+        crate::cardzones::mark(list, 0x4e47_5845_0000_0003, || std::borrow::Cow::Borrowed("layer: DLSS (NGX) evaluation"));
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // Ray Reconstruction where the context was made for it, until it is
@@ -1697,6 +1703,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"GBuffer.Normals", g.normals.as_raw());
                 map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
                 map.set_resource(c"DLSSD.SpecularHitDistance", g.hit.as_ref().map_or(std::ptr::null_mut(), |h| h.as_raw()));
+                // The colour before transparency, where taken (`crate::rr`).
+                let before = crate::rr::before_transparency_for(color);
+                map.set_resource(c"DLSSD.ColorBeforeTransparency", before.as_ref().map_or(std::ptr::null_mut(), |b| b.as_raw()));
+                map.set_resource(c"DLSSD.ColorAfterTransparency", if before.is_some() { color } else { std::ptr::null_mut() });
+                if let Some(b) = &before {
+                    list.keep(b);
+                }
                 for base in [
                     c"DLSS.Input.DiffuseAlbedo.Subrect.Base.X",
                     c"DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",

@@ -3,9 +3,11 @@
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
-container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
-names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
+container in place of the translator's code for that program. The program carries the set its build compiled
+(`apps/larp/build.rs`) and uses it unless `LARP_SHADER_REPLACE=<folder, as a Windows path>` names a folder
+(`0` for none); a program built without these sources looks for `shader-replace` beside it, in `bin\` beside it,
+or at the build tree's `target\shader-replace`. The mechanism, the lookup and what it checks:
+`crates/larp-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
@@ -261,7 +263,11 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 
 The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
 and `.interface` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
-dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
+dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. The
+program carries those files (each made from a source here; one left behind by a removed source is not), so a
+distribution needs no folder of them. A named folder is told against the carried set: a line for each
+file that differs, is missing or is not in the set (another build's, or a diagnostics build's with other
+defines), and one in all. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
 reflection stripped). A container compiled without
@@ -270,8 +276,9 @@ log line.
 
 ## What the log says
 
-- `shader replacements` with the folder, the usable files, those with declared structure views, those with an
-  interface (`with_interface`) and the refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
+- `shader replacements: <n> files read from <source>` (the program's own set, built in, or the folder and
+  whether `LARP_SHADER_REPLACE` named it), the usable files, those with declared structure views, those with an
+  interface (`with_interface`) and the refused files, at the start; before it, `shader replacement refused: <why>` for each file that is
   misnamed, not a DXIL container, of another stage than its name, or carries a root signature, and for each
   declaration refused.
 - `shader replaced` per program: hash, stage, file, size, `blake3` (of the bytes used), `vkd3d_hash` (the

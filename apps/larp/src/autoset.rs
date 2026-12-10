@@ -95,6 +95,13 @@ pub static RULES: &[Rule] = &[
         source: "runs sm1-sm4 11-28 (0-2 frames over 150 ms against 20-116)",
     },
     Rule {
+        id: "long-frame-stacks",
+        when: &[],
+        then: Then::Switch("LARP_STALL_MS", "70"),
+        why: "every thread's stack in the log when an in-world frame runs 70 ms (16 at most a run): a tester's               once-a-second 80 ms hitch since build 22 does not happen here, so the log has to say what it is",
+        source: "tester log build 29 12-10 (9950X3D, 240 Hz, DLSS frame generation); fps-loop NOTES 12-10 16:40",
+    },
+    Rule {
         id: "textures-s-6gb",
         when: &[If::SeriesS, If::CardMbAtMost(6656)],
         then: Then::Setting("texture_detail", "2"),
@@ -434,7 +441,7 @@ mod tests {
     #[test]
     fn every_pc_gets_the_standing_switches() {
         let d = decide(&Scan::default(), false, &Player::default());
-        assert_eq!(d.switches, vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2")]);
+        assert_eq!(d.switches, vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70")]);
         assert!(has(&d, "auto: LARP_D3D12_DRED=faults because"));
     }
 
@@ -455,7 +462,7 @@ mod tests {
         let mut player = Player::default();
         player.add("LARP_D3D12_DRED", "1", "the environment");
         let d = decide(&Scan::default(), false, &player);
-        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2")]);
+        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70")]);
         assert!(has(&d, "auto: LARP_D3D12_DRED left to the player: the environment has LARP_D3D12_DRED=1"));
     }
 
@@ -522,6 +529,6 @@ mod tests {
 
     #[test]
     fn rule_names_are_the_switches_and_the_settings_variables() {
-        assert_eq!(rule_names(), vec!["LARP_D3D12_DRED", "LARP_SECTION_MB", "LARP_TEXTURE_DETAIL"]);
+        assert_eq!(rule_names(), vec!["LARP_D3D12_DRED", "LARP_SECTION_MB", "LARP_STALL_MS", "LARP_TEXTURE_DETAIL"]);
     }
 }

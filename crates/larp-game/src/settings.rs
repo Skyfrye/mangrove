@@ -53,6 +53,9 @@ pub enum Target {
     /// DLSS's model (`larp_gpu::dlss` `ask_preset`): 0 by card, else a
     /// preset's number (E 5, J 10, K 11, L 12, M 13).
     DlssPreset,
+    /// The display's refresh rate for this run (`larp_hle::refresh`): 0
+    /// the desktop's own, else hertz.
+    RefreshRate,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -80,6 +83,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::DepthOfField => Some("off"),
             Target::DlssPreset => Some("auto"),
+            Target::RefreshRate => Some("the desktop's own"),
         }
     }
 
@@ -96,7 +100,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DepthOfField
-            | Target::DlssPreset => false,
+            | Target::DlssPreset
+            | Target::RefreshRate => false,
         }
     }
 }
@@ -697,6 +702,25 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("console", 0.0), c("high", 1.0), c("ultra", 2.0)],
         when: When::Reset,
         env: Some("LARP_RT_QUALITY"),
+    },
+    Setting {
+        key: "refresh_rate",
+        page: Page::Picture,
+        label: "Refresh rate",
+        about: "The display's refresh rate while the game runs (the desktop's own comes back when it ends). Without G-SYNC or VRR active each frame stays up a whole number of refreshes: pick a rate the frame rate divides evenly (120 Hz with a 40 or 60 cap, 144 Hz with 48 or 72) for even motion; at a rate it does not divide, frames alternate between longer and shorter and camera turns judder. A rate the display does not list takes the nearest it does.",
+        target: Target::RefreshRate,
+        choices: &[
+            c("desktop", 0.0),
+            c("60", 60.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("170", 170.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_REFRESH_RATE"),
     },
     Setting {
         key: "sync_interval",
