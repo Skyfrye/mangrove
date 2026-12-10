@@ -25,6 +25,9 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod prime;
+pub(crate) use prime::Prime;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -1652,6 +1655,11 @@ thread_local! {
 /// recording threads busy than alone). The binds' line is said once in
 /// 2^21 binds, as before.
 fn cbv_count(which: usize) {
+    // (12-10 profile: the count cost 0.5-0.7% of the recording threads'
+    // time; kept for diagnostic builds.)
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     CBV_COUNTS.with(|c| {
         let mut n = c.get();
         n[which] += 1;
@@ -3227,6 +3235,31 @@ mod names_the_same_tests {
     }
 }
 
+/// The view and sampler heaps among `heaps`, by kind ([`State::set_heaps`]).
+pub(crate) fn heaps_of(heaps: &[This]) -> [usize; 2] {
+    let mut sorted = [0; 2];
+    for &h in heaps {
+        if !h.is_null() {
+            let samplers = crate::descriptor::heap(h).samplers();
+            sorted[usize::from(samplers)] = h as usize;
+        }
+    }
+    sorted
+}
+
+/// The render target views recorded at `handles`, those there are, into `out`.
+pub(crate) fn target_records(handles: &[u64], out: &mut Vec<crate::descriptor::RtvRecord>) {
+    for &h in handles {
+        match crate::descriptor::rtv_record(h) {
+            Some(record) => out.push(record),
+            None => once!(
+                handle = format_args!("{h:#x}"),
+                "render target: no recorded view"
+            ),
+        }
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -3578,13 +3611,12 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        for &h in heaps {
-            if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
-            }
-        }
+        self.heaps = heaps_of(heaps);
+    }
+
+    /// [`State::set_heaps`] with the heaps already sorted ([`heaps_of`]).
+    pub(crate) fn set_heaps_sorted(&mut self, heaps: [usize; 2]) {
+        self.heaps = heaps;
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -3605,13 +3637,20 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`State::set_table`] with the calling thread's note of its last fill
+    /// already taken (`crate::tablefill::noted`, a thread's own): for a bind
+    /// recorded on another thread than the title's (`crate::list` `defer`).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -3705,16 +3744,37 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target: no recorded view"
-                ),
-            }
-        }
+        target_records(handles, &mut self.target_views);
         self.depth_view = crate::descriptor::dsv_record(depth);
+        self.targets_recorded(list);
+    }
+
+    /// [`State::set_targets`] with the views the handles named when the title
+    /// set them, read then ([`target_records`]): the title may write other
+    /// views at those handles before a later thread records the set
+    /// (`crate::list` `defer`).
+    pub(crate) fn set_targets_records(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        depth: u64,
+        views: &[crate::descriptor::RtvRecord],
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        self.target_views.extend_from_slice(views);
+        self.depth_view = depth_view;
+        self.targets_recorded(list);
+    }
+
+    fn targets_recorded(&mut self, list: &HostList) {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }

@@ -581,8 +581,19 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             break;
         }
         let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        // Only in a loaded image: an address outside one (a thunk of ours, or
+        // a word of the stack that was no return address) is not looked up
+        // in the dynamic function tables, whose lookup faulted for one under
+        // LARP_PROFILE (12-10).
+        let mut header = null_mut();
+        // SAFETY: a lookup of the image holding an address, if any.
+        let in_image = !unsafe { RtlPcToFileHeader(context.Rip as *const _, &mut header) }.is_null();
+        let entry = if in_image {
+            // SAFETY: looks up the function table entry covering `Rip`, if any.
+            unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) }
+        } else {
+            null_mut()
+        };
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
@@ -608,6 +619,11 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlPcToFileHeader(pc: *const core::ffi::c_void, base: *mut *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
 /// `module+rva`, or the bare address.

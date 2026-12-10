@@ -1341,6 +1341,68 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
+/// A barrier call of the title's copied whole when it was made, for a
+/// recording later on another thread (`crate::list` `defer`): the title
+/// builds its groups in memory of its own that it reuses.
+pub(crate) struct OwnedGroups {
+    /// The call's group count, and whether its groups were unreadable (null
+    /// or too many: read as a full barrier, as [`read`] reads them).
+    count: u32,
+    unreadable: bool,
+    /// Each group's type and count, and where its records lie in `words`
+    /// (none: unreadable records, read as a full barrier).
+    groups: Vec<(u32, u32, Option<usize>)>,
+    words: Vec<u64>,
+}
+
+/// Copies the title's barrier call `(count, groups)` ([`OwnedGroups`]).
+pub(crate) fn own_groups(count: u32, groups: *const u8) -> OwnedGroups {
+    let mut owned = OwnedGroups { count, unreadable: false, groups: Vec::new(), words: Vec::new() };
+    if groups.is_null() || count > MOST_GROUPS {
+        owned.unreadable = true;
+        return owned;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    owned.groups.reserve(groups.len());
+    for g in groups {
+        let size = match g.kind {
+            GROUP_BUFFER => size_of::<BufferRecord>(),
+            GROUP_TEXTURE => size_of::<TextureRecord>(),
+            _ => 0,
+        };
+        if g.records.is_null() || g.count == 0 || g.count > MOST_RECORDS || size == 0 {
+            owned.groups.push((g.kind, g.count, None));
+            continue;
+        }
+        let bytes = size * g.count as usize;
+        let at = owned.words.len();
+        owned.words.resize(at + bytes.div_ceil(8), 0);
+        // SAFETY: the group holds `count` records of `size` bytes; the
+        // words were just made room for.
+        unsafe { std::ptr::copy_nonoverlapping(g.records, owned.words[at..].as_mut_ptr().cast::<u8>(), bytes) };
+        owned.groups.push((g.kind, g.count, Some(at)));
+    }
+    owned
+}
+
+/// [`title_groups`] of a copied call.
+pub(crate) fn title_groups_owned(list: &HostList, owned: &OwnedGroups) -> bool {
+    if owned.unreadable {
+        return title_groups(list, owned.count, std::ptr::null());
+    }
+    let groups: Vec<Group> = owned
+        .groups
+        .iter()
+        .map(|&(kind, count, at)| Group {
+            kind,
+            count,
+            records: at.map_or(std::ptr::null(), |at| owned.words[at..].as_ptr().cast()),
+        })
+        .collect();
+    title_groups(list, groups.len() as u32, groups.as_ptr().cast())
+}
+
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
 /// `resource` from state `before` to `after`, of one subresource or all
 /// (`u32::MAX`): the texture barrier between the layouts the specification

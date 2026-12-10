@@ -189,7 +189,7 @@ fn free_gb(path: &Path) -> Option<f64> {
 }
 
 /// NVIDIA's version (572.16) from the user-mode driver's (32.0.15.7216).
-fn nvidia_version(umd: u64) -> (u32, u32) {
+pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
     let joined = (c % 10) * 10000 + d;

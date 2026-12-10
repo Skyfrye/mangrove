@@ -41,6 +41,9 @@
 //! the start asks again), the upscalers' libraries (offered for download once while missing),
 //! NVIDIA's shader heap setting (`larp nvprofile`, as administrator once), the PC key icons
 //! (`larp pc-icons`, unless a controller is connected at the start), the switches, then the game.
+//! Before the console question the PC is scanned (`pcscan.rs`): a `PC scan:` block in launcher.log
+//! and at the top of play.log; the rule table (`autoset.rs`) suggests the console and gives the
+//! switches and settings for this PC, each said as an `auto:` line, the player's own values kept.
 //! Launched from Explorer the console window is let go at once, so only the game's window shows.
 
 use std::fs::{File, OpenOptions};
@@ -507,30 +510,6 @@ fn pick_folder(title: &str) -> Option<PathBuf> {
     }
 }
 
-/// The card with the most memory of its own: its name and that memory in MB.
-fn card() -> Option<(String, u64)> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-    // SAFETY: DXGI's own calls.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<(String, u64)> = None;
-        for i in 0..8 {
-            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let mb = desc.DedicatedVideoMemory as u64 / (1024 * 1024);
-            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..end]);
-            if best.as_ref().is_none_or(|(_, m)| mb > *m) {
-                best = Some((name, mb));
-            }
-        }
-        best
-    }
-}
-
 /// The controllers connected now: XInput's four slots, then SDL's gamepads (bin\SDL3.dll), which
 /// also sees PlayStation, Switch and other pads.
 fn controllers(bin: &Path) -> Vec<String> {
@@ -973,19 +952,6 @@ fn shell_run(verb: &str, file: &str, args: &str, show: i32) -> Result<u32, Strin
     }
 }
 
-/// The texture levels to drop for a card of `mb` MB as this console: Series X's titles assume about
-/// 13 GB for the game's graphics, Series S's about 8 GB (the package's launcher's table).
-fn texture_drop(series_s: bool, mb: u64) -> u32 {
-    match (series_s, mb) {
-        (_, 0) => 0,
-        (true, ..=6656) => 2,
-        (true, ..=8704) => 1,
-        (false, ..=8704) => 2,
-        (false, ..=12800) => 1,
-        _ => 0,
-    }
-}
-
 /// The launcher (the module's comment). Its errors and panics, which would end it with no word to
 /// a player (the console is let go), are shown in a box; a stopped start ends the process with a
 /// non-zero code (the game's when it ran).
@@ -1072,9 +1038,16 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     let title = game_dir.join(TITLE_EXE);
     carry_saves(&root, &data, &game_dir, std::env::var_os("LOCALAPPDATA").map(PathBuf::from), &mut say);
 
-    // 2. The console.
-    let card = card();
-    let card_mb = card.as_ref().map_or(0, |c| c.1);
+    // 2. The PC scan (`pcscan.rs`), and the console it suggests (`autoset.rs`).
+    let scan = crate::pcscan::scan();
+    let scan_lines = scan.lines();
+    for l in &scan_lines {
+        say.line(l);
+    }
+    let (suggest_s, suggested) = crate::autoset::suggest(&scan);
+    let card = scan.card.as_ref().map(|c| (c.name.clone(), c.own_mb));
+
+    // The console.
     let named = match opt.lower("console").as_str() {
         "x" | "series-x" | "seriesx" => Some(false),
         "s" | "series-s" | "seriess" => Some(true),
@@ -1084,12 +1057,11 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         (Some(c), _) => matches!(c, crate::Console::SeriesS),
         (None, Some(s)) if !args.ask && !shift_held() => s,
         // Nobody to ask: options.ini's, else the one the card suggests (the question's default).
-        (None, named) if !dialogs() => named.unwrap_or(card_mb > 0 && card_mb <= 8704),
+        (None, named) if !dialogs() => named.unwrap_or(suggest_s),
         _ => {
             const X: i32 = 1001;
             const S: i32 = 1002;
             const FOLDER: i32 = 1003;
-            let suggest_s = card_mb > 0 && card_mb <= 8704;
             let card_line = match &card {
                 Some((name, mb)) => format!("Your card: {name}, {:.1} GB.", *mb as f64 / 1024.0),
                 None => "Your card: not known.".to_owned(),
@@ -1130,6 +1102,9 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     };
     say.line(&format!("game: {}, as an Xbox Series {}", title.display(), if series_s { "S" } else { "X" }));
+    if let Some(line) = &suggested {
+        say.line(line);
+    }
 
     // 3. The upscalers' libraries.
     let missing = missing_upscalers(&bin);
@@ -1218,11 +1193,37 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     // named, so none of another build's is run.
     // The game's crash reports beside its log.
     put("LARP_CRASH_LOG", &logs.join("crashes.log").to_string_lossy());
-    put("LARP_SECTION_MB", "2");
-    put("LARP_D3D12_DRED", "faults");
-    let detail = if opt.lower("texture_detail") == "full" { 0 } else { texture_drop(series_s, card_mb) };
-    if detail > 0 {
-        put("LARP_TEXTURE_DETAIL", &detail.to_string());
+    // The rule table's choices for this PC (`autoset.rs`), each in the log; what the player set
+    // wins: settings.ini (and so F10), options.ini, and the rules' switches in the environment this
+    // was started with (passed on, the only ones taken from it).
+    let mut player = crate::autoset::Player::default();
+    if let Ok(bytes) = std::fs::read(data.join(TITLE_ID).join("settings.ini")) {
+        player.read_settings(&bytes);
+    }
+    if opt.lower("texture_detail") == "full" {
+        player.add("texture_detail", "full", "options.ini");
+    }
+    for s in opt.get("switches").split(',').map(str::trim) {
+        if let Some((k, v)) = s.split_once('=') {
+            player.add(k.trim(), v.trim(), "options.ini switches");
+        }
+    }
+    for name in crate::autoset::rule_names() {
+        if let Ok(v) = std::env::var(name) {
+            player.add(name, &v, "the environment");
+            put(name, &v);
+        }
+    }
+    let auto = crate::autoset::decide(&scan, series_s, &player);
+    for (k, v) in &auto.switches {
+        put(k, v);
+    }
+    let auto_settings = auto.auto_settings();
+    if let Some(a) = &auto_settings {
+        put("LARP_AUTO_SETTINGS", a);
+    }
+    for l in &auto.lines {
+        say.line(l);
     }
 
     // 6. Keys and their pictures.
@@ -1340,7 +1341,11 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     if log.is_file() {
         let _ = std::fs::rename(&log, logs.join("play-prev.log"));
     }
-    let out = File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+    let mut out = File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+    // The PC scan and the launcher's choices first, where the game's lines follow.
+    for l in scan_lines.iter().chain(&suggested).chain(&auto.lines) {
+        let _ = writeln!(out, "{l}");
+    }
     let err = out.try_clone()?;
     let mut game = Command::new(&exe);
     game.arg("run").arg(&title).arg("--execute");
@@ -1377,9 +1382,10 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     };
     add(&format!(
-        "---- launcher: Xbox Series {}; card {}; texture detail -{detail}; NVIDIA shader heap setting: {nv}; PC key icons: {icons}; played {:.0} s; exit {code:?} ----",
+        "---- launcher: Xbox Series {}; card {}; auto settings {}; NVIDIA shader heap setting: {nv}; PC key icons: {icons}; played {:.0} s; exit {code:?} ----",
         if series_s { "S" } else { "X" },
         card.as_ref().map_or("not known".to_owned(), |(n, mb)| format!("{n} {mb} MB")),
+        auto_settings.as_deref().unwrap_or("none"),
         played.as_secs_f64()
     ));
     if watching {

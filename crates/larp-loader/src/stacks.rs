@@ -22,6 +22,7 @@ use crate::crash::{MAX_FRAMES, locate, unwind_into};
 /// thread CPU sampler (`LARP_THREAD_CPU`, [`thread_cpu_on_schedule`]).
 pub fn dump_stacks_on_schedule() {
     thread_cpu_on_schedule();
+    profile_on_schedule();
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
@@ -429,4 +430,105 @@ mod pin_tests {
         }
         assert_eq!(super::core_masks_in(&buf), vec![0b11, 0b1100]);
     }
+}
+
+/// Threads that record the title's render phases (each registers itself
+/// on its first phase, [`profile_thread`]), for the sampler of
+/// `LARP_PROFILE`.
+static PROFILED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Whether `LARP_PROFILE` is set (read once).
+static PROFILE_ON: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+
+fn profile_window() -> Option<(f64, f64)> {
+    *PROFILE_ON.get_or_init(|| {
+        let v = std::env::var("LARP_PROFILE").ok()?;
+        let mut it = v.split(',').map(|t| t.trim().parse::<f64>());
+        let start = it.next()?.ok()?;
+        let secs = it.next()?.ok()?;
+        Some((start, secs))
+    })
+}
+
+/// Called on the title's render-phase threads at each phase: registers the
+/// calling thread once for `LARP_PROFILE`'s sampler. Free when it is off.
+pub fn profile_thread() {
+    thread_local!(static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if profile_window().is_none() || SEEN.with(|s| s.replace(true)) {
+        return;
+    }
+    // SAFETY: plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    PROFILED.lock().unwrap_or_else(|e| e.into_inner()).push(me);
+}
+
+/// `LARP_PROFILE=<start s>,<seconds>`: from `start` seconds after the
+/// process starts, for `seconds`, the render-phase threads' stacks are
+/// sampled about every millisecond (each thread suspended for its unwind),
+/// and the distinct stacks with their counts are written to
+/// `LARP_PROFILE_OUT` (default `larp-profile.txt` in the temp folder): one
+/// line `<count> <thread id> <frame>;<frame>;...`, innermost first, each
+/// frame `module+rva`. A statistical profile of the recording threads,
+/// title and layer code together (12-10, per-draw cost).
+fn profile_on_schedule() {
+    let Some((start_s, secs)) = profile_window() else { return };
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs_f64(start_s.max(0.0)));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.1));
+        let mut counts: std::collections::HashMap<(u32, Vec<u64>), u32> = std::collections::HashMap::new();
+        let mut handles: Vec<(u32, HANDLE)> = Vec::new();
+        let mut refreshed = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        let (mut rounds, mut samples) = (0u64, 0u64);
+        let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+        while std::time::Instant::now() < until {
+            if refreshed.elapsed() > std::time::Duration::from_secs(1) {
+                let want = PROFILED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for (id, h) in threads_of_process_with(access) {
+                    if want.contains(&id) && !handles.iter().any(|&(i, _)| i == id) {
+                        handles.push((id, h));
+                    } else {
+                        // SAFETY: a handle just opened and not kept.
+                        unsafe { CloseHandle(h) };
+                    }
+                }
+                refreshed = std::time::Instant::now();
+            }
+            for &(id, h) in &handles {
+                let (mut frames, _) = frames_of(h);
+                if frames.is_empty() {
+                    continue;
+                }
+                frames.truncate(28);
+                *counts.entry((id, frames)).or_insert(0) += 1;
+                samples += 1;
+            }
+            rounds += 1;
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        let out = std::env::var("LARP_PROFILE_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("larp-profile.txt"));
+        let mut text = String::new();
+        let mut names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        for ((id, frames), n) in &counts {
+            let line: Vec<String> = frames
+                .iter()
+                .map(|&pc| names.entry(pc).or_insert_with(|| locate(pc as usize)).clone())
+                .collect();
+            text.push_str(&format!("{n} {id} {}\n", line.join(";")));
+        }
+        let wrote = std::fs::write(&out, text).is_ok();
+        let took = started.elapsed().as_secs_f64() - start_s;
+        eprintln!(
+            "larp: LARP_PROFILE: {samples} samples of {} threads in {rounds} rounds over {took:.1} s, {} distinct stacks, written to {} ({})",
+            handles.len(),
+            counts.len(),
+            out.display(),
+            if wrote { "ok" } else { "FAILED" }
+        );
+        for (_, h) in handles {
+            // SAFETY: handles opened above and kept until here.
+            unsafe { CloseHandle(h) };
+        }
+    });
 }

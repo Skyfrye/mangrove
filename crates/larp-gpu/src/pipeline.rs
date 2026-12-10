@@ -640,8 +640,18 @@ struct Pipeline {
     /// What DLSS Ray Reconstruction notes of its draws or dispatches
     /// (`crate::rr::role`): 0 nothing.
     rr: u8,
+    /// Whether its draws are left out, worked out once from its shaders:
+    /// [`SKIP_LISTED`] (`LARP_SKIP_PIPELINES`), [`SKIP_DOF`] (the depth of
+    /// field blend, left out while the option is off). [`is_skipped`] ran
+    /// on every draw and compared the shaders' hash strings each time
+    /// (12-10 profile: 0.9-1.6% of the recording threads' time).
+    skip: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+/// [`Pipeline::skip`]: a shader of it is listed in `LARP_SKIP_PIPELINES`.
+const SKIP_LISTED: u8 = 1;
+/// [`Pipeline::skip`]: it holds the depth-of-field blend ([`DEPTH_OF_FIELD`]).
+const SKIP_DOF: u8 = 2;
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -763,8 +773,19 @@ pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    let shaders = &pipeline(this).shaders;
-    skipped_shader(shaders).is_some() || depth_of_field_skipped(shaders)
+    let skip = pipeline(this).skip;
+    if skip == 0 {
+        return false;
+    }
+    if skip & SKIP_LISTED != 0 {
+        return true;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    if DEPTH_OF_FIELD_ON.load(Relaxed) {
+        return false;
+    }
+    DEPTH_OF_FIELD_LEFT.fetch_add(1, Relaxed);
+    true
 }
 
 /// The pixel shader of the title's depth-of-field blend: one tile-based
@@ -800,16 +821,6 @@ pub fn depth_of_field_status() -> String {
     } else {
         format!("Off: the title's depth-of-field blend is left out ({} draws so far).", DEPTH_OF_FIELD_LEFT.load(Relaxed))
     }
-}
-
-/// Whether a draw with `shaders` is the depth-of-field blend, left out.
-fn depth_of_field_skipped(shaders: &[Arc<Shader>]) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if DEPTH_OF_FIELD_ON.load(Relaxed) || !shaders.iter().any(|s| s.hash == DEPTH_OF_FIELD) {
-        return false;
-    }
-    DEPTH_OF_FIELD_LEFT.fetch_add(1, Relaxed);
-    true
 }
 
 /// Programs whose dispatches run no groups (`LARP_IDLE_PIPELINES=<hash>,...`,
@@ -954,6 +965,8 @@ fn hand_out(
     };
     let quad = OnceLock::new();
     let rr = crate::rr::role(shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container.as_slice())));
+    let skip = if skipped_shader(&shaders).is_some() { SKIP_LISTED } else { 0 }
+        | if shaders.iter().any(|s| s.hash == DEPTH_OF_FIELD) { SKIP_DOF } else { 0 };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -961,6 +974,7 @@ fn hand_out(
         quad,
         builder,
         rr,
+        skip,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -26,11 +26,15 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
-# `play.rs`: the launcher's dialogs, the folder picker, the card's memory, the controllers.
+# `play.rs`: the launcher's dialogs, the folder picker, the controllers; `pcscan.rs`: the PC scan.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",

@@ -1077,6 +1077,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     if PIN_ON.load(Ordering::Relaxed) {
         pin_recorder(id);
     }
+    larp_loader::profile_thread();
     let begun = PHASE_TIMES.get().map(|t| t.elapsed().as_nanos() as u64);
     if id == FRAME_BEGINS
         && let Some(begun) = begun
@@ -1420,7 +1421,13 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     pin_start();
     let logged = traced || std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| v.trim() == "1");
     let ordered = std::env::var("LARP_PHASE_ORDER").is_ok_and(|v| v.trim() == "1");
-    if !(logged || ordered || larp_tracy::ON || std::env::var("LARP_RECORDER_PIN").is_ok_and(|v| v.trim() == "1")) {
+    let profiled = std::env::var("LARP_PROFILE").is_ok();
+    // The pool of deferred recording too, when asked (`LARP_PROFILE_POOL=1`;
+    // a run with it crashed in the sampler's unwind, 12-10).
+    if profiled && std::env::var("LARP_PROFILE_POOL").is_ok_and(|v| v.trim() == "1") {
+        larp_gpu::on_recording_thread(larp_loader::profile_thread);
+    }
+    if !(logged || ordered || profiled || larp_tracy::ON || std::env::var("LARP_RECORDER_PIN").is_ok_and(|v| v.trim() == "1")) {
         return;
     }
     if let Some(us) = std::env::var("LARP_PHASE_ORDER_US").ok().and_then(|v| v.trim().parse::<u32>().ok()) {

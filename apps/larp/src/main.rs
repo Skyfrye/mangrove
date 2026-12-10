@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod autoset;
 mod census;
 mod copyback;
 mod corpus;
@@ -13,6 +14,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pc_icons;
+mod pcscan;
 mod pcsetup;
 mod pieces;
 mod play;

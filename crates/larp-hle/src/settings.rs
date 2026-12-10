@@ -64,6 +64,10 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The launcher's choice for this PC (`LARP_AUTO_SETTINGS`, [`auto_picks`]):
+    /// what the option runs with while the file says `default`. The file's
+    /// value and F10 win over it; it fixes nothing.
+    auto: Pick,
 }
 
 impl Opt {
@@ -72,7 +76,7 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| self.running.or(self.auto).map(|i| self.def.choices[i].value))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -92,6 +96,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(a) = self.auto => format!("default (auto for this PC: {})", self.def.choices[a].text),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -417,7 +422,7 @@ fn give(s: &mut State, o: usize, to: Pick) -> When {
     match when {
         When::Now | When::Reset if !opt.def.target.in_block() => {
             opt.running = to;
-            ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
+            ours(opt.def.target, to.or(opt.auto).map(|i| opt.def.choices[i].value));
         }
         When::Now | When::Reset => {
             opt.queued = Some(to);
@@ -559,6 +564,35 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// The launcher's choices for this PC (`LARP_AUTO_SETTINGS`: `key=value`
+/// separated by commas, a value as the file takes it) into the options'
+/// [`Opt::auto`]: the layer's own options only (the title's fields go through
+/// its settings blocks, where a value nobody chose would be taken for the
+/// player's). The lines for what is left out.
+fn auto_picks(text: Option<&str>, opts: &mut [Opt]) -> Vec<String> {
+    let mut said = Vec::new();
+    for item in text.unwrap_or("").split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let Some((key, value)) = item.split_once('=') else {
+            said.push(format!("`{item}` is not key=value, ignored"));
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            said.push(format!("unknown key `{key}`, ignored"));
+            continue;
+        };
+        if o.def.target.in_block() || o.def.at_launch() {
+            said.push(format!("{key} is the title's, not given this way; ignored"));
+            continue;
+        }
+        match parse(o.def, value) {
+            Some(Some(i)) => o.auto = Some(i),
+            _ => said.push(format!("`{value}` is not a value of {key}, ignored")),
+        }
+    }
+    said
+}
+
 /// Decodes a settings file's bytes: UTF-16 LE/BE by its byte order mark,
 /// else UTF-8 with invalid bytes replaced, and without a leading BOM
 /// (larpcity/larp #1730). Avoids silently falling back to defaults and wiping
@@ -627,8 +661,10 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            auto: None,
         })
         .collect();
+    let autos = auto_picks(std::env::var("LARP_AUTO_SETTINGS").ok().as_deref(), &mut opts);
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -687,6 +723,26 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
+    let auto_kept: Vec<String> = opts
+        .iter()
+        .filter(|o| o.auto.is_some() && o.wanted.is_none() && o.env.is_none())
+        .map(|o| format!("{}={}", o.def.key, o.text(o.auto)))
+        .collect();
+    let auto_lost: Vec<String> = opts
+        .iter()
+        .filter(|o| o.auto.is_some() && (o.wanted.is_some() || o.env.is_some()))
+        .map(|o| format!("{} (the {} wins)", o.def.key, if o.env.is_some() { "environment" } else { "file" }))
+        .collect();
+    for line in autos {
+        tracing::warn!("settings: LARP_AUTO_SETTINGS: {line}");
+    }
+    if !auto_kept.is_empty() || !auto_lost.is_empty() {
+        println!(
+            "settings       the launcher's choices for this PC (LARP_AUTO_SETTINGS, F10 changes them): {}{}",
+            if auto_kept.is_empty() { "none taken".to_owned() } else { auto_kept.join(", ") },
+            if auto_lost.is_empty() { String::new() } else { format!("; not taken: {}", auto_lost.join(", ")) }
+        );
+    }
     println!(
         "settings       {}: {}{}",
         path.display(),
@@ -1682,5 +1738,40 @@ mod floor_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::{Opt, SETTINGS, auto_picks};
+
+    fn opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, auto: None })
+            .collect()
+    }
+
+    fn of<'a>(opts: &'a [Opt], key: &str) -> &'a Opt {
+        opts.iter().find(|o| o.def.key == key).unwrap()
+    }
+
+    #[test]
+    fn the_launchers_choices_are_defaults_the_file_wins_over() {
+        let mut o = opts();
+        let said = auto_picks(Some("texture_detail=1, frame_rate=30, nope=1, depth_of_field=sideways, bare"), &mut o);
+        // texture_detail is the layer's own: taken, and what runs while the file says default.
+        let t = of(&o, "texture_detail");
+        assert_eq!(t.auto, Some(1));
+        assert_eq!(t.written(), Some(1.0));
+        assert_eq!(t.text(t.wanted), "default (auto for this PC: 1 level down)");
+        // The title's field, an unknown key, a value the option has not, no `=`: left out, each said.
+        assert_eq!(of(&o, "frame_rate").auto, None);
+        assert_eq!(said.len(), 4, "{said:?}");
+        // The player's value wins.
+        let i = o.iter().position(|o| o.def.key == "texture_detail").unwrap();
+        o[i].running = Some(0);
+        assert_eq!(o[i].written(), Some(0.0));
+        assert!(auto_picks(None, &mut opts()).is_empty());
     }
 }
