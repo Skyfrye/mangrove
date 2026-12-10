@@ -12,15 +12,16 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetThreadDescription, GetThreadId, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, THREAD_SET_INFORMATION, GetThreadDescription, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
-/// thread's stack at each listed time (seconds from now).
+/// thread's stack at each listed time (seconds from now). Also starts the
+/// thread CPU sampler (`LARP_THREAD_CPU`, [`thread_cpu_on_schedule`]).
 pub fn dump_stacks_on_schedule() {
+    thread_cpu_on_schedule();
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
@@ -53,6 +54,14 @@ struct BasicInfo {
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    /// The CPU cycles `thread` has run (kernel32; nonzero on success).
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usize;
+    fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, length: *mut u32) -> i32;
+}
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -196,5 +205,228 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+/// `LARP_THREAD_CPU=<seconds>`: every that many seconds, the threads that
+/// used the most CPU since the last line, as the share of one core each
+/// (cycles counted by `QueryThreadCycleTime` over the time stamp counter's
+/// cycles), with their name, start and current priority: whether the
+/// thread that sets the frame is saturated (near 100%) or mostly waits.
+/// Nothing is suspended.
+fn thread_cpu_on_schedule() {
+    let Some(every) = std::env::var("LARP_THREAD_CPU")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s >= 0.5)
+    else {
+        return;
+    };
+    let _ = std::thread::Builder::new().name("larp-thread-cpu".into()).spawn(move || {
+        // thread id -> (handle, cycles at the last look)
+        let mut known: std::collections::HashMap<u32, (HANDLE, u64)> = std::collections::HashMap::new();
+        // SAFETY: reads the time stamp counter.
+        let mut tsc_then = unsafe { core::arch::x86_64::_rdtsc() };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs_f64(every));
+            // SAFETY: as above.
+            let tsc_now = unsafe { core::arch::x86_64::_rdtsc() };
+            let span = tsc_now.saturating_sub(tsc_then).max(1) as f64;
+            tsc_then = tsc_now;
+            let mut rows = Vec::new();
+            let mut seen = Vec::new();
+            let mut total = 0.0;
+            for (id, thread) in threads_of_process() {
+                let mut cycles = 0u64;
+                // SAFETY: a live handle with query rights.
+                if unsafe { QueryThreadCycleTime(thread, &mut cycles) } == 0 {
+                    // SAFETY: opened by `threads_of_process`.
+                    unsafe { CloseHandle(thread) };
+                    continue;
+                }
+                seen.push(id);
+                let before = match known.get_mut(&id) {
+                    Some(entry) => {
+                        // SAFETY: the new handle is not kept; the old one is.
+                        unsafe { CloseHandle(thread) };
+                        let before = entry.1;
+                        entry.1 = cycles;
+                        before
+                    }
+                    None => {
+                        known.insert(id, (thread, cycles));
+                        // A thread seen for the first time: counted from its start.
+                        0
+                    }
+                };
+                let share = cycles.saturating_sub(before) as f64 / span;
+                total += share;
+                rows.push((share, id));
+            }
+            known.retain(|id, (h, _)| {
+                let keep = seen.contains(id);
+                if !keep {
+                    // SAFETY: a handle we kept for a thread that is gone.
+                    unsafe { CloseHandle(*h) };
+                }
+                keep
+            });
+            rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let busy = rows.iter().filter(|r| r.0 >= 0.05).count();
+            let text: Vec<String> = rows
+                .iter()
+                .take(16)
+                .map(|&(share, id)| {
+                    let h = known[&id].0;
+                    let mut info: BasicInfo = BasicInfo {
+                        exit_status: 0,
+                        teb: std::ptr::null(),
+                        client_id: [0; 2],
+                        affinity: 0,
+                        priority: 0,
+                        base_priority: 0,
+                    };
+                    // SAFETY: writes `info`, whose layout and size are the system's.
+                    unsafe {
+                        NtQueryInformationThread(
+                            h,
+                            ThreadBasicInformation,
+                            (&raw mut info).cast(),
+                            size_of::<BasicInfo>() as u32,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    format!(
+                        "{:.0}% {id} \"{}\" {} p{}",
+                        share * 100.0,
+                        name_of(h),
+                        locate(start_of(h)),
+                        info.priority
+                    )
+                })
+                .collect();
+            eprintln!(
+                "larp: thread CPU (LARP_THREAD_CPU) over {every} s: {:.2} cores in all, {busy} threads at 5% or more; {}",
+                total,
+                text.join("; ")
+            );
+        }
+    });
+}
+
+/// Every thread of this process but the calling one, opened for queries.
+fn threads_of_process() -> Vec<(u32, HANDLE)> {
+    threads_of_process_with(THREAD_QUERY_INFORMATION)
+}
+
+/// Every thread of this process but the calling one, opened with `access`.
+fn threads_of_process_with(access: u32) -> Vec<(u32, HANDLE)> {
+    // SAFETY: plain queries.
+    let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcess()) };
+    let mut threads = Vec::new();
+    let mut last: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: as in `dump_stacks`.
+        let status = unsafe { NtGetNextThread(process, last, access, 0, 0, &mut next) };
+        if !last.is_null() && !threads.iter().any(|&(_, h)| h == last) {
+            // SAFETY: a handle the last call opened and nothing keeps.
+            unsafe { CloseHandle(last) };
+        }
+        if status != 0 || next.is_null() {
+            break;
+        }
+        // SAFETY: a thread handle just opened.
+        let id = unsafe { GetThreadId(next) };
+        if id != me {
+            threads.push((id, next));
+        }
+        last = next;
+    }
+    threads
+}
+
+/// The physical cores of processor group 0 as their logical-processor masks
+/// (`GetLogicalProcessorInformationEx`, `RelationProcessorCore`), in the
+/// system's order; empty if it cannot say.
+pub fn core_masks() -> Vec<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    // SAFETY: asks the length only.
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: a buffer of the length asked for.
+    if len == 0 || unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } == 0 {
+        return Vec::new();
+    }
+    core_masks_in(&buf[..len as usize])
+}
+
+/// [`core_masks`] from the system's records: each is `Relationship` (u32),
+/// `Size` (u32), then `PROCESSOR_RELATIONSHIP`: flags, efficiency class,
+/// 20 reserved bytes, `GroupCount` (u16 at +30) and the group masks
+/// (`GROUP_AFFINITY`: mask at +32, group at +40).
+fn core_masks_in(buf: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 48 <= buf.len() {
+        let rel = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap_or_default());
+        let size = u32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap_or_default()) as usize;
+        if size == 0 {
+            break;
+        }
+        let groups = u16::from_le_bytes(buf[at + 30..at + 32].try_into().unwrap_or_default());
+        let mask = usize::from_le_bytes(buf[at + 32..at + 40].try_into().unwrap_or_default());
+        let group = u16::from_le_bytes(buf[at + 40..at + 42].try_into().unwrap_or_default());
+        if rel == 0 && groups >= 1 && group == 0 && mask != 0 {
+            out.push(mask);
+        }
+        at += size;
+    }
+    out
+}
+
+/// Sets the affinity of every thread of this process (the caller's too)
+/// whose id is not in `except` to `mask`; how many took it.
+pub fn pin_others(except: &[u32], mask: usize) -> usize {
+    let mut n = 0;
+    let me = unsafe { GetCurrentThreadId() };
+    let mut all = threads_of_process_with(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION);
+    // SAFETY: the pseudo handle of the calling thread.
+    if !except.contains(&me) && unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) } != 0 {
+        n += 1;
+    }
+    for (id, h) in all.drain(..) {
+        // SAFETY: a handle opened with set rights.
+        if !except.contains(&id) && unsafe { SetThreadAffinityMask(h, mask) } != 0 {
+            n += 1;
+        }
+        // SAFETY: opened by `threads_of_process_with`.
+        unsafe { CloseHandle(h) };
+    }
+    n
+}
+
+/// Sets the calling thread's affinity to `mask` (nonzero: it took it).
+pub fn pin_me(mask: usize) -> bool {
+    // SAFETY: the pseudo handle of the calling thread.
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    #[test]
+    fn core_masks_read_from_records() {
+        // Two core records (relationship 0) and a cache record (2) between.
+        let mut buf = Vec::new();
+        for (rel, mask) in [(0u32, 0b11usize), (2, 0xFF), (0, 0b1100)] {
+            let mut r = vec![0u8; 48];
+            r[0..4].copy_from_slice(&rel.to_le_bytes());
+            r[4..8].copy_from_slice(&48u32.to_le_bytes());
+            r[30..32].copy_from_slice(&1u16.to_le_bytes());
+            r[32..40].copy_from_slice(&mask.to_le_bytes());
+            buf.extend(r);
+        }
+        assert_eq!(super::core_masks_in(&buf), vec![0b11, 0b1100]);
     }
 }

@@ -219,6 +219,9 @@ static PRESSURE_DROP: AtomicU64 = AtomicU64::new(0);
 const MOST_PRESSURE_DROP: u32 = 3;
 /// How long the use stays over the budget before a level more is taken.
 const PRESSURE_AFTER: Duration = Duration::from_secs(4);
+/// As [`PRESSURE_AFTER`] on a card under [`SMALL_CARD`], where the use is
+/// held under the target instead of the budget.
+const PRESSURE_AFTER_SMALL: Duration = Duration::from_secs(2);
 /// When the use went over the budget, while it stays there.
 static OVER_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -234,13 +237,21 @@ fn pressure(f: Figures) {
     if *OFF {
         return;
     }
+    // On a card under [`SMALL_CARD`] the levels go as the use passes the
+    // target, before the budget: a tester's 8 GB laptop on build 27 held
+    // 6.4-6.5 GB of a 6.6 GB budget for 18 minutes, then went over it in
+    // one load and the card took 130 ms a frame within 5 s, before 4 s over
+    // the budget had passed (12-10).
+    let small = f.system < SMALL_CARD;
+    let (limit, after, over) =
+        if small { (f.target(), PRESSURE_AFTER_SMALL, "target") } else { (f.budget, PRESSURE_AFTER, "budget") };
     let mut since = OVER_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if f.used <= f.budget {
+    if f.used <= limit {
         *since = None;
         return;
     }
     let at = *since.get_or_insert_with(Instant::now);
-    if at.elapsed() < PRESSURE_AFTER {
+    if at.elapsed() < after {
         return;
     }
     if texture_drop() >= MOST_PRESSURE_DROP {
@@ -249,9 +260,9 @@ fn pressure(f: Figures) {
             tracing::warn!(
                 used_mb = f.used >> 20,
                 budget_mb = f.budget >> 20,
-                "card memory: over the budget for {} s with the streamed textures at their lowest level: nothing more \
+                "card memory: over the {over} for {} s with the streamed textures at their lowest level: nothing more \
                  to take off{} (said once)",
-                PRESSURE_AFTER.as_secs(),
+                after.as_secs(),
                 if crate::dlssfg::generated_each() > 0 {
                     "; frame generation is on and takes up to 1 GB of the card: off, it frees that"
                 } else {
@@ -266,8 +277,8 @@ fn pressure(f: Figures) {
     tracing::warn!(
         used_mb = f.used >> 20,
         budget_mb = f.budget >> 20,
-        "card memory: over the budget for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them)",
-        PRESSURE_AFTER.as_secs()
+        "card memory: over the {over} for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them)",
+        after.as_secs()
     );
 }
 

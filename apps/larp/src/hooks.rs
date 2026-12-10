@@ -1066,13 +1066,177 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     if id == FRAME_BEGINS {
         MOVED.store(0, Ordering::Relaxed);
     }
+    if TRACE_ON.load(Ordering::Relaxed)
+        && let Some(slot) = PHASE_FN.get(id as usize)
+        && slot.load(Ordering::Relaxed) == 0
+    {
+        // SAFETY: the title's record of the phase: its function at +8.
+        let f = unsafe { ((phase + 8) as *const usize).read_unaligned() };
+        slot.store(f.wrapping_sub(TITLE_BASE.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+    if PIN_ON.load(Ordering::Relaxed) {
+        pin_recorder(id);
+    }
     let begun = PHASE_TIMES.get().map(|t| t.elapsed().as_nanos() as u64);
+    if id == FRAME_BEGINS
+        && let Some(begun) = begun
+    {
+        trace_frame_begins(begun);
+    }
     let result = original(phase);
     if let Some(begun) = begun {
         phase_timed(id, begun);
+        trace_phase(id, begun);
     }
     larp_hle::cardzones::title_records(before);
     result
+}
+
+/// `LARP_RECORDER_PIN=1`: each of the title's recording threads (the
+/// threads that record its parallel render phases) is pinned to a physical
+/// core of its own (one logical processor of it, by
+/// `GetLogicalProcessorInformationEx`), and every other thread of the
+/// process (the title's job pools, render and update threads, ours, the
+/// driver's) to the remaining logical processors, again every 2 s for new
+/// threads: whether recorders sharing cores is what makes recording 1.6x
+/// slower when they all record at once (12-10 floor report).
+static PIN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The physical cores' masks, the recorders pinned so far (thread ids).
+static PIN_CORES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static PINNED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// On a thread's first phase: a thread whose first phase is a parallel one
+/// (not the render thread's serial 62 or 64) is a recording thread and is
+/// pinned to the next free core's first logical processor.
+fn pin_recorder(id: u32) {
+    thread_local!(static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if SEEN.with(|s| s.replace(true)) || id == FRAME_BEGINS || id == 64 {
+        return;
+    }
+    let Some(cores) = PIN_CORES.get() else { return };
+    // SAFETY: plain query.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&core) = cores.get(pinned.len()) else { return };
+    let mask = core & core.wrapping_neg();
+    let ok = larp_loader::pin_me(mask);
+    pinned.push(me);
+    tracing::info!(thread = me, mask = format!("{mask:#x}"), ok, phase = id, "LARP_RECORDER_PIN: recording thread pinned");
+}
+
+/// Starts the pinning (`LARP_RECORDER_PIN=1`).
+fn pin_start() {
+    if std::env::var("LARP_RECORDER_PIN").map_or(true, |v| v.trim() != "1") {
+        return;
+    }
+    let cores = larp_loader::core_masks();
+    if cores.len() < 2 {
+        tracing::warn!(cores = cores.len(), "LARP_RECORDER_PIN: the cores could not be read; nothing pinned");
+        return;
+    }
+    tracing::info!(cores = ?cores.iter().map(|m| format!("{m:#x}")).collect::<Vec<_>>(), "LARP_RECORDER_PIN: physical cores");
+    let _ = PIN_CORES.set(cores);
+    PIN_ON.store(true, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("larp-recorder-pin".into()).spawn(|| {
+        let mut last = (usize::MAX, 0usize);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let Some(cores) = PIN_CORES.get() else { return };
+            let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let all: usize = cores.iter().fold(0, |a, m| a | m);
+            let theirs: usize = cores.iter().take(pinned.len()).fold(0, |a, m| a | (m & m.wrapping_neg()));
+            let rest = all & !theirs;
+            if rest == 0 {
+                continue;
+            }
+            let n = larp_loader::pin_others(&pinned, rest);
+            if (rest, n) != last {
+                last = (rest, n);
+                tracing::info!(recorders = pinned.len(), rest = format!("{rest:#x}"), others = n, "LARP_RECORDER_PIN: other threads pinned to the rest");
+            }
+        }
+    });
+}
+
+/// `LARP_PHASE_TRACE=1`: one frame every 5 s, each phase the title records
+/// in it, with the thread that recorded it and its start and end (µs after
+/// the frame's first phase): which phases run one after another on one
+/// thread and which in parallel, where the threads wait, and which thread
+/// ends the frame.
+static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per phase number, its function as an offset in the title's image (the
+/// trace's last line names them), and the image's base.
+static PHASE_FN: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether a frame is being traced, and when the last one began (ns).
+static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The traced frame's phases: (phase, thread, begun ns, ended ns).
+static TRACE: std::sync::Mutex<Vec<(u32, u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn trace_frame_begins(now: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !TRACE_ON.load(Relaxed) {
+        return;
+    }
+    if TRACING.swap(false, Relaxed) {
+        let rows = std::mem::take(&mut *TRACE.lock().unwrap_or_else(|e| e.into_inner()));
+        let from = TRACE_AT.load(Relaxed);
+        tracing::info!("{}", trace_text(&rows, from, now));
+    }
+    if now.saturating_sub(TRACE_AT.load(Relaxed)) > 5_000_000_000 {
+        TRACE_AT.store(now, Relaxed);
+        TRACING.store(true, Relaxed);
+    }
+}
+
+fn trace_phase(id: u32, begun: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !TRACING.load(Relaxed) {
+        return;
+    }
+    let ended = PHASE_TIMES.get().map_or(begun, |t| t.elapsed().as_nanos() as u64);
+    // SAFETY: plain query.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    TRACE.lock().unwrap_or_else(|e| e.into_inner()).push((id, thread, begun, ended));
+}
+
+/// The traced frame as text: per thread (the one with the most phases
+/// first) its phases as `id@start+took` in µs after `from`, its busy µs and
+/// last end; `to` is the next frame's first phase.
+fn trace_text(rows: &[(u32, u32, u64, u64)], from: u64, to: u64) -> String {
+    let mut threads: Vec<u32> = rows.iter().map(|r| r.1).collect();
+    threads.sort_unstable();
+    threads.dedup();
+    let us = |ns: u64| (ns.saturating_sub(from) / 1000) as i64;
+    let mut lines: Vec<(usize, String)> = threads
+        .iter()
+        .map(|&t| {
+            let mut mine: Vec<_> = rows.iter().filter(|r| r.1 == t).collect();
+            mine.sort_by_key(|r| r.2);
+            let busy: u64 = mine.iter().map(|r| r.3.saturating_sub(r.2)).sum::<u64>() / 1000;
+            let last = mine.iter().map(|r| us(r.3)).max().unwrap_or(0);
+            let list: Vec<String> =
+                mine.iter().map(|r| format!("{}@{}+{}", r.0, us(r.2), r.3.saturating_sub(r.2) / 1000)).collect();
+            (mine.len(), format!("thread {t} ({} phases, busy {busy} us, last end {last} us): {}", mine.len(), list.join(" ")))
+        })
+        .collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+    let mut ids: Vec<u32> = rows.iter().map(|r| r.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let fns: Vec<String> = ids
+        .iter()
+        .map(|&i| format!("{i}=+{:#x}", PHASE_FN.get(i as usize).map_or(0, |f| f.load(std::sync::atomic::Ordering::Relaxed))))
+        .collect();
+    format!(
+        "phase timeline (LARP_PHASE_TRACE), frame of {} us, {} phases on {} threads | {} | functions: {}",
+        to.saturating_sub(from) / 1000,
+        rows.len(),
+        threads.len(),
+        lines.into_iter().map(|l| l.1).collect::<Vec<_>>().join(" | "),
+        fns.join(" ")
+    )
 }
 
 /// The clock the phases' times are taken on, once they are
@@ -1161,6 +1325,14 @@ static PHASE_QUEUE: std::sync::OnceLock<(usize, usize, usize)> = std::sync::Once
 /// lighter ones queued ahead of it (`LARP_PHASE_ORDER_US`; default 8000, the
 /// value port-gellhorn measured with on its PC).
 static HEAVY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8000);
+/// The most jobs moved to the front a frame (`LARP_PHASE_ORDER_MOVES`, 1 to
+/// 4; default 2, port-gellhorn's). Never without a limit: a phase job can
+/// wait inside for the work of a job queued before it (title +0x527b80
+/// waits on per-object gates), so the threads that take in the run's
+/// order must stay the most; with every take moved (12-10 fl-lpt) all
+/// recording threads waited on jobs still queued and the title's own
+/// watchdog ended the game ("GPU Loc Sig", title +0x23cf683).
+static MOST_MOVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 /// Jobs moved to the front since the frame's first phase began, and in all
 /// since the last phase line.
 static MOVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1178,7 +1350,7 @@ extern "system" fn take_locked(lock: usize) -> u64 {
     // SAFETY: the function the call named, as `render_phases` read it.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TAKE_LOCK.load(Ordering::Acquire)) };
     let result = original(lock);
-    if MOVED.load(Relaxed) < 2
+    if MOVED.load(Relaxed) < MOST_MOVES.load(Relaxed)
         && let Some(&(ring, read, count)) = PHASE_QUEUE.get()
         // SAFETY: the title's queue, under its lock, just taken.
         && unsafe { heaviest_first(ring as *mut usize, (read as *const i32).read(), (count as *const i32).read()) }
@@ -1242,13 +1414,20 @@ unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
 /// phase first ([`take_locked`]). `LARP_PHASE_TIMES=1`: the phases' times
 /// are logged every 5 s. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    let logged = std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| v.trim() == "1");
+    let traced = std::env::var("LARP_PHASE_TRACE").is_ok_and(|v| v.trim() == "1");
+    TRACE_ON.store(traced, Ordering::Relaxed);
+    TITLE_BASE.store(base, Ordering::Relaxed);
+    pin_start();
+    let logged = traced || std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| v.trim() == "1");
     let ordered = std::env::var("LARP_PHASE_ORDER").is_ok_and(|v| v.trim() == "1");
-    if !(logged || ordered || larp_tracy::ON) {
+    if !(logged || ordered || larp_tracy::ON || std::env::var("LARP_RECORDER_PIN").is_ok_and(|v| v.trim() == "1")) {
         return;
     }
     if let Some(us) = std::env::var("LARP_PHASE_ORDER_US").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         HEAVY_US.store(us, Ordering::Relaxed);
+    }
+    if let Some(n) = std::env::var("LARP_PHASE_ORDER_MOVES").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        MOST_MOVES.store(n.clamp(1, 4), Ordering::Relaxed);
     }
     if logged || ordered {
         let _ = PHASE_TIMES.set(std::time::Instant::now());
@@ -1295,6 +1474,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             let _ = PHASE_QUEUE.set((base + q.ring, base + q.read, base + q.count));
             tracing::info!(
                 heavy_us = HEAVY_US.load(Ordering::Relaxed),
+                moves = MOST_MOVES.load(Ordering::Relaxed),
                 "LARP_PHASE_ORDER=1: the recording threads take the heaviest queued render phase first, two a frame \
                  (port-gellhorn c4dd2f2)"
             );
