@@ -112,6 +112,8 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The PC's memory shared with the card in use, by the system's count.
+    pub(crate) shared: u64,
 }
 
 impl Figures {
@@ -160,9 +162,9 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
         let system = emulated_system(system);
-        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
+        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used, shared }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     if let Some(f) = l.figures {
@@ -253,20 +255,45 @@ fn pressure(f: Figures) {
     if at.elapsed() < after {
         return;
     }
-    if texture_drop() >= MOST_PRESSURE_DROP {
+    // Frame generation's step (`LARP_PRESSURE_FG=0` keeps it as set): its
+    // targets take 0.3-0.7 GB of the card outside the layer's pools (b28 at
+    // 4x: 1,834 MB against 840-1,150 without). A tester's RTX 5050 laptop
+    // (8 GB) at 3x went from 37 to 160-220 ms a frame for the rest of the
+    // run once the system moved the game's memory off the card (build 29,
+    // 12-10). Down to one generated frame, then off, a step each time the
+    // card stays over for `after` again. On a small card it goes before the
+    // streamed textures' levels (STUTTER.md fix 2), and off gives its
+    // resources back there (`crate::streamline` `keep_when_off`); on a large
+    // one it goes once they are at their lowest.
+    static FG_KEPT: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_PRESSURE_FG").is_ok_and(|v| v.trim() == "0"));
+    let lowest = texture_drop() >= MOST_PRESSURE_DROP;
+    let generated = crate::dlssfg::generated_each();
+    if (small || lowest) && generated > 0 && !*FG_KEPT {
+        let to = if generated > 1 { 1 } else { 0 };
+        crate::dlssfg::ask(to);
+        *since = Some(Instant::now());
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            "card memory: over the {over} for {} s{}; frame generation {} (LARP_PRESSURE_FG=0 keeps it); {}",
+            after.as_secs(),
+            if lowest { " with the streamed textures at their lowest level" } else { "" },
+            if to == 1 { "down to one generated frame (2x)" } else { "switched off" },
+            detail(&f)
+        );
+        return;
+    }
+    if lowest {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 used_mb = f.used >> 20,
                 budget_mb = f.budget >> 20,
                 "card memory: over the {over} for {} s with the streamed textures at their lowest level: nothing more \
-                 to take off{} (said once)",
+                 to take off (said once); {}",
                 after.as_secs(),
-                if crate::dlssfg::generated_each() > 0 {
-                    "; frame generation is on and takes up to 1 GB of the card: off, it frees that"
-                } else {
-                    ""
-                }
+                detail(&f)
             );
         }
         return;
@@ -276,9 +303,45 @@ fn pressure(f: Figures) {
     tracing::warn!(
         used_mb = f.used >> 20,
         budget_mb = f.budget >> 20,
-        "card memory: over the {over} for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them)",
-        after.as_secs()
+        "card memory: over the {over} for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them); {}",
+        after.as_secs(),
+        detail(&f)
     );
+}
+
+/// What the over-target lines say besides (STUTTER.md log line 4): the
+/// card's own memory in use and the budget, the PC's shared in use, the
+/// free space in the layer's heaps (the streamed textures' and the rest,
+/// placed buffers'), what is on the card outside the layer's pools, and
+/// frame generation's state.
+fn detail(f: &Figures) -> String {
+    use crate::hostmem::Place;
+    let mb = |b: u64| b >> 20;
+    let a = crate::hostmem::now();
+    let ours = a.total(Place::Card);
+    let free = a.free[Place::Card as usize];
+    let generated = crate::dlssfg::generated_each();
+    let fg = if generated > 0 {
+        format!("on, {} generated to each frame", generated)
+    } else {
+        match crate::streamline::dlssg_kept_when_off() {
+            Some(true) => "off, its resources kept".to_owned(),
+            Some(false) => "off, its resources given back".to_owned(),
+            None => "off".to_owned(),
+        }
+    };
+    format!(
+        "local {} MB of a budget of {} MB (target {}), non-local {} MB; free in the layer's heaps {} MB (streamed \
+         textures' {}, placed buffers' {}); outside the layer's pools {} MB; frame generation {fg}",
+        mb(f.used),
+        mb(f.budget),
+        mb(f.target()),
+        mb(f.shared),
+        mb(free),
+        mb(a.streamed_free),
+        mb(free.saturating_sub(a.streamed_free)),
+        (f.used as i64 - ours as i64) / (1 << 20),
+    )
 }
 
 /// The levels below the title's choice; read at every band the title
@@ -343,6 +406,12 @@ pub(crate) fn small_system(system: u64) -> bool {
 }
 /// Whether the system's budget at the last look was under [`SMALL_CARD`].
 static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card was a small one ([`SMALL_CARD`], [`emulated`] counted)
+/// at the last look at the system (false before the first).
+pub(crate) fn small_now() -> bool {
+    SMALL.load(Relaxed)
+}
 /// Whether Streamline said frame generation had no room on the card.
 static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -586,6 +655,18 @@ static MOVED_LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
 static MOVED_SAID: AtomicU64 = AtomicU64::new(0);
 /// The step of [`MOVED_SAID`].
 const MOVED_STEP: u64 = 256 << 20;
+/// How near its budget the card's own use is when a rise of the PC's
+/// shared memory is taken for a move off the card ([`looks_moved`]).
+const MOVED_ROOM: u64 = 512 << 20;
+
+/// Whether a rise of the PC's shared memory beyond the layer's own, with the
+/// card's own memory at `own_use` of `own_budget`, is the system moving the
+/// game's memory off the card: only near or over the budget. With room left
+/// it is memory the driver, the runtime or NGX keep in the PC (every walk on
+/// a 16 GB card showed 260-390 MB of it at world entry with 6 GB free).
+fn looks_moved(own_use: u64, own_budget: u64) -> bool {
+    own_use.saturating_add(MOVED_ROOM) >= own_budget
+}
 
 /// Once a second, with the system's figures (`Host::video_memory_groups`)
 /// and the bytes the layer itself keeps in the PC's memory: reserves
@@ -605,6 +686,17 @@ pub(crate) fn second(groups: Option<[[u64; 4]; 2]>, own_in_pc: u64) -> bool {
     let over = beyond - least;
     let said = MOVED_SAID.load(Relaxed);
     let front = if FRONT.load(Relaxed) { "in front" } else { "not in front" };
+    if over >= said + MOVED_STEP && !looks_moved(own[1], own[0]) {
+        // (The new floor: a later move is measured from here.)
+        MOVED_LEAST.store(beyond.saturating_sub(said), Relaxed);
+        tracing::info!(
+            "card memory: the PC's shared memory beyond the layer's own rose by {} MB with the card's own at {} MB of a budget of {} MB: room left, so not a move off the card (the driver's or the runtime's memory); the game is {front}",
+            over >> 20,
+            own[1] >> 20,
+            own[0] >> 20
+        );
+        return asked;
+    }
     if over >= said + MOVED_STEP {
         MOVED_SAID.store(over, Relaxed);
         tracing::warn!(
@@ -617,10 +709,12 @@ pub(crate) fn second(groups: Option<[[u64; 4]; 2]>, own_in_pc: u64) -> bool {
             shared[1] >> 20,
             texture_drop(),
             MOST_PRESSURE_DROP,
-            if crate::dlssfg::generated_each() > 0 {
-                "; frame generation is on and takes up to 1 GB of the card: off, it frees that"
-            } else {
+            if crate::dlssfg::generated_each() == 0 {
                 ""
+            } else if crate::streamline::keeps_when_off() {
+                "; frame generation is on and takes 0.3-0.7 GB of the card; off, it keeps that for its return (LARP_FG_KEEP_WHEN_OFF=0 gives it back)"
+            } else {
+                "; frame generation is on and takes 0.3-0.7 GB of the card; off, it gives that back"
             }
         );
         return true;
@@ -643,6 +737,16 @@ pub(crate) fn second(groups: Option<[[u64; 4]; 2]>, own_in_pc: u64) -> bool {
 #[cfg(test)]
 mod placement_budget_tests {
     use super::*;
+
+    /// A shared-memory rise is a move only near or over the card's budget.
+    #[test]
+    fn a_move_needs_the_card_near_its_budget() {
+        const MB: u64 = 1 << 20;
+        assert!(!looks_moved(9210 * MB, 15209 * MB));
+        assert!(looks_moved(6829 * MB, 6758 * MB));
+        assert!(looks_moved(6300 * MB, 6758 * MB));
+        assert!(!looks_moved(6000 * MB, 6758 * MB));
+    }
 
     /// Eight copies racing for the last eight bytes: one takes them.
     #[test]

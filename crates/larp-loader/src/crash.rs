@@ -369,6 +369,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        crate::console_insn::count_fallback();
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

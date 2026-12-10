@@ -1,0 +1,27 @@
+# docks: the bench's stops around the docks save (Key Lento; the save puts the player on the deck
+# of the house at -2352.71 -5522.37 7.02). Placed from the survey run bench-s1 (12-10): every stop
+# is a view the survey checked from that spot. Absolute positions, so the views do not move with
+# where the player happens to stand. GTA axes: yaw 0 looks north (+y), 90 west (-x).
+clock 12 0
+weather sunny
+wind 0
+fov 50
+start 8
+settle 6
+hold 10
+clear 0
+# The house's wall, window and deck from 2 m above the deck: close-up with shadows.
+stop house -2352.71 -5522.37 9.02 -5 225
+# The big tree west of the deck, the canal and the houses behind: dense foliage.
+stop foliage -2352.71 -5522.37 9.02 -5 270
+# 30 m up, north-east: open water and the islands.
+stop water -2352.71 -5522.37 37.02 -15 45
+# 30 m up, south-east: the streets, a crossing, houses, trees and poles.
+stop street -2352.71 -5522.37 37.02 -15 225
+# 30 m up, north-north-west, level: the bridge and the city skyline far off.
+stop skyline -2352.71 -5522.37 37.02 -4 340
+# Over the house and out over the water toward the bridge, climbing: 900 frames (15 s at 60).
+flight bay 900 300 600
+point -2352.71 -5582.37 22.02 -10 0
+point -2352.71 -5462.37 25.02 -10 0
+point -2392.71 -5272.37 35.02 -8 350

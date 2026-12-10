@@ -1604,14 +1604,15 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
+/// How many copies went.
+pub(crate) fn let_go_idle() -> usize {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return 0;
         }
         let idle_ms = crate::host::cache_idle_ms(
             crate::host::available_physical_ram(),
@@ -1637,6 +1638,7 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let went = gone.len();
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
@@ -1644,6 +1646,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    went
 }
 
 /// Evicts cached `Shadow` buffers whose title memory range falls inside a
@@ -2273,16 +2276,35 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// Unless `LARP_BUFOBJ_SLAB=0` one of 1 MiB or less is placed in a heap
+    /// shared with other objects' copies (`crate::ownedslab::place_object`),
+    /// a buffer of the same kind and starting state as the committed one,
+    /// holding its heap until the card is done with it; else, and where the
+    /// heaps are at their bound, committed as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let mut slab = None;
+        let placed = if crate::ownedslab::bufobj() { crate::ownedslab::place_object(size) } else { None }.and_then(
+            |(heap, offset, placed)| {
+                let buffer =
+                    host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+                slab = Some(placed);
+                Some(buffer)
+            },
+        );
+        let buffer = match placed {
+            Some(buffer) => buffer,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -5102,6 +5124,52 @@ static PREMADE: Mutex<Option<std::collections::HashMap<(u64, usize), Premade>>> 
 const PREMADE_FRAMES: u64 = 8;
 /// Copies kept aside at most.
 const PREMADE_MOST: usize = 4096;
+/// Copies kept aside at most while they are held for the first heap pass
+/// ([`premade_hold_on`]).
+const PREMADE_HOLD_MOST: usize = 16384;
+
+/// Whether a frame's heap pass (buffer views picked by index) has run
+/// since the start ([`heap_pass_ran`]).
+static FIRST_PASS_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_PREMADE_HOLD` (on by default; `=0` off): the copies kept aside ([`PREMADE`]) are not let
+/// go by age until the first frame's heap pass has run, and up to
+/// [`PREMADE_HOLD_MOST`] are kept meanwhile. The title writes the views of
+/// its world during the loading screen, thousands of frames before the
+/// first pass that reads them: with the 8-frame age limit the copies made
+/// ahead for them were let go (7,373 of 7,470 in a walk) and that pass
+/// made them again itself (2,352 buffer objects' copies, 630 of its 795 ms:
+/// a frame of 1.2 s at world entry). Held, the pass took 4,712 kept copies
+/// and made 115: 838 -> 245 ms, world-entry frames 1088 + 976 -> 558 + 162
+/// ms (walks av-hold0/av-hold1, 2026-12-10). Said once.
+fn premade_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PREMADE_HOLD").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "LARP_PREMADE_HOLD: copies made ahead and kept aside are held (not let go by age) until the first heap pass, which takes them instead of making them at world entry (=0: let go after 8 frames from the start)"
+        );
+        on
+    })
+}
+
+/// Whether kept copies are held for the first heap pass now.
+fn premade_holding() -> bool {
+    premade_hold_on() && !FIRST_PASS_RAN.load(Ordering::Relaxed)
+}
+
+/// A frame's heap pass ran (`crate::draw`): from now on the copies kept
+/// aside are let go by age again; said once with how many were held.
+pub(crate) fn heap_pass_ran() {
+    if FIRST_PASS_RAN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if premade_hold_on() {
+        let held = PREMADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |k| k.len());
+        tracing::info!(left = held, expired = AHEAD_EXPIRED.load(Ordering::Relaxed), "LARP_PREMADE_HOLD: the first heap pass ran; copies kept aside it did not take");
+    }
+}
 
 /// Whether a copy is kept aside for the entry `key`.
 fn premade_for(key: (u64, usize)) -> bool {
@@ -5118,7 +5186,8 @@ fn put_premade(key: (u64, usize), end: u64, copy: Arc<Shadow>) -> AheadWhy {
     let frame = crate::frame::current();
     let mut guard = PREMADE.lock().unwrap_or_else(|e| e.into_inner());
     let kept = guard.get_or_insert_with(Default::default);
-    if kept.len() >= PREMADE_MOST || kept.contains_key(&key) {
+    let most = if premade_holding() { PREMADE_HOLD_MOST } else { PREMADE_MOST };
+    if kept.len() >= most || kept.contains_key(&key) {
         drop(guard);
         lost(copy);
         return AheadWhy::NotKept;
@@ -5167,6 +5236,9 @@ fn take_premade(key: (u64, usize), plan: &Plan, seen: &Seen) -> Option<Arc<Shado
 /// Lets go of the copies kept aside past [`PREMADE_FRAMES`] frames (on the
 /// thread of the copies made ahead, with the store let go).
 fn expire_premade() {
+    if premade_holding() {
+        return;
+    }
     let frame = crate::frame::current();
     let gone: Vec<Premade> = {
         let mut kept = PREMADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5471,7 +5543,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    if let Some(shadow) = map.get(&(start, len)) {
+    // A window made before a buffer inside it was taken by the GPU is not served again: its
+    // views would read title memory's stale bytes there (after a DLSS level change, new NGX
+    // buffers landed inside live windows: ~180 ms of garbage card work a frame, 4 fps). Such an
+    // ask goes on to the finer grid below (immutex/luna-emu 80b5cbe6, GPL-3.0).
+    if let Some(shadow) = map.get(&(start, len))
+        && !crate::regions::touches_taken(start as usize, len as usize)
+    {
         note(shadow);
         return Some(shadow.clone());
     }

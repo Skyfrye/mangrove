@@ -272,8 +272,10 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    // At the first report: the title's own watchdog ends the process about 30 s
+                    // into a hang, before the second (skuza-oss/vodka 968eb932, GPL-3.0).
+                    if said == 1 {
+                        stacks("no frame");
                     }
                 }
             }

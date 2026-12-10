@@ -1404,6 +1404,113 @@ fn made_bind(bind: u16, kind: Kind, vtable: usize) {
     }
 }
 
+/// `LARP_PIECES_CENSUS=1` (off): the card memory account's minute line is
+/// followed by a census of the live pieces ([`census`]): how many bytes
+/// their system ranges share (the room sharing one piece would save).
+pub(crate) fn census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIECES_CENSUS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The census of the live pieces (see [`census_on`]); None with the range
+/// closed or no piece made.
+pub(crate) fn census() -> Option<String> {
+    if RANGE[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    let g = state();
+    let s = g.as_ref()?;
+    // (system, used, len, placed, written)
+    let mut v: Vec<(usize, usize, u64, bool, bool)> =
+        s.pieces.values().map(|p| (p.system, p.used.max(1), p.len, p.kind == Kind::Placed, p.written)).collect();
+    let (large, own) = (
+        s.buffers.values().filter(|b| b.free.is_some()).count(),
+        s.buffers.values().filter(|b| b.free.is_none()).count(),
+    );
+    let free_units: u64 = s.buffers.values().filter_map(|b| b.free.as_ref()).map(|f| f.values().map(|&u| u64::from(u)).sum::<u64>()).sum();
+    let resting = s.resting.len();
+    let on4: u64 = {
+        let step = CHUNK;
+        let mut held = 0u64;
+        let mut next = 0u64;
+        for (&address, p) in &s.pieces {
+            let first = (address / step).max(next);
+            let end = (address + p.len).div_ceil(step);
+            if end > first {
+                held += (end - first) * step;
+                next = end;
+            }
+        }
+        held
+    };
+    drop(g);
+    v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let live: u64 = v.iter().map(|p| p.2).sum();
+    let (mut exact, mut exact_placed, mut inside, mut inside_aligned, mut inside_placed, mut partial) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut exact_n, mut inside_n) = (0usize, 0usize);
+    let mut union = 0u64;
+    // The piece with the furthest end so far: (start, end, placed, written).
+    let mut best: Option<(usize, usize, bool, bool)> = None;
+    let mut cover_end = 0usize;
+    for &(sys, used, len, placed, written) in &v {
+        let end = sys + used;
+        if end > cover_end {
+            union += (end - sys.max(cover_end)) as u64;
+            cover_end = end;
+        }
+        match best {
+            Some((bs, be, bp, _bw)) if bs <= sys && end <= be => {
+                if bs == sys && be == end {
+                    exact += len;
+                    exact_n += 1;
+                    if placed && bp && !written {
+                        exact_placed += len;
+                    }
+                } else {
+                    inside += len;
+                    inside_n += 1;
+                    if (sys - bs) % UNIT as usize == 0 {
+                        inside_aligned += len;
+                        if placed && bp {
+                            inside_placed += len;
+                        }
+                    }
+                }
+            }
+            Some((_, be, _, _)) if sys < be => {
+                partial += (be.min(end) - sys) as u64;
+            }
+            _ => {}
+        }
+        if best.is_none_or(|(_, be, _, _)| end > be) {
+            best = Some((sys, end, placed, written));
+        }
+    }
+    let (reserved, held) = crate::sparse::held(crate::sparse::Class::Geometry);
+    Some(format!(
+        "pieces census: {} live pieces, {:.0} MB (their system ranges' union {:.0} MB); same range as another {} ({:.0} MB, \
+         both placed and unwritten {:.0} MB); inside another {} ({:.0} MB, on 256 bytes {:.0} MB, both placed {:.0} MB); \
+         partly over another {:.0} MB; {large} large buffers ({:.0} MB free units), {own} own buffers, {resting} spaces \
+         waiting; on 4 MiB chunks {:.0} MB; the reserved buffers: {:.0} MB reserved, {:.0} MB with memory",
+        v.len(),
+        mib(live),
+        mib(union),
+        exact_n,
+        mib(exact),
+        mib(exact_placed),
+        inside_n,
+        mib(inside),
+        mib(inside_aligned),
+        mib(inside_placed),
+        mib(partial),
+        mib(free_units * UNIT),
+        mib(on4),
+        mib(reserved),
+        mib(held),
+    ))
+}
+
 /// The frame lines (diagnostics), with the range open.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {

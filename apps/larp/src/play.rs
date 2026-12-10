@@ -39,8 +39,23 @@
 //! In turn: the game's folder (options.ini; else looked for on every drive; else asked for with
 //! Windows' folder picker), the console (options.ini's `console = x|s`, or asked; holding Shift at
 //! the start asks again), the upscalers' libraries (offered for download once while missing),
-//! NVIDIA's shader heap setting (`larp nvprofile`, as administrator once), the PC key icons
-//! (`larp pc-icons`, unless a controller is connected at the start), the switches, then the game.
+//! the program the game runs as ([`run_copy`]), the PC key icons (`larp pc-icons`, unless a
+//! controller is connected at the start), the switches, then the game.
+//!
+//! The game runs as a copy of this program in the game's folder, `<game folder>\mangrove-run\`
+//! ([`RUN_FOLDER`]), under a file name no NVIDIA driver profile has ([`RUN_EXE`]), with `D3D12\`
+//! beside it; each file is copied only when its bytes differ. In any driver profile the driver
+//! loads its Smooth Motion layer into the game (~0.8 GB of the card, `larp_gpu::nvprofile`), and
+//! every tester who ran an earlier build has mangrove.exe in our profile "larp". The path stays
+//! the same from one build to the next, wherever a build is unpacked, so the driver's compiled
+//! shaders (kept by the program's path) carry over; a build unpacked into a new folder takes the
+//! newest earlier build's `cache\` by a rename at its first start ([`carry_cache`]), so the
+//! layer's translations and pipeline blobs do too. Nothing is written into the driver's settings
+//! (no administrator prompt); `larp nvprofile` on the copy says in launcher.log which profile it is
+//! in. `LARP_NV_PROFILE=1` (the environment or options.ini's `switches`) starts the game as this
+//! program, with NVIDIA's shader heap setting written as before (`larp nvprofile --write`, as
+//! administrator once). `LARP_LAUNCH_DRY=1` does every step but the game's start and says the
+//! command it would run.
 //! Before the console question the PC is scanned (`pcscan.rs`): a `PC scan:` block in launcher.log
 //! and at the top of play.log; the rule table (`autoset.rs`) suggests the console and gives the
 //! switches and settings for this PC, each said as an `auto:` line, the player's own values kept.
@@ -172,7 +187,7 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-const OPTIONS: [(&str, &str, &str); 13] = [
+const OPTIONS: [(&str, &str, &str); 14] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
     ("console", "ask", "ask (a choice at every start), x (Xbox Series X) or s (Xbox Series S); hold Shift while starting to choose again"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
@@ -183,8 +198,9 @@ const OPTIONS: [(&str, &str, &str); 13] = [
     ("texture_detail", "auto", "auto (one or two levels down on cards with little memory) or full"),
     ("upscalers", "ask", "DLSS, frame generation and FSR libraries while they are missing: ask (once), skip"),
     ("gpu_watch", "on", "Windows' GPU events added to the game's log (mangrove-logs\\play.log in the game's folder): on or off"),
-    ("nvprofile", "ask", "NVIDIA's shader heap setting for mangrove.exe: ask (Windows' administrator prompt while it is not set) or skip"),
+    ("nvprofile", "ask", "only with switches = LARP_NV_PROFILE=1 (the game then runs as mangrove.exe in an NVIDIA driver profile): NVIDIA's shader heap setting for mangrove.exe: ask (Windows' administrator prompt while it is not set) or skip"),
     ("pc_checks", "ask", "Windows settings that slow or close the game (pagefile, GPU scheduling): ask (offer the fix while one is wrong) or skip; the log has them either way"),
+    ("rebar_notice", "ask", "the notice that Resizable BAR is off (the card's memory is then not written straight from the processor): ask (shown once, then this says shown) or shown"),
     ("switches", "", "more of the layer's switches, LARP_NAME=value separated by commas (only when asked to by whoever made the package)"),
 ];
 
@@ -827,12 +843,12 @@ fn utc(time: SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
-/// NVIDIA's shader heap setting in the driver's profile of this program (`larp nvprofile`): read
-/// without rights; written as administrator, with Windows' prompt, while options.ini's
-/// `nvprofile` is `ask` (a refused prompt sets it to `skip`).
+/// NVIDIA's shader heap setting in the driver's profile of this program (`larp nvprofile --write`),
+/// only with `LARP_NV_PROFILE=1` ([`launch`]): read without rights; written as administrator, with
+/// Windows' prompt, while options.ini's `nvprofile` is `ask` (a refused prompt sets it to `skip`).
 fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
     let code = Command::new(exe)
-        .arg("nvprofile")
+        .args(["nvprofile", "--write"])
         .creation_flags(NO_WINDOW)
         // No standard handle of this process's: after `FreeConsole` they are stale (os error 50).
         .stdin(Stdio::null())
@@ -846,7 +862,7 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
         Some(3) => "not an NVIDIA card".into(),
         Some(2) if opt.lower("nvprofile") == "skip" => "not set (options.ini: nvprofile = skip)".into(),
         Some(2) if !dialogs() => "not set (no dialogs: no administrator prompt)".into(),
-        Some(2) => match run_as_admin(exe, "nvprofile") {
+        Some(2) => match run_as_admin(exe, "nvprofile --write") {
             Ok(0) => "set now, as administrator".into(),
             Ok(c) => format!("not set (exit {c} as administrator)"),
             Err(e) => {
@@ -859,6 +875,202 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
     }
 }
 
+/// The game's run folder, in the game's folder ([`run_copy`]).
+const RUN_FOLDER: &str = "mangrove-run";
+
+/// The file name the game runs as there: one no NVIDIA driver profile has. Never put into one:
+/// `LARP_NV_PROFILE=1`, the one way to have the profile written, starts this program instead.
+const RUN_EXE: &str = "mangrove-game.exe";
+
+/// The value the last `name=value` of options.ini's `switches` gives `name`.
+fn switch_value(switches: &str, name: &str) -> Option<String> {
+    switches
+        .split(',')
+        .filter_map(|s| s.split_once('='))
+        .filter(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim().to_owned())
+        .last()
+}
+
+/// Whether the driver profile is written as before (`LARP_NV_PROFILE=1`): options.ini's
+/// `switches` decide where they name the switch (they are the game's last word too, [`launch`]
+/// step 6), else the environment this was started with (`env`).
+fn profile_wanted(env: Option<&str>, switches: &str) -> bool {
+    match switch_value(switches, "LARP_NV_PROFILE") {
+        Some(v) => larp_hle::nvprofile::on(Some(&v)),
+        None => larp_hle::nvprofile::on(env),
+    }
+}
+
+/// Which NVIDIA driver profile `program`'s path is in, as its own `larp nvprofile` (without
+/// `--write`: nothing written) says it.
+fn nv_lookup(program: &Path) -> String {
+    let out = Command::new(program)
+        .arg("nvprofile")
+        .env_remove("LARP_NV_PROFILE")
+        .env_remove("LARP_NV_SET")
+        .env_remove("LARP_NV_READ")
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
+            // Its words without the command's own "NVIDIA driver profile (...): " in front.
+            let said = line.strip_prefix("NVIDIA driver profile").map_or(line.as_str(), |r| r.split_once(": ").map_or(r, |(_, b)| b));
+            let name = program.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            if said.is_empty() { format!("{name}: not read (exit {:?})", o.status.code()) } else { format!("{name}: {said}") }
+        }
+        Err(e) => format!("not read ({e})"),
+    }
+}
+
+/// Whether `a` and `b` hold the same bytes (`false` where either cannot be read).
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = match fa.read(&mut ba) {
+            Ok(0) => return true,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
+}
+
+/// `from` copied to `to` unless `to` holds its bytes already: into `<to>.part` first, then put in
+/// place, so a copy cut short is never run. `Ok(true)`: copied.
+fn copy_if_differs(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if same_bytes(from, to) {
+        return Ok(false);
+    }
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    std::fs::copy(from, &part)?;
+    // A program still running from `to` cannot be replaced: the error says so.
+    if let Err(e) = std::fs::rename(&part, to) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// The program the game runs as (the module's comment): `exe` and the files of `D3D12\` beside it
+/// (the Agility SDK's runtime, which the D3D12 loader takes from beside the program,
+/// `agility.rs`) in `run_dir`, the program as [`RUN_EXE`]; each file copied only when its bytes
+/// differ, files of an earlier build's `D3D12\` the package no longer has taken away. `Ok`: the
+/// program's path and what was copied; `Err`: why not (the game then runs as `exe`).
+fn run_copy(exe: &Path, exe_dir: &Path, run_dir: &Path) -> Result<(PathBuf, String), String> {
+    let d3d = exe_dir.join("D3D12");
+    let run_d3d = run_dir.join("D3D12");
+    std::fs::create_dir_all(&run_d3d).map_err(|e| format!("{}: {e}", run_d3d.display()))?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&d3d).map_err(|e| format!("{}: {e}", d3d.display()))?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            names.push(entry.file_name());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&run_d3d) {
+        for entry in entries.flatten() {
+            if !names.contains(&entry.file_name()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    // The runtime first: the program, once in place, has its runtime beside it.
+    let mut files: Vec<(PathBuf, PathBuf, String)> = names
+        .iter()
+        .map(|n| (d3d.join(n), run_d3d.join(n), format!("D3D12\\{}", n.to_string_lossy())))
+        .collect();
+    let program = run_dir.join(RUN_EXE);
+    files.push((exe.to_path_buf(), program.clone(), RUN_EXE.to_owned()));
+    let mut copied = Vec::new();
+    for (from, to, said) in &files {
+        if copy_if_differs(from, to).map_err(|e| format!("copying {said}: {e}"))? {
+            copied.push(said.as_str());
+        }
+    }
+    let said = if copied.is_empty() {
+        "the copy holds this program's bytes already".to_owned()
+    } else {
+        format!("copied: {}", copied.join(", "))
+    };
+    Ok((program, said))
+}
+
+/// PL1 part a (item 1j): the first start of a build unpacked into a new folder takes the newest
+/// earlier build's cache (the folders of `installs.txt`, as [`carry_saves`] reads them): that
+/// folder's `cache` renamed into this one's, so the translations, the pipelines' blobs and their
+/// lists carry over; with the run folder's stable path ([`run_copy`]) the driver's own shader cache
+/// is warm too. Only into an empty `cache`, only by a rename (the same drive: nothing copied); the
+/// earlier folder no longer has it. Only for a game run from the run folder: with this program's
+/// path (new with each folder) carried blobs would meet a cold driver cache and be compiled on
+/// the draw path (`larp_gpu::nvprofile`'s comment).
+fn carry_cache(cache: &Path, root: &Path, local: Option<&Path>, say: &mut Say) {
+    if std::fs::read_dir(cache).map_or(true, |mut d| d.next().is_some()) {
+        return;
+    }
+    let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for record in [APP_DIR, OLD_APP_DIR].into_iter().filter_map(|d| local.map(|l| l.join(d).join("installs.txt"))) {
+        let Ok(text) = std::fs::read_to_string(&record) else {
+            continue;
+        };
+        for folder in text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from) {
+            if same(&folder, root) {
+                continue;
+            }
+            let from = folder.join("cache");
+            let Ok(time) = std::fs::metadata(from.join("pipelines")).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| time > b.0) {
+                best = Some((time, from));
+            }
+        }
+    }
+    let Some((time, from)) = best else {
+        say.line("cache: new (no earlier build's cache to carry)");
+        return;
+    };
+    match std::fs::remove_dir(cache).and_then(|()| std::fs::rename(&from, cache)) {
+        Ok(()) => say.line(&format!(
+            "cache: carried from {} (its pipelines last written {}; that folder's build starts without it)",
+            from.display(),
+            utc(time)
+        )),
+        Err(e) => {
+            let _ = std::fs::create_dir_all(cache);
+            say.line(&format!("cache: new; the earlier build's at {} not carried ({e})", from.display()));
+        }
+    }
+}
+
+/// The folder of replacement shaders the game would find beside `exe_dir`'s program
+/// (`larp_gpu::shader_replace`'s order: `shader-replace`, `bin\shader-replace`,
+/// `..\..\shader-replace`), for a game run from the run folder by a program that carries none.
+fn package_shaders(exe_dir: &Path) -> Option<PathBuf> {
+    [Some(exe_dir.to_path_buf()), Some(exe_dir.join("bin")), exe_dir.parent().and_then(Path::parent).map(Path::to_path_buf)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .find(|d| d.is_dir())
+}
+
 /// The checks of the PC (`pcsetup.rs`): each in the log; while options.ini's `pc_checks` is `ask`
 /// and one with a fix is wrong, a dialog offers the fixes (a refusal with the box ticked sets
 /// `skip`). Nothing is changed without the player's yes.
@@ -868,7 +1080,21 @@ fn pc_checks(cache: &Path, opt: &mut Options, say: &mut Say) {
     for check in &checks {
         say.line(&check.line());
     }
-    let wrong: Vec<_> = checks.iter().filter(|c| matches!(c.status, Status::Warn | Status::Bad)).collect();
+    // Resizable BAR off: no fix from here (the PC's firmware), so a notice of its own, shown
+    // once (options.ini: rebar_notice = shown; ask shows it again).
+    let rebar = checks.iter().find(|c| c.id == crate::pcsetup::REBAR && c.status == Status::Warn);
+    if let Some(rebar) = rebar
+        && opt.lower("rebar_notice") != "shown"
+        && dialogs()
+    {
+        message(APP, &format!("{}: {}\n\nThis notice is shown once.", rebar.title, rebar.detail), false);
+        opt.set("rebar_notice", "shown", say);
+        say.line("PC check: Resizable BAR notice shown (once; options.ini rebar_notice)");
+    }
+    let wrong: Vec<_> = checks
+        .iter()
+        .filter(|c| matches!(c.status, Status::Warn | Status::Bad) && c.id != crate::pcsetup::REBAR)
+        .collect();
     let fixes: Vec<_> = wrong.iter().filter_map(|c| c.fix.as_ref()).collect();
     if fixes.is_empty() || opt.lower("pc_checks") == "skip" || !dialogs() {
         return;
@@ -1143,9 +1369,36 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     }
 
-    // 4. NVIDIA's shader heap setting.
-    let nv = nvprofile(&exe, &mut opt, &mut say);
-    say.line(&format!("NVIDIA shader heap setting for this program: {nv}"));
+    // 4. The program the game runs as: a copy in the game's folder under a name no NVIDIA driver
+    // profile has, nothing written into the driver's settings; with LARP_NV_PROFILE=1 this program,
+    // with NVIDIA's shader heap setting in its profile as before (the module's comment).
+    let nv_profile = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"));
+    let (program, nv) = if nv_profile {
+        let nv = nvprofile(&exe, &mut opt, &mut say);
+        say.line(&format!("game program: {} (LARP_NV_PROFILE=1: this program, in its driver profile)", exe.display()));
+        (exe.clone(), format!("shader heap setting {nv} (LARP_NV_PROFILE=1)"))
+    } else {
+        let program = match run_copy(&exe, &exe_dir, &game_dir.join(RUN_FOLDER)) {
+            Ok((program, said)) => {
+                say.line(&format!("game program: {} ({said})", program.display()));
+                program
+            }
+            Err(why) => {
+                say.line(&format!(
+                    "game program: {} (no copy in the game's folder: {why}; this program's driver profile, if it has one, applies)",
+                    exe.display()
+                ));
+                exe.clone()
+            }
+        };
+        let nv = format!("nothing written (LARP_NV_PROFILE=1 writes); {}", nv_lookup(&program));
+        (program, nv)
+    };
+    say.line(&format!("NVIDIA driver profile: {nv}"));
+    if program != exe {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        carry_cache(&cache, &root, local.as_deref(), &mut say);
+    }
 
     // 4b. The PC: every check in the log; the ones with a fix are offered once a start.
     pc_checks(&cache, &mut opt, &mut say);
@@ -1172,6 +1425,19 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     put("LARP_STREAMLINE_DIR", &bin.join("streamline").to_string_lossy());
     if bin.join("SDL3.dll").is_file() {
         put("LARP_SDL_PATH", &bin.to_string_lossy());
+    } else if exe_dir.join("SDL3.dll").is_file() {
+        put("LARP_SDL_PATH", &exe_dir.to_string_lossy());
+    }
+    // What the game finds beside its program, named, so a game run from the run folder has the
+    // package's: the driver profile's choice, the Protagonist Swap mod's .ini and .log beside
+    // this program as before, and the package's replacement shaders where this program carries none.
+    put("LARP_NV_PROFILE", if nv_profile { "1" } else { "0" });
+    put("LARP_PROTAGONIST_SWAP_DIR", &exe_dir.to_string_lossy());
+    if program != exe
+        && crate::SHADER_REPLACE.is_empty()
+        && let Some(dir) = package_shaders(&exe_dir)
+    {
+        put("LARP_SHADER_REPLACE", &dir.to_string_lossy());
     }
     let owned = match opt.lower("licenses").as_str() {
         "none" => String::new(),
@@ -1304,6 +1570,28 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         "switches: {}",
         env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
     ));
+    // The game's command line.
+    let mut game_args: Vec<std::ffi::OsString> = vec!["run".into(), title.clone().into(), "--execute".into()];
+    if series_s {
+        game_args.extend(["--console".into(), "series-s".into()]);
+    }
+    let budget = opt.lower("stream_budget");
+    if budget != "default" && budget.parse::<u64>().is_ok_and(|b| b > 0) {
+        game_args.extend(["--stream-budget".into(), budget.into()]);
+    }
+    game_args.push("--".into());
+    if !args.intro {
+        game_args.push("-skipToIIS".into());
+    }
+    if std::env::var("LARP_LAUNCH_DRY").is_ok_and(|v| v.trim() == "1") {
+        say.line(&format!(
+            "dry run (LARP_LAUNCH_DRY=1): the game is not started; it would be: {} {} (in {}, the switches above)",
+            program.display(),
+            game_args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            root.display()
+        ));
+        return Ok(0);
+    }
 
     // 7. Windows' GPU events beside the game's log, in files of this run's own: a watcher of a run
     // just closed goes on 8 s after its game, and with one name for all runs wrote into the next
@@ -1347,19 +1635,8 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         let _ = writeln!(out, "{l}");
     }
     let err = out.try_clone()?;
-    let mut game = Command::new(&exe);
-    game.arg("run").arg(&title).arg("--execute");
-    if series_s {
-        game.args(["--console", "series-s"]);
-    }
-    let budget = opt.lower("stream_budget");
-    if budget != "default" && budget.parse::<u64>().is_ok_and(|b| b > 0) {
-        game.args(["--stream-budget", &budget]);
-    }
-    game.arg("--");
-    if !args.intro {
-        game.arg("-skipToIIS");
-    }
+    let mut game = Command::new(&program);
+    game.args(&game_args);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
             game.env_remove(&k);
@@ -1382,10 +1659,11 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     };
     add(&format!(
-        "---- launcher: Xbox Series {}; card {}; auto settings {}; NVIDIA shader heap setting: {nv}; PC key icons: {icons}; played {:.0} s; exit {code:?} ----",
+        "---- launcher: Xbox Series {}; card {}; auto settings {}; game program {}; NVIDIA driver profile: {nv}; PC key icons: {icons}; played {:.0} s; exit {code:?} ----",
         if series_s { "S" } else { "X" },
         card.as_ref().map_or("not known".to_owned(), |(n, mb)| format!("{n} {mb} MB")),
         auto_settings.as_deref().unwrap_or("none"),
+        program.display(),
         played.as_secs_f64()
     ));
     if watching {
@@ -1484,6 +1762,174 @@ mod saves_tests {
         carry_saves(&new, &appdata, &game, Some(local.clone()), &mut say);
         assert_eq!(save_slots(&appdata.join(TITLE_ID).join("saves")).0, 2, "{:?}", say.early);
         assert!(appdata.join(TITLE_ID).join("settings.ini").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod run_copy_tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("larp-runcopy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn the_game_runs_from_a_copy_made_only_when_the_bytes_differ() {
+        let base = folder("copy");
+        let pkg = base.join("mangrove-build33").join("mangrove");
+        let game = base.join("game");
+        std::fs::create_dir_all(pkg.join("D3D12")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let exe = pkg.join("mangrove.exe");
+        std::fs::write(&exe, b"build 33").unwrap();
+        std::fs::write(pkg.join("D3D12").join("D3D12Core.dll"), b"core 620").unwrap();
+        std::fs::write(pkg.join("D3D12").join("d3d12SDKLayers.dll"), b"layers 620").unwrap();
+        let run = game.join(RUN_FOLDER);
+
+        // First start: everything copied, the program under its own name.
+        let (program, said) = run_copy(&exe, &pkg, &run).unwrap();
+        assert_eq!(program, run.join(RUN_EXE));
+        assert_eq!(std::fs::read(&program).unwrap(), b"build 33");
+        assert_eq!(std::fs::read(run.join("D3D12").join("D3D12Core.dll")).unwrap(), b"core 620");
+        assert!(said.contains(RUN_EXE) && said.contains(r"D3D12\D3D12Core.dll"), "{said}");
+        // Next start, same build: nothing copied.
+        let (_, said) = run_copy(&exe, &pkg, &run).unwrap();
+        assert_eq!(said, "the copy holds this program's bytes already");
+        // A new build unpacked into another folder: only what differs, at the same path.
+        let pkg34 = base.join("mangrove-build34").join("mangrove");
+        std::fs::create_dir_all(pkg34.join("D3D12")).unwrap();
+        let exe34 = pkg34.join("mangrove.exe");
+        std::fs::write(&exe34, b"build 34").unwrap();
+        std::fs::write(pkg34.join("D3D12").join("D3D12Core.dll"), b"core 620").unwrap();
+        let (program34, said) = run_copy(&exe34, &pkg34, &run).unwrap();
+        assert_eq!(program34, program);
+        assert_eq!(said, format!("copied: {RUN_EXE}"));
+        assert_eq!(std::fs::read(&program).unwrap(), b"build 34");
+        // The runtime file the new package no longer has is gone; no part file is left.
+        assert!(!run.join("D3D12").join("d3d12SDKLayers.dll").exists());
+        assert!(std::fs::read_dir(&run).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+        // Started from the run folder itself: nothing to copy.
+        let (same, said) = run_copy(&program, &run, &run).unwrap();
+        assert_eq!(same, program);
+        assert_eq!(said, "the copy holds this program's bytes already");
+        // No D3D12 folder in the package: no copy (the game then runs as the package's program).
+        std::fs::remove_dir_all(pkg34.join("D3D12")).unwrap();
+        assert!(run_copy(&exe34, &pkg34, &run).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_running_copy_is_not_replaced_and_leaves_no_part_file() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let base = folder("held");
+        let from = base.join("mangrove.exe");
+        let to = base.join(RUN_EXE);
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        // As a running program's file: open without FILE_SHARE_DELETE (read sharing only).
+        let held = OpenOptions::new().read(true).share_mode(1).open(&to).unwrap();
+        assert!(copy_if_differs(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        assert!(!base.join(format!("{RUN_EXE}.part")).exists());
+        drop(held);
+        assert!(copy_if_differs(&from, &to).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!copy_if_differs(&from, &to).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_bytes_compares_every_chunk() {
+        let base = folder("same");
+        let (a, b) = (base.join("a"), base.join("b"));
+        let mut big = vec![7u8; (1 << 20) + 4097];
+        std::fs::write(&a, &big).unwrap();
+        std::fs::write(&b, &big).unwrap();
+        assert!(same_bytes(&a, &b));
+        *big.last_mut().unwrap() = 8;
+        std::fs::write(&b, &big).unwrap();
+        assert!(!same_bytes(&a, &b), "a difference past the first chunk");
+        big.pop();
+        std::fs::write(&b, &big).unwrap();
+        assert!(!same_bytes(&a, &b), "another length");
+        assert!(!same_bytes(&a, &base.join("missing")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_profile_is_written_only_with_the_switch_at_1() {
+        assert!(!profile_wanted(None, ""), "the default on every card: no profile");
+        assert!(!profile_wanted(Some("0"), ""));
+        assert!(!profile_wanted(Some("on"), ""));
+        assert!(profile_wanted(Some("1"), ""));
+        assert!(profile_wanted(Some(" 1 "), "LARP_FRAME_RATE=60"));
+        // options.ini's switches are the game's last word, so they decide here too.
+        assert!(profile_wanted(None, "LARP_STALL_MS=70, LARP_NV_PROFILE=1"));
+        assert!(!profile_wanted(Some("1"), "LARP_NV_PROFILE=0"));
+        assert!(profile_wanted(None, "LARP_NV_PROFILE=0,LARP_NV_PROFILE=1"), "the last one counts");
+        assert_eq!(switch_value("LARP_A=1, LARP_NV_PROFILE = 1 ,junk", "LARP_NV_PROFILE").as_deref(), Some("1"));
+        assert_eq!(switch_value("", "LARP_NV_PROFILE"), None);
+    }
+
+    #[test]
+    fn the_package_shaders_are_found_as_the_layer_would_beside_the_program() {
+        let base = folder("shaders");
+        let pkg = base.join("dl").join("mangrove");
+        std::fs::create_dir_all(&pkg).unwrap();
+        assert_eq!(package_shaders(&pkg), None);
+        std::fs::create_dir_all(pkg.join("bin").join("shader-replace")).unwrap();
+        assert_eq!(package_shaders(&pkg), Some(pkg.join("bin").join("shader-replace")));
+        std::fs::create_dir_all(pkg.join("shader-replace")).unwrap();
+        assert_eq!(package_shaders(&pkg), Some(pkg.join("shader-replace")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod carry_cache_tests {
+    use super::*;
+
+    fn cache_with_pipelines(folder: &Path, marker: &str) {
+        let p = folder.join("cache").join("pipelines");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("names-x.bin"), marker).unwrap();
+    }
+
+    #[test]
+    fn a_new_folder_takes_the_newest_earlier_cache_by_a_rename() {
+        let base = std::env::temp_dir().join(format!("larp-carrycache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (b31, b32, b33) = (base.join("b31").join("mangrove"), base.join("b32").join("mangrove"), base.join("b33").join("mangrove"));
+        let local = base.join("local");
+        cache_with_pipelines(&b31, "31");
+        std::thread::sleep(Duration::from_millis(50));
+        cache_with_pipelines(&b32, "32");
+        std::fs::create_dir_all(local.join(APP_DIR)).unwrap();
+        let record = format!("{}\r\n{}\r\n{}\r\n", b31.display(), b32.display(), b33.display());
+        std::fs::write(local.join(APP_DIR).join("installs.txt"), record).unwrap();
+        let cache = b33.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut say = Say::new(false);
+        carry_cache(&cache, &b33, Some(&local), &mut say);
+        assert_eq!(std::fs::read_to_string(cache.join("pipelines").join("names-x.bin")).unwrap(), "32", "{:?}", say.early);
+        assert!(!b32.join("cache").exists(), "renamed, not copied");
+        assert!(b31.join("cache").join("pipelines").is_dir(), "the older one stays");
+        assert!(say.early.iter().any(|l| l.starts_with("cache: carried from")), "{:?}", say.early);
+        // A cache with anything in it is never replaced.
+        carry_cache(&cache, &b33, Some(&local), &mut say);
+        assert_eq!(std::fs::read_to_string(cache.join("pipelines").join("names-x.bin")).unwrap(), "32");
+        assert!(b31.join("cache").join("pipelines").is_dir());
+        // Nothing earlier: an empty cache stays, said.
+        let b34 = base.join("b34").join("mangrove");
+        let empty = b34.join("cache");
+        std::fs::create_dir_all(&empty).unwrap();
+        carry_cache(&empty, &b34, Some(&base.join("nobody")), &mut say);
+        assert!(empty.is_dir() && std::fs::read_dir(&empty).unwrap().next().is_none());
+        assert_eq!(say.early.last().map(String::as_str), Some("cache: new (no earlier build's cache to carry)"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

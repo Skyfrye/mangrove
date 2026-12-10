@@ -180,6 +180,9 @@ pub fn run(
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    // `LARP_BENCH`: the bench's native table and its tick hook (on the title's PLAYER_PED_ID).
+    // SAFETY: the mapped title image, before any title code runs; `install` checks the bytes it changes.
+    unsafe { larp_hle::bench::install(image.base()) };
     // Last of the hooks: it checks that no other hook stands at its places.
     crate::hooks::protagonist_swap(image.base());
     let late = LateDlls {

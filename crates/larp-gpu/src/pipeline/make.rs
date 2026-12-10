@@ -4721,6 +4721,9 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        if let Some(host) = crate::host::host() {
+            host.log_video_memory("when the host pipelines are all made");
+        }
         super::blobs::say_times("all made");
         say_skips();
         stage_once::say("all made");

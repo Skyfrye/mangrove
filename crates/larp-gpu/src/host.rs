@@ -1528,9 +1528,9 @@ mod host_ram_floor_tests {
         let plenty_ram = Some(16u64 << 30);
         let budget = 8u64 << 30;
         // target = 8 GiB - 512 MiB = 7680 MiB; 80% = 6144 MiB, 90% = 6912 MiB.
-        let low_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 4 << 30 });
-        let mid_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 6400 << 20 });
-        let high_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 7200 << 20 });
+        let low_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 4 << 30, shared: 0 });
+        let mid_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 6400 << 20, shared: 0 });
+        let high_vram = Some(crate::cardmem::Figures { budget, system: budget, used: 7200 << 20, shared: 0 });
         assert_eq!(cache_idle_ms(plenty_ram, low_vram), 10_000);
         assert_eq!(cache_idle_ms(plenty_ram, mid_vram), 5_000);
         assert_eq!(cache_idle_ms(plenty_ram, high_vram), 2_000);
@@ -1613,6 +1613,7 @@ fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_
 /// and without settling in-flight GPU work: every retired object goes through
 /// `retire()` or waits on `IDLE_FRAMES` / `ORDER` / `finished()`.
 fn sweep_unlocked() {
+    let _timed = crate::longframe::Timed::new(crate::longframe::Item::Sweep);
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
@@ -1627,7 +1628,9 @@ fn sweep_unlocked() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
+    let letting = std::time::Instant::now();
+    let copies = crate::shadow::let_go_idle();
+    crate::longframe::let_go(copies, letting.elapsed().as_micros() as u64);
     if crate::staging::trim_on() {
         let finished = finished();
         crate::shadow::trim_uploads(finished, now);
@@ -2845,7 +2848,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// (the default adapter, `None`, can be the integrated card: the one the
 /// laptop's screen hangs off). `LARP_ADAPTER=default` keeps the default.
 /// None when DXGI has no such list (the default adapter is used).
-fn fastest_adapter() -> Option<IDXGIAdapter1> {
+pub(crate) fn fastest_adapter() -> Option<IDXGIAdapter1> {
     if std::env::var("LARP_ADAPTER").is_ok_and(|v| v.eq_ignore_ascii_case("default")) {
         tracing::info!("graphics card: the default adapter (LARP_ADAPTER=default)");
         return None;
@@ -3652,6 +3655,72 @@ fn record_plane_pass(
     }
 }
 
+/// The subresources of a depth plane of `mips` by `slices` that a twin copy of `sub` (a
+/// barrier's range, as the title gave it) names: an index, every one for `u32::MAX`, or each mip
+/// and slice of a range. A range's count may be `u32::MAX` (all that remain), so its end is
+/// clamped to the shape, not added past it; an index or range outside the shape names none.
+/// Port of larpcity/larp 17ee07f4 (#5576, GPL-3.0).
+fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+    let Some(count) = mips.checked_mul(slices) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return match sub[0] {
+            u32::MAX => (0..count).collect(),
+            index if index < count => vec![index],
+            _ => Vec::new(),
+        };
+    }
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
+}
+
+#[cfg(test)]
+mod twin_copy_indices_tests {
+    use super::twin_copy_indices;
+
+    fn unclamped(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+        let mut indices = Vec::new();
+        for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+            for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                indices.push(mip + slice * mips);
+            }
+        }
+        indices
+    }
+
+    #[test]
+    fn a_range_inside_the_shape_names_what_it_named_before() {
+        for sub in [[0, 1, 0, 1, 0, 1], [1, 2, 0, 3, 0, 1], [0, 4, 2, 1, 0, 1], [2, 5, 1, 9, 0, 1]] {
+            assert_eq!(twin_copy_indices(sub, 4, 3), unclamped(sub, 4, 3), "{sub:?}");
+        }
+        assert_eq!(twin_copy_indices([1, 2, 1, 2, 0, 1], 4, 3), [5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn all_that_remain_after_a_first_mip_or_slice_is_clamped_to_the_shape() {
+        assert_eq!(twin_copy_indices([1, u32::MAX, 0, 1, 0, 1], 4, 3), [1, 2, 3]);
+        assert_eq!(twin_copy_indices([0, 1, 1, u32::MAX, 0, 1], 4, 3), [4, 8]);
+        assert_eq!(twin_copy_indices([3, u32::MAX, 2, u32::MAX, 0, 1], 4, 3), [11]);
+    }
+
+    #[test]
+    fn an_index_names_itself_inside_the_shape_and_none_outside_it() {
+        assert_eq!(twin_copy_indices([11, 0, 0, 0, 0, 0], 4, 3), [11]);
+        assert!(twin_copy_indices([12, 0, 0, 0, 0, 0], 4, 3).is_empty());
+        assert_eq!(twin_copy_indices([u32::MAX, 0, 0, 0, 0, 0], 2, 2), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_range_starting_past_the_shape_or_of_no_slices_names_none() {
+        assert!(twin_copy_indices([4, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
+    }
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -3696,14 +3765,9 @@ fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+                for index in twin_copy_indices(sub, mips, slices) {
+                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                 }
             }
         }
@@ -3941,6 +4005,57 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// A list's first chunk with [`scratch_ladder`].
+const SCRATCH_SMALLEST: u64 = 64 << 10;
+
+/// `LARP_SCRATCH_LADDER=1` (item 1i): a list's first scratch chunk is
+/// [`SCRATCH_SMALLEST`], its second [`SCRATCH_FIRST`], then
+/// [`SCRATCH_CHUNK`]s. Lists hold their chunks until they are reset, and
+/// the title keeps hundreds of lists closed between uses: 459 first chunks
+/// of 256 KiB alive in the world (115 MB, in the card's memory where the
+/// host maps it; av-cen2). Said once.
+fn scratch_ladder() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SCRATCH_LADDER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("list scratch: first chunk 64 KiB, second 256 KiB, then 4 MiB (LARP_SCRATCH_LADDER=1)");
+        }
+        on
+    })
+}
+
+/// The size of a list's next scratch chunk, its `held`-th, for `len` bytes.
+fn next_chunk_size(held: usize, len: u64, ladder: bool) -> u64 {
+    if ladder && held == 0 && len <= SCRATCH_SMALLEST {
+        SCRATCH_SMALLEST
+    } else if held <= usize::from(ladder) && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+/// The scratch bytes lists had used when they were reset: how many lists
+/// used none, 64 KiB or less, 256 KiB or less, 4 MiB or less, and more;
+/// and the most one used (for the census, `crate::hostmem`).
+pub(crate) static SCRATCH_USED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Counts a list's scratch use at its reset ([`SCRATCH_USED`]): the chunks
+/// it moved past whole, and what it used of the last.
+fn count_scratch_used(scratch: &Scratch) {
+    let used = scratch.chunks.iter().take(scratch.current).map(|c| c.1).sum::<u64>()
+        + if scratch.current < scratch.chunks.len() { scratch.used } else { 0 };
+    let at = match used {
+        0 => 0,
+        u if u <= SCRATCH_SMALLEST => 1,
+        u if u <= SCRATCH_FIRST => 2,
+        u if u <= SCRATCH_CHUNK => 3,
+        _ => 4,
+    };
+    SCRATCH_USED[at].fetch_add(1, Ordering::Relaxed);
+    SCRATCH_USED[5].fetch_max(used, Ordering::Relaxed);
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -6788,6 +6903,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    crate::longframe::longest(crate::longframe::Item::FlightWait, us);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -11681,6 +11797,9 @@ impl HostList {
         }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if !scratch.chunks.is_empty() {
+                count_scratch_used(&scratch);
+            }
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
@@ -12556,11 +12675,7 @@ impl HostList {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = next_chunk_size(s.chunks.len(), len, scratch_ladder());
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
@@ -14149,6 +14264,13 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The median of the times between presents at the last frame-time
+    /// line, microseconds (0 before it): what a long frame is measured
+    /// against ([`crate::longframe`]).
+    median_us: u32,
+    /// The performance panel's toggle count at the last frame-time line
+    /// (`crate::overlay::perf::shown_since`).
+    panel_toggles: u32,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -14157,6 +14279,8 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        // Once: the PC's PCIe link and timer resolution (STUTTER.md log line 5).
+        crate::longframe::pc_line_soon();
         Meter {
             since: now,
             frames: 0,
@@ -14166,6 +14290,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            median_us: 0,
+            panel_toggles: crate::overlay::perf::NEVER_ASKED,
             caption: None,
             plots: Plots::new(),
         }
@@ -14186,13 +14312,23 @@ impl Meter {
             {
                 let long: Vec<String> =
                     times.iter().filter(|&&t| t > 50_000).map(|&t| format!("{:.0}", f64::from(t) / 1e3)).collect();
+                // Each of those frames with where it ended in the line's
+                // window, seconds from its first present, so a period
+                // shows (STUTTER.md log line 3): a list of its own after
+                // the first, which the census tools read as numbers.
+                let at = crate::longframe::ends_over(&times, 50_000);
                 let over = |us: u32| times.iter().filter(|&&t| t > us).count();
                 let mut s = times.clone();
                 s.sort_unstable();
                 let q = |share: f64| f64::from(s[((s.len() - 1) as f64 * share).round() as usize]) / 1e3;
+                self.median_us = s[((s.len() - 1) as f64 * 0.5).round() as usize];
+                // Whether the performance panel (F9) showed in the window
+                // (STUTTER.md fix 5 and log line 1).
+                let (panel, toggles) = crate::overlay::perf::shown_since(self.panel_toggles);
+                self.panel_toggles = toggles;
                 tracing::info!(
                     "frame times since the last such line: {} frames, median {:.1} ms, 95% under {:.1}, 99% under {:.1}; \
-                     {} over 50 ms, {} over 100 ms, the longest {:.0} ms; over 50 ms: [{}]",
+                     {} over 50 ms, {} over 100 ms, the longest {:.0} ms; over 50 ms: [{}]; ended at: [{}]; panel={}",
                     s.len(),
                     q(0.5),
                     q(0.95),
@@ -14200,7 +14336,9 @@ impl Meter {
                     over(50_000),
                     over(100_000),
                     q(1.0),
-                    long.join(", ")
+                    long.join(", "),
+                    at,
+                    if panel { "on" } else { "off" }
                 );
             }
             times.sort_unstable();
@@ -14229,9 +14367,16 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        let mut frame_us = 0;
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            crate::bench::presented(us);
+            frame_us = us;
         }
+        // What the frame just ended was spent in, if it was long (STUTTER.md
+        // log line 2); what follows counts in the next.
+        crate::longframe::frame(frame_us, self.median_us);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -14242,12 +14387,19 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::overlay::perf::frame();
-        crate::cardzones::frame();
+        {
+            let _timed = crate::longframe::Timed::new(crate::longframe::Item::Panel);
+            crate::overlay::perf::frame();
+        }
+        {
+            let _timed = crate::longframe::Timed::new(crate::longframe::Item::CardZones);
+            crate::cardzones::frame();
+        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let _timed = crate::longframe::Timed::new(crate::longframe::Item::MeterLines);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -14745,7 +14897,11 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        let generated = {
+            let _timed = crate::longframe::Timed::new(crate::longframe::Item::FrameGenPresent);
+            crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        };
+        if generated {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -14866,8 +15022,10 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
+                let call = called.elapsed();
+                crate::longframe::add(crate::longframe::Item::Present, call.as_micros() as u64);
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, call);
                 }
             }
             p.meter.frame(p.hwnd);
@@ -14897,6 +15055,13 @@ impl Host {
             if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                 factory = proxy;
             }
+            self.log_video_memory("with the factory made");
+            if crate::pieces::census_on() {
+                for i in 1..=12 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    self.log_video_memory(&format!("{} ms later, the swap chain not yet asked for", i * 25));
+                }
+            }
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
             let mut tearing = windows::core::BOOL(0);
@@ -14925,7 +15090,9 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            self.log_video_memory("right after CreateSwapChainForHwnd");
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            self.log_video_memory("right after the HDR setup");
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -14941,6 +15108,7 @@ impl Host {
             SWAPCHAIN_SIZE.store(packed_size(width, height), Ordering::Release);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             start_borderless(hwnd, width, height);
+            self.log_video_memory("right after the window setup");
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -15190,6 +15358,17 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
+        if crate::pieces::census_on() {
+            let layer = crate::hostmem::now().total(crate::hostmem::Place::Card);
+            tracing::info!(
+                "census: video memory {}: the card's own in use {} MB, the layer's pools on the card {} MB, outside any                  pool {} MB; the PC's shared in use {} MB",
+                when,
+                own[1] >> 20,
+                layer >> 20,
+                (own[1] as i64 - layer as i64) / (1 << 20),
+                shared[1] >> 20
+            );
+        }
         tracing::debug!(
             "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
              reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \
@@ -15696,7 +15875,7 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
 }
 
 /// A window of the given client size, owned by its own message thread.
-fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
+pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("larp-window".into())
@@ -16367,5 +16546,24 @@ mod letterbox_tests {
     fn aspects_compare_by_ratio() {
         assert!(same_aspect(packed_size(1920, 1080), packed_size(2560, 1440)));
         assert!(!same_aspect(packed_size(1920, 1080), packed_size(1920, 1200)));
+    }
+}
+
+#[cfg(test)]
+mod scratch_ladder_tests {
+    use super::{SCRATCH_CHUNK, SCRATCH_FIRST, SCRATCH_SMALLEST, next_chunk_size};
+
+    /// Without the ladder: 256 KiB first when the ask fits, then 4 MiB. With
+    /// it: 64 KiB, 256 KiB, then 4 MiB, each only when the ask fits.
+    #[test]
+    fn chunk_sizes_step_up() {
+        assert_eq!(next_chunk_size(0, 256, false), SCRATCH_FIRST);
+        assert_eq!(next_chunk_size(0, SCRATCH_FIRST + 1, false), SCRATCH_CHUNK);
+        assert_eq!(next_chunk_size(1, 256, false), SCRATCH_CHUNK);
+        assert_eq!(next_chunk_size(0, 256, true), SCRATCH_SMALLEST);
+        assert_eq!(next_chunk_size(0, SCRATCH_SMALLEST + 256, true), SCRATCH_FIRST);
+        assert_eq!(next_chunk_size(1, 256, true), SCRATCH_FIRST);
+        assert_eq!(next_chunk_size(1, SCRATCH_FIRST + 1, true), SCRATCH_CHUNK);
+        assert_eq!(next_chunk_size(2, 256, true), SCRATCH_CHUNK);
     }
 }

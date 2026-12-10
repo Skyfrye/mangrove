@@ -804,12 +804,52 @@ pub(crate) fn untag(frame: u64) -> bool {
 /// frames generated.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
 
+/// Whether DLSS-G's resources were kept when it was last switched off:
+/// 0 never off after being on, 1 kept, 2 given back.
+static KEPT_WHEN_OFF: AtomicU32 = AtomicU32::new(0);
+
+/// DLSS-G's resources while it is off, for the card memory lines: `None`
+/// if it was not switched off since it ran, else whether they were kept.
+pub(crate) fn dlssg_kept_when_off() -> Option<bool> {
+    match KEPT_WHEN_OFF.load(Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether DLSS-G keeps its resources while it is off: so it comes back
+/// without a stall, but on a card under 10 GB they are given back
+/// (STUTTER.md fix 2: up to 0.3-0.7 GB stayed on the 8 GB testers' cards
+/// after the step that switched it off). `LARP_FG_KEEP_WHEN_OFF=1` keeps
+/// them there too, `=0` gives them back on every card.
+pub(crate) fn keeps_when_off() -> bool {
+    keep_when_off()
+}
+
+/// [`keeps_when_off`].
+fn keep_when_off() -> bool {
+    match std::env::var("LARP_FG_KEEP_WHEN_OFF").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !crate::cardmem::small_now(),
+    }
+}
+
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
 /// for the presents after this; given only where it changes. Its resources
-/// are kept while it is off, so it comes back without a stall.
-pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+/// are kept while it is off, so it comes back without a stall; only a
+/// `lasting` off (the player's or the memory governor's, not a frame
+/// without inputs, a resize or a stuck-present retry) gives them back on a
+/// small card ([`keep_when_off`]). Build 33rc1 gave them back on every off:
+/// each brief off then cost a ~265 ms remake when it came back on, every
+/// few seconds for minutes (testq g33-small).
+pub(crate) fn dlssg(on: bool, count: u32, lasting: bool) -> bool {
     let Some(api) = api() else { return false };
-    let key = 1 + u32::from(on) * 8 + count;
+    let keep = !lasting || keep_when_off();
+    // Bit 64: given with its resources not retained, so a lasting off after
+    // a brief one (same mode and count) still reaches the SDK.
+    let key = (1 + u32::from(on) * 8 + count) | if keep { 0 } else { 64 };
     if GIVEN.load(Relaxed) == key {
         return true;
     }
@@ -817,7 +857,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
         base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
         mode: u32::from(on),
         num_frames_to_generate: count.max(1),
-        flags: RETAIN_RESOURCES_WHEN_OFF,
+        flags: if keep { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
         dynamic_res_width: 0,
         dynamic_res_height: 0,
         num_back_buffers: 0,
@@ -841,8 +881,21 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
     said("slDLSSGSetOptions", result);
     if result == 0 {
-        GIVEN.store(key, Relaxed);
-        tracing::debug!(on, count, "Streamline: DLSS-G options given");
+        let before = GIVEN.swap(key, Relaxed);
+        // On before, or off briefly with its resources still retained.
+        let was_on = before & 63 > 8 || (before != 0 && before & 64 == 0);
+        tracing::debug!(on, count, keep, "Streamline: DLSS-G options given");
+        if !on && was_on && lasting {
+            KEPT_WHEN_OFF.store(if keep { 1 } else { 2 }, Relaxed);
+            tracing::info!(
+                "frame generation (DLSS-G) off: its resources {}",
+                if keep {
+                    "kept for its return (LARP_FG_KEEP_WHEN_OFF=0 gives them back)"
+                } else {
+                    "given back (a card under 10 GB; LARP_FG_KEEP_WHEN_OFF=1 keeps them)"
+                }
+            );
+        }
     }
     result == 0
 }

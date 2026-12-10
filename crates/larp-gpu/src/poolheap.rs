@@ -234,6 +234,19 @@ pub(crate) fn resource_placement(resource: &ID3D12Resource) -> u64 {
     }
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]): its memory is other
+/// members' too, so what it held before the title took it into use again is not what it was
+/// left with (SamHDQ 86ec149f).
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size != 0
+}
+
 /// `resource`, placed in `heap` of `placement`, holds it until the host
 /// destroys it. `false` where it cannot be made to (said once): the caller
 /// lets the resource go and makes the copy on its own.
@@ -254,8 +267,6 @@ fn hold_with(
     set_placement: impl FnOnce(&windows::core::GUID, u32, *const std::ffi::c_void) -> windows::core::Result<()>,
     placement: u64,
 ) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     match set_heap(&KEY) {
         Ok(()) => {
             if let Err(e) = set_placement(

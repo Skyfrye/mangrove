@@ -1611,9 +1611,10 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(streamline_projection([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
-/// Streamline's frame generation off, its resources kept.
+/// Streamline's frame generation off for good (the player's or the
+/// governor's choice): its resources given back on a small card.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+    crate::streamline::dlssg(false, 1, true);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
@@ -1708,7 +1709,7 @@ fn streamline_frame(
             // this one (larpcity/larp #590): the tags are cleared.
             crate::streamline::untag(frame);
         }
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(false, count, false);
         false
     };
     if plain {
@@ -1876,7 +1877,7 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    crate::streamline::dlssg(true, count);
+    crate::streamline::dlssg(true, count, true);
     *earlier = camera;
     *held(&SL_SIZES) = Some(sizes);
     SL_TAGGED.store(true, Relaxed);
@@ -1912,7 +1913,7 @@ fn streamline_frame(
             if stuck >= SL_STUCK_AFTER {
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
-                crate::streamline::dlssg(false, count);
+                crate::streamline::dlssg(false, count, false);
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
                     tries,
@@ -1945,7 +1946,7 @@ pub(crate) fn before_resize() {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
-        crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
+        crate::streamline::dlssg(false, SL_EACH.load(Relaxed), false);
         *held(&SL_EARLIER) = None;
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();

@@ -25,6 +25,26 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Buffer objects' copies** (on by default, `LARP_BUFOBJ_SLAB=0` turns it
+//! off, [`bufobj`]; item 1g / RT3 of the rework plan): `crate::shadow`'s
+//! uploaded copies of
+//! [`LARGEST`] or less are placed here too. Each was a committed buffer: in
+//! the world's slow heap passes 74-103 of them were made at 217-969 us each
+//! (16-24 ms of a 35-47 ms pass), and 2,631 alive held 164 MB; placed
+//! here a copy costs 12-17 us and those passes went from 222 and 41 ms to
+//! 139 and 24 ms (av-bs2). The heaps get the Elevated residency every
+//! committed copy had.
+//! The objects' copies have heaps of their own ([`place_object`]): mixed
+//! with the owned copies (av-bs1) their lifetimes pinned the owned copies'
+//! heaps, 640 MB kept for 415 MB alive against 240 for 221 without them.
+//! Their heaps kept stay within [`OBJECTS`] of their copies alive, on a card
+//! of 10 GB or less within [`OBJECTS_SMALL`]: at most 80 MB more than a
+//! committed buffer each (av-bs2: +81 MB of title memory copies by the
+//! layer's counter, +107 by the census, on an emulated 6.6 GB card). With
+//! 64 MB (av-tw1) the heaps were at the bound from world + 8 s on (256 MB
+//! kept for 187-203 alive) and the world's slow pass committed its copies
+//! again: 298 us each, as before this.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -42,6 +62,63 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// How far heaps kept may outgrow the copies alive in them ([`may_grow`]):
+/// `kept <= alive * num / den + slack`.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    num: u64,
+    den: u64,
+    slack: u64,
+}
+
+/// The owned copies' heaps: twice the copies alive and [`SLACK`].
+const OWNED: Bound = Bound { num: 2, den: 1, slack: SLACK };
+/// The buffer objects' copies' heaps: one and a half times and 64 MB.
+const OBJECTS: Bound = Bound { num: 3, den: 2, slack: 64 << 20 };
+/// The same on a card of 10 GB or less: the copies alive and 80 MB.
+const OBJECTS_SMALL: Bound = Bound { num: 1, den: 1, slack: 80 << 20 };
+/// A card of this much memory or less is a small one here (as the texture
+/// heaps' compaction counts it, `LARP_EMULATE_CARD_MB` included).
+const SMALL_CARD: u64 = 10 << 30;
+
+/// Buffer objects' copies are placed in these heaps too (the module's
+/// comment): on unless `LARP_BUFOBJ_SLAB=0`. Said once.
+pub(crate) fn bufobj() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bufobj_on(std::env::var("LARP_BUFOBJ_SLAB").ok().as_deref());
+        if on {
+            tracing::info!(
+                small_card = tight(),
+                "host copies: buffer objects' copies of 1 MiB or less placed in heaps of their own (LARP_BUFOBJ_SLAB=0 \
+                 commits each), all copies' heaps at Elevated residency; the objects' heaps kept within 1.5x their \
+                 copies alive + 64 MB, on a small card (10 GB or less) within their copies alive + 80 MB"
+            );
+        } else {
+            tracing::info!("host copies: buffer objects' copies each committed (LARP_BUFOBJ_SLAB=0)");
+        }
+        on
+    })
+}
+
+/// [`bufobj`] for a value of `LARP_BUFOBJ_SLAB`: on but at `0`.
+fn bufobj_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether the objects' heaps follow [`OBJECTS_SMALL`]: a card of
+/// [`SMALL_CARD`] or less. Settled once the host is there (before, not).
+fn tight() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&tight) = TIGHT.get() {
+        return tight;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let card = crate::cardmem::emulated_system(host.adapter_memory());
+    *TIGHT.get_or_init(|| card != 0 && card <= SMALL_CARD)
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -52,6 +129,12 @@ struct Counts {
 }
 
 static COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+/// [`COUNTS`] of the buffer objects' copies ([`place_object`]).
+static OBJECT_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
@@ -91,13 +174,12 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+/// `live` bytes of copies alive and `kept` bytes of heaps kept: the heaps
+/// kept within `bound` of the copies alive.
+fn may_grow(live: u64, kept: u64, size: u64, bound: Bound) -> bool {
+    let alive = live.saturating_add(size);
+    let room = (alive / bound.den).saturating_mul(bound.num).saturating_add(bound.slack);
+    kept.saturating_add(HEAP) <= room
 }
 
 /// The heap placed in now, and its next free offset.
@@ -118,7 +200,7 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place(&mut self, size: u64, bound: Bound, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
@@ -137,7 +219,7 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, bound) {
             return None;
         }
         let heap = make()?;
@@ -163,6 +245,11 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
+/// The bytes of copies placed and alive, and of the heaps kept for them.
+pub(crate) fn counts() -> (u64, u64) {
+    (COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed))
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
@@ -170,10 +257,31 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, OWNED, || make("host copies of memory the GPU owns"))
 }
 
-fn make() -> Option<ID3D12Heap> {
+static OBJECT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &OBJECT_COUNTS,
+    now: None,
+});
+
+/// [`place`] for a buffer object's copy (`crate::shadow`'s uploaded copy,
+/// with [`bufobj`]): in heaps of their own, within [`OBJECTS`] (a small
+/// card: [`OBJECTS_SMALL`]).
+pub(crate) fn place_object(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    let bound = if tight() { OBJECTS_SMALL } else { OBJECTS };
+    OBJECT_SLABS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, bound, || make("host copies of buffer objects"))
+}
+
+/// The bytes of buffer objects' copies placed and alive, and of their heaps kept.
+pub(crate) fn object_counts() -> (u64, u64) {
+    (OBJECT_COUNTS.live.load(Relaxed), OBJECT_COUNTS.kept.load(Relaxed))
+}
+
+fn make(name: &'static str) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -195,7 +303,10 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    if bufobj() {
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    }
+    crate::host::name(&heap, || name.to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
@@ -240,14 +351,14 @@ mod tests {
             counts: c,
             now: None,
         };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let a = slabs.place(1, OWNED, || Some(1)).unwrap();
+        let b = slabs.place(ALIGN + 1, OWNED, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place(LARGEST + 1, OWNED, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
@@ -262,6 +373,11 @@ mod tests {
     /// heap being filled. Returns the copies placed, those left to commit,
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+        churn_with(life, OWNED)
+    }
+
+    /// [`churn`], within `bound`.
+    fn churn_with(life: impl Fn(u32) -> Option<u32>, bound: Bound) -> (u32, u32, u64, u64) {
         let c = counts();
         let mut slabs = Slabs::<u32> {
             counts: c,
@@ -272,7 +388,7 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, bound, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -284,10 +400,8 @@ mod tests {
             }
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
-            assert!(
-                kept <= 2 * most + SLACK + HEAP,
-                "kept {kept} most alive {most} at {n}"
-            );
+            let most_kept = most / bound.den * bound.num + bound.slack + HEAP;
+            assert!(kept <= most_kept, "kept {kept} most alive {most} at {n} ({bound:?})");
         }
         (
             placed,
@@ -324,5 +438,35 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    /// The buffer objects' bounds: the heaps kept stay within them, and
+    /// short-lived copies are still all placed.
+    #[test]
+    fn the_objects_bounds_hold_and_short_lived_copies_still_fit() {
+        for bound in [OBJECTS, OBJECTS_SMALL] {
+            let (placed, committed, _, kept) = churn_with(|n| Some(200 + n % 300), bound);
+            assert_eq!((placed, committed), (200_000, 0), "{bound:?}");
+            assert!(kept <= 3 * HEAP, "kept {kept} {bound:?}");
+            let (placed, committed, _, _) = churn_with(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000), bound);
+            assert_eq!(placed + committed, 200_000);
+            let (placed, committed, _, _) = churn_with(|n| (n % 7 != 0).then_some(300), bound);
+            assert!(placed > 0 && committed > 0, "placed {placed} committed {committed} {bound:?}");
+        }
+        // 100 heaps of copies alive: owned 2x + 64 MB, objects 1.5x + 64 MB,
+        // a small card's objects + 80 MB (5 heaps).
+        assert!(may_grow(100 * HEAP, 200 * HEAP, ALIGN, OWNED));
+        assert!(!may_grow(100 * HEAP, 154 * HEAP, ALIGN, OBJECTS));
+        assert!(may_grow(100 * HEAP, 152 * HEAP, ALIGN, OBJECTS));
+        assert!(!may_grow(100 * HEAP, 105 * HEAP, ALIGN, OBJECTS_SMALL));
+        assert!(may_grow(100 * HEAP, 104 * HEAP, ALIGN, OBJECTS_SMALL));
+    }
+
+    /// Buffer objects' copies are placed by default; only `0` commits each.
+    #[test]
+    fn buffer_objects_are_placed_unless_the_switch_is_0() {
+        for (value, on) in [(None, true), (Some("1"), true), (Some(""), true), (Some("0"), false), (Some(" 0 "), false)] {
+            assert_eq!(bufobj_on(value), on, "{value:?}");
+        }
     }
 }

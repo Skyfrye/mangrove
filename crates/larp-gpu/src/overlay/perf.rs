@@ -16,8 +16,9 @@
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second the panel is made anew from counts kept elsewhere: atomics, the
-//! frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! frame line's per-second figures ([`second`]), the CPU figures a thread of
+//! their own reads ([`cpu`]) and the system's memory queries; no lock of the
+//! submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -40,13 +41,35 @@ fn toggles() -> u32 {
 /// Shows the panel if it is hidden, hides it if it shows.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
-    }
+    let now = {
+        // Under the sampler's lock, so that a panel being made as it is
+        // hidden is not shown after.
+        let _sampler = sampler::lock();
+        let now = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if now % 2 == 0 {
+            super::hide_corner();
+        }
+        now
+    };
+    cpu::wake();
+    // Testers' logs say whether the panel showed (STUTTER.md fix 5).
+    tracing::info!(
+        toggles = now,
+        "performance panel (F9): {}",
+        if now % 2 == 1 { "shown" } else { "hidden" }
+    );
 }
+
+/// Whether the panel showed at any time since the last call `since` was
+/// given (the toggle count it returned; [`UNREAD`] the first time), and the
+/// toggle count now: shown now, or shown or hidden since then.
+pub(crate) fn shown_since(since: u32) -> (bool, u32) {
+    let now = toggles();
+    (now % 2 == 1 || (since != UNREAD && now != since), now)
+}
+
+/// The toggle count before the first [`shown_since`].
+pub(crate) const NEVER_ASKED: u32 = UNREAD;
 
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
@@ -75,67 +98,221 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-/// CPU use over the last second or more: this process's and the whole PC's,
-/// in percent of all the PC's logical processors, and the busiest thread of
+/// CPU use over the last second or more, read on a thread of its own
+/// ([`cpu`]) and published here: this process's and the whole PC's, in
+/// percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what
-/// holds the frame rate back). `None` until two readings a second apart.
+/// holds the frame rate back). `None` until two readings a second apart
+/// since the panel was shown.
 fn cpu_percent() -> Option<(f32, f32, f32)> {
-    use std::sync::Mutex;
-    use std::time::Instant;
+    cpu::figures()
+}
+
+/// The panel's CPU figures. Until build 33 they were read on the title's
+/// present path: a Toolhelp snapshot of every thread on the PC and an
+/// OpenThread/GetThreadTimes per thread of ours, about 23 ms on our PC, at
+/// the first refresh a second or more after the last; the testers' one
+/// 65-100 ms frame every ~1.06 s with the panel shown (the stutter audit's
+/// STUTTER.md, fix 5). Now a thread of its own, at below-normal priority and
+/// on no processors in particular, reads them once a second while the panel
+/// shows and parks while it is hidden; the panel only loads what it
+/// published. Its threads' times come from one
+/// `NtQuerySystemInformation(SystemProcessInformation)` (no handle per
+/// thread).
+mod cpu {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// How often the figures are read while the panel shows.
+    const PERIOD: Duration = Duration::from_secs(1);
+
+    /// The last full second's figures, packed ([`pack`]); 0 before the
+    /// first.
+    static FIGURES: AtomicU64 = AtomicU64::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+    /// The three figures in one word, so the panel never reads two of one
+    /// second and one of another: each a percentage in hundredths (0 to
+    /// 10000) in 16 bits, and the top bit set.
+    pub(super) fn pack((own, pc, busiest): (f32, f32, f32)) -> u64 {
+        let h = |pct: f32| u64::from((pct.clamp(0.0, 100.0) * 100.0).round() as u16);
+        1 << 63 | h(own) << 32 | h(pc) << 16 | h(busiest)
+    }
+
+    pub(super) fn unpack(word: u64) -> Option<(f32, f32, f32)> {
+        let h = |shift: u32| f32::from(((word >> shift) & 0xffff) as u16) / 100.0;
+        (word >> 63 == 1).then(|| (h(32), h(16), h(0)))
+    }
+
+    /// The figures published last; `None` before the first of this
+    /// showing.
+    pub(super) fn figures() -> Option<(f32, f32, f32)> {
+        unpack(FIGURES.load(Ordering::Relaxed))
+    }
+
+    /// The panel was shown or hidden, or is being made: the reader, started
+    /// at the first call, looks again whether it shows.
+    pub(super) fn wake() {
+        if let Some(thread) = THREAD.get() {
+            thread.unpark();
+            return;
+        }
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match std::thread::Builder::new().name("larp perf panel cpu".into()).spawn(run) {
+            Ok(handle) => {
+                let _ = THREAD.set(handle.thread().clone());
+            }
+            Err(e) => tracing::warn!(error = %e, "performance panel: its CPU reader did not start; the CPU rows stay away"),
+        }
+    }
 
     /// One reading: when, this process's kernel + user time, and the PC's
     /// idle and kernel + user time (all in 100 ns units).
-    #[derive(Clone, Copy)]
-    struct Reading {
-        at: Instant,
-        process: u64,
-        idle: u64,
-        total: u64,
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Reading {
+        pub(super) at: Instant,
+        pub(super) process: u64,
+        pub(super) idle: u64,
+        pub(super) total: u64,
     }
-    /// The last reading, the figures of the last full second, and each
-    /// thread's kernel + user time at the last reading.
-    static LAST: Mutex<(Option<Reading>, Option<(f32, f32, f32)>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
 
-    /// Each thread of this process: its id and kernel + user time.
-    #[cfg(windows)]
-    fn threads() -> Vec<(u32, u64)> {
-        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-        let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
-        let mut out = Vec::new();
-        // SAFETY: a thread snapshot walked with a sized entry; each thread
-        // handle is opened for queries only and closed.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return out;
-            }
-            let me = GetCurrentProcessId();
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut more = Thread32First(snap, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == me {
-                    let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
-                    if !handle.is_null() {
-                        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-                        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
-                        if GetThreadTimes(handle, &mut c, &mut e, &mut k, &mut u) != 0 {
-                            out.push((entry.th32ThreadID, ticks(k) + ticks(u)));
-                        }
-                        CloseHandle(handle);
-                    }
-                }
-                more = Thread32Next(snap, &mut entry) != 0;
-            }
-            CloseHandle(snap);
+    /// The figures between two readings, with each thread's kernel + user
+    /// time at both, by thread id: as the panel had them since 07b39c0
+    /// (the PC's busy share and ours of all processors; the thread whose
+    /// time grew most, of one processor over the wall time). `None` if
+    /// the PC's time did not move.
+    pub(super) fn between(
+        before: &Reading,
+        now: &Reading,
+        before_threads: &[(u32, u64)],
+        now_threads: &[(u32, u64)],
+    ) -> Option<(f32, f32, f32)> {
+        let total = now.total.saturating_sub(before.total);
+        if total == 0 {
+            return None;
         }
-        out
+        let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
+        let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
+        let process = now.process.saturating_sub(before.process);
+        let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+        let busiest = now_threads
+            .iter()
+            .filter_map(|&(id, t)| before_threads.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
+            .max()
+            .unwrap_or(0);
+        let one_core = if wall > 0.0 { (busiest as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32 } else { 0.0 };
+        Some((pct(process), pct(busy), one_core))
     }
+
+    /// Byte layout of `SystemProcessInformation`'s entries on x64: a
+    /// `SYSTEM_PROCESS_INFORMATION` of 0x100 bytes (the next entry's offset
+    /// at 0, the thread count at 4, the process id at 0x50), then a
+    /// `SYSTEM_THREAD_INFORMATION` of 0x50 bytes per thread (kernel time at
+    /// 0, user time at 8, the thread id at 0x30).
+    const PROCESS_SIZE: usize = 0x100;
+    const PROCESS_ID_AT: usize = 0x50;
+    const THREAD_SIZE: usize = 0x50;
+    const THREAD_ID_AT: usize = 0x30;
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    /// The threads of process `pid` in a `SystemProcessInformation` answer:
+    /// each one's id and kernel + user time, into `out` (emptied first).
+    /// Whether the process was found.
+    pub(super) fn threads_of(bytes: &[u8], pid: u64, out: &mut Vec<(u32, u64)>) -> bool {
+        out.clear();
+        let mut at = 0usize;
+        loop {
+            if at + PROCESS_SIZE > bytes.len() {
+                return false;
+            }
+            let (Some(next), Some(count), Some(id)) =
+                (u32_at(bytes, at), u32_at(bytes, at + 4), u64_at(bytes, at + PROCESS_ID_AT))
+            else {
+                return false;
+            };
+            if id == pid {
+                for i in 0..count as usize {
+                    let t = at + PROCESS_SIZE + i * THREAD_SIZE;
+                    // Only whole entries.
+                    if t + THREAD_SIZE > bytes.len() {
+                        break;
+                    }
+                    let (Some(kernel), Some(user), Some(tid)) =
+                        (u64_at(bytes, t), u64_at(bytes, t + 8), u64_at(bytes, t + THREAD_ID_AT))
+                    else {
+                        break;
+                    };
+                    out.push((tid as u32, kernel.saturating_add(user)));
+                }
+                return true;
+            }
+            if next == 0 {
+                return false;
+            }
+            at += next as usize;
+        }
+    }
+
+    #[cfg(windows)]
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        /// `(class, buffer, its length, the length written or needed)`: an
+        /// NTSTATUS.
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+    }
+
+    /// This process's threads, by one system query into `buffer` (grown as
+    /// the system asks, and kept): their ids and kernel + user times, into
+    /// `out`.
+    #[cfg(windows)]
+    pub(super) fn own_threads(buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
+        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+        const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+        out.clear();
+        if buffer.is_empty() {
+            buffer.resize((512 << 10) / 8, 0);
+        }
+        // SAFETY: a plain query.
+        let pid = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() });
+        for _ in 0..4 {
+            let length = (buffer.len() * 8).min(u32::MAX as usize) as u32;
+            let mut returned = 0u32;
+            // SAFETY: the buffer is ours and `length` bytes long.
+            let status =
+                unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, buffer.as_mut_ptr().cast(), length, &mut returned) };
+            if status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL {
+                // Threads come and go between the asking and the next
+                // call: room to spare.
+                let want = (returned as usize).max(length as usize) + (128 << 10);
+                buffer.resize(want.div_ceil(8), 0);
+                continue;
+            }
+            if status < 0 {
+                return;
+            }
+            let written = (returned as usize).min(length as usize);
+            // SAFETY: the buffer's own bytes, `written` of them filled.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), written) };
+            threads_of(bytes, pid, out);
+            return;
+        }
+    }
+
     #[cfg(not(windows))]
-    fn threads() -> Vec<(u32, u64)> {
-        Vec::new()
+    pub(super) fn own_threads(_buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
+        out.clear();
     }
 
     #[cfg(windows)]
@@ -164,35 +341,54 @@ fn cpu_percent() -> Option<(f32, f32, f32)> {
         None
     }
 
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = read()?;
-    match last.0 {
-        Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
-            let total = now.total.saturating_sub(before.total);
-            let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
-            let threads = threads();
-            if total > 0 {
-                let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
-                let process = now.process.saturating_sub(before.process);
-                let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
-                let busiest = threads
-                    .iter()
-                    .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
-                    .max()
-                    .unwrap_or(0);
-                let one_core = (busiest as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32;
-                last.1 = Some((pct(process), pct(busy), one_core));
-            }
-            last.0 = Some(now);
-            last.2 = threads;
+    /// The reader: while the panel shows, a reading a second; hidden, it
+    /// forgets its readings and the figures and parks until [`wake`].
+    fn run() {
+        #[cfg(windows)]
+        // SAFETY: this thread's own priority.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
-        Some(_) => {}
-        None => {
-            last.0 = Some(now);
-            last.2 = threads();
+        let shows = || super::toggles() % 2 == 1;
+        let mut buffer: Vec<u64> = Vec::new();
+        let (mut before_threads, mut now_threads): (Vec<(u32, u64)>, Vec<(u32, u64)>) = (Vec::new(), Vec::new());
+        let mut last: Option<Reading> = None;
+        loop {
+            if !shows() {
+                last = None;
+                FIGURES.store(0, Ordering::Relaxed);
+                std::thread::park();
+                continue;
+            }
+            if let Some(now) = read() {
+                match last {
+                    Some(before) if now.at.duration_since(before.at) >= PERIOD => {
+                        own_threads(&mut buffer, &mut now_threads);
+                        if let Some(f) = between(&before, &now, &before_threads, &now_threads) {
+                            FIGURES.store(pack(f), Ordering::Relaxed);
+                        }
+                        last = Some(now);
+                        std::mem::swap(&mut before_threads, &mut now_threads);
+                    }
+                    Some(_) => {}
+                    None => {
+                        last = Some(now);
+                        own_threads(&mut buffer, &mut before_threads);
+                    }
+                }
+            }
+            // Until the next reading is due, or the panel is hidden.
+            let due = last.map_or_else(|| Instant::now() + PERIOD, |l| l.at + PERIOD);
+            loop {
+                let now = Instant::now();
+                if now >= due || !shows() {
+                    break;
+                }
+                std::thread::park_timeout(due - now);
+            }
         }
     }
-    last.1
 }
 
 pub(crate) use sampler::frame;
@@ -266,6 +462,8 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
+            // Shown anew (or from the start): the CPU reader reads again.
+            super::cpu::wake();
             *held = Some(Sampler {
                 toggles: t,
                 last: now,
@@ -538,5 +736,89 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu::{Reading, between, pack, threads_of, unpack};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cpu_figures_are_packed_in_one_word() {
+        assert_eq!(unpack(0), None);
+        let (own, pc, busiest) = unpack(pack((12.34, 100.0, 0.0))).expect("set");
+        assert!((own - 12.34).abs() < 0.006 && pc == 100.0 && busiest == 0.0);
+        // Out of range clamps; nothing spills into the next figure.
+        assert_eq!(unpack(pack((150.0, -3.0, 99.99))), Some((100.0, 0.0, 99.99)));
+    }
+
+    #[test]
+    fn cpu_figures_between_two_readings_are_the_panels() {
+        let t0 = Instant::now();
+        let before = Reading { at: t0, process: 1_000, idle: 50_000, total: 100_000 };
+        // A second later: 8 processors' worth of time, 6 of them idle.
+        let now = Reading { at: t0 + Duration::from_secs(1), process: 1_000 + 8_000_000, idle: 50_000 + 60_000_000, total: 100_000 + 80_000_000 };
+        // Thread 7 ran 0.75 s, thread 9 0.25 s; thread 11 is new (not counted).
+        let (own, pc, busiest) =
+            between(&before, &now, &[(7, 100), (9, 0)], &[(7, 7_500_100), (9, 2_500_000), (11, 9_999_999)]).expect("figures");
+        assert!((own - 10.0).abs() < 1e-3);
+        assert!((pc - 25.0).abs() < 1e-3);
+        assert!((busiest - 75.0).abs() < 1e-2);
+        // The PC's time did not move: none.
+        assert_eq!(between(&before, &before, &[], &[]), None);
+    }
+
+    /// A `SystemProcessInformation` answer of two processes, the second
+    /// with two threads.
+    fn answer() -> Vec<u8> {
+        let mut b = vec![0u8; 0x100 + 0x100 + 2 * 0x50];
+        let put32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put32(&mut b, 0, 0x100);
+        put32(&mut b, 4, 0);
+        put64(&mut b, 0x50, 4);
+        let p = 0x100;
+        put32(&mut b, p, 0);
+        put32(&mut b, p + 4, 2);
+        put64(&mut b, p + 0x50, 1234);
+        for (i, (tid, kernel, user)) in [(55u64, 10u64, 5u64), (66, 100, 1)].into_iter().enumerate() {
+            let t = p + 0x100 + i * 0x50;
+            put64(&mut b, t, kernel);
+            put64(&mut b, t + 8, user);
+            put64(&mut b, t + 0x30, tid);
+        }
+        b
+    }
+
+    #[test]
+    fn threads_of_a_process_are_found_in_the_systems_answer() {
+        let b = answer();
+        let mut out = vec![(1, 1)];
+        assert!(threads_of(&b, 1234, &mut out));
+        assert_eq!(out, [(55, 15), (66, 101)]);
+        assert!(!threads_of(&b, 999, &mut out));
+        assert!(out.is_empty());
+        // Cut short: what is whole is read, nothing past the end.
+        assert!(threads_of(&b[..b.len() - 8], 1234, &mut out));
+        assert_eq!(out, [(55, 15)]);
+        assert!(!threads_of(&b[..0x80], 4, &mut out));
+    }
+
+    /// The real query finds this thread among the process's, with time.
+    #[cfg(windows)]
+    #[test]
+    fn own_threads_include_this_one() {
+        // SAFETY: a plain query.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mut spin = 0u64;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(50) {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        let (mut buffer, mut out) = (Vec::new(), Vec::new());
+        super::cpu::own_threads(&mut buffer, &mut out);
+        let mine = out.iter().find(|t| t.0 == me).expect("this thread listed");
+        assert!(mine.1 > 0, "{out:?}");
     }
 }

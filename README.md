@@ -66,6 +66,17 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
   mouse buttons (ported by hand, each
   commit names its source). Its choice of **[mimalloc](https://github.com/microsoft/mimalloc)** (Microsoft, MIT) as
   the allocator is taken too.
+- **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): ballot fixes in the
+  tiled shadow shaders (#5604), the fence wait safety net (#5602), write-lock balance (#5591), subresource range
+  clamps (#5576, #5557) and unaligned pipeline stream bytecode (e221ce2a, by way of
+  [joojoooo/larp-slopsoup](https://github.com/joojoooo/larp-slopsoup) 92b9daba).
+- **[larp](https://github.com/SamHDQ/larp)** by SamHDQ (GPL-3.0): discarded render targets in the shared alias
+  pool cleared as the console leaves them (86ec149f).
+- **[luna-emu](https://github.com/immutex/luna-emu)** by immutex (GPL-3.0): stale loose memory windows not served
+  again (80b5cbe6).
+- Bench mode (`LARP_BENCH`) calls the title's script natives the way Kerosene's SDK does (cell layout and native
+  ids from **Kerosene**, MIT) with names from the **GTA VI NativeDB** (ScriptHook VI, CC BY 4.0, via Kerosene's
+  natives.h); El1xr's VIctory fork notes (GPL-3.0) on the handler shape. None of their code is included.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only) was used as a reference for
   how the same title behaves under another layer. Fixes inspired by it were written anew.
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its contributors (GPL-3.0) is the source of

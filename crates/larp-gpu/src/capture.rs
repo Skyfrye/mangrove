@@ -15,7 +15,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("LARP_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            let given = |name: &str| std::env::var_os(name).filter(|f| !f.is_empty()).map(PathBuf::from);
+            // Bench mode (`crate::bench`): its own folder first (a harness's capture folder may be
+            // set too, for its timed captures, which bench mode does not take).
+            crate::bench::on().then(|| given("LARP_BENCH_DIR")).flatten().or_else(|| given("LARP_CAPTURE"))
+        })
         .as_ref()
 }
 
@@ -103,6 +108,7 @@ pub(crate) fn listed(n: u64) -> bool {
     static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     use std::sync::atomic::Ordering::Relaxed;
     if CHECKED.swap(n, Relaxed) != n
+        && !crate::bench::on()
         && let Some(f) = folder()
         && std::fs::remove_file(f.join("now")).is_ok()
     {
@@ -264,12 +270,17 @@ pub(crate) fn wanted(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(every);
+    if crate::bench::on() {
+        // Bench mode: its bursts alone (a harness's `LARP_CAPTURE_FRAMES` is its burst length).
+        return folder().is_some() && crate::bench::in_burst(n);
+    }
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    let name = crate::bench::burst_name(n).unwrap_or_else(|| format!("frame-{n}"));
+    save_as(&name, width, height, pitch, bgra, rows);
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows

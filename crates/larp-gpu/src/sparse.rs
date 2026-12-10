@@ -645,6 +645,12 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     }
 }
 
+/// A class's reserved bytes and bytes with memory (the pieces' census).
+pub(crate) fn held(class: Class) -> (u64, u64) {
+    let i = class as usize;
+    (RESERVED[i].load(Ordering::Relaxed), HELD[i].load(Ordering::Relaxed))
+}
+
 /// A class's counts for the ray-tracing report.
 #[cfg(feature = "diagnostics")]
 pub(crate) struct Counts {

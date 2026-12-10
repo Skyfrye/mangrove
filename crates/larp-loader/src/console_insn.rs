@@ -486,6 +486,97 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
+/// The kinds of [`Op`], by the bit [`Op::kind`] gives each.
+const KINDS: usize = 10;
+const KIND_NAMES: [&str; KINDS] =
+    ["clzero", "clzero loop", "rdpru", "rdpid", "monitorx", "mwaitx", "clwb", "extrq", "insertq", "replaced clwb"];
+/// Exceptions handled by [`Op`] kind, and by the crate's own fallback
+/// ([`count_fallback`]) after them.
+#[cfg(windows)]
+static BY_KIND: [AtomicU64; KINDS + 1] = [const { AtomicU64::new(0) }; KINDS + 1];
+/// The counts at the last line ([`counts_line_if_due`]): [`BY_KIND`]'s, then
+/// [`QUERIES`] and [`ZEROED`].
+#[cfg(windows)]
+static AT_LINE: [AtomicU64; KINDS + 3] = [const { AtomicU64::new(0) }; KINDS + 3];
+/// When the next line is due and when the last was, in ms from [`epoch_ms`]'s
+/// start; 0 before the first exception.
+#[cfg(windows)]
+static LINE_DUE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LINE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// How often the counts' line is logged while exceptions come (RTM1: it
+/// decides whether the at-load rewrite of the title's AMD-only
+/// instructions on other processors pays, at about 1,000 a second).
+const LINE_EVERY_MS: u64 = 30_000;
+
+#[cfg(windows)]
+fn epoch_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// An illegal instruction the crate's fallback did (`crash.rs`), counted
+/// beside [`emulate`]'s.
+#[cfg(windows)]
+pub(crate) fn count_fallback() {
+    BY_KIND[KINDS].fetch_add(1, Relaxed);
+    counts_line_if_due();
+}
+
+/// At an exception: from the first on, every [`LINE_EVERY_MS`] a line at
+/// INFO of the exceptions since the last line, by kind and a second, with
+/// the memory queries and the bytes zeroed. One clock read an exception;
+/// the line is made by the one thread that moves the due time on.
+#[cfg(windows)]
+fn counts_line_if_due() {
+    let now = epoch_ms();
+    let due = LINE_DUE_MS.load(Relaxed);
+    if due == 0 {
+        if LINE_DUE_MS.compare_exchange(0, now + LINE_EVERY_MS, Relaxed, Relaxed).is_ok() {
+            LINE_LAST_MS.store(now, Relaxed);
+        }
+        return;
+    }
+    if now < due || LINE_DUE_MS.compare_exchange(due, now + LINE_EVERY_MS, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let secs = (now.saturating_sub(LINE_LAST_MS.swap(now, Relaxed)) as f64 / 1e3).max(1e-3);
+    let totals: [u64; KINDS + 3] = std::array::from_fn(|i| match i {
+        i if i <= KINDS => BY_KIND[i].load(Relaxed),
+        i if i == KINDS + 1 => QUERIES.load(Relaxed),
+        _ => ZEROED.load(Relaxed),
+    });
+    let since: [u64; KINDS + 3] = std::array::from_fn(|i| totals[i].saturating_sub(AT_LINE[i].swap(totals[i], Relaxed)));
+    let traps: u64 = since[..=KINDS].iter().sum();
+    let all: u64 = totals[..=KINDS].iter().sum();
+    let kinds = counts_by_kind(&since[..=KINDS]);
+    tracing::info!(
+        "console instructions done in software in the last {secs:.0} s: {traps} exceptions ({:.0} a second; {all} since the \
+         start), by kind: [{kinds}]; memory queries {}, {} MiB zeroed",
+        traps as f64 / secs,
+        since[KINDS + 1],
+        since[KINDS + 2] >> 20,
+    );
+}
+
+/// "clzero loop 41000, insertq 234" of the kinds counted (`counts`: by
+/// [`KIND_NAMES`], then the fallback's); the kinds with none left out.
+fn counts_by_kind(counts: &[u64]) -> String {
+    let mut out = String::new();
+    for (i, &n) in counts.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(KIND_NAMES.get(i).copied().unwrap_or("other (the fallback)"));
+        out.push(' ');
+        out.push_str(&n.to_string());
+    }
+    out
+}
+
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
 /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
@@ -521,6 +612,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             "console instruction: emulating {name}"
         );
     }
+    BY_KIND[bit.trailing_zeros() as usize % KINDS].fetch_add(1, Relaxed);
+    counts_line_if_due();
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
         tracing::debug!(
@@ -818,4 +911,42 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The counts' names are [`Op::kind`]'s, at its bits.
+    #[test]
+    fn kind_names_follow_the_kinds_bits() {
+        let field = Field::Register(0);
+        let ops = [
+            Op::Clzero { addr32: false },
+            Op::ZeroLoop { limit: 0 },
+            Op::Rdpru,
+            Op::Rdpid { reg: 0 },
+            Op::Monitorx,
+            Op::Mwaitx,
+            Op::Clwb { plain: true },
+            Op::Extrq { dst: 0, field },
+            Op::Insertq { dst: 0, src: 1, field },
+            Op::Replaced,
+        ];
+        assert_eq!(ops.len(), KINDS);
+        for op in ops {
+            let (name, bit) = op.kind();
+            assert_eq!(KIND_NAMES[bit.trailing_zeros() as usize], name);
+        }
+    }
+
+    #[test]
+    fn counts_by_kind_leave_out_kinds_with_none() {
+        let mut counts = [0u64; KINDS + 1];
+        counts[1] = 41_000;
+        counts[8] = 234;
+        counts[KINDS] = 3;
+        assert_eq!(counts_by_kind(&counts), "clzero loop 41000, insertq 234, other (the fallback) 3");
+        assert_eq!(counts_by_kind(&[0; KINDS + 1]), "");
+    }
 }

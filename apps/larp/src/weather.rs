@@ -1079,7 +1079,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     let _ = AT.set(At { w, base });
-    WATCHDOG_ON.store(switch("LARP_WEATHER_WATCHDOG") != Some(false), Ordering::Relaxed);
+    // The bench mode holds a weather of its own for the whole run.
+    WATCHDOG_ON.store(switch("LARP_WEATHER_WATCHDOG") != Some(false) && !larp_gpu::bench::on(), Ordering::Relaxed);
 
     let p = w.overtime_persist;
     // SAFETY: compared above; the same length, whole instructions; no title code runs yet.

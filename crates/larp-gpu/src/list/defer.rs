@@ -94,10 +94,31 @@ fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(default)
 }
 
-/// Draws per piece (`LARP_DEFER_PIECE`, 128).
+/// Draws per piece (`LARP_DEFER_PIECE`): 128, and 512 on a card under 10 GB
+/// (`crate::cardmem::small_system`, `LARP_EMULATE_CARD_MB` counted): each
+/// piece takes bind tables of its own, and pieces of 512 took 90 MB less of
+/// them (159 against 253 MB) at the same frame time (22.2 against 22.4 ms,
+/// STUTTER.md fix 4, runs gd2 and m1).
 fn seg_draws() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| env_u32("LARP_DEFER_PIECE", 128))
+    *N.get_or_init(|| {
+        let small = crate::host::host().is_some_and(|h| crate::cardmem::small_system(h.adapter_memory()));
+        env_u32("LARP_DEFER_PIECE", piece_default(small))
+    })
+}
+
+/// [`seg_draws`] when no switch names it.
+fn piece_default(small_card: bool) -> u32 {
+    if small_card { 512 } else { 128 }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    #[test]
+    fn pieces_are_larger_on_a_small_card() {
+        assert_eq!(super::piece_default(false), 128);
+        assert_eq!(super::piece_default(true), 512);
+    }
 }
 
 /// Draws a list records the usual way before its calls are kept
@@ -752,7 +773,9 @@ pub(super) fn drain(this: This, why: Why) {
     (stats.kept, stats.indirect, stats.pieces) = (stats.kept + capture.kept, stats.indirect + capture.indirect, stats.pieces + n as u32);
     stats.drains += u32::from(why == Why::Other);
     COUNTS[SPLIT + usize::from(n > 1) + usize::from(n > 3) + usize::from(n > 7)].fetch_add(1, Relaxed);
-    COUNTS[WAIT_NS].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
+    let wait_ns = waited.elapsed().as_nanos() as u64;
+    COUNTS[WAIT_NS].fetch_add(wait_ns, Relaxed);
+    LONGEST_NS[0].fetch_max(wait_ns, Relaxed);
     let mut outs: Vec<Out> = capture
         .segments
         .iter()
@@ -792,7 +815,9 @@ pub(super) fn drain(this: This, why: Why) {
         list.earlier.push(Part { waits: Vec::new(), host: out.host, state: Some(out.state) });
     }
     drop(state);
-    COUNTS[DRAIN_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    let drain_ns = started.elapsed().as_nanos() as u64;
+    COUNTS[DRAIN_NS].fetch_add(drain_ns, Relaxed);
+    LONGEST_NS[1].fetch_max(drain_ns, Relaxed);
     report();
 }
 
@@ -901,6 +926,9 @@ const SPLIT: usize = 7;
 /// Calls kept in their place ([`call`]).
 const CALLS: usize = 11;
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Since the report's last line, ns: the longest single wait of a drain for
+/// the pool's pieces, and the longest drain (STUTTER.md log line 7).
+static LONGEST_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Drains for other than a close, by the file and line that asked.
 static DRAIN_LINES: Mutex<Vec<((&'static str, u32), u64)>> = Mutex::new(Vec::new());
@@ -933,6 +961,7 @@ fn report() {
     drop(last);
     let [lists, pieces, here, drains, wait, drain, record, one, few, more, most, calls] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64);
+    let [longest_wait, longest_drain] = std::array::from_fn(|i| LONGEST_NS[i].swap(0, Relaxed) as f64 / 1e6);
     let mut lines = std::mem::take(&mut *DRAIN_LINES.lock().unwrap_or_else(|e| e.into_inner()));
     lines.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     lines.truncate(6);
@@ -951,7 +980,8 @@ fn report() {
     tracing::info!(
         "deferred recording, per second: {:.0} lists kept, {:.0} pieces ({:.0} recorded by the list's thread), {:.0} \
          drains ({:?} not at a close: file, line, count), {:.0} other calls kept, list threads waiting {:.1} ms and draining {:.1} ms, \
-         pieces recorded in {:.1} ms; drains of 1, 2-3, 4-7, 8+ pieces {:.0} {:.0} {:.1} {:.1}",
+         pieces recorded in {:.1} ms; drains of 1, 2-3, 4-7, 8+ pieces {:.0} {:.0} {:.1} {:.1}; the longest single wait \
+         of a drain for its pieces {:.2} ms, the longest drain {:.2} ms",
         lists / secs,
         pieces / secs,
         here / secs,
@@ -964,7 +994,9 @@ fn report() {
         one / secs,
         few / secs,
         more / secs,
-        most / secs
+        most / secs,
+        longest_wait,
+        longest_drain
     );
     if times() {
         let steps: Vec<String> = (0..8)

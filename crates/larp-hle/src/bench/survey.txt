@@ -1,0 +1,33 @@
+# survey: views around where the player stands at the start, to pick the docks stops from.
+# Relative positions (rel x y z) from the player's start; pitch and yaw in degrees (yaw 0 = +y, 90 = -x).
+clock 12 0
+weather sunny
+wind 0
+fov 50
+start 8
+settle 3
+hold 2
+clear 0
+stop low-y000 rel 0 0 2 -5 0
+stop low-y045 rel 0 0 2 -5 45
+stop low-y090 rel 0 0 2 -5 90
+stop low-y135 rel 0 0 2 -5 135
+stop low-y180 rel 0 0 2 -5 180
+stop low-y225 rel 0 0 2 -5 225
+stop low-y270 rel 0 0 2 -5 270
+stop low-y315 rel 0 0 2 -5 315
+stop mid-y000 rel 0 0 30 -15 0
+stop mid-y045 rel 0 0 30 -15 45
+stop mid-y090 rel 0 0 30 -15 90
+stop mid-y135 rel 0 0 30 -15 135
+stop mid-y180 rel 0 0 30 -15 180
+stop mid-y225 rel 0 0 30 -15 225
+stop mid-y270 rel 0 0 30 -15 270
+stop mid-y315 rel 0 0 30 -15 315
+stop high-y000 rel 0 0 120 -40 0
+stop high-y090 rel 0 0 120 -40 90
+stop high-y180 rel 0 0 120 -40 180
+stop high-y270 rel 0 0 120 -40 270
+flight north 300 100 200
+point rel 0 -60 15 -10 0
+point rel 0 60 15 -10 0

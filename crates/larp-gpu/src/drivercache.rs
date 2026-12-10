@@ -35,9 +35,10 @@
 //! it again; 0 restores the old trim-once behavior (default
 //! [`DEFAULT_RETRIM_MB`]).
 //!
-//! This matters more here since the one-time driver profile step raised
-//! the driver's shader cache limit to 100 GB (`crate::nvprofile`): the
-//! cache file, and so its mapped views, can grow past 16 GB.
+//! This matters more where the driver profile step (`LARP_NV_PROFILE=1`,
+//! `crate::nvprofile`; earlier builds by default) raised the driver's
+//! shader cache limit to 100 GB: the cache file, and so its mapped views,
+//! can grow past 16 GB.
 //!
 //! From DelusionFix 0c140ef (`drivercache.rs`, DelusionalWizard), with
 //! sampled working-set re-trimming for late-faulted views.

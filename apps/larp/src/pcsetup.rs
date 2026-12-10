@@ -78,6 +78,10 @@ pub struct Facts {
     pub vendor: u32,
     /// Its user-mode driver's version, as DXGI gives it.
     pub driver: Option<u64>,
+    /// Whether it has heaps in its own memory that the processor maps
+    /// (`D3D12_OPTIONS16.GPUUploadHeapSupported`: Resizable BAR on and used); `None`: not
+    /// asked or no answer.
+    pub upload_heaps: Option<bool>,
     /// The PC's memory in GB (0: not read).
     pub ram_gb: f64,
 }
@@ -130,6 +134,28 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+/// Whether `adapter` has GPU upload heaps (`D3D12_OPTIONS16`), from a device made for the
+/// question; `None` if none could be made or the runtime does not know the question. The
+/// launcher is the game's program, so it asks through the same D3D12 runtime (its exports name
+/// the package's).
+fn upload_heaps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12CreateDevice, ID3D12Device,
+    };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a device made on a live adapter and asked one question into a struct of its size.
+    unsafe {
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        let device = device?;
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+            .ok()?;
+        Some(options.GPUUploadHeapSupported.as_bool())
+    }
+}
+
 /// The PC's adapters, driver and memory.
 pub fn facts() -> Facts {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
@@ -139,6 +165,7 @@ pub fn facts() -> Facts {
     unsafe {
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
             let mut most = 0u64;
+            let mut chosen = None;
             for i in 0..8 {
                 let Ok(adapter) = factory.EnumAdapters1(i) else { break };
                 let Ok(desc) = adapter.GetDesc1() else { continue };
@@ -151,8 +178,10 @@ pub fn facts() -> Facts {
                     most = memory;
                     facts.vendor = desc.VendorId;
                     facts.driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+                    chosen = Some(adapter);
                 }
             }
+            facts.upload_heaps = chosen.as_ref().and_then(|a| upload_heaps(a));
         }
     }
     #[repr(C)]
@@ -274,6 +303,28 @@ fn check_gpus(facts: &Facts) -> Option<Check> {
     (facts.adapters >= 2).then(|| Check::new("gpus", "GPUs", Status::Ok, format!("{} in this PC: the game runs on the fastest one.", facts.adapters)))
 }
 
+/// The id of [`check_rebar`]'s check: a notice of its own, once ([`crate::play`]).
+pub const REBAR: &str = "rebar";
+
+/// Resizable BAR: without it the card has no heaps the processor writes straight into, and the
+/// game feeds its graphics heap through a copy each frame (one tester: 7.8 ms a frame preparing
+/// against 2.9-4.6 ms on PCs with it). Turned on in the PC's firmware (UEFI/BIOS), not from here.
+fn check_rebar(facts: &Facts) -> Option<Check> {
+    let title = "Resizable BAR";
+    Some(match facts.upload_heaps? {
+        true => Check::new(REBAR, title, Status::Ok, "On: the card's memory is written straight from the processor."),
+        false => Check::new(
+            REBAR,
+            title,
+            Status::Warn,
+            "Off: the card has no memory the processor writes straight into (no GPU upload heaps), so the game copies \
+             more each frame, which costs frame time. Turn on Resizable BAR (also called Smart Access Memory or Re-Size BAR \
+             Support; it needs Above 4G Decoding and UEFI boot, no CSM) in the PC's UEFI/BIOS settings, then start the \
+             game again.",
+        ),
+    })
+}
+
 fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != NVIDIA {
         return None;
@@ -376,6 +427,7 @@ pub fn checks(cache_dir: &Path) -> Vec<Check> {
     checks.extend(check_gpus(&facts));
     checks.extend(check_driver(&facts));
     checks.extend(check_hags(&facts));
+    checks.extend(check_rebar(&facts));
     checks.push(check_remappers(&procs));
     checks.push(check_overlays(&procs));
     checks.push(check_memory(&facts, cache_dir));
@@ -416,6 +468,17 @@ mod tests {
         assert_eq!(nvidia_version(umd), (572, 16));
         // 32.0.15.9144 is 591.44.
         assert_eq!(nvidia_version((32u64 << 48) | (15 << 16) | 9144), (591, 44));
+    }
+
+    #[test]
+    fn resizable_bar_is_a_warning_without_a_fix_only_when_off() {
+        let facts = |upload_heaps| Facts { upload_heaps, ..Facts::default() };
+        assert!(check_rebar(&facts(None)).is_none());
+        let on = check_rebar(&facts(Some(true))).expect("a check");
+        assert_eq!((on.id, on.status), (REBAR, Status::Ok));
+        let off = check_rebar(&facts(Some(false))).expect("a check");
+        assert_eq!((off.id, off.status), (REBAR, Status::Warn));
+        assert!(off.fix.is_none() && off.detail.contains("UEFI/BIOS"));
     }
 
     #[test]

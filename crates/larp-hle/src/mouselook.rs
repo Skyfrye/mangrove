@@ -218,6 +218,17 @@ pub fn set_aim(sensitivity: Option<f32>, invert_y: bool) -> f32 {
     sens
 }
 
+/// The look's sensitivity now (radians per count), for a script that steers the camera by
+/// counts (`crate::bench`).
+pub fn sensitivity() -> f32 {
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed))
+}
+
+/// Whether the look hook is in (scripted counts reach the camera).
+pub fn look_hooked() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
 /// The mouse's scale from one of the look block's zoom fields (`+0x30`, `+0x34`). A field of
 /// view ratio (0.02 to 2) as it is; a value above 2 is a magnification (scopes, binoculars:
 /// larpcity/larp PR #1290 saw 2 to 4 there), whose look was left at hip-fire speed before, so

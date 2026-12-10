@@ -44,6 +44,21 @@ struct FenceDesc {
 }
 
 /// The title's wrapping comparison.
+/// The safety-net timeout of `fence_wait_detour`'s `WaitOnAddress`, ms: `crate::fence::set`
+/// (the one place a fence's value is written) wakes the waiters at once, so this only bounds
+/// a missed wake; 1 ms woke the title's thread about 20-30 times a frame for nothing.
+/// `LARP_FENCE_WAIT_MS` (1 to 100), default 25 (larpcity dc607460 #5602, GPL-3.0).
+fn fence_wait_ms() -> u32 {
+    static MS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_FENCE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|ms| (1..=100).contains(ms))
+            .unwrap_or(25)
+    });
+    *MS
+}
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -101,14 +116,20 @@ extern "system" fn fence_wait_detour(obj: *const std::ffi::c_void, expected: u64
             return count(1);
         }
     }
+    // The blocking waits' longest per frame, for a long frame's line
+    // (`larp_gpu::longframe`).
+    let blocked = std::time::Instant::now();
+    let waited = || larp_gpu::longframe::longest(larp_gpu::longframe::Item::TitleFenceWait, blocked.elapsed().as_micros() as u64);
     loop {
         // SAFETY: an aligned live qword and a local of the same size.
-        let woken = unsafe { larp_gpu::fence::wait_on_address(addr as *const _, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe { larp_gpu::fence::wait_on_address(addr as *const _, (&raw const observed).cast(), 8, fence_wait_ms()) };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            waited();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            waited();
             return count(3);
         }
         if !woken {

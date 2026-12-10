@@ -5195,6 +5195,7 @@ impl State {
         else {
             return Some(gpu);
         };
+        crate::shadow::heap_pass_ran();
         let resolved_ms = started.elapsed().as_secs_f64() * 1e3;
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;

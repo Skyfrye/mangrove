@@ -1,5 +1,16 @@
 //! The NVIDIA driver's shader heap setting for this program, written by
-//! the program itself.
+//! the program itself, only with `LARP_NV_PROFILE=1` ([`wanted`]).
+//!
+//! Off by default (2026-12-10, item 1j): being in ANY driver profile, even
+//! an empty one, makes the driver load its Smooth Motion layer
+//! (`NvPresent64.dll`) and CUDA into the process, which take ~630 MB of the
+//! card and ~170 MB of shared memory at the first swap chain and grow in the
+//! world (`larp swapprobe` under test names; the game with no profile:
+//! -700..-1050 MB, same frame time, two runs clean on the driver's default
+//! shader heap). So by default nothing here reads or writes the database
+//! at the start, and the launcher starts the game under a file name no
+//! profile has (`play.rs`, `mangrove-run`). `larp nvprofile` without
+//! `--write` only reads which profile the program's path is in.
 //!
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
@@ -111,6 +122,14 @@ fn cache_target_mb() -> u32 {
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
+
+/// The profile a program with none is put into: [`PROFILE`], or
+/// `LARP_NV_PROFILE_NAME` for a measurement under a test file name (a
+/// profile of its own, so that a shader heap below 1 GiB never reaches the
+/// programs in [`PROFILE`]: the value in a profile is raised, never lowered).
+fn profile_name() -> String {
+    std::env::var("LARP_NV_PROFILE_NAME").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).unwrap_or_else(|| PROFILE.to_owned())
+}
 
 /// `NvAPI_Status` values with a meaning here.
 const SETTING_NOT_FOUND: i32 = -160;
@@ -422,7 +441,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
     let added = found == EXECUTABLE_NOT_FOUND;
     if added {
-        let mut ours = text(PROFILE).expect("a short name");
+        let mut ours = text(&profile_name()).ok_or("the profile's name does not fit an NVAPI string")?;
         // SAFETY: the session, a terminated string and an out pointer.
         let status = unsafe { (api.find_profile_by_name)(session.handle, ours.as_mut_ptr(), &mut profile) };
         if status == PROFILE_NOT_FOUND {
@@ -542,10 +561,35 @@ pub fn ensure() -> Outcome {
     }
 }
 
+/// `LARP_NV_PROFILE=1`: the driver's settings database is read and written
+/// as before 2026-12-10 (the shader heap and the shader disk cache's size in
+/// this program's profile, the program put into [`PROFILE`] when it is in
+/// none), at the start ([`apply`]) and by the launcher's `nvprofile` step,
+/// which then also starts the game as the package's own program. Anything
+/// else, and unset (the default on every card): neither read nor written,
+/// so a program under a file name no profile has runs with the driver's
+/// defaults and without the Smooth Motion layer (the module's comment).
+pub fn wanted() -> bool {
+    on(std::env::var("LARP_NV_PROFILE").ok().as_deref())
+}
+
+/// [`wanted`] for the switch's value (`None` unset).
+pub fn on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
+    if !wanted() {
+        tracing::info!(
+            "NVIDIA driver profile: not looked at and nothing written (the default; LARP_NV_PROFILE=1 writes the \
+             shader heap setting): the driver applies whatever profile it already has for this program's file name \
+             (none for a new name: its defaults, no Smooth Motion layer)"
+        );
+        return;
+    }
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
@@ -564,7 +608,7 @@ pub(crate) fn apply() {
             now = format_args!("{:#010x}", done.now),
             cache = %done.sizes(),
             matched = %done.matched,
-            program_added_to_profile = done.added.then_some(PROFILE),
+            program_added_to_profile = done.added.then(profile_name),
             "NVIDIA driver profile: the shader heap setting and the shader disk cache's size were written for this \
              program; the driver may have read the profile before this, the next start has them for certain"
         ),
@@ -587,11 +631,199 @@ pub(crate) fn apply() {
     }
 }
 
-/// `larp nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
-/// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
-pub fn command() -> i32 {
+/// `LARP_NV_READ=<id>,<id>,...` (hex): the settings' values as the driver
+/// gives them to this program (its profile's, else the global profile's),
+/// with where each value is from; nothing is written. One line per setting.
+fn read_only(ids: &str) -> Result<Vec<String>, Refused> {
+    let api = load()?;
+    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let key = lookup_name(path.to_str().ok_or("the program's path is not text")?)?;
+    let mut full = text(&key).ok_or("the program's path does not fit an NVAPI string")?;
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: an out pointer for the session's handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api: &api, handle };
+    // SAFETY: the session.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+    let mut global: Handle = std::ptr::null_mut();
+    // SAFETY: the session and an out pointer.
+    ok(unsafe { (api.get_current_global_profile)(session.handle, &mut global) }, "NvAPI_DRS_GetCurrentGlobalProfile")?;
+    let mut profile: Handle = std::ptr::null_mut();
+    let mut application = zeroed::<Application>();
+    application.version = crate::reflex::version::<Application>();
+    // SAFETY: the session, a terminated string and out pointers.
+    let found =
+        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+    let mut lines = vec![if found == 0 {
+        format!("this program is in a profile (application \"{}\")", untext(&application.name))
+    } else {
+        format!(
+            "this program is in no profile (status {found}){}",
+            if ids.trim().is_empty() { "" } else { "; the global profile's values" }
+        )
+    }];
+    let at = if found == 0 { profile } else { global };
+    for id in ids.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let Ok(id) = u32::from_str_radix(id.trim_start_matches("0x").trim_start_matches("0X"), 16) else {
+            lines.push(format!("{id}: not a hex number"));
+            continue;
+        };
+        for (name, from) in [("this program's", at), ("global", global)] {
+            let mut setting = zeroed::<Setting>();
+            setting.version = crate::reflex::version::<Setting>();
+            // SAFETY: the session, a profile and an out structure.
+            let status = unsafe { (api.get_setting)(session.handle, from, id, &mut *setting) };
+            lines.push(match status {
+                0 => format!(
+                    "{id:#010x} ({name}): \"{}\" type {} value {:#010x} from {} (predefined {:#010x}, valid {})",
+                    untext(&setting.name),
+                    setting.kind,
+                    setting.current.dword,
+                    ["this profile", "the global profile", "the base profile", "the driver's default"]
+                        .get(setting.location as usize)
+                        .unwrap_or(&"?"),
+                    setting.predefined.dword,
+                    setting.is_predefined_valid
+                ),
+                SETTING_NOT_FOUND => format!("{id:#010x} ({name}): not set anywhere"),
+                st => format!("{id:#010x} ({name}): status {st}"),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// `LARP_NV_SET=<id>=<value>,...` (hex), for measurements under test names
+/// only: refused unless the program's file name starts with `larp-av-` and
+/// `LARP_NV_PROFILE_NAME` starts with `larp-test-`. The program is put into
+/// that profile if it is in none (a program already in one keeps it), the
+/// DWORD settings are written there and the database saved.
+fn set_only(spec: &str) -> Result<Vec<String>, Refused> {
+    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?.to_owned();
+    let profile_name = profile_name();
+    if !file.to_ascii_lowercase().starts_with("larp-av-") || !profile_name.starts_with("larp-test-") {
+        return Err(format!("refused: {file} / profile {profile_name}: only a larp-av-* test program into a larp-test-* profile").into());
+    }
+    let mut values = Vec::new();
+    for pair in spec.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let hex = |v: &str| u32::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+        let (id, value) = pair.split_once('=').ok_or_else(|| format!("{pair}: not <id>=<value>"))?;
+        values.push((hex(id).ok_or_else(|| format!("{id}: not hex"))?, hex(value).ok_or_else(|| format!("{value}: not hex"))?));
+    }
+    let api = load()?;
+    let key = lookup_name(path.to_str().ok_or("the program's path is not text")?)?;
+    let mut full = text(&key).ok_or("the program's path does not fit an NVAPI string")?;
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: an out pointer for the session's handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api: &api, handle };
+    // SAFETY: the session.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+    let mut profile: Handle = std::ptr::null_mut();
+    let mut application = zeroed::<Application>();
+    application.version = crate::reflex::version::<Application>();
+    // SAFETY: the session, a terminated string and out pointers.
+    let found =
+        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+    let mut lines = Vec::new();
+    if found == EXECUTABLE_NOT_FOUND {
+        let mut ours = text(&profile_name).ok_or("the profile's name does not fit an NVAPI string")?;
+        // SAFETY: the session, a terminated string and an out pointer.
+        let status = unsafe { (api.find_profile_by_name)(session.handle, ours.as_mut_ptr(), &mut profile) };
+        if status == PROFILE_NOT_FOUND {
+            let mut made = zeroed::<Profile>();
+            made.version = crate::reflex::version::<Profile>();
+            made.name = *ours;
+            // SAFETY: the session, the profile's description and an out pointer.
+            ok(unsafe { (api.create_profile)(session.handle, &mut *made, &mut profile) }, "NvAPI_DRS_CreateProfile")?;
+        } else {
+            ok(status, "NvAPI_DRS_FindProfileByName")?;
+        }
+        let mut application = zeroed::<Application>();
+        application.version = crate::reflex::version::<Application>();
+        application.name = *text(&file).ok_or("the program's file name does not fit an NVAPI string")?;
+        // SAFETY: the session, the profile and the application's record.
+        ok(unsafe { (api.create_application)(session.handle, profile, &mut *application) }, "NvAPI_DRS_CreateApplication")?;
+        lines.push(format!("{file} added to profile \"{profile_name}\""));
+    } else {
+        ok(found, "NvAPI_DRS_FindApplicationByName")?;
+        lines.push(format!("{file} is in a profile already (application \"{}\")", untext(&application.name)));
+    }
+    for (id, value) in values {
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        setting.id = id;
+        setting.current.dword = value;
+        // SAFETY: the session, the profile and the setting.
+        ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
+        lines.push(format!("{id:#010x} = {value:#010x} set"));
+    }
+    // SAFETY: the session.
+    ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
+    lines.push("saved".to_owned());
+    Ok(lines)
+}
+
+/// `larp nvprofile`: with `write` (`--write`) or [`wanted`], [`ensure`], said
+/// in one line on standard output. The exit code: 0 the setting is set (now
+/// or before), 1 a step failed, 2 the write needs administrator rights, 3
+/// nothing to do here (no NVIDIA driver settings). Without either, only
+/// which profile this program's path is in (nothing written): 0 read, 1 a
+/// step failed, 3 nothing to read here. The launcher asks the program the
+/// game runs as that, for its log.
+pub fn command(write: bool) -> i32 {
+    if let Ok(spec) = std::env::var("LARP_NV_SET") {
+        return match set_only(&spec) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("NVIDIA driver profile (test set): {line}");
+                }
+                0
+            }
+            Err(r) => {
+                println!("NVIDIA driver profile (test set): {} (status {})", r.why, r.status);
+                if r.status == INVALID_USER_PRIVILEGE { 2 } else { 1 }
+            }
+        };
+    }
+    if let Ok(ids) = std::env::var("LARP_NV_READ") {
+        return match read_only(&ids) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("NVIDIA driver profile (read only): {line}");
+                }
+                0
+            }
+            Err(r) => {
+                println!("NVIDIA driver profile (read only): {}", r.why);
+                1
+            }
+        };
+    }
+    if !write && !wanted() {
+        if crate::host::on_wine() {
+            println!("NVIDIA driver profile: nothing to read here (under Wine, whose driver has no settings database)");
+            return 3;
+        }
+        if let Err(why) = load() {
+            println!("NVIDIA driver profile: nothing to read here ({why})");
+            return 3;
+        }
+        return match read_only("") {
+            Ok(lines) => {
+                println!(
+                    "NVIDIA driver profile (nothing written; --write or LARP_NV_PROFILE=1 writes): {}",
+                    lines.join("; ")
+                );
+                0
+            }
+            Err(r) => {
+                println!("NVIDIA driver profile (nothing written): {}", r.why);
+                1
+            }
+        };
+    }
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
     match ensure() {
         Outcome::NotHere(why) => {
@@ -610,7 +842,7 @@ pub fn command() -> i32 {
         }
         Outcome::Written(done) => {
             let profile =
-                if done.added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
+                if done.added { format!(" in profile \"{}\", the program added to it", profile_name()) } else { String::new() };
             println!(
                 "NVIDIA driver profile: written for {path}{profile} (matched application \"{}\"): the shader \
                  heap setting ({SETTING:#010x}: {:#010x} -> {:#010x}); {}",
@@ -682,5 +914,17 @@ mod tests {
     fn an_nvapi_string_reads_back_to_its_terminator() {
         assert_eq!(untext(&text(r"C:\Games\mangrove.exe").unwrap()), r"C:\Games\mangrove.exe");
         assert_eq!(untext(&[0; 2048]), "");
+    }
+
+    /// The profile is read and written only with `LARP_NV_PROFILE=1`; unset
+    /// (the default on every card) and anything else leave the database alone.
+    #[test]
+    fn the_profile_switch_is_on_only_at_1() {
+        assert!(!on(None));
+        assert!(!on(Some("0")));
+        assert!(!on(Some("")));
+        assert!(!on(Some("on")));
+        assert!(on(Some("1")));
+        assert!(on(Some(" 1 ")));
     }
 }

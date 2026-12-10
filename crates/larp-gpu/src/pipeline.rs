@@ -1150,9 +1150,10 @@ pub(crate) extern "system" fn create_stream(
             (size, at + size)
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: a shader subobject has its bytecode at +8; a stream need not be 8-byte
+            // aligned, so it is read unaligned (larpcity e221ce2a, via slopsoup 92b9daba, GPL-3.0).
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above
         // (with `LARP_STREAM_BOUNDS=0`, taken to lie at `at` as before).

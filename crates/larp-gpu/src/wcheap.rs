@@ -717,11 +717,14 @@ pub fn locked(lock: Lock) {
 /// object at the lock's resource's memory, else the one holding its
 /// pointer.
 fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock
-        .resource
-        .and_then(|resource| crate::bufobj::at(resource.memory))
-        .or_else(|| crate::bufobj::holding(lock.ptr))?;
+    let object = lock_object_any(lock)?;
     object.in_class().then_some(object)
+}
+
+/// The registered buffer object of `crate::bufobj` that `lock` is on, whether it is still in
+/// the class or has already left it (larpcity bbebd794 #5591, GPL-3.0).
+fn lock_object_any(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
+    lock.resource.and_then(|resource| crate::bufobj::at(resource.memory)).or_else(|| crate::bufobj::holding(lock.ptr))
 }
 
 /// Why an unlock in the heap made nothing final (diagnostics).
@@ -759,16 +762,22 @@ pub fn unlocking(lock: Lock) {
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
+    // One that left the class while a write lock was open still has its open count balanced,
+    // so `Object::lock_open()` does not stay true for good (larpcity bbebd794).
     if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
+        && let Some(object) = lock_object_any(&lock)
     {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
-        crate::bufobj::closed(&object, how);
-        return;
+        if object.in_class() {
+            crate::bufobj::lock_closing(&object);
+            let how = crate::shadow::object_written(&object);
+            crate::bufobj::closed(&object, how);
+            return;
+        }
+        if crate::bufobj::lock_closing_left(&object) {
+            return;
+        }
     }
-    let Some(resource) = lock.resource else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    if lock.ptr.checked_add(lock.size).is_none() || !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
     let seen = {
@@ -785,6 +794,10 @@ pub fn unlocking(lock: Lock) {
             }
         }
     };
+    // `OPEN` is balanced above before the resource is asked for: `locked` notes an open lock
+    // with no resource too, and an early return here left it open, so later locks at the
+    // address never made their range final (larpcity bbebd794).
+    let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {

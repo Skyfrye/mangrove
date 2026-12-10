@@ -56,8 +56,10 @@
 //! asked for is given to the driver by the title's thread that next comes
 //! to a tick, an origin event or a present, so these calls are first made
 //! where the host device is sure to be there. Under Proton NVAPI is not
-//! loaded at all while the mode stays off; on Windows the driver profile
-//! has loaded it before the device (`crate::nvprofile`).
+//! loaded at all while the mode stays off; on Windows it is loaded at the
+//! first call ([`interface`]), before the device only with
+//! `LARP_NV_PROFILE=1`, whose driver profile step loads it
+//! (`crate::nvprofile`).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -442,6 +444,7 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
+        crate::longframe::add(crate::longframe::Item::ReflexSleep, slept);
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);

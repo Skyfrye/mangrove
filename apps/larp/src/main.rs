@@ -165,10 +165,20 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Put NVIDIA's shader heap setting into this program's driver profile
-    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
-    /// administrator rights, 3 nothing to do here.
-    Nvprofile,
+    /// Say which NVIDIA driver profile this program's path is in (nothing
+    /// written); with `--write` (or `LARP_NV_PROFILE=1`), put NVIDIA's
+    /// shader heap setting into it (`larp-gpu` `nvprofile.rs`). Exit code 0
+    /// read / set, 1 failed, 2 needs administrator rights, 3 nothing to do
+    /// here.
+    Nvprofile {
+        /// Write the setting (the program put into profile "larp" when it is
+        /// in none), as every start did before 2026-12-10.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Print what swap chains' making takes of the card's memory on this PC
+    /// (`larp-gpu` `swapprobe.rs`).
+    Swapprobe,
     /// The launcher's checks of this PC (`pcsetup.rs`), printed: nothing is changed.
     Pccheck,
     /// Make the PC key icons (keyboard and mouse art in place of the
@@ -354,7 +364,8 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Nvprofile { write } => std::process::exit(larp_hle::nvprofile::command(write)),
+        Command::Swapprobe => std::process::exit(larp_hle::swapprobe::command()),
         Command::Pccheck => {
             let exe = std::env::current_exe()?;
             let cache = std::env::var_os("LARP_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| exe.clone());

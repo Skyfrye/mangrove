@@ -1,0 +1,812 @@
+//! Bench mode (`LARP_BENCH=<scenario>`): a test that repeats exactly. Once the player is in the
+//! world, the title is driven through its own script natives (no input script): the clock set
+//! and paused, a fixed weather and no wind, no new peds or traffic, the player invincible and
+//! frozen; then a list of fixed stops, each a scripted camera at a fixed position and rotation
+//! held for a fixed time, and camera flights along fixed paths one step per game frame. Frame
+//! times are kept per stop and logged with markers, captures are labelled per stop, and the
+//! title ends when the list is done.
+//!
+//! Scenarios ([`scenario`]): `LARP_BENCH=docks` (the stops around the docks save),
+//! `LARP_BENCH=survey` (views around the start, to place stops from) or a scenario file's path.
+//! Other switches: `LARP_BENCH_DIR=<folder>` where the summary (`bench-<scenario>.txt`) and the
+//! captures (`bench-<stop>-<i>.png`, 3 consecutive presented frames after each hold, at half
+//! size) go (default `LARP_CAPTURE`); `LARP_BENCH_QUIT=0` keeps the title running at the end;
+//! `LARP_BENCH_CAM=<hash or name>` a camera type to try first; `LARP_BENCH_CAM_MODE=gameplay`
+//! steers the gameplay camera (through the mouse look) instead of a script camera.
+//!
+//! Log lines (target `larp_hle::bench`): `stop <name> settle`, `stop <name> begin`, `stop <name>
+//! end: <frames> frames, median ... ms` (times between presents inside the hold), `flight <name>
+//! begin/end`, `capture <label> frames <n>..`, `done`.
+//!
+//! How natives are called ([`natives`]): their handlers are found in the mapped image by shape
+//! and called with a call context of cells, from inside a native call the title's own scripts
+//! make: the entry of PLAYER_PED_ID, which scripts call every frame, is hooked (as Kerosene's
+//! ViceHook SDK does it, ACDevkit/Kerosene, MIT), so every call runs on the script thread with
+//! a script running, the way the title's scripts call them. Native ids and signatures: the GTA VI
+//! NativeDB (ScriptHook VI's, CC BY 4.0) as Kerosene's `natives.h` carries it.
+
+pub mod natives;
+pub mod scenario;
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use larp_loader::callhook::{self, Regs};
+
+use natives::{Args, as_vec3, id, joaat};
+use scenario::{Scenario, Step, View, along};
+
+/// The bench, once installed.
+static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
+/// The game frame the bench last stepped on.
+static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+thread_local! {
+    /// The bench is calling natives on this thread (its own calls of hooked natives pass).
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Camera types tried for the script camera, by name (GTA V and RDR2 use these).
+const CAMERA_NAMES: &[&str] = &[
+    "DEFAULT_SCRIPTED_CAMERA",
+    "DEFAULT_SCRIPTED_FLY_CAMERA",
+    "DEFAULT_ANIMATED_CAMERA",
+    "DEFAULT_SPLINE_CAMERA",
+    "TIMED_SPLINE_CAMERA",
+    "CUSTOM_TIMED_SPLINE_CAMERA",
+    "SMOOTHED_SPLINE_CAMERA",
+    "ROUNDED_SPLINE_CAMERA",
+];
+
+/// Camera types the title's scripts asked for (CREATE_CAMERA's first cell), tried first.
+static TITLE_CAMERAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Puts the bench in if `LARP_BENCH` names a scenario: the native table and the tick hook.
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs yet.
+pub unsafe fn install(base: usize) {
+    if !larp_gpu::bench::on() {
+        return;
+    }
+    let value = std::env::var("LARP_BENCH").unwrap_or_default();
+    let scenario = match Scenario::named(&value) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("bench: no scenario `{value}`: {e}; the bench is off");
+            return;
+        }
+    };
+    // SAFETY: the caller's mapped image; its headers give its size.
+    let image = unsafe {
+        let pe = ((base + 0x3C) as *const u32).read_unaligned() as usize;
+        let size = ((base + pe + 0x18 + 56) as *const u32).read_unaligned() as usize;
+        std::slice::from_raw_parts(base as *const u8, size)
+    };
+    let began = Instant::now();
+    let scan = match natives::scan(image) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("bench: the native handlers were not found ({e}); the bench is off");
+            return;
+        }
+    };
+    let missing: Vec<&str> = id::ALL.iter().filter(|n| !scan.handlers.contains_key(&n.1)).map(|n| n.0).collect();
+    if !missing.is_empty() {
+        tracing::error!("bench: natives not in this build: {}; the bench is off", missing.join(", "));
+        return;
+    }
+    let table: HashMap<u64, usize> = id::ALL.iter().map(|n| (n.1, base + scan.handlers[&n.1] as usize)).collect();
+    tracing::info!(
+        "bench: {} native handlers found ({} repeated) in {} ms; scenario {}: {} steps",
+        scan.handlers.len(),
+        scan.repeated,
+        began.elapsed().as_millis(),
+        scenario.name,
+        scenario.steps.len()
+    );
+    // The tick: PLAYER_PED_ID's entry (`push rsi; push rdi; push rbx; sub rsp, imm8`).
+    let tick = table[&id::PLAYER_PED_ID];
+    // SAFETY: inside the image's code.
+    let prologue: [u8; 7] = unsafe { (tick as *const [u8; 7]).read_unaligned() };
+    if prologue[..6] != [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC] {
+        tracing::error!("bench: PLAYER_PED_ID's entry is not as expected ({prologue:02x?}); the bench is off");
+        return;
+    }
+    // SAFETY: the caller's promise; `hook_entry` compares the bytes first.
+    if let Err(e) = unsafe { callhook::hook_entry(tick, &prologue, ticked) } {
+        tracing::error!("bench: the tick hook is not in: {e}; the bench is off");
+        return;
+    }
+    // The camera types the title's scripts make (to try them for the bench camera).
+    let create = table[&id::CREATE_CAMERA];
+    // SAFETY: inside the image's code.
+    let head: [u8; 6] = unsafe { (create as *const [u8; 6]).read_unaligned() };
+    if head == [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28] {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { callhook::hook_entry(create, &head, camera_created) } {
+            tracing::warn!("bench: the title's camera types are not watched: {e}");
+        }
+    }
+    tracing::info!(
+        "bench: ticks on PLAYER_PED_ID (t+{:#x}); natives after Kerosene (ACDevkit, MIT) and the GTA VI NativeDB (CC BY 4.0)",
+        tick - base
+    );
+    *BENCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Bench::new(table, scenario));
+}
+
+/// At PLAYER_PED_ID's entry, on the script thread: one bench step per game frame.
+unsafe extern "C" fn ticked(_regs: *mut Regs) {
+    if INSIDE.with(Cell::get) {
+        return;
+    }
+    let frame = larp_gpu::frame::current();
+    let before = LAST_FRAME.swap(frame, Ordering::AcqRel);
+    if before == frame {
+        return;
+    }
+    if before == u64::MAX {
+        tracing::info!("bench: first tick (a title script called PLAYER_PED_ID) at frame {frame}");
+    }
+    INSIDE.with(|c| c.set(true));
+    let _ = std::panic::catch_unwind(|| {
+        if let Ok(mut guard) = BENCH.try_lock()
+            && let Some(bench) = guard.as_mut()
+        {
+            bench.step(frame);
+        }
+    });
+    INSIDE.with(|c| c.set(false));
+}
+
+/// At CREATE_CAMERA's entry: the camera type a title script asks for, kept (first 32).
+unsafe extern "C" fn camera_created(regs: *mut Regs) {
+    if INSIDE.with(Cell::get) {
+        return;
+    }
+    // SAFETY: the handler's argument is its call context; its first cell the camera type.
+    let hash = unsafe {
+        let ctx = (*regs).rcx as *const *const u32;
+        if ctx.is_null() {
+            return;
+        }
+        let args = ctx.read();
+        if args.is_null() {
+            return;
+        }
+        args.read()
+    };
+    let mut seen = TITLE_CAMERAS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 32 && !seen.contains(&hash) {
+        seen.push(hash);
+        tracing::info!("bench: a title script makes a camera of type {hash:#010x}");
+    }
+}
+
+/// How the bench camera is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Camera {
+    /// Not chosen yet.
+    None,
+    /// A script camera (its handle).
+    Script(i32),
+    /// The gameplay camera behind the frozen player, steered through the mouse look.
+    Gameplay,
+}
+
+#[derive(Debug)]
+enum Phase {
+    /// Until the world has been up for the scenario's `start` seconds.
+    Waiting,
+    /// Trying camera type `index` of the list; `cam` made at `frame`.
+    Trying { index: usize, cam: i32, frame: u64 },
+    /// At step `index`.
+    Step { index: usize, stage: Stage, since: Instant },
+    Done,
+}
+
+#[derive(Debug)]
+enum Stage {
+    Settle,
+    Hold { frame: u64, draws: u64 },
+    /// A capture of frames from `first` on.
+    Capture { first: u64 },
+    /// A flight at frame `k` of its path.
+    Fly { k: u32, frame: u64, draws: u64 },
+}
+
+/// Frame-time figures of a window, in milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stats {
+    pub frames: usize,
+    pub median: f64,
+    pub avg: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+/// The figures of `times` (microseconds between presents).
+pub fn stats(times: &[u32]) -> Option<Stats> {
+    if times.is_empty() {
+        return None;
+    }
+    let mut s = times.to_vec();
+    s.sort_unstable();
+    let q = |share: f64| f64::from(s[((s.len() - 1) as f64 * share).round() as usize]) / 1e3;
+    Some(Stats {
+        frames: s.len(),
+        median: q(0.5),
+        avg: s.iter().map(|&t| f64::from(t)).sum::<f64>() / s.len() as f64 / 1e3,
+        p95: q(0.95),
+        p99: q(0.99),
+        max: q(1.0),
+    })
+}
+
+struct Bench {
+    table: HashMap<u64, usize>,
+    scen: Scenario,
+    phase: Phase,
+    camera: Camera,
+    /// Camera types to try, in order.
+    candidates: Vec<(String, u32)>,
+    ped: [u64; 2],
+    /// The player's position when the bench began (`rel` positions start here).
+    origin: [f32; 3],
+    /// Camera rotations are in degrees (else radians).
+    degrees: bool,
+    called: Vec<u64>,
+    world_since: Option<Instant>,
+    /// Since when the world has been drawn with a player (whatever the screen natives say).
+    drawn_since: Option<Instant>,
+    said_loose: bool,
+    draw_rate: (Instant, u64, u64, f64),
+    last_wait_note: Instant,
+    last_check: Instant,
+    started: Instant,
+    lines: Vec<String>,
+}
+
+fn wrap180(a: f32) -> f32 {
+    let mut a = a % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a < -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// The direction a camera at (pitch, yaw) in degrees looks along (GTA axes: yaw 0 is +y, 90 is -x).
+fn forward(pitch: f32, yaw: f32) -> [f32; 3] {
+    let (p, y) = (pitch.to_radians(), yaw.to_radians());
+    [-y.sin() * p.cos(), y.cos() * p.cos(), p.sin()]
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn show(v: [f32; 3]) -> String {
+    format!("{:.2} {:.2} {:.2}", v[0], v[1], v[2])
+}
+
+impl Bench {
+    fn new(table: HashMap<u64, usize>, scen: Scenario) -> Bench {
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        if let Ok(v) = std::env::var("LARP_BENCH_CAM") {
+            let v = v.trim();
+            let hash = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok().filter(|_| v.starts_with("0x"));
+            candidates.push((v.to_owned(), hash.unwrap_or_else(|| joaat(v))));
+        }
+        candidates.extend(CAMERA_NAMES.iter().map(|n| (n.to_string(), joaat(n))));
+        Bench {
+            table,
+            scen,
+            phase: Phase::Waiting,
+            camera: Camera::None,
+            candidates,
+            ped: [0; 2],
+            origin: [0.0; 3],
+            degrees: true,
+            called: Vec::new(),
+            world_since: None,
+            drawn_since: None,
+            said_loose: false,
+            draw_rate: (now, larp_gpu::frame::draws(), larp_gpu::frame::current(), 0.0),
+            last_wait_note: now,
+            last_check: now,
+            started: now,
+            lines: Vec::new(),
+        }
+    }
+
+    /// Calls native `id` with `args`.
+    fn call(&mut self, id: u64, args: Args) -> [u64; 4] {
+        let Some(&entry) = self.table.get(&id) else { return [0; 4] };
+        if !self.called.contains(&id) {
+            self.called.push(id);
+            tracing::info!("bench: first call of {} ({id:#018x})", id::name(id));
+        }
+        // SAFETY: a handler from the scan of the mapped title, on the script thread inside a
+        // script's native call (the tick), with the cells the NativeDB gives it.
+        unsafe { natives::invoke(entry, &args.0) }
+    }
+
+    fn int(&mut self, id: u64, args: Args) -> i32 {
+        self.call(id, args)[0] as i32
+    }
+
+    fn vec(&mut self, id: u64, args: Args) -> [f32; 3] {
+        as_vec3(self.call(id, args))
+    }
+
+    fn deg(&self, v: f32) -> f32 {
+        if self.degrees { v } else { v.to_degrees() }
+    }
+
+    fn game_angle(&self, deg: f32) -> f32 {
+        if self.degrees { deg } else { deg.to_radians() }
+    }
+
+    fn step(&mut self, frame: u64) {
+        let now = Instant::now();
+        // The host's draws a frame over the last second (the world draws thousands).
+        if now.duration_since(self.draw_rate.0) >= Duration::from_secs(1) {
+            let draws = larp_gpu::frame::draws();
+            let rate = draws.saturating_sub(self.draw_rate.1) as f64 / frame.saturating_sub(self.draw_rate.2).max(1) as f64;
+            self.draw_rate = (now, draws, frame, rate);
+        }
+        if !matches!(self.phase, Phase::Waiting | Phase::Done) {
+            self.hold_conditions();
+        }
+        match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Waiting => self.phase = self.wait(now),
+            Phase::Trying { index, cam, frame: made } => self.phase = self.try_camera(index, cam, made, frame),
+            Phase::Step { index, stage, since } => self.phase = self.run(index, stage, since, frame, now),
+            Phase::Done => {}
+        }
+    }
+
+    fn wait(&mut self, now: Instant) -> Phase {
+        if now.duration_since(self.last_check) < Duration::from_millis(250) {
+            return Phase::Waiting;
+        }
+        self.last_check = now;
+        let ped = self.call(id::PLAYER_PED_ID, Args::new());
+        let loading = self.int(id::GET_IS_LOADING_SCREEN_ACTIVE, Args::new()) != 0;
+        let faded_in = self.int(id::IS_SCREEN_FADED_IN, Args::new()) != 0;
+        let drawn = self.draw_rate.3 >= 1000.0 && (ped[0] | ped[1]) != 0;
+        // The world drawn with a player for 40 s also counts, whatever the two screen natives say
+        // (in case they mean something else in this title).
+        if !drawn {
+            self.drawn_since = None;
+        }
+        let long_drawn = drawn && now.duration_since(*self.drawn_since.get_or_insert(now)) >= Duration::from_secs(40);
+        if long_drawn && (loading || !faded_in) && !self.said_loose {
+            self.said_loose = true;
+            tracing::info!("bench: the world has been drawn for 40 s (loading screen {loading}, faded in {faded_in}): taken as up");
+        }
+        let world = drawn && ((!loading && faded_in) || long_drawn);
+        if now.duration_since(self.last_wait_note) >= Duration::from_secs(10) {
+            self.last_wait_note = now;
+            tracing::info!(
+                "bench: waiting for the world: {:.0} draws a frame, loading screen {loading}, faded in {faded_in}, player {}",
+                self.draw_rate.3,
+                (ped[0] | ped[1]) != 0
+            );
+        }
+        if !world {
+            if self.world_since.take().is_some() {
+                tracing::info!("bench: the world went away again; waiting");
+            }
+            return Phase::Waiting;
+        }
+        let since = *self.world_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f32() < self.scen.start {
+            return Phase::Waiting;
+        }
+        self.ped = [ped[0], ped[1]];
+        self.setup();
+        if std::env::var("LARP_BENCH_CAM_MODE").is_ok_and(|v| v.trim() == "gameplay") {
+            self.use_gameplay_camera("LARP_BENCH_CAM_MODE=gameplay");
+            return self.begin_step(0, now);
+        }
+        self.next_candidate(0)
+    }
+
+    /// The fixed conditions, once: clock, weather, wind, no wanted level or random cops and
+    /// boats, the player invincible and frozen. Logs what the title had before.
+    fn setup(&mut self) {
+        let (h, m) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
+        let ped = self.ped;
+        self.origin = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(ped).bool(false));
+        let heading = f32::from_bits(self.call(id::GET_ENTITY_HEADING, Args::new().entity(ped))[0] as u32);
+        let cam = self.vec(id::GET_GAMEPLAY_CAM_COORD, Args::new());
+        let rot = self.vec(id::GET_GAMEPLAY_CAM_ROT, Args::new().int(2));
+        // Degrees or radians: which reading of the gameplay camera's rotation looks at the player.
+        let to = {
+            let d = [self.origin[0] - cam[0], self.origin[1] - cam[1], self.origin[2] + 0.4 - cam[2]];
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-4);
+            [d[0] / l, d[1] / l, d[2] / l]
+        };
+        let dot = |f: [f32; 3]| f[0] * to[0] + f[1] * to[1] + f[2] * to[2];
+        let as_deg = dot(forward(rot[0], rot[2]));
+        let as_rad = dot(forward(rot[0].to_degrees(), rot[2].to_degrees()));
+        self.degrees = as_deg >= as_rad || (as_deg - as_rad).abs() < 0.2;
+        tracing::info!(
+            "bench: in the world after {:.1} s; the clock was {h:02}:{m:02}; player at {} heading {heading:.2}; \
+             gameplay camera at {} rot {} (rotations read as {}: toward the player {as_deg:.2} as degrees, {as_rad:.2} as radians)",
+            self.started.elapsed().as_secs_f32(),
+            show(self.origin),
+            show(cam),
+            show(rot),
+            if self.degrees { "degrees" } else { "radians" }
+        );
+        let (ch, cm) = self.scen.clock;
+        self.call(id::SET_CLOCK_TIME, Args::new().int(ch).int(cm).int(0).bool(false));
+        self.call(id::PAUSE_CLOCK, Args::new().bool(true).bool(false));
+        self.set_weather();
+        let wind = self.scen.wind;
+        self.call(id::SET_WIND_SPEED, Args::new().float(wind));
+        self.call(id::SET_MAX_WANTED_LEVEL, Args::new().int(0));
+        self.call(id::SET_CREATE_RANDOM_COPS, Args::new().bool(false));
+        self.call(id::SET_RANDOM_BOATS, Args::new().bool(false));
+        self.call(id::SET_ENTITY_INVINCIBLE, Args::new().entity(ped).bool(true));
+        self.call(id::FREEZE_ENTITY_POSITION, Args::new().entity(ped).bool(true));
+        let (h2, m2) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
+        tracing::info!(
+            "bench: conditions set: clock {ch:02}:{cm:02} paused (reads {h2:02}:{m2:02}), weather {} ({:#010x}), wind {}, \
+             no peds or traffic made, player invincible and frozen",
+            self.scen.weather,
+            joaat(&self.scen.weather),
+            self.scen.wind
+        );
+    }
+
+    fn set_weather(&mut self) {
+        let hash = joaat(&self.scen.weather);
+        // SET_WEATHER_TYPE(type, persist, ..., blend 0): as Kerosene's Time & Weather applies one.
+        self.call(id::SET_WEATHER_TYPE, Args::new().uint(hash).bool(true).bool(false).bool(true).float(0.0).bool(false).bool(false));
+    }
+
+    /// Every frame once begun: no new peds or vehicles.
+    fn hold_conditions(&mut self) {
+        for n in [
+            id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+        ] {
+            self.call(n, Args::new().float(0.0));
+        }
+    }
+
+    /// The first step's view, where camera types are tried.
+    fn first_view(&self) -> View {
+        match &self.scen.steps[0] {
+            Step::Stop { view, .. } => view.at(self.origin),
+            Step::Flight { points, .. } => points[0].at(self.origin),
+        }
+    }
+
+    /// Makes a script camera of candidate `index` (or the next that makes one) at the first view.
+    fn next_candidate(&mut self, mut index: usize) -> Phase {
+        // The title's own camera types first, once they are known.
+        let title: Vec<u32> = TITLE_CAMERAS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for h in title {
+            if !self.candidates.iter().any(|c| c.1 == h) {
+                self.candidates.insert(index.min(self.candidates.len()), (format!("title {h:#010x}"), h));
+            }
+        }
+        let view = self.first_view();
+        self.place_player(view, false);
+        while index < self.candidates.len() {
+            let (name, hash) = self.candidates[index].clone();
+            let cam = self.int(id::CREATE_CAMERA, Args::new().uint(hash).bool(false));
+            if cam < 0 {
+                tracing::info!("bench: no camera of type {name} ({hash:#010x})");
+                index += 1;
+                continue;
+            }
+            tracing::info!("bench: camera {cam} of type {name} ({hash:#010x}) made; checking that it renders");
+            self.aim_script(cam, view);
+            let fov = self.scen.fov;
+            self.call(id::SET_CAM_FOV, Args::new().int(cam).float(fov));
+            self.call(id::SET_CAM_ACTIVE, Args::new().int(cam).bool(true));
+            self.call(id::RENDER_SCRIPT_CAMS, Args::new().bool(true).bool(false).int(0).bool(true).bool(false).int(0));
+            return Phase::Trying { index, cam, frame: larp_gpu::frame::current() };
+        }
+        self.use_gameplay_camera("no script camera type rendered");
+        self.begin_step(0, Instant::now())
+    }
+
+    fn try_camera(&mut self, index: usize, cam: i32, made: u64, frame: u64) -> Phase {
+        let view = self.first_view();
+        self.aim_script(cam, view);
+        if frame < made + 20 {
+            return Phase::Trying { index, cam, frame: made };
+        }
+        let at = self.vec(id::GET_FINAL_RENDERED_CAM_COORD, Args::new());
+        let rot = self.vec(id::GET_FINAL_RENDERED_CAM_ROT, Args::new().int(2));
+        let rendering = self.int(id::IS_CAM_RENDERING, Args::new().int(cam)) != 0;
+        let off = dist(at, view.pos);
+        if off < 1.0 {
+            tracing::info!(
+                "bench: script camera {cam} renders (type {}, rendered at {} rot {}, {off:.2} m off, IS_CAM_RENDERING {rendering})",
+                self.candidates[index].0,
+                show(at),
+                show(rot)
+            );
+            self.camera = Camera::Script(cam);
+            return self.begin_step(0, Instant::now());
+        }
+        tracing::info!(
+            "bench: camera {cam} of type {} does not render (the rendered camera is at {} rot {}, {off:.1} m off; IS_CAM_RENDERING {rendering})",
+            self.candidates[index].0,
+            show(at),
+            show(rot)
+        );
+        self.call(id::SET_CAM_ACTIVE, Args::new().int(cam).bool(false));
+        self.call(id::DESTROY_CAM, Args::new().int(cam).bool(false));
+        self.call(id::RENDER_SCRIPT_CAMS, Args::new().bool(false).bool(false).int(0).bool(true).bool(false).int(0));
+        self.next_candidate(index + 1)
+    }
+
+    fn use_gameplay_camera(&mut self, why: &str) {
+        let hooked = crate::mouselook::look_hooked();
+        tracing::info!(
+            "bench: the gameplay camera behind the frozen player is the bench camera ({why}); steered through the mouse look: {}",
+            if hooked { "yes" } else { "no, the look hook is not in: its rotation is the title's" }
+        );
+        self.camera = Camera::Gameplay;
+    }
+
+    /// The script camera at `view`.
+    fn aim_script(&mut self, cam: i32, view: View) {
+        let rot = [self.game_angle(view.pitch), 0.0, self.game_angle(view.yaw)];
+        self.call(id::SET_CAM_COORD, Args::new().int(cam).vec3(view.pos).bool(false));
+        self.call(id::SET_CAM_ROT, Args::new().int(cam).vec3(rot).int(2).bool(false));
+    }
+
+    /// The player for `view`: with a script camera hidden just under it (streaming follows the
+    /// player), with the gameplay camera 3 m ahead of it facing the view's way.
+    fn place_player(&mut self, view: View, teleport_only: bool) {
+        let ped = self.ped;
+        let (pos, visible) = match self.camera {
+            Camera::Gameplay => {
+                let f = forward(0.0, view.yaw);
+                ([view.pos[0] + f[0] * 3.0, view.pos[1] + f[1] * 3.0, view.pos[2] - 0.6], true)
+            }
+            _ => ([view.pos[0], view.pos[1], view.pos[2] - 1.5], false),
+        };
+        self.call(id::SET_ENTITY_COORDS_NO_OFFSET, Args::new().entity(ped).vec3(pos).bool(false).bool(false).bool(false).float(-1.0));
+        if teleport_only {
+            return;
+        }
+        let heading = view.yaw;
+        self.call(id::SET_ENTITY_HEADING, Args::new().entity(ped).float(heading));
+        self.call(id::FREEZE_ENTITY_POSITION, Args::new().entity(ped).bool(true));
+        self.call(id::SET_ENTITY_VISIBLE, Args::new().entity(ped).bool(visible));
+        self.call(id::REQUEST_COLLISION_AT_COORD, Args::new().vec3(pos));
+        self.call(id::SET_FOCUS_POS_AND_VEL, Args::new().vec3(view.pos).vec3([0.0; 3]));
+    }
+
+    /// The bench camera at `view` (each frame: the gameplay camera is steered a step).
+    fn aim(&mut self, view: View) {
+        match self.camera {
+            Camera::Script(cam) => self.aim_script(cam, view),
+            Camera::Gameplay => {
+                let rot = self.vec(id::GET_GAMEPLAY_CAM_ROT, Args::new().int(2));
+                let (pitch, yaw) = (self.deg(rot[0]), self.deg(rot[2]));
+                let sens = crate::mouselook::sensitivity();
+                let sens = if sens > 0.0 { sens } else { 0.0015 };
+                // Half the error a frame: the look's heading change is -dx * sens, its pitch's -dy * sens.
+                let dh = wrap180(view.yaw - yaw).to_radians() * 0.5;
+                let dp = (view.pitch - pitch).to_radians() * 0.5;
+                let (dx, dy) = ((-dh / sens).round().clamp(-4000.0, 4000.0) as i32, (-dp / sens).round().clamp(-4000.0, 4000.0) as i32);
+                if dx != 0 || dy != 0 {
+                    crate::mouselook::add_script_counts(dx, dy);
+                }
+            }
+            Camera::None => {}
+        }
+    }
+
+    fn begin_step(&mut self, index: usize, now: Instant) -> Phase {
+        let Some(step) = self.scen.steps.get(index).cloned() else {
+            return self.finish();
+        };
+        let view = match &step {
+            Step::Stop { view, .. } => view.at(self.origin),
+            Step::Flight { points, .. } => points[0].at(self.origin),
+        };
+        self.place_player(view, false);
+        self.aim(view);
+        self.set_weather();
+        if self.scen.clear > 0.0 {
+            let r = self.scen.clear;
+            self.call(id::CLEAR_AREA, Args::new().vec3(view.pos).float(r).int(0));
+        }
+        let (h, m) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
+        let (kind, name) = match &step {
+            Step::Stop { name, .. } => ("stop", name),
+            Step::Flight { name, .. } => ("flight", name),
+        };
+        tracing::info!(
+            "bench: {kind} {name} settle ({:.1} s) at {} pitch {:.1} yaw {:.1}; clock {h:02}:{m:02}",
+            self.scen.settle,
+            show(view.pos),
+            view.pitch,
+            view.yaw
+        );
+        Phase::Step { index, stage: Stage::Settle, since: now }
+    }
+
+    fn run(&mut self, index: usize, stage: Stage, since: Instant, frame: u64, now: Instant) -> Phase {
+        let step = self.scen.steps[index].clone();
+        let held = now.duration_since(since).as_secs_f32();
+        // A stop's camera is set every frame (the gameplay camera is steered a step each).
+        match (&step, &stage) {
+            (Step::Stop { view, .. }, _) => {
+                let v = view.at(self.origin);
+                self.aim(v);
+            }
+            (Step::Flight { points, .. }, Stage::Settle) => {
+                let v = points[0].at(self.origin);
+                self.aim(v);
+            }
+            _ => {}
+        }
+        self.phase_stage(index, &step, stage, since, frame, now, held)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phase_stage(&mut self, index: usize, step: &Step, stage: Stage, since: Instant, frame: u64, now: Instant, held: f32) -> Phase {
+        let name = match step {
+            Step::Stop { name, .. } | Step::Flight { name, .. } => name.clone(),
+        };
+        match stage {
+            Stage::Settle => {
+                if held < self.scen.settle {
+                    return Phase::Step { index, stage: Stage::Settle, since };
+                }
+                larp_gpu::bench::begin();
+                let draws = larp_gpu::frame::draws();
+                match step {
+                    Step::Stop { .. } => {
+                        tracing::info!("bench: stop {name} begin (hold {:.1} s)", self.scen.hold);
+                        Phase::Step { index, stage: Stage::Hold { frame, draws }, since: now }
+                    }
+                    Step::Flight { frames, .. } => {
+                        tracing::info!("bench: flight {name} begin ({frames} frames, one step a game frame)");
+                        Phase::Step { index, stage: Stage::Fly { k: 0, frame, draws }, since: now }
+                    }
+                }
+            }
+            Stage::Hold { frame: f0, draws } => {
+                if held < self.scen.hold {
+                    return Phase::Step { index, stage: Stage::Hold { frame: f0, draws }, since };
+                }
+                self.end_window("stop", &name, f0, draws, frame);
+                match larp_gpu::bench::burst(&name) {
+                    Some(first) => {
+                        tracing::info!("bench: capture {name} frames {first}..{}", first + larp_gpu::bench::BURST_FRAMES - 1);
+                        Phase::Step { index, stage: Stage::Capture { first }, since: now }
+                    }
+                    None => self.begin_step(index + 1, now),
+                }
+            }
+            Stage::Capture { first } => {
+                let done = larp_gpu::bench::presented_frames() >= first + larp_gpu::bench::BURST_FRAMES + 1;
+                if done || held > 3.0 {
+                    return self.begin_step(index + 1, now);
+                }
+                Phase::Step { index, stage: Stage::Capture { first }, since }
+            }
+            Stage::Fly { k, frame: f0, draws } => {
+                let Step::Flight { frames, captures, points, .. } = step else { unreachable!() };
+                let pts: Vec<View> = points.iter().map(|p| p.at(self.origin)).collect();
+                let v = along(&pts, k as f32 / (*frames - 1) as f32);
+                if k % 8 == 0 {
+                    self.place_player(v, true);
+                    self.call(id::SET_FOCUS_POS_AND_VEL, Args::new().vec3(v.pos).vec3([0.0; 3]));
+                }
+                self.aim(v);
+                if captures.contains(&k)
+                    && let Some(first) = larp_gpu::bench::burst(&format!("{name}-{k:04}"))
+                {
+                    tracing::info!("bench: capture {name}-{k:04} frames {first}..{}", first + larp_gpu::bench::BURST_FRAMES - 1);
+                }
+                if k + 1 >= *frames {
+                    self.end_window("flight", &name, f0, draws, frame);
+                    return self.begin_step(index + 1, now);
+                }
+                Phase::Step { index, stage: Stage::Fly { k: k + 1, frame: f0, draws }, since }
+            }
+        }
+    }
+
+    fn end_window(&mut self, kind: &str, name: &str, f0: u64, d0: u64, frame: u64) {
+        let times = larp_gpu::bench::end();
+        let draws = (larp_gpu::frame::draws().saturating_sub(d0)) as f64 / frame.saturating_sub(f0).max(1) as f64;
+        let line = match stats(&times) {
+            Some(s) => format!(
+                "{kind} {name} end: {} frames, median {:.2} ms, avg {:.2}, 95% {:.2}, 99% {:.2}, longest {:.2}; {draws:.0} draws a frame",
+                s.frames, s.median, s.avg, s.p95, s.p99, s.max
+            ),
+            None => format!("{kind} {name} end: no frames presented"),
+        };
+        tracing::info!("bench: {line}");
+        self.lines.push(line);
+    }
+
+    fn finish(&mut self) -> Phase {
+        if let Camera::Script(cam) = self.camera {
+            self.call(id::SET_CAM_ACTIVE, Args::new().int(cam).bool(false));
+            self.call(id::DESTROY_CAM, Args::new().int(cam).bool(false));
+            self.call(id::RENDER_SCRIPT_CAMS, Args::new().bool(false).bool(false).int(0).bool(true).bool(false).int(0));
+        }
+        self.call(id::CLEAR_FOCUS, Args::new());
+        let dir = std::env::var_os("LARP_BENCH_DIR")
+            .or_else(|| std::env::var_os("LARP_CAPTURE"))
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
+        if let Some(dir) = dir {
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!("bench-{}.txt", self.scen.name));
+            let mut text = format!(
+                "# bench {}: camera {:?}, origin {}, {:.1} s\n",
+                self.scen.name,
+                self.camera,
+                show(self.origin),
+                self.started.elapsed().as_secs_f32()
+            );
+            for l in &self.lines {
+                text.push_str(l);
+                text.push('\n');
+            }
+            match std::fs::write(&file, text) {
+                Ok(()) => tracing::info!("bench: summary in {}", file.display()),
+                Err(e) => tracing::warn!("bench: summary not written to {}: {e}", file.display()),
+            }
+        }
+        tracing::info!("bench: done ({} steps, {:.1} s)", self.scen.steps.len(), self.started.elapsed().as_secs_f32());
+        if std::env::var("LARP_BENCH_QUIT").map_or(true, |v| v.trim() != "0") {
+            crate::modules::lifecycle::end_title("bench done", Box::new(|| {}));
+        }
+        Phase::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_of_a_window() {
+        let s = stats(&[20_000, 10_000, 30_000, 40_000]).unwrap();
+        assert_eq!(s.frames, 4);
+        assert_eq!(s.max, 40.0);
+        assert_eq!(s.avg, 25.0);
+        assert!(stats(&[]).is_none());
+    }
+
+    #[test]
+    fn forward_follows_gta_axes() {
+        let f = forward(0.0, 0.0);
+        assert!(f[1] > 0.99);
+        let f = forward(0.0, 90.0);
+        assert!(f[0] < -0.99);
+        assert!(forward(90.0, 0.0)[2] > 0.99);
+        assert_eq!(wrap180(350.0), -10.0);
+    }
+}

@@ -528,6 +528,16 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
     seen
 }
 
+/// Closes a write lock that was opened on `object` before it left the class: `true` if an
+/// open count was taken down, `false` if none was open (larpcity bbebd794).
+pub(crate) fn lock_closing_left(object: &Object) -> bool {
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        object.events.fetch_add(1, Relaxed);
+    }
+    seen
+}
+
 /// What a close of a write lock did with the object's bytes.
 #[derive(Clone, Copy)]
 pub(crate) enum Closed {

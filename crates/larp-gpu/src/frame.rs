@@ -208,6 +208,7 @@ pub fn pace_tick() {
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.as_micros() as u64);
+    crate::longframe::add(crate::longframe::Item::PaceWait, wait.as_micros() as u64);
     if !wait.is_zero() {
         std::thread::sleep(wait);
     }

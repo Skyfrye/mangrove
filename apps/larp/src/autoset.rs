@@ -143,13 +143,14 @@ pub static RULES: &[Rule] = &[
     Rule {
         id: "frame-generation-small-card",
         when: &[If::CardMbBelow(10240), If::PlayerSets("frame_generation", &["2x", "3x", "4x", "1", "2", "3"])],
-        then: Then::Warn(
-            "frame generation is on (settings.ini) on a card under 10 GB: it takes about 1 GB of card memory \
-             of its own; if the game slows or stutters, turn it off (F10, Picture, Frame generation)",
-        ),
-        why: "RTX 5050 laptop tester: 50.1 ms a frame and 548 long frames a minute with DLSS frame generation 2x \
-              against 33.4 ms without, Streamline said out of card memory; RTX 3070 laptop with FSR's: 46 ms",
-        source: "fps-loop NOTES 12-09 (01:25, t20, 19:35 tester logs)",
+        // Off on a small card although settings.ini has it on (the game's own default is off): a
+        // player who wants it there names it in options.ini's switches, which this rule leaves.
+        then: Then::Switch("LARP_FRAME_GENERATION", "off"),
+        why: "frame generation takes 0.3-0.7 GB of card memory of its own (1.8 GB outside the layer's pools at 4x \
+              against 0.8-1.2 GB without) and the testers' 8 GB cards collapsed with it on: RTX 5050 laptop 50.1 ms \
+              a frame and 548 long frames a minute at 2x against 33.4 ms without, Streamline out of card memory; \
+              RTX 3070 laptop with FSR's: 46 ms. To keep it: options.ini switches = LARP_FRAME_GENERATION=2x",
+        source: "fps-loop NOTES 12-09 (01:25, t20, 19:35 tester logs); rework STUTTER.md fix 2 (b28, b29)",
     },
     Rule {
         id: "multi-frame-generation",
@@ -485,11 +486,20 @@ mod tests {
         fg2.read_settings(b"frame_generation = 2x\n");
         let mut fg4 = Player::default();
         fg4.read_settings(b"frame_generation = 4x\n");
-        // An 8 GB card with frame generation: warned, the setting kept.
+        // An 8 GB card with frame generation in settings.ini: switched off, unless the player's
+        // switches name it; a 16 GB card keeps it.
         let d = decide(&laptop_5050(), true, &fg2);
-        assert!(has(&d, "auto: warning: frame generation is on"));
+        assert!(d.switches.contains(&("LARP_FRAME_GENERATION", "off")), "{:?}", d.switches);
+        assert!(has(&d, "auto: LARP_FRAME_GENERATION=off because"));
         assert!(!d.settings.iter().any(|s| s.0 == "frame_generation"));
-        assert!(!has(&decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &fg2), "frame generation is on"));
+        let mut kept = Player::default();
+        kept.read_settings(b"frame_generation = 2x\n");
+        kept.add("LARP_FRAME_GENERATION", "2x", "options.ini switches");
+        let k = decide(&laptop_5050(), true, &kept);
+        assert!(!k.switches.iter().any(|s| s.0 == "LARP_FRAME_GENERATION"));
+        assert!(has(&k, "auto: LARP_FRAME_GENERATION left to the player"));
+        let big = decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &fg2);
+        assert!(!big.switches.iter().any(|s| s.0 == "LARP_FRAME_GENERATION"));
         // 4x: an RTX 50 may, an RTX 40 and another vendor's card may not; an unknown name says nothing.
         assert!(!has(&decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &fg4), "needs an RTX 50"));
         assert!(has(&decide(&pc("NVIDIA GeForce RTX 4070 SUPER", NVIDIA, 12_282), false, &fg4), "needs an RTX 50"));
@@ -529,6 +539,6 @@ mod tests {
 
     #[test]
     fn rule_names_are_the_switches_and_the_settings_variables() {
-        assert_eq!(rule_names(), vec!["LARP_D3D12_DRED", "LARP_SECTION_MB", "LARP_STALL_MS", "LARP_TEXTURE_DETAIL"]);
+        assert_eq!(rule_names(), vec!["LARP_D3D12_DRED", "LARP_FRAME_GENERATION", "LARP_SECTION_MB", "LARP_STALL_MS", "LARP_TEXTURE_DETAIL"]);
     }
 }

@@ -199,7 +199,69 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let key = crate::pieces::census_on().then(|| {
+        format!(
+            "{} {:?} {}x{}x{} levels {} format {} flags {:#x}",
+            pool.name(),
+            place_of(heap),
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels,
+            desc.Format.0,
+            desc.Flags.0
+        )
+    });
+    if let Some(k) = &key {
+        census_note(k.clone(), bytes, true);
+    }
+    if bytes >= 4 << 20 && crate::pieces::census_on() {
+        tracing::info!(
+            "census: a committed object of {} MB for {} ({:?}): {}x{}x{} levels {} format {} flags {:#x}",
+            bytes >> 20,
+            pool.name(),
+            place_of(heap),
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels,
+            desc.Format.0,
+            desc.Flags.0
+        );
+    }
+    tag(resource, pool, place_of(heap), bytes, key);
+}
+
+/// The census (`LARP_PIECES_CENSUS=1`): objects and heap pieces made since
+/// the start, by kind: (count, bytes).
+static CENSUS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64, i64, i64)>>> =
+    std::sync::Mutex::new(None);
+
+fn census_note(key: String, bytes: u64, made: bool) {
+    let mut g = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.get_or_insert_with(Default::default).entry(key).or_default();
+    if made {
+        e.0 += 1;
+        e.1 += bytes;
+        e.2 += 1;
+        e.3 += bytes as i64;
+    } else {
+        e.2 -= 1;
+        e.3 -= bytes as i64;
+    }
+}
+
+/// The census's largest kinds by bytes made since the start, one line.
+fn census_line() -> String {
+    let g = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_by(|a, b| b.1.3.cmp(&a.1.3));
+    v.iter()
+        .take(45)
+        .map(|(k, (n, b, ln, lb))| format!("{k}: {ln} alive {} MB ({n} made, {} MB)", lb >> 20, b >> 20))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -207,7 +269,14 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    if desc.SizeInBytes >= 4 << 20 && crate::pieces::census_on() {
+        tracing::info!("census: a heap of {} MB for {} ({:?})", desc.SizeInBytes >> 20, pool.name(), place_of(&desc.Properties));
+    }
+    let key = crate::pieces::census_on().then(|| format!("{} {:?} heap of {} MB", pool.name(), place_of(&desc.Properties), desc.SizeInBytes >> 20));
+    if let Some(k) = &key {
+        census_note(k.clone(), desc.SizeInBytes, true);
+    }
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, key);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -224,6 +293,9 @@ pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
+    if crate::pieces::census_on() {
+        census_note(format!("{} {:?} piece of {} KiB", pool.name(), place, bytes >> 10), bytes, true);
+    }
     add(pool, place, bytes);
     OBJECTS[pool as usize][place as usize].fetch_add(1, Ordering::Relaxed);
     IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -231,14 +303,17 @@ pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
 
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
+    if crate::pieces::census_on() {
+        census_note(format!("{} {:?} piece of {} KiB", pool.name(), place, bytes >> 10), bytes, false);
+    }
     sub(pool as usize, place as usize, bytes);
     OBJECTS[pool as usize][place as usize].fetch_sub(1, Ordering::Relaxed);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, census: Option<String>) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, census }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -265,6 +340,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// The census's kind (`LARP_PIECES_CENSUS=1`).
+    census: Option<String>,
 }
 
 #[repr(C)]
@@ -308,6 +385,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if let Some(k) = tag.census {
+                census_note(k, tag.bytes, false);
+            }
             OBJECTS[tag.pool as usize][tag.place as usize].fetch_sub(1, Ordering::Relaxed);
         }
         left
@@ -515,6 +595,33 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     );
     if as_info {
         tracing::info!("{msg}");
+        if crate::pieces::census_on()
+            && let Some(c) = crate::pieces::census()
+        {
+            tracing::info!("{c}");
+            let (live, kept) = crate::ownedslab::counts();
+            tracing::info!("census: owned copies placed in shared heaps: {} MB alive, {} MB of heaps kept", live >> 20, kept >> 20);
+            let used: Vec<u64> = crate::host::SCRATCH_USED.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+            let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+            tracing::info!(
+                "census: list scratch: chunks alive {} ({} MB), of them kept for the next list {} ({} MB); lists' use                  at their reset so far: {} none, {} <= 64 KiB, {} <= 256 KiB, {} <= 4 MiB, {} more, the most {} KiB",
+                alive[1],
+                alive[2] >> 20,
+                alive[3],
+                alive[4] >> 20,
+                used[0],
+                used[1],
+                used[2],
+                used[3],
+                used[4],
+                used[5] >> 10
+            );
+            if crate::ownedslab::bufobj() {
+                let (live, kept) = crate::ownedslab::object_counts();
+                tracing::info!("census: buffer objects' copies placed in their heaps: {} MB alive, {} MB of heaps kept", live >> 20, kept >> 20);
+            }
+            tracing::info!("census: alive now, the largest kinds: {}", census_line());
+        }
     } else {
         tracing::debug!("{msg}");
     }
