@@ -15,6 +15,7 @@ mod host;
 pub mod modules;
 pub mod mouselook;
 pub mod bench;
+pub mod light;
 mod registry;
 pub mod rainrange;
 pub mod refresh;

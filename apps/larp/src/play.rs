@@ -52,9 +52,15 @@
 //! newest earlier build's `cache\` by a rename at its first start ([`carry_cache`]), so the
 //! layer's translations and pipeline blobs do too. Nothing is written into the driver's settings
 //! (no administrator prompt); `larp nvprofile` on the copy says in launcher.log which profile it is
-//! in. `LARP_NV_PROFILE=1` (the environment or options.ini's `switches`) starts the game as this
-//! program, with NVIDIA's shader heap setting written as before (`larp nvprofile --write`, as
-//! administrator once). `LARP_LAUNCH_DRY=1` does every step but the game's start and says the
+//! in. The exception ([`profile_wanted`], 2026-12-11, BACKLOG 1r): on an NVIDIA card of more than
+//! 10 GB (`LARP_NV_PROFILE` unset or `auto`), or with `LARP_NV_PROFILE=1` (the environment or
+//! options.ini's `switches`), the copy's driver profile gets NVIDIA's shader heap setting (1 GiB,
+//! `larp nvprofile --write` run on the copy, as administrator once): without it the driver keeps
+//! its 512 MiB default, and build 33 (the first without the profile) was removed from a 5080
+//! tester's card after 656 s with no fault and no TDR, the signature of the 12-06 no-profile
+//! crash. The copy keeps its path either way, so the driver's compiled shaders carry over.
+//! `LARP_NV_PROFILE=0` writes nothing on any card. `LARP_LAUNCH_DRY=1` does every step but the
+//! game's start (and the profile's write: it reads which profile the copy is in) and says the
 //! command it would run.
 //! Before the console question the PC is scanned (`pcscan.rs`): a `PC scan:` block in launcher.log
 //! and at the top of play.log; the rule table (`autoset.rs`) suggests the console and gives the
@@ -187,7 +193,7 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-const OPTIONS: [(&str, &str, &str); 14] = [
+const OPTIONS: [(&str, &str, &str); 15] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
     ("console", "ask", "ask (a choice at every start), x (Xbox Series X) or s (Xbox Series S); hold Shift while starting to choose again"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
@@ -195,10 +201,11 @@ const OPTIONS: [(&str, &str, &str); 14] = [
     ("stream_budget", "default", "default (the console's own) or a number of MB, lower, for a card with less memory"),
     ("licenses", "all", "the add-ons you own: all, none, or ultimate,vcp"),
     ("pc_icons", "auto", "keyboard and mouse pictures in place of the Xbox buttons: auto (unless a controller is connected at the start), on, off"),
+    ("light", "off", "Light mode for low-end PCs: on (fewer people and cars, a shorter detail distance, a larger render size; LARP_LIGHT=1) or off (settings.ini's light_mode, F10's Picture page, decides); also a choice in the console question"),
     ("texture_detail", "auto", "auto (one or two levels down on cards with little memory) or full"),
     ("upscalers", "ask", "DLSS, frame generation and FSR libraries while they are missing: ask (once), skip"),
     ("gpu_watch", "on", "Windows' GPU events added to the game's log (mangrove-logs\\play.log in the game's folder): on or off"),
-    ("nvprofile", "ask", "only with switches = LARP_NV_PROFILE=1 (the game then runs as mangrove.exe in an NVIDIA driver profile): NVIDIA's shader heap setting for mangrove.exe: ask (Windows' administrator prompt while it is not set) or skip"),
+    ("nvprofile", "ask", "on NVIDIA cards (or with switches = LARP_NV_PROFILE=1; LARP_NV_PROFILE=0 never): NVIDIA's shader heap setting (1 GiB) for mangrove-game.exe: ask (Windows' administrator prompt once, while it is not set) or skip"),
     ("pc_checks", "ask", "Windows settings that slow or close the game (pagefile, GPU scheduling): ask (offer the fix while one is wrong) or skip; the log has them either way"),
     ("rebar_notice", "ask", "the notice that Resizable BAR is off (the card's memory is then not written straight from the processor): ask (shown once, then this says shown) or shown"),
     ("switches", "", "more of the layer's switches, LARP_NAME=value separated by commas (only when asked to by whoever made the package)"),
@@ -843,10 +850,19 @@ fn utc(time: SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
-/// NVIDIA's shader heap setting in the driver's profile of this program (`larp nvprofile --write`),
-/// only with `LARP_NV_PROFILE=1` ([`launch`]): read without rights; written as administrator, with
-/// Windows' prompt, while options.ini's `nvprofile` is `ask` (a refused prompt sets it to `skip`).
+/// NVIDIA's shader heap setting in the driver's profile of `exe`, the program the game runs as
+/// (`larp nvprofile --write` run on it), where [`profile_wanted`] ([`launch`]): read without
+/// rights; written as administrator, with Windows' prompt, while options.ini's `nvprofile` is
+/// `ask` (a refused prompt sets it to `skip`). In a dry run nothing is written: what the profile
+/// holds is read and said.
 fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
+    if std::env::var("LARP_LAUNCH_DRY").is_ok_and(|v| v.trim() == "1") {
+        return format!(
+            "not written (dry run, LARP_LAUNCH_DRY=1: `{} nvprofile --write` would run); {}",
+            exe.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            nv_lookup(exe)
+        );
+    }
     let code = Command::new(exe)
         .args(["nvprofile", "--write"])
         .creation_flags(NO_WINDOW)
@@ -878,8 +894,8 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
 /// The game's run folder, in the game's folder ([`run_copy`]).
 const RUN_FOLDER: &str = "mangrove-run";
 
-/// The file name the game runs as there: one no NVIDIA driver profile has. Never put into one:
-/// `LARP_NV_PROFILE=1`, the one way to have the profile written, starts this program instead.
+/// The file name the game runs as there: one no NVIDIA driver profile had before build 34. Put
+/// into our profile only where [`profile_wanted`] (every NVIDIA card by default).
 const RUN_EXE: &str = "mangrove-game.exe";
 
 /// The value the last `name=value` of options.ini's `switches` gives `name`.
@@ -892,13 +908,28 @@ fn switch_value(switches: &str, name: &str) -> Option<String> {
         .last()
 }
 
-/// Whether the driver profile is written as before (`LARP_NV_PROFILE=1`): options.ini's
-/// `switches` decide where they name the switch (they are the game's last word too, [`launch`]
-/// step 6), else the environment this was started with (`env`).
-fn profile_wanted(env: Option<&str>, switches: &str) -> bool {
-    match switch_value(switches, "LARP_NV_PROFILE") {
-        Some(v) => larp_hle::nvprofile::on(Some(&v)),
-        None => larp_hle::nvprofile::on(env),
+/// The cards whose driver profile gets the shader heap setting by default: every NVIDIA card of
+/// its own (not built into the processor). Until 12-11 only those over 10 GB: being in a profile
+/// loaded the driver's Smooth Motion layer (~0.7-1 GB of the card); the profile now turns Smooth
+/// Motion off (`larp_gpu::nvprofile`, 40 MB against 645 MB in the probe), so it costs nothing and
+/// every NVIDIA card gets the 1 GiB shader heap (user, 12-11).
+
+/// Whether the driver profile gets the shader heap setting, and why: `LARP_NV_PROFILE` from
+/// options.ini's `switches` where they name it (they are the game's last word too, [`launch`]
+/// step 6), else from the environment this was started with (`env`): `1` yes, `0` (or anything
+/// else) no, unset or `auto` by the card (every NVIDIA card of its own; BACKLOG 1r: the build-33
+/// removal on a 5080 with the driver's default shader heap).
+fn profile_wanted(env: Option<&str>, switches: &str, card: Option<&crate::pcscan::Gpu>) -> (bool, String) {
+    let value = switch_value(switches, "LARP_NV_PROFILE").or_else(|| env.map(str::to_owned));
+    match value.as_deref().map(str::trim) {
+        None | Some("auto") | Some("") => match card {
+            Some(c) if c.vendor == crate::pcscan::NVIDIA && !c.integrated => {
+                (true, format!("auto: an NVIDIA card of {} MB", c.own_mb))
+            }
+            Some(c) => (false, format!("auto: {} card of {} MB, not an NVIDIA card of its own", c.vendor_name(), c.own_mb)),
+            None => (false, "auto: no card found".to_owned()),
+        },
+        Some(v) => (larp_hle::nvprofile::on(Some(v)), format!("LARP_NV_PROFILE={v}")),
     }
 }
 
@@ -1288,6 +1319,7 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
             const X: i32 = 1001;
             const S: i32 = 1002;
             const FOLDER: i32 = 1003;
+            const LIGHT: i32 = 1004;
             let card_line = match &card {
                 Some((name, mb)) => format!("Your card: {name}, {:.1} GB.", *mb as f64 / 1024.0),
                 None => "Your card: not known.".to_owned(),
@@ -1297,6 +1329,14 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
                     (X, "Xbox Series X\nThe full console: the game's higher detail and resolution. For cards with 10 GB or more.".to_owned()),
                     (S, "Xbox Series S\nThe smaller console: lower detail and resolution, lighter on the card and the processor. For 8 GB cards.".to_owned()),
                     (FOLDER, format!("Another game folder\nNow: {}", game_dir.display())),
+                    (
+                        LIGHT,
+                        if opt.lower("light") == "on" {
+                            "Light mode: on (choose to turn it off)\nFewer people and cars and a shorter detail distance; the time saved renders a sharper picture.".to_owned()
+                        } else {
+                            "Light mode: off (choose to turn it on)\nFor low-end PCs: fewer people and cars and a shorter detail distance; the time saved renders a sharper picture.".to_owned()
+                        },
+                    ),
                 ];
                 let (got, remember) = choose(
                     APP,
@@ -1311,6 +1351,10 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
                         let s = got == Some(S);
                         opt.set("console", if remember { if s { "s" } else { "x" } } else { "ask" }, &mut say);
                         break s;
+                    }
+                    Some(LIGHT) => {
+                        let to = if opt.lower("light") == "on" { "off" } else { "on" };
+                        opt.set("light", to, &mut say);
                     }
                     Some(FOLDER) => {
                         if let Some(p) = pick_folder(&format!("The game's folder (the one with {TITLE_EXE})")) {
@@ -1369,30 +1413,28 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     }
 
-    // 4. The program the game runs as: a copy in the game's folder under a name no NVIDIA driver
-    // profile has, nothing written into the driver's settings; with LARP_NV_PROFILE=1 this program,
-    // with NVIDIA's shader heap setting in its profile as before (the module's comment).
-    let nv_profile = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"));
-    let (program, nv) = if nv_profile {
-        let nv = nvprofile(&exe, &mut opt, &mut say);
-        say.line(&format!("game program: {} (LARP_NV_PROFILE=1: this program, in its driver profile)", exe.display()));
-        (exe.clone(), format!("shader heap setting {nv} (LARP_NV_PROFILE=1)"))
+    // 4. The program the game runs as: a copy in the game's folder under its own name; on
+    // NVIDIA cards (or LARP_NV_PROFILE=1) NVIDIA's shader heap setting goes into the copy's
+    // driver profile, else nothing is written into the driver's settings (the module's comment).
+    let (nv_profile, why) =
+        profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), scan.card.as_ref());
+    let program = match run_copy(&exe, &exe_dir, &game_dir.join(RUN_FOLDER)) {
+        Ok((program, said)) => {
+            say.line(&format!("game program: {} ({said})", program.display()));
+            program
+        }
+        Err(why) => {
+            say.line(&format!(
+                "game program: {} (no copy in the game's folder: {why}; this program's driver profile, if it has one, applies)",
+                exe.display()
+            ));
+            exe.clone()
+        }
+    };
+    let nv = if nv_profile {
+        format!("shader heap setting {} ({why})", nvprofile(&program, &mut opt, &mut say))
     } else {
-        let program = match run_copy(&exe, &exe_dir, &game_dir.join(RUN_FOLDER)) {
-            Ok((program, said)) => {
-                say.line(&format!("game program: {} ({said})", program.display()));
-                program
-            }
-            Err(why) => {
-                say.line(&format!(
-                    "game program: {} (no copy in the game's folder: {why}; this program's driver profile, if it has one, applies)",
-                    exe.display()
-                ));
-                exe.clone()
-            }
-        };
-        let nv = format!("nothing written (LARP_NV_PROFILE=1 writes); {}", nv_lookup(&program));
-        (program, nv)
+        format!("nothing written ({why}; LARP_NV_PROFILE=1 writes); {}", nv_lookup(&program))
     };
     say.line(&format!("NVIDIA driver profile: {nv}"));
     if program != exe {
@@ -1416,6 +1458,10 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         _ => "60".to_owned(),
     };
     put("LARP_FRAME_RATE", &rate);
+    // Light mode (`larp_hle::light`): only when chosen here; off leaves settings.ini's (F10's).
+    if opt.lower("light") == "on" {
+        put("LARP_LIGHT", "1");
+    }
     let resolution = opt.lower("resolution");
     if resolution != "default" && !resolution.is_empty() {
         put("LARP_RESOLUTION", &resolution);
@@ -1861,16 +1907,35 @@ mod run_copy_tests {
     }
 
     #[test]
-    fn the_profile_is_written_only_with_the_switch_at_1() {
-        assert!(!profile_wanted(None, ""), "the default on every card: no profile");
-        assert!(!profile_wanted(Some("0"), ""));
-        assert!(!profile_wanted(Some("on"), ""));
-        assert!(profile_wanted(Some("1"), ""));
-        assert!(profile_wanted(Some(" 1 "), "LARP_FRAME_RATE=60"));
+    fn the_profile_is_written_on_nvidia_cards_or_with_the_switch_at_1() {
+        use crate::pcscan::{AMD, Gpu, NVIDIA};
+        let card = |vendor, own_mb, integrated| Gpu { name: "card".into(), vendor, own_mb, integrated, ..Gpu::default() };
+        let (n5080, n3080, n4060, amd, igpu) = (
+            card(NVIDIA, 16_303, false),
+            card(NVIDIA, 10_240, false),
+            card(NVIDIA, 7_948, false),
+            card(AMD, 16_368, false),
+            card(NVIDIA, 16_384, true),
+        );
+        let w = |env, switches, c: Option<&Gpu>| profile_wanted(env, switches, c).0;
+        // Auto (unset or "auto"): every NVIDIA card of its own, whatever its memory.
+        assert!(w(None, "", Some(&n5080)), "build 34: the 5080 gets the 1 GiB shader heap");
+        assert!(w(Some("auto"), "", Some(&n5080)));
+        assert!(w(None, "", Some(&n3080)), "10 GB too (Smooth Motion off in the profile)");
+        assert!(w(None, "", Some(&n4060)), "8 GB too");
+        assert!(!w(None, "", Some(&amd)));
+        assert!(!w(None, "", Some(&igpu)));
+        assert!(!w(None, "", None));
+        // The switch wins over the card either way.
+        assert!(!w(Some("0"), "", Some(&n5080)));
+        assert!(!w(Some("on"), "", Some(&n5080)));
+        assert!(!w(Some("0"), "", Some(&n4060)));
+        assert!(w(Some(" 1 "), "LARP_FRAME_RATE=60", None));
         // options.ini's switches are the game's last word, so they decide here too.
-        assert!(profile_wanted(None, "LARP_STALL_MS=70, LARP_NV_PROFILE=1"));
-        assert!(!profile_wanted(Some("1"), "LARP_NV_PROFILE=0"));
-        assert!(profile_wanted(None, "LARP_NV_PROFILE=0,LARP_NV_PROFILE=1"), "the last one counts");
+        assert!(w(None, "LARP_STALL_MS=70, LARP_NV_PROFILE=1", Some(&amd)));
+        assert!(!w(Some("1"), "LARP_NV_PROFILE=0", Some(&n5080)));
+        assert!(w(None, "LARP_NV_PROFILE=0,LARP_NV_PROFILE=1", None), "the last one counts");
+        assert!(profile_wanted(None, "", Some(&n5080)).1.contains("16303 MB"));
         assert_eq!(switch_value("LARP_A=1, LARP_NV_PROFILE = 1 ,junk", "LARP_NV_PROFILE").as_deref(), Some("1"));
         assert_eq!(switch_value("", "LARP_NV_PROFILE"), None);
     }

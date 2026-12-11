@@ -86,7 +86,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::RenderFloor) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -361,6 +361,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // On or off, or 1 / 0.
+        Target::LightMode => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // none (0), one of the option's own values, or a part.
+        Target::RenderFloor => match text.trim() {
+            t if t.eq_ignore_ascii_case("none") || t == "0" => Some(0.0),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v))),
+        },
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -399,6 +415,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DepthOfField => larp_gpu::pipeline::set_depth_of_field(value == Some(1.0)),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::RefreshRate => crate::refresh::ask(value.unwrap_or(0.0) as u32),
+        Target::LightMode => crate::light::set(value == Some(1.0)),
+        // At default: Light mode's while it was on at the start, else none.
+        Target::RenderFloor => larp_gpu::dlss::ask_floor(value.unwrap_or_else(crate::light::render_floor)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => {}
     }
 }
@@ -416,6 +435,8 @@ fn ours_status(target: Target) -> String {
         Target::DepthOfField => larp_gpu::pipeline::depth_of_field_status(),
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::RefreshRate => crate::refresh::status(),
+        Target::LightMode => crate::light::status(),
+        Target::RenderFloor => larp_gpu::dlss::status(),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => String::new(),
     }
 }
@@ -719,7 +740,20 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         o.running = o.wanted;
         ours(o.def.target, o.written());
+        if o.def.target == Target::LightMode {
+            // What Light mode sets beyond people and cars is fixed from here (the render
+            // floor's default below, the fields at the title's applies).
+            crate::light::fix_at_start();
+        }
     }
+    crate::light::said_at_start(
+        &opts
+            .iter()
+            .filter(|o| crate::light::field(o.def.key).is_some())
+            .map(|o| (o.def.key, o.written()))
+            .collect::<Vec<_>>(),
+        opts.iter().find(|o| o.def.target == Target::RenderFloor).and_then(Opt::written),
+    );
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -960,7 +994,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::DepthOfField
             | Target::DlssPreset
-            | Target::RefreshRate => None,
+            | Target::RefreshRate
+            | Target::LightMode
+            | Target::RenderFloor => None,
         }
     }
 }
@@ -996,7 +1032,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::DepthOfField
             | Target::DlssPreset
-            | Target::RefreshRate => {}
+            | Target::RefreshRate
+            | Target::LightMode
+            | Target::RenderFloor => {}
         }
     }
 }
@@ -1070,8 +1108,13 @@ pub unsafe fn applying(block: *mut u8) {
                 o.written()
             }
         } else {
-            o.written()
+            // Light mode's value where neither the file nor the environment sets the option.
+            o.written().or_else(|| crate::light::field(o.def.key))
         };
+        if o.def.key == "lod_scale" {
+            // Held every frame at what goes into the block (`crate::light`).
+            crate::light::lod_want(written);
+        }
         if o.def.key == "frame_rate" {
             larp_gpu::frame::set_rate_cap(floor(o.def.key, written, was).unwrap_or(was) as u32);
         }
@@ -1407,6 +1450,8 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // The world LOD scale the title's LOD start-up writes over (before any return).
+    crate::light::hold_lod_scale();
     #[cfg(feature = "diagnostics")]
     count::asked();
     MANAGER_AT.store(manager, Ordering::Release);

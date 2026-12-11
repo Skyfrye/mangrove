@@ -79,6 +79,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         path,
         info: prepared.info.clone(),
     };
+    // The title's AMD-only instructions, rewritten before its code can run
+    // if the host lacks them (RT1; `LARP_REWRITE_AMD=0` turns it off).
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: just mapped, and no title code has run.
+    unsafe {
+        crate::console_insn::rewrite::rewrite_image(loaded.base());
+    }
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.

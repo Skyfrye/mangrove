@@ -739,6 +739,25 @@ pub struct SettingsManager {
     pub set: Function,
 }
 
+/// The title's world LOD scale (a f32 global): the settings apply stores
+/// `lod_scale` (block +0x524) into it (`vmovss [rip+disp], xmm0` at
+/// `apply_store`) and makes the LOD distance in metres from it; the
+/// per-frame LOD setup divides by it. The title's LOD start-up
+/// (+0x1df5040, `vmovups` at +0x1df504d) stores 1.0 over it again after
+/// the first apply, so a value of the layer's is held every frame
+/// (`larp_hle::light` `hold_lod_scale`). The global was first named by
+/// ToLIManl/VIctory-Hydra ("Stage 14") and larpcity/larp #1937; checked
+/// here against the 1.0.2.1 image (2026-12-11).
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the scale.
+    pub scale: usize,
+    /// Offset in the image of the apply's store into it (8 bytes:
+    /// `C5 FA 11 05` and the displacement to `scale`), compared before
+    /// the hold is put in.
+    pub apply_store: usize,
+}
+
 /// The title's own Settings screen (`settings_menu`): its rows are made
 /// from the title's reflected settings, a row per parser member that
 /// carries the menu's metadata.
@@ -1526,6 +1545,8 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The world LOD scale `lod_scale` makes (`larp_hle::light`).
+    pub lod_scale: Option<LodScale>,
     pub settings_menu: Option<SettingsMenu>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -2024,6 +2045,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbp, rbx; sub rsp, 28h.
         set: Function { rva: 0x224_4BF0, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
     }),
+    // The apply's store at +0x2243612 (`vmovss [rip+7F1ABE6h], xmm0`).
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, apply_store: 0x224_3612 }),
     settings_menu: Some(SettingsMenu {
         // push rsi; sub rsp, 20h.
         row_init: Function { rva: 0x23A_3230, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },

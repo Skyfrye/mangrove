@@ -76,18 +76,18 @@ pub enum MoveError {
 }
 
 /// What the image's headers say that the search needs.
-struct Layout {
+pub(crate) struct Layout {
     /// Executable sections, as offsets in the image.
-    code: Vec<Range<u32>>,
+    pub(crate) code: Vec<Range<u32>>,
     /// The function table: (begin, end), sorted.
-    functions: Vec<(u32, u32)>,
+    pub(crate) functions: Vec<(u32, u32)>,
     /// Offsets in the image of its absolute 64-bit pointers.
-    pointers: Vec<u32>,
+    pub(crate) pointers: Vec<u32>,
 }
 
 /// # Safety
 /// `base` is a mapped PE32+ image.
-unsafe fn layout(base: usize) -> Option<Layout> {
+pub(crate) unsafe fn layout(base: usize) -> Option<Layout> {
     // SAFETY: the headers of a mapped image, each read inside its first
     // page or where the headers say a directory lies.
     unsafe {

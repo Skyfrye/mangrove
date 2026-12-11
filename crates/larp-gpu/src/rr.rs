@@ -234,11 +234,16 @@ pub(crate) fn switch() -> Option<bool> {
 }
 
 /// Whether Ray Reconstruction is taken where DLSS answers by default: the
-/// switch, else on an RTX 40 card or later where [`DEFAULT_ON_RTX40`].
+/// switch, else on an RTX 40 card or later where [`DEFAULT_ON_RTX40`], or in
+/// the Series S mode on such a card with room ([`crate::dlss::roomy_card`]):
+/// crisp1 (12-11) measured it there at no frame cost (+620 MB) with the
+/// sharpest water reflections; the user made it the default (12-11).
 pub(crate) fn by_default() -> bool {
     static CARD: OnceLock<bool> = OnceLock::new();
     switch().unwrap_or_else(|| {
-        DEFAULT_ON_RTX40
+        let series_s_roomy =
+            crate::console::current() == crate::console::Console::SeriesS && crate::dlss::roomy_card();
+        (DEFAULT_ON_RTX40 || series_s_roomy)
             && *CARD.get_or_init(|| crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|n| rtx40_or_later(&n)))
     })
 }

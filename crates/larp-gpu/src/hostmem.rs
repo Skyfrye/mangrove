@@ -285,6 +285,11 @@ pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// The bytes of `crate::heaps`' heaps at `place`.
+pub(crate) fn heaps_of_pieces(place: Place) -> u64 {
+    HEAPS[place as usize].load(Ordering::Relaxed)
+}
+
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
@@ -604,7 +609,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
             let used: Vec<u64> = crate::host::SCRATCH_USED.iter().map(|a| a.load(Ordering::Relaxed)).collect();
             let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Ordering::Relaxed)).collect();
             tracing::info!(
-                "census: list scratch: chunks alive {} ({} MB), of them kept for the next list {} ({} MB); lists' use                  at their reset so far: {} none, {} <= 64 KiB, {} <= 256 KiB, {} <= 4 MiB, {} more, the most {} KiB",
+                "census: list scratch: chunks alive {} ({} MB), of them kept for the next list {} ({} MB); lists' use \
+                 at their reset so far: {} none, {} <= 64 KiB, {} <= 256 KiB, {} <= 4 MiB, {} more, the most {} KiB",
                 alive[1],
                 alive[2] >> 20,
                 alive[3],

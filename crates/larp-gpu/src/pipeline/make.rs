@@ -1655,6 +1655,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         let waited = began.elapsed();
         DRAW_PATH_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        crate::longframe::add(crate::longframe::Item::PipelineWait, waited.as_micros() as u64);
         if let Some(before) = before
             && waited >= SLOW_ASK
         {
@@ -1712,6 +1713,8 @@ fn note_slow_ask(p: &Pending, frame: u64, waited: Duration, here: bool, before: 
     tracing::info!(
         key = %p.key,
         kind = p.kind(),
+        depth_only = p.depth_only(),
+        prewarmed = p.prewarmed.load(Ordering::Relaxed),
         frame,
         waited_ms = waited.as_millis() as u64,
         made_by = if here { "the asking thread" } else { "a worker" },
@@ -3291,6 +3294,9 @@ fn say_every_minute() {
         return;
     }
     LAST.store(now, Ordering::Relaxed);
+    // Every minute (BACKLOG 1r): what the driver's shader heap holds grows
+    // with the pipelines alive, and whether it has its 1 GiB.
+    tracing::info!("pipelines every minute: {}; {}", super::host::alive(), crate::nvprofile::heap_state());
     let made = made_so_far();
     if MADE.swap(made, Ordering::Relaxed) == made {
         return;
@@ -3432,6 +3438,17 @@ enum Prewarm {
     /// `all`: every mesh pipeline and quad mask variant not created at the
     /// start, those near the drawn ones first.
     All,
+    /// `depth`: the depth-only ones (shadow casters, depth pre-passes) of
+    /// those, the drawn list's first in its order (the most drawn first),
+    /// then those near the drawn, then the rest. Only a depth-only draw
+    /// holds its frame for a pipeline in the world ([`wait_depth`], up to a
+    /// second a frame); the others are skipped until made ([`skip_on`]).
+    /// Build 33's 5080 tester (12-11, a new exe path: the driver's cache
+    /// cold for it): 15 of the 19 frames over 100 ms in 579 s of the world
+    /// were such waits, 101-276 ms each, mesh pipelines of the drawn list
+    /// passed over at the start (their blobs on disk), none kept (the PC's
+    /// available memory under the keeping floor).
+    Depth,
 }
 
 fn prewarm_mode() -> Prewarm {
@@ -3439,6 +3456,7 @@ fn prewarm_mode() -> Prewarm {
     *MODE.get_or_init(|| match std::env::var("LARP_PIPELINE_PREWARM").map(|v| v.trim().to_ascii_lowercase()) {
         Ok(v) if v == "1" || v == "near" => Prewarm::Near,
         Ok(v) if v == "all" => Prewarm::All,
+        Ok(v) if v == "depth" => Prewarm::Depth,
         _ => Prewarm::Off,
     })
 }
@@ -3534,13 +3552,28 @@ fn prewarm() {
                             && p.made.get().is_none()
                             && p.asked.load(Ordering::Relaxed) == u64::MAX
                             && !done.contains(&p.key)
+                            && (mode != Prewarm::Depth || p.depth_only())
                     })
                     .map(|p| (p.shaders.iter().any(|s| near.contains(s.hash.as_str())), p))
-                    .filter(|(is_near, _)| *is_near || mode == Prewarm::All)
+                    .filter(|(is_near, _)| *is_near || mode != Prewarm::Near)
                     .collect()
             };
-            // Near ones first, then mesh pipelines before variants, then by key.
-            picked.sort_by(|a, b| (!a.0, b.1.kind_index(), &a.1.key).cmp(&(!b.0, a.1.kind_index(), &b.1.key)));
+            if mode == Prewarm::Depth {
+                // The drawn list's in its order, then near ones, then mesh pipelines before
+                // variants, then by key.
+                picked.sort_by(|a, b| {
+                    (a.1.rank.unwrap_or(u32::MAX), !a.0, b.1.kind_index(), &a.1.key).cmp(&(
+                        b.1.rank.unwrap_or(u32::MAX),
+                        !b.0,
+                        a.1.kind_index(),
+                        &b.1.key,
+                    ))
+                });
+            } else {
+                // Near ones first, then mesh pipelines before variants, then by key.
+                picked.sort_by(|a, b| (!a.0, b.1.kind_index(), &a.1.key).cmp(&(!b.0, a.1.kind_index(), &b.1.key)));
+            }
+            let ranked_n = picked.iter().filter(|(_, p)| p.rank.is_some()).count();
             let picked: Vec<Arc<Pending>> = picked.into_iter().map(|(_, p)| p.clone()).collect();
             let near_n = picked.iter().filter(|p| p.shaders.iter().any(|s| near.contains(s.hash.as_str()))).count();
             let next = AtomicUsize::new(0);
@@ -3595,7 +3628,7 @@ fn prewarm() {
             });
             low_memory |= low.load(Ordering::Relaxed);
             if !picked.is_empty() || passes == 1 || passes % 10 == 0 {
-                say_prewarm(passes, picked.len(), near_n, near.len(), began, start_memory, low_memory);
+                say_prewarm(passes, picked.len(), ranked_n, near_n, near.len(), began, start_memory, low_memory);
             }
             if low_memory {
                 break;
@@ -3623,7 +3656,17 @@ fn prewarm_room() -> bool {
 }
 
 /// The line of a pass of [`prewarm`] that found pipelines to create.
-fn say_prewarm(pass: u64, picked: usize, near: usize, near_shaders: usize, began: Instant, at_start: Memory, low_memory: bool) {
+#[allow(clippy::too_many_arguments)]
+fn say_prewarm(
+    pass: u64,
+    picked: usize,
+    ranked: usize,
+    near: usize,
+    near_shaders: usize,
+    began: Instant,
+    at_start: Memory,
+    low_memory: bool,
+) {
     let now = memory();
     let kinds = ["graphics", "quad mask variant", "mesh"];
     let made = (0..3)
@@ -3638,6 +3681,7 @@ fn say_prewarm(pass: u64, picked: usize, near: usize, near_shaders: usize, began
     tracing::info!(
         pass,
         picked,
+        of_the_drawn_list = ranked,
         near_the_drawn = near,
         shaders_of_the_drawn = near_shaders,
         mode = ?prewarm_mode(),

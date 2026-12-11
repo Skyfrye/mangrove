@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod light;
 pub mod mips;
 pub mod settings;
 pub mod sgd5;

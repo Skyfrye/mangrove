@@ -42,6 +42,10 @@ use scenario::{Scenario, Step, View, along};
 
 /// The bench, once installed.
 static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
+/// Light mode's natives (`crate::light`): id to handler, once the tick is in for it.
+static LIGHT_TABLE: std::sync::OnceLock<HashMap<u64, usize>> = std::sync::OnceLock::new();
+/// Light mode's density calls made (the first is logged).
+static LIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// The game frame the bench last stepped on.
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -65,22 +69,69 @@ const CAMERA_NAMES: &[&str] = &[
 /// Camera types the title's scripts asked for (CREATE_CAMERA's first cell), tried first.
 static TITLE_CAMERAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Puts the bench in if `LARP_BENCH` names a scenario: the native table and the tick hook.
+/// Puts the tick in for the bench if `LARP_BENCH` names a scenario, and for Light mode's
+/// people and cars if it is on at the start (`crate::light`): the native table and the tick
+/// hook, one for both.
 ///
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !larp_gpu::bench::on() {
+    let light = crate::light::on();
+    let scenario = if larp_gpu::bench::on() {
+        let value = std::env::var("LARP_BENCH").unwrap_or_default();
+        match Scenario::named(&value) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("bench: no scenario `{value}`: {e}; the bench is off");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if scenario.is_none() && !light {
         return;
     }
-    let value = std::env::var("LARP_BENCH").unwrap_or_default();
-    let scenario = match Scenario::named(&value) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("bench: no scenario `{value}`: {e}; the bench is off");
+    // SAFETY: the caller's promise.
+    let Some(table) = (unsafe { tick_in(base, scenario.is_some()) }) else {
+        if light {
+            tracing::warn!("light mode: people and cars are not lowered this run (no tick, above)");
+        }
+        return;
+    };
+    if light {
+        let missing: Vec<&str> =
+            crate::light::NATIVES.iter().filter(|n| !table.contains_key(n)).map(|&n| id::name(n)).collect();
+        if missing.is_empty() {
+            let _ = LIGHT_TABLE.set(crate::light::NATIVES.iter().map(|n| (*n, table[n])).collect());
+            crate::light::ticking();
+            if scenario.is_some() {
+                tracing::info!("light mode: the bench holds people and cars at none itself; Light's are not called while it runs");
+            }
+        } else {
+            tracing::warn!("light mode: natives not in this build: {}; people and cars are not lowered", missing.join(", "));
+        }
+    }
+    if let Some(scenario) = scenario {
+        let missing: Vec<&str> = id::ALL.iter().filter(|n| !table.contains_key(&n.1)).map(|n| n.0).collect();
+        if !missing.is_empty() {
+            tracing::error!("bench: natives not in this build: {}; the bench is off", missing.join(", "));
             return;
         }
-    };
+        let steps = scenario.steps.len();
+        let name = scenario.name.clone();
+        tracing::info!("bench: scenario {name}: {steps} steps");
+        *BENCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Bench::new(table, scenario));
+    }
+}
+
+/// The native table and the tick hook on PLAYER_PED_ID's entry (and, for the bench, the watch
+/// of the title's camera types); the table of the natives found, `None` with the tick not in.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn tick_in(base: usize, bench: bool) -> Option<HashMap<u64, usize>> {
+    let who = if bench { "bench" } else { "light mode" };
     // SAFETY: the caller's mapped image; its headers give its size.
     let image = unsafe {
         let pe = ((base + 0x3C) as *const u32).read_unaligned() as usize;
@@ -91,36 +142,42 @@ pub unsafe fn install(base: usize) {
     let scan = match natives::scan(image) {
         Ok(s) => s,
         Err(e) => {
-            tracing::error!("bench: the native handlers were not found ({e}); the bench is off");
-            return;
+            tracing::error!("{who}: the native handlers were not found ({e}); no tick");
+            return None;
         }
     };
-    let missing: Vec<&str> = id::ALL.iter().filter(|n| !scan.handlers.contains_key(&n.1)).map(|n| n.0).collect();
-    if !missing.is_empty() {
-        tracing::error!("bench: natives not in this build: {}; the bench is off", missing.join(", "));
-        return;
-    }
-    let table: HashMap<u64, usize> = id::ALL.iter().map(|n| (n.1, base + scan.handlers[&n.1] as usize)).collect();
+    let table: HashMap<u64, usize> = id::ALL
+        .iter()
+        .filter_map(|n| scan.handlers.get(&n.1).map(|&h| (n.1, base + h as usize)))
+        .collect();
     tracing::info!(
-        "bench: {} native handlers found ({} repeated) in {} ms; scenario {}: {} steps",
+        "{who}: {} native handlers found ({} repeated) in {} ms",
         scan.handlers.len(),
         scan.repeated,
-        began.elapsed().as_millis(),
-        scenario.name,
-        scenario.steps.len()
+        began.elapsed().as_millis()
     );
     // The tick: PLAYER_PED_ID's entry (`push rsi; push rdi; push rbx; sub rsp, imm8`).
-    let tick = table[&id::PLAYER_PED_ID];
+    let Some(&tick) = table.get(&id::PLAYER_PED_ID) else {
+        tracing::error!("{who}: PLAYER_PED_ID not found; no tick");
+        return None;
+    };
     // SAFETY: inside the image's code.
     let prologue: [u8; 7] = unsafe { (tick as *const [u8; 7]).read_unaligned() };
     if prologue[..6] != [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC] {
-        tracing::error!("bench: PLAYER_PED_ID's entry is not as expected ({prologue:02x?}); the bench is off");
-        return;
+        tracing::error!("{who}: PLAYER_PED_ID's entry is not as expected ({prologue:02x?}); no tick");
+        return None;
     }
     // SAFETY: the caller's promise; `hook_entry` compares the bytes first.
     if let Err(e) = unsafe { callhook::hook_entry(tick, &prologue, ticked) } {
-        tracing::error!("bench: the tick hook is not in: {e}; the bench is off");
-        return;
+        tracing::error!("{who}: the tick hook is not in: {e}");
+        return None;
+    }
+    if !bench {
+        tracing::info!(
+            "light mode: ticks on PLAYER_PED_ID (t+{:#x}); natives after Kerosene (ACDevkit, MIT) and the GTA VI NativeDB (CC BY 4.0)",
+            tick - base
+        );
+        return Some(table);
     }
     // The camera types the title's scripts make (to try them for the bench camera).
     let create = table[&id::CREATE_CAMERA];
@@ -136,7 +193,29 @@ pub unsafe fn install(base: usize) {
         "bench: ticks on PLAYER_PED_ID (t+{:#x}); natives after Kerosene (ACDevkit, MIT) and the GTA VI NativeDB (CC BY 4.0)",
         tick - base
     );
-    *BENCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Bench::new(table, scenario));
+    Some(table)
+}
+
+/// Light mode's people and cars for this frame (`crate::light::densities`), on the script
+/// thread inside the tick; nothing while the bench is in (it holds them at none).
+fn light_step() {
+    let Some(table) = LIGHT_TABLE.get() else { return };
+    let Some(calls) = crate::light::densities() else { return };
+    if BENCH.try_lock().map_or(true, |b| b.is_some()) {
+        return;
+    }
+    for (native, value) in calls {
+        let Some(&entry) = table.get(&native) else { continue };
+        // SAFETY: a handler from the scan of the mapped title, on the script thread inside a
+        // script's native call (the tick), with the one float cell each of these takes.
+        unsafe { natives::invoke(entry, &Args::new().float(value).0) };
+    }
+    if LIGHT_CALLS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "light mode: people and cars lowered from frame {} on (population multipliers each frame)",
+            larp_gpu::frame::current()
+        );
+    }
 }
 
 /// At PLAYER_PED_ID's entry, on the script thread: one bench step per game frame.
@@ -159,6 +238,7 @@ unsafe extern "C" fn ticked(_regs: *mut Regs) {
         {
             bench.step(frame);
         }
+        light_step();
     });
     INSIDE.with(|c| c.set(false));
 }

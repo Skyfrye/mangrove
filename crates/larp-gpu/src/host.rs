@@ -2265,6 +2265,17 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    // What the driver says of the removal and what our pipelines held
+    // (BACKLOG 1r: build 33's removal on a 5080 had no fault and no TDR).
+    if let Some(host) = host() {
+        tracing::error!("device removal: {}", removal_state(&host.device));
+    }
+    tracing::error!(
+        "device removal: {}; {}; {}",
+        crate::pipeline::host::alive(),
+        crate::nvprofile::heap_state(),
+        crate::pipeline::blobs::recent_note()
+    );
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2277,6 +2288,41 @@ pub(crate) fn log_removal_context() {
     if !flights.is_empty() {
         say_flights(&flights, "in the line at the removal", 0, true);
     }
+}
+
+/// At a removal, with or without `LARP_D3D12_DRED`: the device state the
+/// runtime's removed-data gives (`GetDeviceState`: hung, fault, page fault
+/// or unknown) and the page fault, each said as found, none or a failed
+/// query (the runtime answers only where the data was switched on).
+fn removal_state(device: &ID3D12Device) -> String {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG, D3D12_DRED_DEVICE_STATE_PAGEFAULT,
+        D3D12_DRED_DEVICE_STATE_UNKNOWN, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
+    };
+    let state = match device.cast::<ID3D12DeviceRemovedExtendedData2>() {
+        // SAFETY: a plain query of the removed device's data.
+        Ok(dred) => match unsafe { dred.GetDeviceState() } {
+            D3D12_DRED_DEVICE_STATE_UNKNOWN => "device state: unknown".to_owned(),
+            D3D12_DRED_DEVICE_STATE_HUNG => "device state: hung".to_owned(),
+            D3D12_DRED_DEVICE_STATE_FAULT => "device state: fault".to_owned(),
+            D3D12_DRED_DEVICE_STATE_PAGEFAULT => "device state: page fault".to_owned(),
+            other => format!("device state: {}", other.0),
+        },
+        Err(e) => format!("device state: query failed (no removed-data interface 2: {e})"),
+    };
+    let fault = match device.cast::<ID3D12DeviceRemovedExtendedData1>() {
+        // SAFETY: a plain query; the output is the runtime's.
+        Ok(dred) => match unsafe { dred.GetPageFaultAllocationOutput1() } {
+            Ok(f) if f.PageFaultVA == 0 => "page fault: none".to_owned(),
+            Ok(f) => format!("page fault: at {:#x}", f.PageFaultVA),
+            Err(e) => format!(
+                "page fault: query failed ({e}{})",
+                if dred_on() { "" } else { "; device-removed data is off, LARP_D3D12_DRED=faults records it" }
+            ),
+        },
+        Err(e) => format!("page fault: query failed (no removed-data interface: {e})"),
+    };
+    format!("{state}; {fault}")
 }
 
 /// Time spent in submissions since the last frame-rate line, in

@@ -891,6 +891,53 @@ pub(crate) struct HostPipeline {
     /// ([`dynamic_bias_on`]): every bind sets it on the list after the
     /// pipeline (`crate::draw`'s `bind`). `None`: `pso` has its own.
     pub(crate) bias: Option<DepthBias>,
+    /// Counts it among the host pipelines alive ([`alive`]); held for its
+    /// drop.
+    #[allow(dead_code)]
+    pub(crate) alive: Alive,
+}
+
+/// Host pipelines alive (graphics and mesh, compute) and the bytes of the
+/// blobs they were created with or gave (`super::blobs::made_note` on the
+/// making thread; 0 where none was got): what the driver's shader heap
+/// holds grows with them (BACKLOG 1r).
+static ALIVE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// One host pipeline's part in [`ALIVE`], taken back when it is let go.
+pub(crate) struct Alive {
+    compute: bool,
+    bytes: u64,
+}
+
+impl Alive {
+    /// Made on the thread that just created the pipeline's state.
+    pub(crate) fn new(compute: bool) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = super::blobs::made_note().0;
+        ALIVE[usize::from(compute)].fetch_add(1, Relaxed);
+        ALIVE[2].fetch_add(bytes, Relaxed);
+        Self { compute, bytes }
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        ALIVE[usize::from(self.compute)].fetch_sub(1, Relaxed);
+        ALIVE[2].fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// "pipelines alive: N graphics, M compute, X MB of blobs", for the
+/// minute's line and the removal's.
+pub(crate) fn alive() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "host pipelines alive: {} graphics, {} compute, {:.0} MB of their blobs",
+        ALIVE[0].load(Relaxed),
+        ALIVE[1].load(Relaxed),
+        ALIVE[2].load(Relaxed) as f64 / 1e6
+    )
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1229,6 +1276,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 bias: None,
+                alive: Alive::new(true),
             });
         }
         let Some(g) = g else {
@@ -1307,6 +1355,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 bias: form.made(),
+                alive: Alive::new(false),
             });
         }
 
@@ -1450,6 +1499,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             bias: form.made(),
+            alive: Alive::new(false),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -74,7 +74,7 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
   pool cleared as the console leaves them (86ec149f).
 - **[luna-emu](https://github.com/immutex/luna-emu)** by immutex (GPL-3.0): stale loose memory windows not served
   again (80b5cbe6).
-- Bench mode (`LARP_BENCH`) calls the title's script natives the way Kerosene's SDK does (cell layout and native
+- Bench mode (`LARP_BENCH`) and Light mode call the title's script natives the way Kerosene's SDK does (cell layout and native
   ids from **Kerosene**, MIT) with names from the **GTA VI NativeDB** (ScriptHook VI, CC BY 4.0, via Kerosene's
   natives.h); El1xr's VIctory fork notes (GPL-3.0) on the handler shape. None of their code is included.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only) was used as a reference for

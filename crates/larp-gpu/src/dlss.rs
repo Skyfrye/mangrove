@@ -74,6 +74,9 @@ const DEFAULT: u32 = u32::MAX;
 /// size: [`CONSOLE_RENDER_HEIGHT`]).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
+/// The least render part each side while the scale is the console's (0):
+/// thousandths, 0 none ([`ask_floor`]).
+static ASKED_FLOOR: AtomicU32 = AtomicU32::new(0);
 
 /// The render height of the title's own upscaler on its consoles: 0.6667
 /// of its 2160-line output. A scale of 0 asks for this many lines, or the
@@ -85,6 +88,9 @@ pub const CONSOLE_RENDER_HEIGHT: i32 = 1440;
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
+/// The floor's thousandths ([`ASKED_FLOOR`]) in what is taken, above the
+/// upscaler's byte.
+const FLOOR_SHIFT: u32 = 40;
 
 /// Why DLSS, FSR and DLSS Ray Reconstruction, by their number less one,
 /// cannot answer in this run.
@@ -128,7 +134,7 @@ fn name(upscaler: u32) -> &'static str {
 
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
-    (taken >> UPSCALER_SHIFT) as u32
+    ((taken >> UPSCALER_SHIFT) & 0xFF) as u32
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
@@ -159,7 +165,14 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    u64::from(ASKED_SCALE.load(Relaxed))
+        | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+        | u64::from(ASKED_FLOOR.load(Relaxed) & 0xFFFF) << FLOOR_SHIFT
+}
+
+/// The floor's part in what is taken.
+fn floor_of(taken: u64) -> f64 {
+    f64::from(((taken >> FLOOR_SHIFT) & 0xFFFF) as u32) / 1000.0
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`DLSS_RR`]; `None`
@@ -183,6 +196,14 @@ pub fn missing(upscaler: u32, why: &str) {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+}
+
+/// Asks for a least render part each side while the scale asked is the
+/// console's (0): `floor` of the output's (0 none), kept below a larger
+/// console render size. Taken as [`ask_scale`] (Light mode,
+/// `render_scale_floor`).
+pub fn ask_floor(floor: f64) {
+    ASKED_FLOOR.store((floor.clamp(0.0, 1.0) * 1000.0).round() as u32, Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -318,7 +339,8 @@ pub fn would_answer() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = scale_for(f64::from(f32::from_bits(taken() as u32)), height);
+    let taken = taken();
+    let scale = scale_for(f64::from(f32::from_bits(taken as u32)), height).max(floor_for(taken));
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -332,12 +354,18 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 /// scale itself, or for 0 the console mode: on a Series S half of
 /// each side ([`SERIES_S_SCALE`]), on a Series X the console's render
 /// height's part, at most all.
+/// The floor taken ([`ask_floor`]), for the console mode alone: a scale
+/// asked for is the player's.
+fn floor_for(taken: u64) -> f64 {
+    if f32::from_bits(taken as u32) > 0.0 { 0.0 } else { floor_of(taken) }
+}
+
 fn scale_for(scale: f64, height: i32) -> f64 {
     if scale > 0.0 {
         return scale;
     }
     if crate::console::current() == crate::console::Console::SeriesS {
-        return SERIES_S_SCALE;
+        return if roomy_card() { SERIES_S_ROOMY_SCALE } else { SERIES_S_SCALE };
     }
     (f64::from(CONSOLE_RENDER_HEIGHT) / f64::from(height.max(1))).min(1.0)
 }
@@ -351,6 +379,35 @@ fn scale_for(scale: f64, height: i32) -> f64 {
 /// before. The user took half back (12-10); the Upscaler mode setting has
 /// quality (two thirds) for a card with room.
 const SERIES_S_SCALE: f64 = 0.5;
+
+/// The Series S's render size on a card with room ([`roomy_card`]): two thirds
+/// of each side, DLSS's quality. crisp1 (12-11, RTX 5080, Series S at 1440p):
+/// clearly sharper water and far detail than half, 22.15 ms against 21.99, and
+/// with Ray Reconstruction ([`crate::rr::by_default`]) the grain on water
+/// glints gone at 21.83 ms. The user made it the default on such cards (12-11).
+const SERIES_S_ROOMY_SCALE: f64 = 2.0 / 3.0;
+
+/// A card's own memory from which it counts as having room: 11.5 GiB, so every
+/// 12 GB card (about 11.99 GiB as the adapter reports it) and none of 10 GB.
+const ROOMY_CARD_BYTES: u64 = 11_776 << 20;
+
+/// Whether the card has [`ROOMY_CARD_BYTES`] of its own memory or more. Asked
+/// of the host once it is made; false before (and not kept then).
+pub(crate) fn roomy_card() -> bool {
+    static ROOMY: AtomicU32 = AtomicU32::new(0);
+    match ROOMY.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => match crate::host::host() {
+            Some(h) => {
+                let roomy = h.adapter_memory() >= ROOMY_CARD_BYTES;
+                ROOMY.store(if roomy { 2 } else { 1 }, Relaxed);
+                roomy
+            }
+            None => false,
+        },
+    }
+}
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;

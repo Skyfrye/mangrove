@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <malloc.h> // for _aligned_malloc, _aligned_free
+#include <atomic> // (larp's addition: LarpGiveBack)
 #ifndef _WIN32
     #include <shared_mutex>
 #endif
@@ -218,6 +219,8 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 
 namespace D3D12MA
 {
+// (larp's addition: the layer's give-back mode, `larp_d3d12ma_give_back`: an empty heap is let go at once.)
+std::atomic<bool> LarpGiveBack{false};
 static constexpr UINT HEAP_TYPE_COUNT = 5;
 static constexpr UINT STANDARD_HEAP_TYPE_COUNT = 4; // Only DEFAULT, UPLOAD, READBACK, GPU_UPLOAD.
 static constexpr UINT DEFAULT_POOL_MAX_COUNT = STANDARD_HEAP_TYPE_COUNT * 3;
@@ -8720,7 +8723,8 @@ void BlockVector::Free(Allocation* hAllocation)
         if (pBlock->m_pMetadata->IsEmpty())
         {
             // Already has empty Allocation. We don't want to have two, so delete this one.
-            if ((m_HasEmptyBlock || budgetExceeded) &&
+            // (larp's addition: nor one at all in the layer's give-back mode, LarpGiveBack.)
+            if ((m_HasEmptyBlock || budgetExceeded || LarpGiveBack.load(std::memory_order_relaxed)) &&
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;

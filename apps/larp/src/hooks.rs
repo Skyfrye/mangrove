@@ -1216,6 +1216,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     if id == FRAME_BEGINS
         && let Some(begun) = begun
     {
+        take_frame_begins(begun);
         trace_frame_begins(begun);
     }
     let result = original(phase);
@@ -1293,12 +1294,17 @@ fn pin_start() {
     });
 }
 
-/// `LARP_PHASE_TRACE=1`: one frame every 5 s, each phase the title records
-/// in it, with the thread that recorded it and its start and end (µs after
-/// the frame's first phase): which phases run one after another on one
-/// thread and which in parallel, where the threads wait, and which thread
-/// ends the frame.
+/// `LARP_PHASE_TRACE=1`: one frame every 5 s (`LARP_PHASE_TRACE_MS`), each
+/// phase the title records in it, with the thread that recorded it and its
+/// start and end (µs after the frame's first phase): which phases run one
+/// after another on one thread and which in parallel, where the threads
+/// wait, and which thread ends the frame. With `LARP_PHASE_READY` the line
+/// names the take's state the frame ran in.
 static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How often a frame is traced (ns; `LARP_PHASE_TRACE_MS`, default 5000).
+static TRACE_EVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5_000_000_000);
+/// The take's state (an index into `TAKE_AB`'s states) of the traced frame.
+static TRACE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Per phase number, its function as an offset in the title's image (the
 /// trace's last line names them), and the image's base.
 static PHASE_FN: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
@@ -1317,10 +1323,11 @@ fn trace_frame_begins(now: u64) {
     if TRACING.swap(false, Relaxed) {
         let rows = std::mem::take(&mut *TRACE.lock().unwrap_or_else(|e| e.into_inner()));
         let from = TRACE_AT.load(Relaxed);
-        tracing::info!("{}", trace_text(&rows, from, now));
+        tracing::info!("{}", trace_text(&rows, from, now, take_state_name(TRACE_STATE.load(Relaxed))));
     }
-    if now.saturating_sub(TRACE_AT.load(Relaxed)) > 5_000_000_000 {
+    if now.saturating_sub(TRACE_AT.load(Relaxed)) > TRACE_EVERY.load(Relaxed) {
         TRACE_AT.store(now, Relaxed);
+        TRACE_STATE.store(TAKE_INDEX.load(Relaxed), Relaxed);
         TRACING.store(true, Relaxed);
     }
 }
@@ -1338,8 +1345,9 @@ fn trace_phase(id: u32, begun: u64) {
 
 /// The traced frame as text: per thread (the one with the most phases
 /// first) its phases as `id@start+took` in µs after `from`, its busy µs and
-/// last end; `to` is the next frame's first phase.
-fn trace_text(rows: &[(u32, u32, u64, u64)], from: u64, to: u64) -> String {
+/// last end; `to` is the next frame's first phase; `state` the take's state
+/// the frame ran in, if `LARP_PHASE_READY` names one (else empty).
+fn trace_text(rows: &[(u32, u32, u64, u64)], from: u64, to: u64, state: &str) -> String {
     let mut threads: Vec<u32> = rows.iter().map(|r| r.1).collect();
     threads.sort_unstable();
     threads.dedup();
@@ -1364,8 +1372,9 @@ fn trace_text(rows: &[(u32, u32, u64, u64)], from: u64, to: u64) -> String {
         .iter()
         .map(|&i| format!("{i}=+{:#x}", PHASE_FN.get(i as usize).map_or(0, |f| f.load(std::sync::atomic::Ordering::Relaxed))))
         .collect();
+    let state = if state.is_empty() { String::new() } else { format!(", take state {state}") };
     format!(
-        "phase timeline (LARP_PHASE_TRACE), frame of {} us, {} phases on {} threads | {} | functions: {}",
+        "phase timeline (LARP_PHASE_TRACE), frame of {} us, {} phases on {} threads{state} | {} | functions: {}",
         to.saturating_sub(from) / 1000,
         rows.len(),
         threads.len(),
@@ -1395,6 +1404,7 @@ fn phase_timed(id: u32, begun: u64) {
     let Some(clock) = PHASE_TIMES.get() else { return };
     let ended = clock.elapsed().as_nanos() as u64;
     let took = ended.saturating_sub(begun);
+    take_phase_ended(ended);
     if let Some(cost) = PHASE_COST.get(id as usize) {
         let us = (took / 1000).min(u64::from(u32::MAX / 8)) as u32;
         let old = cost.load(Relaxed);
@@ -1447,6 +1457,7 @@ fn phase_line(frames: u64) {
         .collect();
     tracing::info!(
         moved = MOVED_TOTAL.swap(0, Relaxed),
+        ahead_of_closed = AHEAD_TOTAL.swap(0, Relaxed),
         "render phases recorded, per frame over {frames} frames, the heaviest 16 (LARP_PHASE_TIMES): {}",
         text.join("; ")
     );
@@ -1474,39 +1485,247 @@ static MOVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 static MOVED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// In place of the lock call before a recording thread takes the next
-/// phase job (`LARP_PHASE_ORDER=1`): the lock, then the heaviest queued job
-/// of the run moved to the front ([`heaviest_first`]), two a frame: the
-/// lists are sent in the run's order, so the light jobs that come first are
-/// kept flowing to the sender on the other threads (port-gellhorn: with
-/// every heavy one first, the sender waited for them and sent the frame's
-/// lists late; four a frame measured no better than none).
+/// phase job: the lock, then, with the queue under it, the take's state
+/// (`TAKE_STATE`): `ORDER` (`LARP_PHASE_ORDER=1`) moves the heaviest queued
+/// job of the run whose gate is open to the front ([`heaviest_first`]), two
+/// a frame: the lists are sent in the run's order, so the light jobs that
+/// come first are kept flowing to the sender on the other threads
+/// (port-gellhorn: with every heavy one first, the sender waited for them
+/// and sent the frame's lists late; four a frame measured no better than
+/// none). `READY` (`LARP_PHASE_READY`, TT1): when the next job's gate is
+/// closed, the first job of the run whose gate is open goes first
+/// ([`ready_first`]), so the thread records it instead of parking on the
+/// gate. Both move a job ahead of a closed one only within the bound
+/// ([`may_pass`]); past it the take is the title's own.
 extern "system" fn take_locked(lock: usize) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: the function the call named, as `render_phases` read it.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TAKE_LOCK.load(Ordering::Acquire)) };
     let result = original(lock);
-    if MOVED.load(Relaxed) < MOST_MOVES.load(Relaxed)
-        && let Some(&(ring, read, count)) = PHASE_QUEUE.get()
-        // SAFETY: the title's queue, under its lock, just taken.
-        && unsafe { heaviest_first(ring as *mut usize, (read as *const i32).read(), (count as *const i32).read()) }
+    let Some(&(ring, read, count)) = PHASE_QUEUE.get() else { return result };
+    // This thread is back for its next job: a job it took ahead of a closed
+    // one has ended. Everything below runs under the queue's lock.
+    if AHEAD_MINE.with(|m| m.replace(false)) {
+        AHEAD_OUT.fetch_sub(1, Relaxed);
+    }
+    if !RECORDER_SEEN.with(|s| s.replace(true)) {
+        RECORDERS.fetch_add(1, Relaxed);
+    }
+    let state = TAKE_STATE.load(Relaxed);
+    if state == 0 {
+        PASSED.store(0, Relaxed);
+        return result;
+    }
+    let ring = ring as *mut usize;
+    // SAFETY: the title's queue, under its lock, just taken.
+    let (read, count) = unsafe { ((read as *const i32).read(), (count as *const i32).read()) };
+    // SAFETY: as above; a queued job names its phase entry at +0.
+    let closed = unsafe { head_if_closed(ring, read, count) };
+    let may = closed.is_some_and(may_pass);
+    let mut ahead = false;
+    if state & ORDER != 0
+        && MOVED.load(Relaxed) < MOST_MOVES.load(Relaxed)
+        && (closed.is_none() || may)
+        // SAFETY: as above.
+        && unsafe { heaviest_first(ring, read, count) }
     {
         MOVED.fetch_add(1, Relaxed);
         MOVED_TOTAL.fetch_add(1, Relaxed);
+        ahead = closed.is_some();
+    }
+    let Some(head) = closed else {
+        PASSED.store(0, Relaxed);
+        return result;
+    };
+    if !ahead && state & READY != 0 && may {
+        // SAFETY: as above.
+        ahead = unsafe { ready_first(ring, read, count) };
+    }
+    let book = &SEGMENT;
+    if ahead {
+        AHEAD_OUT.fetch_add(1, Relaxed);
+        AHEAD_MINE.with(|m| m.set(true));
+        if PASSED.load(Relaxed) != head {
+            PASSED.store(head, Relaxed);
+            PASSED_TIMES.store(0, Relaxed);
+        }
+        PASSED_TIMES.fetch_add(1, Relaxed);
+        AHEAD_TOTAL.fetch_add(1, Relaxed);
+        book[0].fetch_add(1, Relaxed);
+    } else {
+        // The closed job is taken now, as the title would: with no job of
+        // the run open, or at the bound.
+        PASSED.store(0, Relaxed);
+        if state & READY != 0 {
+            book[if may { 2 } else { 1 }].fetch_add(1, Relaxed);
+        }
     }
     result
 }
 
+/// The take's states: `READY` = ready-first (TT1), `ORDER` = heaviest-first
+/// with the gate guard (TT2 with `LARP_PHASE_ORDER_US=4000`).
+const READY: u8 = 1;
+const ORDER: u8 = 2;
+/// The take's state now (`READY` | `ORDER`), set at each frame's first
+/// phase; its index in `TAKE_AB`'s states.
+static TAKE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TAKE_INDEX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `LARP_PHASE_READY`: how long each state lasts (s, 0 = one state for the
+/// whole run) and the states, in turn.
+static TAKE_AB: std::sync::OnceLock<(u32, Vec<u8>)> = std::sync::OnceLock::new();
+/// The bound on moving jobs ahead of a closed one, so a closed job is never
+/// passed over without end and never by every recording thread at once:
+/// - at most `AHEAD_MOST` recording threads at a time are inside a job taken
+///   ahead of a closed one (`LARP_PHASE_READY_OUT`; default and ceiling: the
+///   recording threads seen less one), so one at least always comes back to
+///   the queue and takes the closed job, as the title would, even if the
+///   jobs taken ahead waited inside on the closed job's work (no title job
+///   was seen to: rework audit-title TT1 checks, innerwait.py);
+/// - one closed job is passed over at most `PASS_MOST` times in a row
+///   (`LARP_PHASE_READY_SKIPS`, default 64, half the ring; a run holds ~58
+///   jobs, so a closed job is passed at most by the rest of its run anyway:
+///   the render thread pushes no new run before every job of this one is
+///   recorded).
+static AHEAD_OUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AHEAD_MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PASS_MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+/// The closed job passed over last and how many times in a row.
+static PASSED: AtomicUsize = AtomicUsize::new(0);
+static PASSED_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The recording threads seen at the queue's take.
+static RECORDERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Jobs taken ahead of a closed one since the last phase line.
+static AHEAD_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Whether this thread's last job was taken ahead of a closed one.
+    static AHEAD_MINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread was counted in `RECORDERS`.
+    static RECORDER_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a job may go ahead of the closed job `head` now ([`take_locked`]
+/// holds the queue's lock).
+fn may_pass(head: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cap = RECORDERS.load(Relaxed).saturating_sub(1);
+    let most = match AHEAD_MOST.load(Relaxed) {
+        0 => cap,
+        n => n.min(cap),
+    };
+    let passed = if PASSED.load(Relaxed) == head { PASSED_TIMES.load(Relaxed) } else { 0 };
+    pass_allowed(AHEAD_OUT.load(Relaxed), most, passed, PASS_MOST.load(Relaxed))
+}
+
+/// The bound itself: fewer than `most` threads out on jobs taken ahead of a
+/// closed one, and the closed job passed over fewer than `pass_most` times.
+fn pass_allowed(out: u32, most: u32, passed: u32, pass_most: u32) -> bool {
+    out < most && passed < pass_most
+}
+
+/// Whether a queued job's gate is closed. The job's record names its phase
+/// entry at +0, the entry its gate at +0 (null: none), a 32-bit counter the
+/// recording thread raises with `lock inc` and waits on while the result is
+/// above 0 (title +0x43c42e6..+0x43c4337): closed while it is 0 or more.
+///
+/// # Safety
+/// `job` is a queued job (not null) whose entry, if not null, is readable.
+unsafe fn gate_closed(job: usize) -> bool {
+    // SAFETY: by contract; the title reads both at the take.
+    let entry = unsafe { (job as *const usize).read_volatile() };
+    if entry == 0 {
+        return false;
+    }
+    // SAFETY: as above.
+    let gate = unsafe { (entry as *const usize).read_volatile() };
+    // SAFETY: the gate's counter, which other threads change with `lock`.
+    gate != 0 && unsafe { (gate as *const i32).read_volatile() } >= 0
+}
+
+/// The next queued job (after index `read` of the 128 at `ring`), if there
+/// is one and its gate is closed.
+///
+/// # Safety
+/// As [`heaviest_first`].
+unsafe fn head_if_closed(ring: *mut usize, read: i32, count: i32) -> Option<usize> {
+    if count <= 0 {
+        return None;
+    }
+    // SAFETY: by contract.
+    let head = unsafe { ring.add((i64::from(read) + 1).rem_euclid(128) as usize).read() };
+    // SAFETY: by contract.
+    (head != 0 && unsafe { gate_closed(head) }).then_some(head)
+}
+
+/// Moves the `j`th job queued after index `read` to the front; the ones
+/// before it keep their order behind it.
+///
+/// # Safety
+/// As [`heaviest_first`]; `j` is under the queued count.
+unsafe fn to_front(ring: *mut usize, read: i32, j: usize) {
+    let slot = |k: usize| (i64::from(read) + 1 + k as i64).rem_euclid(128) as usize;
+    // SAFETY: by contract.
+    let moved = unsafe { ring.add(slot(j)).read() };
+    for k in (0..j).rev() {
+        // SAFETY: by contract.
+        unsafe { ring.add(slot(k + 1)).write(ring.add(slot(k)).read()) };
+    }
+    // SAFETY: by contract.
+    unsafe { ring.add(slot(0)).write(moved) };
+}
+
+/// TT1 (rework PLAN rank 1): of the `count` jobs queued after index `read`
+/// of the 128 at `ring`, up to the first null (a run's end), when the first
+/// one's gate is closed, the first one whose gate is open goes first; the
+/// closed ones before it keep their order behind it, so once their gate
+/// opens they are taken next and their lists reach the in-order send as
+/// early as before. Whether one moved (not when all are closed: the take is
+/// then the title's, which parks on the gate). Seven g-buffer jobs gated on
+/// phase 90 sit right behind phase 85, so today 7 of 8 recording threads
+/// park on them from ~2.5 ms into the frame until phase 90 ends while ~30
+/// jobs that could run wait behind them. The render thread sends the lists
+/// in the order it pushed the jobs, whoever records them first.
+///
+/// # Safety
+/// As [`heaviest_first`]; a job not null names its phase entry at +0.
+unsafe fn ready_first(ring: *mut usize, read: i32, count: i32) -> bool {
+    let n = count.clamp(0, 128) as usize;
+    let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
+    // SAFETY: by contract.
+    let job = |j: usize| unsafe { ring.add(slot(j)).read() };
+    // SAFETY: by contract.
+    if n < 2 || job(0) == 0 || !unsafe { gate_closed(job(0)) } {
+        return false;
+    }
+    for j in 1..n {
+        let at = job(j);
+        if at == 0 {
+            return false;
+        }
+        // SAFETY: by contract.
+        if !unsafe { gate_closed(at) } {
+            // SAFETY: by contract, `j` < `n`.
+            unsafe { to_front(ring, read, j) };
+            return true;
+        }
+    }
+    false
+}
+
 /// Of the `count` jobs queued after index `read` of the 128 at `ring`, up
 /// to the first null (a run's end), the one whose phase records longest
-/// goes first, if it is [`HEAVY_US`] or more; the others keep their order.
-/// Whether one moved. The jobs' lists are sent in the run's order whoever
-/// records them first, so only the time each is recorded at changes: a
-/// heavy phase begun last held the frame (port-gellhorn: the recording
-/// thread on lighting ran 9.5 ms past the others').
+/// goes first, if it is [`HEAVY_US`] or more and its gate is open (TT2: a
+/// closed job moved ahead of the job that opens it parked every thread,
+/// 12-10 fl-lpt); the others keep their order. Whether one moved. The jobs'
+/// lists are sent in the run's order whoever records them first, so only
+/// the time each is recorded at changes: a heavy phase begun last held the
+/// frame (port-gellhorn: the recording thread on lighting ran 9.5 ms past
+/// the others').
 ///
 /// # Safety
 /// `ring` is the queue's ring of 128 job pointers, held under its lock;
-/// a job not null has its phase number at +8.
+/// a job not null has its phase number at +8 and names its phase entry at
+/// +0 (null, or readable, its gate at +0 null or readable).
 unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
@@ -1524,21 +1743,216 @@ unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
             break;
         }
         let c = cost(at);
-        if c > most {
+        // SAFETY: by contract.
+        if c > most && !unsafe { gate_closed(at) } {
             (best, most) = (j, c);
         }
     }
     if best == 0 || most < HEAVY_US.load(Relaxed) {
         return false;
     }
-    let heavy = job(best);
-    for j in (0..best).rev() {
-        // SAFETY: by contract.
-        unsafe { ring.add(slot(j + 1)).write(job(j)) };
-    }
-    // SAFETY: by contract.
-    unsafe { ring.add(slot(0)).write(heavy) };
+    // SAFETY: by contract, `best` < the queued count.
+    unsafe { to_front(ring, read, best) };
     true
+}
+
+/// `LARP_PHASE_READY`: `off`, `ready` (or `1`), `order`, `ready+order`, or
+/// `ab:<secs>:<state>,<state>,...` (the states in turn, each for <secs> s,
+/// so one run compares them over the same route). The length of each state
+/// (0: one state) and the states; `None` if the text is not one of these.
+fn take_states(text: &str) -> Option<(u32, Vec<u8>)> {
+    let one = |s: &str| match s.trim() {
+        "off" | "0" => Some(0),
+        "ready" | "1" => Some(READY),
+        "order" => Some(ORDER),
+        "ready+order" | "order+ready" => Some(READY | ORDER),
+        _ => None,
+    };
+    let text = text.trim();
+    let Some(ab) = text.strip_prefix("ab:") else {
+        return one(text).map(|s| (0, vec![s]));
+    };
+    let (secs, states) = ab.split_once(':')?;
+    let secs = secs.trim().parse::<u32>().ok().filter(|s| (1..=600).contains(s))?;
+    let states: Option<Vec<u8>> = states.split(',').map(one).collect();
+    states.filter(|s| (1..=4).contains(&s.len())).map(|s| (secs, s))
+}
+
+/// A state's name, as `LARP_PHASE_READY` writes it; empty when the switch
+/// is not set.
+fn take_state_name(index: u8) -> &'static str {
+    let Some((_, states)) = TAKE_AB.get() else { return "" };
+    match states.get(index as usize).copied().unwrap_or(0) {
+        0 => "off",
+        READY => "ready",
+        ORDER => "order",
+        _ => "ready+order",
+    }
+}
+
+/// Which of `states` holds at `ns` after the clock's start, each for
+/// `secs` s in turn.
+fn take_index(ns: u64, secs: u32, states: usize) -> u8 {
+    if secs == 0 || states < 2 {
+        return 0;
+    }
+    ((ns / (u64::from(secs) * 1_000_000_000)) % states as u64) as u8
+}
+
+/// The frames' book per state of the take (`LARP_PHASE_READY`): frames that
+/// record 30 phases or more (not the loading screen's), their length (one
+/// frame's first phase to the next's) and their last recording thread's
+/// end (the last phase ended on a thread other than the frame's first
+/// phase's, after that first phase began: the trace's "last list end"), in
+/// histograms of 0.1 ms to 60 ms.
+static BOOK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const BINS: usize = 600;
+static BOOK_LENGTH: [[std::sync::atomic::AtomicU32; BINS]; 4] =
+    [const { [const { std::sync::atomic::AtomicU32::new(0) }; BINS] }; 4];
+static BOOK_LAST: [[std::sync::atomic::AtomicU32; BINS]; 4] =
+    [const { [const { std::sync::atomic::AtomicU32::new(0) }; BINS] }; 4];
+/// Per state: frames, length µs, last end µs, frames over 17 ms, over 33 ms,
+/// jobs taken ahead of a closed one, closed jobs taken as the title would
+/// because of the bound, closed jobs taken with no job of the run open.
+static BOOK_SUMS: [[std::sync::atomic::AtomicU64; 8]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 4];
+/// This state's stretch so far: taken ahead, held by the bound, none open
+/// (the take's), then frames, length µs, last end µs, over 17 ms.
+static SEGMENT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// The frame's first phase's start, the last end on a recording thread,
+/// the phases ended since, the frame's first phase's thread.
+static FRAME_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_PHASES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FRAME_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Stretches of a state ended.
+static STRETCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A phase ended at `ended` (ns): counted in its frame, and its end kept if
+/// it ran on a recording thread.
+fn take_phase_ended(ended: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !BOOK_ON.load(Relaxed) {
+        return;
+    }
+    FRAME_PHASES.fetch_add(1, Relaxed);
+    // SAFETY: plain query.
+    if unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } != FRAME_THREAD.load(Relaxed) {
+        FRAME_LAST.fetch_max(ended, Relaxed);
+    }
+}
+
+/// A frame's first phase begins at `now` (ns): the frame before goes into
+/// its state's book, and the state for this frame is chosen; at a change,
+/// the stretch that ended is logged, and after each round of the states
+/// (or each 60 s of one) the books so far.
+fn take_frame_begins(now: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !BOOK_ON.load(Relaxed) {
+        return;
+    }
+    let Some((secs, states)) = TAKE_AB.get() else { return };
+    let before = FRAME_BEGUN.swap(now, Relaxed);
+    let last = FRAME_LAST.swap(0, Relaxed);
+    let phases = FRAME_PHASES.swap(0, Relaxed);
+    let index = TAKE_INDEX.load(Relaxed);
+    if before != 0 && phases >= 30 {
+        let length = now.saturating_sub(before) / 1000;
+        let last = last.saturating_sub(before) / 1000;
+        let bin = |us: u64| ((us / 100) as usize).min(BINS - 1);
+        let i = index as usize & 3;
+        BOOK_LENGTH[i][bin(length)].fetch_add(1, Relaxed);
+        BOOK_LAST[i][bin(last)].fetch_add(1, Relaxed);
+        for (k, v) in [(0, 1), (1, length), (2, last), (3, u64::from(length > 17_000)), (4, u64::from(length > 33_000))] {
+            BOOK_SUMS[i][k].fetch_add(v, Relaxed);
+        }
+        for (k, v) in [(3, 1), (4, length), (5, last), (6, u64::from(length > 17_000))] {
+            SEGMENT[k].fetch_add(v, Relaxed);
+        }
+    }
+    // SAFETY: plain query.
+    FRAME_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+    let length = if *secs == 0 { 10 } else { *secs };
+    let stretch = now / (u64::from(length) * 1_000_000_000);
+    if STRETCH_AT.swap(stretch, Relaxed) == stretch {
+        return;
+    }
+    let s: [u64; 7] = SEGMENT.each_ref().map(|a| a.swap(0, Relaxed));
+    let i = index as usize & 3;
+    for (k, v) in [(5, s[0]), (6, s[1]), (7, s[2])] {
+        BOOK_SUMS[i][k].fetch_add(v, Relaxed);
+    }
+    let frames = s[3].max(1) as f64;
+    tracing::info!(
+        "phase take A/B (LARP_PHASE_READY): state {} for {length} s: {} frames, frame {:.2} ms, last recording end {:.2} ms \
+         (averages), {:.1}% over 17 ms; jobs taken ahead of a closed one {}, closed ones taken at the bound {}, with none open {}",
+        take_state_name(index),
+        s[3],
+        s[4] as f64 / 1000.0 / frames,
+        s[5] as f64 / 1000.0 / frames,
+        s[6] as f64 * 100.0 / frames,
+        s[0],
+        s[1],
+        s[2]
+    );
+    let stretches = STRETCHES.fetch_add(1, Relaxed) + 1;
+    if *secs == 0 {
+        if stretches % 6 == 0 {
+            take_books_line(1);
+        }
+        return;
+    }
+    let next = take_index(now, *secs, states.len());
+    TAKE_INDEX.store(next, Relaxed);
+    TAKE_STATE.store(states[next as usize], Relaxed);
+    if next == 0 {
+        take_books_line(states.len());
+    }
+}
+/// The stretch now: its number of `LARP_PHASE_READY` lengths (or of 10 s)
+/// since the clock's start.
+static STRETCH_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The middle of a histogram of 0.1 ms bins (ms).
+fn median_ms(bins: &[u32]) -> f64 {
+    let n: u64 = bins.iter().map(|&b| u64::from(b)).sum();
+    let mut seen = 0;
+    for (i, &b) in bins.iter().enumerate() {
+        seen += u64::from(b);
+        if n > 0 && seen * 2 >= n {
+            return (i as f64 + 0.5) / 10.0;
+        }
+    }
+    0.0
+}
+
+/// Each state's book over the run so far.
+fn take_books_line(states: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let text: Vec<String> = (0..states.min(4))
+        .map(|i| {
+            let sums: [u64; 8] = BOOK_SUMS[i].each_ref().map(|a| a.load(Relaxed));
+            let length: Vec<u32> = BOOK_LENGTH[i].iter().map(|a| a.load(Relaxed)).collect();
+            let last: Vec<u32> = BOOK_LAST[i].iter().map(|a| a.load(Relaxed)).collect();
+            let frames = sums[0].max(1) as f64;
+            format!(
+                "{}: {} frames, frame median {:.1} ms (avg {:.2}), last recording end median {:.1} ms (avg {:.2}), \
+                 {:.1}% over 17 ms, {} over 33 ms, taken ahead {}, at the bound {}, none open {}",
+                take_state_name(i as u8),
+                sums[0],
+                median_ms(&length),
+                sums[1] as f64 / 1000.0 / frames,
+                median_ms(&last),
+                sums[2] as f64 / 1000.0 / frames,
+                sums[3] as f64 * 100.0 / frames,
+                sums[4],
+                sums[5],
+                sums[6],
+                sums[7]
+            )
+        })
+        .collect();
+    tracing::info!("phase take A/B so far (LARP_PHASE_READY): {}", text.join(" | "));
 }
 
 /// Detours the title's call of a render phase in the image at `base`, if
@@ -1546,11 +1960,47 @@ unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
 /// zones of the card's time are grouped by the phase whose work they are.
 /// `LARP_PHASE_ORDER=1` (port-gellhorn c4dd2f2, off by default): each
 /// phase's time is kept, and the recording threads take the heaviest queued
-/// phase first ([`take_locked`]). `LARP_PHASE_TIMES=1`: the phases' times
-/// are logged every 5 s. Call before the title runs.
+/// phase first ([`take_locked`]). `LARP_PHASE_READY` (TT1, off by default):
+/// the recording threads take a job whose gate is open before a closed one
+/// ([`ready_first`]), in one state or several in turn (`ab:<secs>:...`),
+/// each state's frames booked and logged. tt1-third (Series X, third res,
+/// ab:8:off,ready,ready+order): `ready` alone moved the last recording end
+/// by -0.1 ms (book) / +0.2 ms (trace) against `off`, under its 1 ms bar, so
+/// it stays off; `ready+order` -1.65 / -1.4 ms against `ready` (lighting
+/// begun at 1.2 ms not 10), kept as a state for a run with the states'
+/// order turned. `LARP_PHASE_TIMES=1`: the phases'
+/// times are logged every 5 s. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let traced = std::env::var("LARP_PHASE_TRACE").is_ok_and(|v| v.trim() == "1");
     TRACE_ON.store(traced, Ordering::Relaxed);
+    if let Some(ms) = std::env::var("LARP_PHASE_TRACE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        TRACE_EVERY.store(ms.clamp(100, 60_000) * 1_000_000, Ordering::Relaxed);
+    }
+    let ready = std::env::var("LARP_PHASE_READY").ok().filter(|v| !v.trim().is_empty());
+    // Unset (and no LARP_PHASE_ORDER): `order` with a 4 ms bar and one move
+    // a frame, the default since 2026-12-11 (BACKLOG 1n, q1-depthwarm:
+    // `order` -2.0 ms against `off` in the last recording end over the
+    // rotated states, `ready` added nothing; default pending a run with
+    // the game in front).
+    let defaulted = ready.is_none() && std::env::var_os("LARP_PHASE_ORDER").is_none();
+    if defaulted {
+        HEAVY_US.store(4000, Ordering::Relaxed);
+        MOST_MOVES.store(1, Ordering::Relaxed);
+    }
+    let take = match ready.as_deref().map(take_states) {
+        None if defaulted => Some((0, vec![ORDER])),
+        None => None,
+        Some(Some(t)) => Some(t),
+        Some(None) => {
+            tracing::warn!(
+                "LARP_PHASE_READY={}: not off, ready, order, ready+order or ab:<secs>:<state>,...; the take stays the \
+                 title's",
+                ready.as_deref().unwrap_or_default()
+            );
+            None
+        }
+    };
+    let taking = take.is_some();
     TITLE_BASE.store(base, Ordering::Relaxed);
     pin_start();
     let logged = traced || std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| v.trim() == "1");
@@ -1561,7 +2011,13 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     if profiled && std::env::var("LARP_PROFILE_POOL").is_ok_and(|v| v.trim() == "1") {
         larp_gpu::on_recording_thread(larp_loader::profile_thread);
     }
-    if !(logged || ordered || profiled || larp_tracy::ON || std::env::var("LARP_RECORDER_PIN").is_ok_and(|v| v.trim() == "1")) {
+    if !(logged
+        || ordered
+        || taking
+        || profiled
+        || larp_tracy::ON
+        || std::env::var("LARP_RECORDER_PIN").is_ok_and(|v| v.trim() == "1"))
+    {
         return;
     }
     if let Some(us) = std::env::var("LARP_PHASE_ORDER_US").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
@@ -1570,7 +2026,13 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     if let Some(n) = std::env::var("LARP_PHASE_ORDER_MOVES").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         MOST_MOVES.store(n.clamp(1, 4), Ordering::Relaxed);
     }
-    if logged || ordered {
+    if let Some(n) = std::env::var("LARP_PHASE_READY_OUT").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        AHEAD_MOST.store(n, Ordering::Relaxed);
+    }
+    if let Some(n) = std::env::var("LARP_PHASE_READY_SKIPS").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        PASS_MOST.store(n.clamp(1, 128), Ordering::Relaxed);
+    }
+    if logged || ordered || taking {
         let _ = PHASE_TIMES.set(std::time::Instant::now());
         PHASE_LOG.store(logged, Ordering::Relaxed);
     }
@@ -1602,7 +2064,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    if !ordered {
+    if !(ordered || taking) {
         return;
     }
     let q = phases.queue;
@@ -1613,16 +2075,48 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::call_site(site, &q.take_lock.bytes, take_locked as *const () as usize) } {
         Ok(()) => {
             let _ = PHASE_QUEUE.set((base + q.ring, base + q.read, base + q.count));
-            tracing::info!(
-                heavy_us = HEAVY_US.load(Ordering::Relaxed),
-                moves = MOST_MOVES.load(Ordering::Relaxed),
-                "LARP_PHASE_ORDER=1: the recording threads take the heaviest queued render phase first, two a frame \
-                 (port-gellhorn c4dd2f2)"
-            );
+            let order = if ordered { ORDER } else { 0 };
+            let (secs, states) = match take {
+                // LARP_PHASE_ORDER=1 joins a fixed state; the A/B states say
+                // themselves whether they order.
+                Some((0, states)) => (0, vec![states[0] | order]),
+                Some(t) => t,
+                None => (0, vec![order]),
+            };
+            TAKE_STATE.store(states[0], Ordering::Relaxed);
+            TAKE_INDEX.store(0, Ordering::Relaxed);
+            if ordered {
+                tracing::info!(
+                    heavy_us = HEAVY_US.load(Ordering::Relaxed),
+                    moves = MOST_MOVES.load(Ordering::Relaxed),
+                    "LARP_PHASE_ORDER=1: the recording threads take the heaviest queued render phase whose gate is \
+                     open first, two a frame (port-gellhorn c4dd2f2)"
+                );
+            }
+            if taking {
+                let n = states.len();
+                let _ = TAKE_AB.set((secs, states));
+                BOOK_ON.store(true, Ordering::Relaxed);
+                let names: Vec<&str> = (0..n).map(|i| take_state_name(i as u8)).collect();
+                tracing::info!(
+                    heavy_us = HEAVY_US.load(Ordering::Relaxed),
+                    moves = MOST_MOVES.load(Ordering::Relaxed),
+                    out_most = AHEAD_MOST.load(Ordering::Relaxed),
+                    skips_most = PASS_MOST.load(Ordering::Relaxed),
+                    "LARP_PHASE_READY={}: states {} {}; ready = a recording thread takes the first job of the run \
+                     whose gate is open when the next one's is closed (TT1), order = the heaviest job whose gate is \
+                     open first (TT2). Bound: at most the recording threads less one (or out_most) at a time inside \
+                     jobs taken ahead of a closed one, one closed job passed over at most skips_most times in a row; \
+                     past either the closed job is taken as the title would",
+                    ready.as_deref().unwrap_or_default().trim(),
+                    names.join(", "),
+                    if secs == 0 { "for the whole run".to_string() } else { format!("in turn, {secs} s each") }
+                );
+            }
         }
         Err(e) => tracing::warn!(
             "hook: the phase queue's take at title+{:#x} not placed: {e}; phases are taken in the title's order \
-             (LARP_PHASE_ORDER)",
+             (LARP_PHASE_ORDER, LARP_PHASE_READY)",
             q.take_lock.rva
         ),
     }
@@ -2947,6 +3441,31 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    lod_scale(blake3_hex, base, live);
+}
+
+/// Where the title keeps its world LOD scale (`larp_game::hooks::LodScale`), for the hold of
+/// the value the settings block's `lod_scale` gets (`larp_hle::light`), once the apply's
+/// store is as the table says. The hold runs in the settings manager's update condition
+/// (`live`); without it the title's LOD start-up wins.
+fn lod_scale(blake3_hex: &str, base: usize, live: bool) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale) else {
+        tracing::warn!("hook: none for this build (world LOD scale): lod_scale lasts until the title's LOD start-up");
+        return;
+    };
+    let site = base + l.apply_store;
+    // SAFETY: inside the mapped image (the table is for this image), read before the title runs.
+    let code: [u8; 8] = unsafe { (site as *const [u8; 8]).read_unaligned() };
+    let disp = i32::from_le_bytes([code[4], code[5], code[6], code[7]]);
+    if code[..4] != [0xC5, 0xFA, 0x11, 0x05] || (l.apply_store as i64 + 8 + i64::from(disp)) as usize != l.scale {
+        tracing::warn!("settings: the apply's store of lod_scale is not as expected ({code:02x?}); lod_scale is not held");
+        return;
+    }
+    if !live {
+        tracing::warn!("settings: the update's condition is not watched: lod_scale is not held");
+        return;
+    }
+    larp_hle::light::lod_scale_at(base + l.scale);
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts
@@ -3853,5 +4372,178 @@ mod phase_order_tests {
         // SAFETY: as above.
         assert!(!unsafe { heaviest_first(ring.as_mut_ptr(), 125, 6) });
         assert_eq!(ring, before);
+    }
+
+    use std::sync::atomic::AtomicI32;
+
+    /// A gate as the title keeps it: a counter that is closed while 0 or more.
+    fn gate(counter: i32) -> &'static AtomicI32 {
+        Box::leak(Box::new(AtomicI32::new(counter)))
+    }
+
+    /// A queued job as the title lays it out: its record names its phase
+    /// entry at +0 and holds its phase number at +8; the entry names its
+    /// gate at +0 (null: none).
+    fn job(id: u32, gate: Option<&'static AtomicI32>) -> usize {
+        let entry: &'static [usize; 1] = Box::leak(Box::new([gate.map_or(0, |g| g.as_ptr() as usize)]));
+        let record: &'static [usize; 4] = Box::leak(Box::new([entry.as_ptr() as usize, id as usize, 0, 0]));
+        record.as_ptr() as usize
+    }
+
+    /// The ring with `queued` after index 125 (so the queue wraps past 127).
+    fn ring_of(queued: &[usize]) -> [usize; 128] {
+        let mut ring = [0usize; 128];
+        for (j, &job) in queued.iter().enumerate() {
+            ring[(126 + j) % 128] = job;
+        }
+        ring
+    }
+
+    fn queued(ring: &[usize; 128], n: usize) -> Vec<usize> {
+        (0..n).map(|j| ring[(126 + j) % 128]).collect()
+    }
+
+    /// A closed head with an open job behind it: the first open job of the
+    /// run goes first, the closed ones keep their order behind it; with an
+    /// open head nothing moves.
+    #[test]
+    fn ready_first_takes_the_first_open_job_past_closed_ones() {
+        use super::ready_first;
+        let shut = gate(0);
+        let (a, b) = (job(66, Some(shut)), job(67, Some(shut)));
+        // No gate, then a gate already opened (counter below 0).
+        let (c, d, e) = (job(69, None), job(70, Some(gate(-3))), job(71, None));
+        let mut ring = ring_of(&[a, b, c, d, 0, e]);
+        // SAFETY: a ring of 128 and jobs laid out as the title's.
+        assert!(unsafe { ready_first(ring.as_mut_ptr(), 125, 6) });
+        assert_eq!(queued(&ring, 6), [c, a, b, d, 0, e]);
+        let before = ring;
+        // SAFETY: as above.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 125, 6) }, "an open head is taken as it is");
+        assert_eq!(ring, before);
+        // A record whose entry is null (none seen in the title) is open.
+        let bare: &'static [usize; 4] = Box::leak(Box::new([0, 72, 0, 0]));
+        let mut ring = ring_of(&[a, bare.as_ptr() as usize]);
+        // SAFETY: as above.
+        assert!(unsafe { ready_first(ring.as_mut_ptr(), 125, 2) });
+        assert_eq!(queued(&ring, 2), [bare.as_ptr() as usize, a]);
+    }
+
+    /// All closed, or the open one behind the run's end (a null): the take
+    /// stays the title's (the thread parks on the head's gate as today).
+    #[test]
+    fn ready_first_leaves_a_run_of_closed_jobs_and_stops_at_the_null() {
+        use super::ready_first;
+        let shut = gate(2);
+        let (a, b, e) = (job(66, Some(shut)), job(67, Some(shut)), job(69, None));
+        let mut ring = ring_of(&[a, b, 0, e]);
+        let before = ring;
+        // SAFETY: a ring of 128 and jobs laid out as the title's.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 125, 4) });
+        assert_eq!(ring, before);
+        // The count bounds the look too: `e` is not queued yet.
+        let mut ring = ring_of(&[a, b, e]);
+        let before = ring;
+        // SAFETY: as above.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 125, 2) });
+        assert_eq!(ring, before);
+        // Nothing queued, or one job.
+        // SAFETY: as above.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 125, 0) });
+        // SAFETY: as above.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 125, 1) });
+    }
+
+    /// The gated jobs passed over stay at the head: once their gate opens
+    /// they are taken before the open jobs queued after them (their lists
+    /// reach the in-order send as early as before).
+    #[test]
+    fn opened_gated_jobs_stay_ahead_of_later_open_jobs() {
+        use super::ready_first;
+        let shut = gate(0);
+        let (a, b) = (job(66, Some(shut)), job(67, Some(shut)));
+        let (c, d) = (job(69, None), job(78, None));
+        let mut ring = ring_of(&[a, b, c, d]);
+        // SAFETY: a ring of 128 and jobs laid out as the title's.
+        assert!(unsafe { ready_first(ring.as_mut_ptr(), 125, 4) });
+        assert_eq!(queued(&ring, 4), [c, a, b, d]);
+        // `c` is taken (read moves on to 126); the gate opens (the opener
+        // sets it below 0).
+        shut.store(-1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: as above.
+        assert!(!unsafe { ready_first(ring.as_mut_ptr(), 126, 3) });
+        assert_eq!([ring[127], ring[0], ring[1]], [a, b, d]);
+    }
+
+    /// TT2's guard: the heaviest job moved first is one whose gate is open;
+    /// a closed heavy job stays where it is.
+    #[test]
+    fn heaviest_first_never_moves_a_closed_job() {
+        use super::{PHASE_COST, heaviest_first};
+        use std::sync::atomic::Ordering::Relaxed;
+        for (id, us) in [(210, 100), (211, 20_000), (212, 9000)] {
+            PHASE_COST[id].store(us, Relaxed);
+        }
+        let shut = gate(0);
+        let (light, heavy_shut, heavy) = (job(210, None), job(211, Some(shut)), job(212, None));
+        let mut ring = ring_of(&[light, heavy_shut, heavy]);
+        // SAFETY: a ring of 128 and jobs laid out as the title's.
+        assert!(unsafe { heaviest_first(ring.as_mut_ptr(), 125, 3) });
+        assert_eq!(queued(&ring, 3), [heavy, light, heavy_shut]);
+        let mut ring = ring_of(&[light, heavy_shut]);
+        let before = ring;
+        // SAFETY: as above.
+        assert!(!unsafe { heaviest_first(ring.as_mut_ptr(), 125, 2) });
+        assert_eq!(ring, before);
+    }
+
+    /// The bound: fewer than `most` threads out on jobs taken ahead of a
+    /// closed one, and the closed job passed over fewer than `pass_most`
+    /// times; none at all before two recording threads are seen.
+    #[test]
+    fn jobs_go_ahead_of_a_closed_one_only_within_the_bound() {
+        use super::pass_allowed;
+        assert!(pass_allowed(0, 7, 0, 64));
+        assert!(pass_allowed(6, 7, 63, 64));
+        assert!(!pass_allowed(7, 7, 0, 64), "one recording thread always stays to take the closed job");
+        assert!(!pass_allowed(0, 7, 64, 64), "a closed job is not passed over without end");
+        assert!(!pass_allowed(0, 0, 0, 64));
+    }
+
+    /// `LARP_PHASE_READY`'s forms, and the state each moment of an A/B run
+    /// is in.
+    #[test]
+    fn phase_ready_states_and_their_turns() {
+        use super::{ORDER, READY, take_index, take_states};
+        assert_eq!(take_states("off"), Some((0, vec![0])));
+        assert_eq!(take_states(" ready "), Some((0, vec![READY])));
+        assert_eq!(take_states("1"), Some((0, vec![READY])));
+        assert_eq!(take_states("order"), Some((0, vec![ORDER])));
+        assert_eq!(take_states("ready+order"), Some((0, vec![READY | ORDER])));
+        assert_eq!(take_states("ab:8:off,ready,ready+order"), Some((8, vec![0, READY, READY | ORDER])));
+        for bad in ["", "fast", "ab:0:off,ready", "ab:8:", "ab:8:off,quick", "ab:x:off", "ab:8:off,off,off,off,off"] {
+            assert_eq!(take_states(bad), None, "{bad}");
+        }
+        let s = 1_000_000_000u64;
+        assert_eq!(take_index(0, 8, 3), 0);
+        assert_eq!(take_index(8 * s - 1, 8, 3), 0);
+        assert_eq!(take_index(8 * s, 8, 3), 1);
+        assert_eq!(take_index(16 * s, 8, 3), 2);
+        assert_eq!(take_index(24 * s, 8, 3), 0);
+        assert_eq!(take_index(30 * s, 0, 3), 0);
+        assert_eq!(take_index(30 * s, 8, 1), 0);
+    }
+
+    /// The middle of a histogram of 0.1 ms bins.
+    #[test]
+    fn median_of_the_frame_bins() {
+        use super::median_ms;
+        let mut bins = [0u32; 600];
+        assert_eq!(median_ms(&bins), 0.0);
+        bins[150] = 3; // 15.0-15.1 ms
+        bins[200] = 2;
+        assert!((median_ms(&bins) - 15.05).abs() < 1e-9);
+        bins[200] = 4;
+        assert!((median_ms(&bins) - 20.05).abs() < 1e-9);
     }
 }

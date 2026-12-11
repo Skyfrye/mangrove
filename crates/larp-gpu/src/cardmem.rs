@@ -177,9 +177,286 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     if let Some(f) = l.figures {
+        give_back(f);
         pressure(f);
     }
     (l.figures, l.heaps)
+}
+
+/// Whether give-back mode may run (`LARP_GIVE_BACK=1`; off by default until
+/// a run shows it): on a card under [`SMALL_CARD`] only.
+fn give_back_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_GIVE_BACK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "card memory: give-back mode on (LARP_GIVE_BACK=1): on a card under {} MB, over the target for {} s, the \
+                 layer gives memory back until the use is under the target less what the system moved off the card",
+                SMALL_CARD >> 20,
+                PRESSURE_AFTER_SMALL.as_secs()
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// Give-back mode ([`give_back`]) is on.
+static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Give-back mode is on and the use is still over its goal.
+static URGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether give-back mode is on ([`give_back`]): the card's empty heaps
+/// are let go at once (no spare kept), and the kept textures are held small.
+pub(crate) fn giving_back() -> bool {
+    GIVING_BACK.load(Relaxed)
+}
+
+/// Whether give-back mode is on and the use is still over its goal: the
+/// streamed textures' heaps are compacted urgently (`crate::texevents`
+/// `compact`).
+pub(crate) fn give_back_urgent() -> bool {
+    URGENT.load(Relaxed)
+}
+
+/// How long give-back mode runs before the streamed textures' levels are
+/// stepped down ([`pressure`]): those are the last lever (b21-vs-later.md
+/// 4.3), what the layer holds free is given back first.
+const GIVE_BACK_FIRST: Duration = Duration::from_secs(6);
+/// How long the use stays under the target before give-back mode ends.
+const GIVE_BACK_UNDER: Duration = Duration::from_secs(10);
+/// How often give-back mode says its progress while over its goal.
+const GIVE_BACK_LINE: Duration = Duration::from_secs(5);
+
+/// The layer's own card memory at a moment of give-back mode, for its lines.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    used: u64,
+    /// The streamed textures' heaps.
+    texture_heaps: u64,
+    /// The heaps of placed buffers (`crate::heaps`) on the card.
+    buffer_heaps: u64,
+    /// Free in the layer's heaps on the card (both of the above).
+    free: u64,
+    /// On the card outside the layer's pools.
+    outside: i64,
+}
+
+impl Held {
+    fn now(f: &Figures) -> Held {
+        use crate::hostmem::Place;
+        let a = crate::hostmem::now();
+        Held {
+            used: f.used,
+            texture_heaps: crate::texheap::bytes().map_or(0, |[heaps, _]| heaps),
+            buffer_heaps: crate::hostmem::heaps_of_pieces(Place::Card),
+            free: a.free[Place::Card as usize],
+            outside: f.used as i64 - a.total(Place::Card) as i64,
+        }
+    }
+
+    /// "a -> b" of each figure, from `self` to `to`.
+    fn change(&self, to: &Held) -> String {
+        let mb = |b: u64| b >> 20;
+        format!(
+            "streamed textures' heaps {} -> {} MB, placed buffers' heaps {} -> {} MB, free in the layer's heaps {} -> {} MB, \
+             outside the layer's pools {} -> {} MB",
+            mb(self.texture_heaps),
+            mb(to.texture_heaps),
+            mb(self.buffer_heaps),
+            mb(to.buffer_heaps),
+            mb(self.free),
+            mb(to.free),
+            self.outside >> 20,
+            to.outside >> 20,
+        )
+    }
+}
+
+/// Give-back mode's state.
+struct GiveBack {
+    /// Over the goal since, while not in the mode.
+    over_since: Option<Instant>,
+    /// In the mode since.
+    began: Option<Instant>,
+    /// Under the goal since, in the mode.
+    under_since: Option<Instant>,
+    /// "back under the budget" said since the use last went over the goal.
+    back_said: bool,
+    /// The last progress line.
+    line_at: Option<Instant>,
+    /// At the start of the mode, and the most used since.
+    at_start: Held,
+    peak: u64,
+    /// Bytes of empty heaps let go at the start.
+    spares: u64,
+}
+
+static GIVE_BACK: Mutex<GiveBack> = Mutex::new(GiveBack {
+    over_since: None,
+    began: None,
+    under_since: None,
+    back_said: false,
+    line_at: None,
+    at_start: Held { used: 0, texture_heaps: 0, buffer_heaps: 0, free: 0, outside: 0 },
+    peak: 0,
+    spares: 0,
+});
+
+/// Give-back mode (`LARP_GIVE_BACK=1`, [`give_back_on`]; BACKLOG 1m,
+/// rework/stutter/b21-vs-later.md 4.3). Once a small card's use is over the
+/// budget the system moves the game's memory to the PC's and keeps it there
+/// while the use stays over: the steps of [`pressure`] make the title let
+/// textures go, but their bytes stay free in the layer's heaps (a tester's
+/// RTX 5050 laptop, build 29: 967 MB free in them with 560 MB to give back,
+/// 130-160 ms a frame to the end of the run). Over the target, less what the
+/// system moved, for [`PRESSURE_AFTER_SMALL`], the mode begins:
+/// - the card's empty heaps of placed buffers go, the spare too, and no
+///   spare is kept while it runs (`crate::heaps`, `crate::ownedslab`); the
+///   allocator of the streamed textures keeps no empty heap
+///   (`crate::texheap`);
+/// - the streamed textures' heaps are compacted at speed while the use is
+///   over the goal (`crate::texevents` `compact`), each heap let go as it
+///   empties;
+/// - the kept textures are held small, with the free space they keep at the
+///   reserve only (`crate::mips` `Store::trim`): dropping every kept texture
+///   each frame frees nothing the system sees;
+/// - no copy of title memory is made on the card ([`may_place`]);
+/// - frame generation steps as before; the streamed textures' levels only
+///   after [`GIVE_BACK_FIRST`].
+///
+/// "back under the budget" is said when the use reaches the goal, and the
+/// mode ends after [`GIVE_BACK_UNDER`] under the target.
+fn give_back(f: Figures) {
+    if f.system >= SMALL_CARD || !give_back_on() {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let moved = MOVED_SAID.load(Relaxed);
+    let goal = f.target().saturating_sub(moved);
+    let over = f.used > goal;
+    let now = Instant::now();
+    let mut g = GIVE_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(began) = g.began else {
+        if !over {
+            g.over_since = None;
+            return;
+        }
+        let since = *g.over_since.get_or_insert(now);
+        if since.elapsed() < PRESSURE_AFTER_SMALL {
+            return;
+        }
+        g.over_since = None;
+        g.began = Some(now);
+        g.under_since = None;
+        g.back_said = false;
+        g.line_at = Some(now);
+        g.at_start = Held::now(&f);
+        g.peak = f.used;
+        GIVING_BACK.store(true, Relaxed);
+        URGENT.store(true, Relaxed);
+        crate::texheap::give_back(true);
+        let spares = crate::heaps::let_go_card_spares();
+        g.spares = spares;
+        tracing::warn!(
+            used_mb = mb(f.used),
+            budget_mb = mb(f.budget),
+            "card memory: give-back mode begins (LARP_GIVE_BACK): over the target{} by {} MB for {} s; goal {} MB (the \
+             target {} MB less {} MB the system moved off the card); {} MB of empty placed-buffer heaps let go; the \
+             streamed textures' heaps compacted at speed, kept textures held small, no copies of title memory on the card, \
+             texture levels only after {} s; {}",
+            if moved > 0 { " less what was moved" } else { "" },
+            mb(f.used - goal),
+            PRESSURE_AFTER_SMALL.as_secs(),
+            mb(goal),
+            mb(f.target()),
+            mb(moved),
+            mb(spares),
+            GIVE_BACK_FIRST.as_secs(),
+            detail(&f)
+        );
+        return;
+    };
+    g.peak = g.peak.max(f.used);
+    URGENT.store(over, Relaxed);
+    if over {
+        g.under_since = None;
+        if g.back_said {
+            // Over again: said once more when it is back.
+            g.back_said = false;
+            tracing::info!(
+                "card memory: give-back mode: over the goal again ({} MB of {} MB), {} s in",
+                mb(f.used),
+                mb(goal),
+                began.elapsed().as_secs()
+            );
+        }
+        if g.line_at.is_none_or(|t| t.elapsed() >= GIVE_BACK_LINE) {
+            g.line_at = Some(now);
+            let held = Held::now(&f);
+            tracing::info!(
+                "card memory: giving back, {} s in: local {} MB, goal {} MB ({} MB to go), the most {} MB; since the \
+                 start: {}; {}",
+                began.elapsed().as_secs(),
+                mb(f.used),
+                mb(goal),
+                mb(f.used - goal),
+                mb(g.peak),
+                g.at_start.change(&held),
+                crate::texevents::compact::summary()
+            );
+        }
+        return;
+    }
+    if !g.back_said {
+        g.back_said = true;
+        let held = Held::now(&f);
+        tracing::warn!(
+            used_mb = mb(f.used),
+            budget_mb = mb(f.budget),
+            "card memory: back under the budget after {:.1} s of give-back mode: local {} MB, goal {} MB, target {} MB, \
+             budget {} MB; {} MB under the most ({} MB), {} MB under the start ({} MB, of it {} MB of empty heaps let \
+             go at once); since the start: {}; {}",
+            began.elapsed().as_secs_f32(),
+            mb(f.used),
+            mb(goal),
+            mb(f.target()),
+            mb(f.budget),
+            mb(g.peak.saturating_sub(f.used)),
+            mb(g.peak),
+            (g.at_start.used as i64 - f.used as i64) >> 20,
+            mb(g.at_start.used),
+            mb(g.spares),
+            g.at_start.change(&held),
+            crate::texevents::compact::summary()
+        );
+    }
+    let under = *g.under_since.get_or_insert(now);
+    if under.elapsed() >= GIVE_BACK_UNDER && f.used <= f.target() {
+        g.began = None;
+        g.under_since = None;
+        GIVING_BACK.store(false, Relaxed);
+        URGENT.store(false, Relaxed);
+        crate::texheap::give_back(false);
+        tracing::info!(
+            "card memory: give-back mode ends: under the target for {} s ({} s in all); local {} MB of a budget of {} MB",
+            GIVE_BACK_UNDER.as_secs(),
+            began.elapsed().as_secs(),
+            mb(f.used),
+            mb(f.budget)
+        );
+    }
+}
+
+/// Whether give-back mode began less than [`GIVE_BACK_FIRST`] ago: the
+/// streamed textures' levels wait.
+fn give_back_young() -> bool {
+    giving_back()
+        && GIVE_BACK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .began
+            .is_some_and(|b| b.elapsed() < GIVE_BACK_FIRST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -296,6 +573,11 @@ fn pressure(f: Figures) {
                 detail(&f)
             );
         }
+        return;
+    }
+    // Give-back mode first ([`give_back`]): the levels wait while it is
+    // young, then go as before if the use is still over.
+    if give_back_young() {
         return;
     }
     let level = PRESSURE_DROP.fetch_add(1, Relaxed) + 1;
@@ -454,6 +736,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
+    if giving_back() {
+        return false;
+    }
     reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
 }
 

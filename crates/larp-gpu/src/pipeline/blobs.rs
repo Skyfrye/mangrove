@@ -273,6 +273,59 @@ impl Drop for Call {
     }
 }
 
+/// The host pipelines created in the last [`RECENT_MS`] (at most
+/// [`RECENT_MOST`]): when (ms of `crate::host::now_ms`), kind, from a blob
+/// or compiled, blob KB, ms taken, name; named at a removal
+/// ([`recent_note`], BACKLOG 1r: a driver heap filling shows as creations
+/// just before it).
+static RECENT: std::sync::Mutex<std::collections::VecDeque<(u64, usize, bool, u32, u32, String)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const RECENT_MS: u64 = 60_000;
+const RECENT_MOST: usize = 512;
+
+fn note_recent(kind: usize, loaded: bool, blob: usize, took: Duration, name: &str) {
+    let now = crate::host::now_ms();
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    while recent.front().is_some_and(|r| r.0 + RECENT_MS < now) || recent.len() >= RECENT_MOST {
+        recent.pop_front();
+    }
+    recent.push_back((now, kind, loaded, (blob / 1024) as u32, took.as_millis() as u32, name.to_owned()));
+}
+
+/// For the report when the host device is removed: the host pipelines
+/// created in the last 60 s, newest first, each named (the first 60).
+pub(crate) fn recent_note() -> String {
+    use std::fmt::Write;
+    let now = crate::host::now_ms();
+    let recent = match RECENT.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return "pipelines created in the last 60 s: not read (held)".to_owned(),
+    };
+    let last: Vec<_> = recent.iter().rev().filter(|r| r.0 + RECENT_MS >= now).collect();
+    let kb: u64 = last.iter().map(|r| u64::from(r.3)).sum();
+    let mut text = format!(
+        "pipelines created in the last 60 s: {} ({} from blobs, {:.1} MB of blobs){}",
+        last.len(),
+        last.iter().filter(|r| r.2).count(),
+        kb as f64 / 1024.0,
+        if last.len() == RECENT_MOST { ", at least: the list keeps 512" } else { "" }
+    );
+    for r in last.iter().take(60) {
+        let _ = write!(
+            text,
+            "\n  {:.1} s before: {} {} {} KB, {} ms: {}",
+            now.saturating_sub(r.0) as f64 / 1000.0,
+            KINDS.get(r.1).unwrap_or(&"?"),
+            if r.2 { "from its blob" } else { "compiled" },
+            r.3,
+            r.4,
+            r.5
+        );
+    }
+    text
+}
+
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
@@ -614,6 +667,7 @@ fn bucket(took: Duration) -> usize {
 /// creations under way. One of 100 ms or more from a blob, or one a draw
 /// waited for, is said in a line (the first 300).
 fn time_creation(kind: usize, loaded: bool, blob: usize, others: u64, took: Duration, name: &str) {
+    note_recent(kind, loaded, blob, took, name);
     if PROBING.get() {
         return;
     }

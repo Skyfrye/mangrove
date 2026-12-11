@@ -1,7 +1,14 @@
 //! The NVIDIA driver's shader heap setting for this program, written by
-//! the program itself, only with `LARP_NV_PROFILE=1` ([`wanted`]).
+//! the program itself, only with `LARP_NV_PROFILE=1` ([`wanted`]). The
+//! launcher passes 1 on NVIDIA cards (all sizes since 12-11, Smooth Motion off; BACKLOG
+//! 1r: build 33, the first with no profile, was removed from a 5080 tester's
+//! card after 656 s with no page fault and no TDR, the 12-06 no-profile
+//! crash's signature; builds 26 and 29 with the profile ran 1031 and 709 s
+//! clean) and 0 on the others; the game alone, with the switch unset, reads
+//! and writes nothing. What the start found is said in the pipeline lines
+//! and at a removal ([`heap_state`]).
 //!
-//! Off by default (2026-12-10, item 1j): being in ANY driver profile, even
+//! Off by default on 10 GB and less (2026-12-10, item 1j): being in ANY driver profile, even
 //! an empty one, makes the driver load its Smooth Motion layer
 //! (`NvPresent64.dll`) and CUDA into the process, which take ~630 MB of the
 //! card and ~170 MB of shared memory at the first swap chain and grow in the
@@ -110,6 +117,16 @@ fn heap_value(before: u32, least: u32) -> u32 {
 /// The shader disk cache's most size, in MB (`PS_SHADERDISKCACHE_MAX_SIZE_ID`),
 /// and the driver's default for it (`PS_SHADERDISKCACHE_MAX_SIZE_DEFAULT`).
 const SIZE_SETTING: u32 = 0x00AC_8497;
+
+/// NVIDIA Smooth Motion's allowed graphics APIs for a profile (a bit mask; 0:
+/// none). Not in NVAPI's header; writing it needs administrator rights, as
+/// [`SETTING`] does. Being in ANY profile makes the driver load its Smooth
+/// Motion layer (`NvPresent64.dll`, ~630 MB of the card at the first swap
+/// chain, and a 4070 Ti tester's crash inside `Present` on 12-08); with this
+/// at 0 it does not load (12-11 `larp swapprobe` under the test name
+/// larp-test-sm4.exe: 40 MB after the swap chain against 645 MB, the 1 GiB
+/// heap set in the same profile).
+const SMOOTH_MOTION_APIS: u32 = 0xB0CC_0875;
 const SIZE_DEFAULT_MB: u32 = 0x4000;
 
 /// The size the profile's shader disk cache is raised to, in MB:
@@ -493,6 +510,27 @@ fn write(api: &Api) -> Result<Done, Refused> {
         set(SETTING, now).map_err(note)?;
     }
 
+    // NVIDIA Smooth Motion off for this program ([`SMOOTH_MOTION_APIS`] 0):
+    // without it, being in a profile loads the Smooth Motion layer.
+    let mut motion = zeroed::<Setting>();
+    motion.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    let motion_before = match unsafe { (api.get_setting)(session.handle, profile, SMOOTH_MOTION_APIS, &mut *motion) } {
+        0 if motion.kind == 0 => Some(motion.current.dword),
+        _ => None,
+    };
+    let motion_set = motion_before != Some(0);
+    if motion_set {
+        match set(SMOOTH_MOTION_APIS, 0) {
+            Ok(()) => {}
+            // Like the heap, it needs administrator rights: the launcher's
+            // one-time step is asked for.
+            Err(r) if r.status == INVALID_USER_PRIVILEGE => return Err(note(r)),
+            // A driver without the setting: the heap is still written.
+            Err(r) => tracing::warn!(why = %r.why, "NVIDIA driver profile: Smooth Motion could not be turned off for this program"),
+        }
+    }
+
     // The shader disk cache's size: raised, never lowered ([`SIZE_SETTING`]).
     let read = |at: Handle| -> Result<Option<(u32, u32)>, Refused> {
         let mut setting = zeroed::<Setting>();
@@ -519,7 +557,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
             r
         })?;
     }
-    if added || now != before || raised {
+    if added || now != before || raised || motion_set {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
@@ -583,6 +621,11 @@ pub fn on(value: Option<&str>) -> bool {
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
     if !wanted() {
+        let _ = HEAP_STATE.set(
+            "the driver's default, 512 MiB, unless this file name's profile has more (not looked at: LARP_NV_PROFILE \
+             is not 1)"
+                .to_owned(),
+        );
         tracing::info!(
             "NVIDIA driver profile: not looked at and nothing written (the default; LARP_NV_PROFILE=1 writes the \
              shader heap setting): the driver applies whatever profile it already has for this program's file name \
@@ -591,7 +634,20 @@ pub(crate) fn apply() {
         return;
     }
     let setting = format_args!("{SETTING:#010x}");
-    match ensure() {
+    let outcome = ensure();
+    let mib = |v: u32| if v == 0 { "the driver's default, 512 MiB".to_owned() } else { format!("{} MiB", v >> 20) };
+    let _ = HEAP_STATE.set(match &outcome {
+        Outcome::NotHere(_) => "no NVIDIA driver settings here".to_owned(),
+        Outcome::Set(done) => format!("{} (this program's profile)", mib(done.now)),
+        Outcome::Written(done) => {
+            format!("{} written at this start (was {}; the driver may still use the old value until the next start)", mib(done.now), mib(done.before))
+        }
+        Outcome::Refused { needs_administrator, .. } => format!(
+            "the driver's default, 512 MiB, unless set by hand (not written{})",
+            if *needs_administrator { ": needs administrator rights" } else { "" }
+        ),
+    });
+    match outcome {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
         Outcome::Set(done) => {
             tracing::info!(
@@ -629,6 +685,15 @@ pub(crate) fn apply() {
              profile (NVIDIA Profile Inspector)"
         ),
     }
+}
+
+/// What the start found of the shader heap setting ([`apply`]), for the
+/// pipeline lines and the removal's.
+static HEAP_STATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// "shader heap: ..." as [`apply`] found it; "not looked at yet" before.
+pub(crate) fn heap_state() -> String {
+    format!("shader heap: {}", HEAP_STATE.get().map_or("not looked at yet", String::as_str))
 }
 
 /// `LARP_NV_READ=<id>,<id>,...` (hex): the settings' values as the driver

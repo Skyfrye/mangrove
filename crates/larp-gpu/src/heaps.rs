@@ -281,7 +281,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // with `LARP_UPLOAD_SPARE_HEAPS=n` (a load's mip landings let 128 MiB
         // upload heaps go and make them again by the dozen, each creation
         // holding the driver's lock that every other creation waits for).
-        let spare = if kind == Kind::Upload as usize { upload_spares() } else { 1 };
+        // None of the card's in give-back mode (`crate::cardmem::giving_back`).
+        let spare = if kind == Kind::Upload as usize {
+            upload_spares()
+        } else if kind == Kind::Card as usize && crate::cardmem::giving_back() {
+            0
+        } else {
+            1
+        };
         let other_empty =
             || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= spare;
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
@@ -297,6 +304,24 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Lets go every empty heap of the card's (the spare too), for give-back mode
+/// (`crate::cardmem::giving_back`, which also keeps [`put_back`] from keeping
+/// a spare while it runs): their bytes.
+pub(crate) fn let_go_card_spares() -> u64 {
+    let gone: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        pool.heaps.iter_mut().filter(|h| h.as_ref().is_some_and(Heap::empty)).filter_map(Option::take).collect()
+    };
+    let bytes = gone.len() as u64 * HEAP;
+    for h in gone {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    bytes
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

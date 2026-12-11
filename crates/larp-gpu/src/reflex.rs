@@ -391,6 +391,9 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+/// Sleeps of [`LONG_SLEEP_US`] or more since the last line.
+static LONG_SLEEPS: AtomicU64 = AtomicU64::new(0);
+const LONG_SLEEP_US: u64 = 30_000;
 static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
 static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
@@ -448,6 +451,7 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+        LONG_SLEEPS.fetch_add(u64::from(slept >= LONG_SLEEP_US), Relaxed);
     }
     TICK.store(frame, Relaxed);
     BEGUN[(frame % BEGUN_RING as u64) as usize].store(epoch_us() << 16 | (frame & 0xFFFF), Relaxed);
@@ -547,20 +551,26 @@ pub(crate) fn line() {
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
+    let longest = LONGEST_US.swap(0, Relaxed);
+    let long_sleeps = LONG_SLEEPS.swap(0, Relaxed);
     let n = TO_PRESENT_N.swap(0, Relaxed);
     if n != 0 {
+        // The longest sleep and those of 30 ms or more: the long frame lines sum a frame's
+        // sleeps (two or more ticks in a long frame), which is no single sleep's length.
         tracing::info!(
-            "input to present: a game tick's pad read to its frame's present {:.1} ms on average, the longest {:.1} ms ({n} frames); Reflex slept {:.1} ms a tick",
+            "input to present: a game tick's pad read to its frame's present {:.1} ms on average, the longest {:.1} ms ({n} frames); Reflex slept {:.1} ms a tick, the longest sleep {:.1} ms, {long_sleeps} of {} ms or more",
             TO_PRESENT_US.swap(0, Relaxed) as f64 / 1e3 / n as f64,
             TO_PRESENT_MAX_US.swap(0, Relaxed) as f64 / 1e3,
             slept as f64 / 1e3 / sleeps.max(1) as f64,
+            longest as f64 / 1e3,
+            LONG_SLEEP_US / 1000,
         );
     }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        longest as f64 / 1e3,
         OF_A_TICK.swap(0, Relaxed),
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),

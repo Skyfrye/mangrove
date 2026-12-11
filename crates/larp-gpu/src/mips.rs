@@ -1750,9 +1750,24 @@ impl Store {
             return;
         };
         self.limit = kept_limit(f.target(), kept_ceiling());
+        // Give-back mode (`crate::cardmem::giving_back`): the kept textures
+        // held at [`GIVE_BACK_KEPT`], and the free space asked of the heaps
+        // the reserve only. Over the target the ask below is the whole excess
+        // (1.1 GB in a tester's collapse, b21-vs-later.md 3.3), which drops
+        // every kept texture each frame and frees nothing the system sees:
+        // the heaps stay part-filled. Their free space goes back by the
+        // compaction there.
+        let giving_back = crate::cardmem::giving_back();
+        if giving_back {
+            self.limit = Some(self.limit.map_or(GIVE_BACK_KEPT, |l| l.min(GIVE_BACK_KEPT)));
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = if giving_back {
+            f.reserve()
+        } else {
+            f.used.saturating_add(f.reserve()).saturating_sub(f.target())
+        };
         if asked == 0 {
             return;
         }
@@ -1790,6 +1805,9 @@ impl Store {
         Some(s.bytes)
     }
 }
+
+/// The most bytes of kept textures in give-back mode ([`Store::trim`]).
+const GIVE_BACK_KEPT: u64 = 64 << 20;
 
 /// `LARP_KEPT_MIPS_MB` (upstream #889 and #1256; defaults to `auto`): `auto` (the default),
 /// the most kept is the card's target over 24, clamped to 128..=512 MiB (~280–320 MiB on

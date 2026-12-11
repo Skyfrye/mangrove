@@ -71,6 +71,24 @@ const MIN_FREE_HEAPS: u64 = 3;
 /// How often the line is said.
 const LINE_EVERY: Duration = Duration::from_secs(5);
 
+/// In give-back mode while the card's use is over its goal
+/// (`crate::cardmem::give_back_urgent`; b21-vs-later.md 4.3 step 2): a plan
+/// this often, batches and copies in flight this large, from one heap's worth
+/// of free space, and any heap not full may be emptied ([`select`] still asks
+/// for room outside it). Each heap goes back as it empties
+/// (`crate::texheap::give_back`).
+const URGENT_PLAN_EVERY: Duration = Duration::from_millis(10);
+const URGENT_BATCH_BYTES: u64 = 32 << 20;
+const URGENT_BATCH_COUNT: usize = 64;
+const URGENT_BATCH_COUNT_SMALL: usize = 256;
+const URGENT_IN_FLIGHT_BYTES: u64 = 64 << 20;
+const URGENT_IN_FLIGHT_COUNT: usize = 512;
+const URGENT_MIN_FREE_HEAPS: u64 = 1;
+/// [`BACKOFF`] in give-back mode: room comes back as the title lets
+/// textures go, and with every heap backed off for 30 s the compaction ran
+/// in steps 30 s apart while the heaps grew back between them (gb1, 12-11).
+const URGENT_BACKOFF: Duration = Duration::from_secs(3);
+
 /// Cards with this much memory of their own or less are compacted unless
 /// `LARP_TEXHEAP_COMPACT=0`: 8 and 10 GB cards, where the heaps' trapped
 /// free space is card memory the streamed textures lack. A 12 or 16 GB card
@@ -488,13 +506,19 @@ fn select(heaps: &[(u64, u8, u64)], active: Option<u64>, limit: [u64; 3], free: 
 /// The next copies out of the heap being emptied ([`tick`]).
 fn plan(_number: u64) -> Vec<Planned> {
     let now = Instant::now();
+    let urgent = crate::cardmem::give_back_urgent();
+    let (every, in_flight_bytes, in_flight_count, min_free) = if urgent {
+        (URGENT_PLAN_EVERY, URGENT_IN_FLIGHT_BYTES, URGENT_IN_FLIGHT_COUNT, URGENT_MIN_FREE_HEAPS)
+    } else {
+        (PLAN_EVERY, IN_FLIGHT_BYTES, IN_FLIGHT_COUNT, MIN_FREE_HEAPS)
+    };
     let go = with_state(|s| {
-        if s.last_plan.is_some_and(|t| now.duration_since(t) < PLAN_EVERY) {
+        if s.last_plan.is_some_and(|t| now.duration_since(t) < every) {
             return false;
         }
         s.last_plan = Some(now);
         let bytes: u64 = s.pending.iter().map(|p| p.planned.new_bytes).sum();
-        s.pending.len() < IN_FLIGHT_COUNT && bytes < IN_FLIGHT_BYTES
+        s.pending.len() < in_flight_count && bytes < in_flight_bytes
     });
     if !go {
         return Vec::new();
@@ -503,11 +527,19 @@ fn plan(_number: u64) -> Vec<Planned> {
     let Some(stats) = crate::texheap::pool_stats() else { return Vec::new() };
     let block = crate::texheap::block();
     let free: [u64; 3] = std::array::from_fn(|p| stats[p][1].saturating_sub(stats[p][2]));
-    if free[0] + free[2] < MIN_FREE_HEAPS * block {
+    if free[0] + free[2] < min_free * block {
         with_state(|s| s.victim = None);
         return Vec::new();
     }
-    let limit: [u64; 3] = std::array::from_fn(|p| if p == 1 || stats[p][0] < 2 { 0 } else { max_live(free[p], block) });
+    let limit: [u64; 3] = std::array::from_fn(|p| {
+        if p == 1 || stats[p][0] < 2 {
+            0
+        } else if urgent {
+            block - 1
+        } else {
+            max_live(free[p], block)
+        }
+    });
     let (active, backoff) = with_state(|s| {
         s.backoff.retain(|_, until| *until > now);
         (s.victim, s.backoff.keys().copied().collect::<HashSet<u64>>())
@@ -525,7 +557,13 @@ fn plan(_number: u64) -> Vec<Planned> {
     let lingering: HashSet<usize> =
         super::with_registry(|r| r.lingering.values().map(|(_, h)| Arc::as_ptr(h) as usize).collect());
     let small = with_heaps(|heaps| heaps.get(&victim).is_some_and(|r| r.pool == 2));
-    let most = if small { BATCH_COUNT_SMALL } else { BATCH_COUNT };
+    let most = match (urgent, small) {
+        (false, false) => BATCH_COUNT,
+        (false, true) => BATCH_COUNT_SMALL,
+        (true, false) => URGENT_BATCH_COUNT,
+        (true, true) => URGENT_BATCH_COUNT_SMALL,
+    };
+    let batch_most = if urgent { URGENT_BATCH_BYTES } else { BATCH_BYTES };
     let mut batch = Vec::new();
     let mut batch_bytes = 0u64;
     let mut stop: Option<Duration> = None;
@@ -561,7 +599,7 @@ fn plan(_number: u64) -> Vec<Planned> {
         if heap != victim {
             continue;
         }
-        if batch.len() >= most || (!batch.is_empty() && batch_bytes + bytes > BATCH_BYTES) {
+        if batch.len() >= most || (!batch.is_empty() && batch_bytes + bytes > batch_most) {
             break;
         }
         if !sorted {
@@ -571,7 +609,7 @@ fn plan(_number: u64) -> Vec<Planned> {
         // SAFETY: a plain query of a live texture.
         let desc = unsafe { old.GetDesc() };
         let Some((new, new_bytes, new_heap)) = crate::texheap::relocate(host, &desc, victim) else {
-            stop = Some(BACKOFF);
+            stop = Some(if urgent { URGENT_BACKOFF } else { BACKOFF });
             break;
         };
         let writes = hosted.writes.load(Relaxed);
@@ -589,6 +627,19 @@ fn plan(_number: u64) -> Vec<Planned> {
         });
     }
     batch
+}
+
+/// The compaction's counts since the start, for give-back mode's lines
+/// (`crate::cardmem`): moved, heaps emptied, back-offs.
+pub(crate) fn summary() -> String {
+    let (moved, bytes, backoffs, pinned) = with_state(|s| (s.moved, s.moved_bytes, s.backoffs, s.pinned));
+    format!(
+        "texture compaction since the start: moved {moved} ({} MB), heaps emptied {}, back-offs {backoffs} (pinned {} + {})",
+        bytes >> 20,
+        EMPTIED.load(Relaxed),
+        pinned[0],
+        pinned[1]
+    )
 }
 
 /// The line, every [`LINE_EVERY`].
@@ -708,5 +759,21 @@ mod tests {
         // No room outside the heap for its textures: none of that pool.
         assert_eq!(select(&heaps, None, limit, [60 * MB, 0, 0], block), None);
         assert_eq!(select(&heaps, None, [0; 3], free, block), None);
+    }
+
+    /// Give-back mode's limit (any heap not full): a heap over the calm
+    /// limit is taken where the room outside it holds its textures, and not
+    /// where it does not.
+    #[test]
+    fn urgent_limit_takes_fuller_heaps_where_they_fit() {
+        let block = 32 * MB;
+        let heaps = [(0x10, 0u8, 20 * MB), (0x20, 0, 28 * MB)];
+        let calm = [max_live(40 * MB, block), 0, 0];
+        let urgent = [block - 1, 0, 0];
+        assert_eq!(select(&heaps, None, calm, [40 * MB, 0, 0], block), None);
+        // 39 MB free in all, 12 of it in 0x10: 27 outside < 20 + 8; 0x20: 35 < 28 + 8.
+        assert_eq!(select(&heaps, None, urgent, [39 * MB, 0, 0], block), None);
+        // 60 MB free: 48 outside 0x10 >= 28.
+        assert_eq!(select(&heaps, None, urgent, [60 * MB, 0, 0], block), Some(0x10));
     }
 }

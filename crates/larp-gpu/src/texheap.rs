@@ -72,6 +72,16 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_sort(heaps: *mut c_void);
     fn larp_d3d12ma_pool_stats(heaps: *mut c_void, blocks: *mut u64, block_bytes: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_give_back(on: i32);
+}
+
+/// Give-back mode (`crate::cardmem` `give_back`) begins or ends: while it
+/// runs, a heap of the allocator's that empties is let go at once (it keeps
+/// one empty heap a pool otherwise, but when the system's own budget is
+/// passed).
+pub(crate) fn give_back(on: bool) {
+    // SAFETY: a store to an atomic of the allocator's.
+    unsafe { larp_d3d12ma_give_back(on.into()) };
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from

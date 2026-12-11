@@ -1,5 +1,5 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released but for one addition, `Pool::LarpSortBlocksByFreeSize`; LICENSE.txt, NOTICES.txt), as C functions for
+// released but for two additions, `Pool::LarpSortBlocksByFreeSize` and `LarpGiveBack`; LICENSE.txt, NOTICES.txt), as C functions for
 // `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
@@ -23,6 +23,7 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -161,6 +162,14 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+namespace D3D12MA { extern std::atomic<bool> LarpGiveBack; }
+
+// The layer's give-back mode (`larp_gpu::cardmem` `give_back`) begins (`on` not 0) or ends: while it runs a heap
+// that empties is let go at once, as when the process is over the system's budget, with no empty one kept.
+extern "C" void larp_d3d12ma_give_back(int on) {
+    D3D12MA::LarpGiveBack.store(on != 0, std::memory_order_relaxed);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

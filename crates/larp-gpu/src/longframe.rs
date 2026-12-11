@@ -5,7 +5,8 @@
 //! the present thread or beside it (the performance panel's frame, the card
 //! zones' frame, the meter's once-a-second lines, frame generation's present,
 //! the swap chain's Present, the Reflex sleep and our pacer's wait before
-//! the game tick, the submission's sweep) add their time here as it passes; the title's and our
+//! the game tick, the submission's sweep, the draws' waits for pipelines being
+//! made) add their time here as it passes; the title's and our
 //! waits for the card give their longest. At each present
 //! ([`frame`], from `host`'s meter) the counts are taken; a frame over
 //! 50 ms and over twice the last frame-time line's median gets a line of
@@ -42,9 +43,15 @@ pub enum Item {
     TitleFenceWait,
     /// The longest of our waits for flights in the air to land.
     FlightWait,
+    /// Draws' and dispatches' waits for a pipeline being made, over all the
+    /// title's threads (`pipeline::make`). Without it a frame held by a
+    /// depth-only draw's wait was put down to the Reflex sleep, the next
+    /// tick's ordinary one (build 33's 5080 tester, 12-11: 15 of the 19
+    /// frames over 100 ms were such waits, 101-276 ms each).
+    PipelineWait,
 }
 
-const ITEMS: usize = 10;
+const ITEMS: usize = 11;
 
 impl Item {
     const ALL: [Item; ITEMS] = [
@@ -58,6 +65,7 @@ impl Item {
         Item::Sweep,
         Item::TitleFenceWait,
         Item::FlightWait,
+        Item::PipelineWait,
     ];
 
     fn name(self) -> &'static str {
@@ -72,6 +80,7 @@ impl Item {
             Item::Sweep => "the sweep",
             Item::TitleFenceWait => "the title's longest fence wait",
             Item::FlightWait => "our longest wait for flights",
+            Item::PipelineWait => "the draws' waits for pipelines being made",
         }
     }
 }

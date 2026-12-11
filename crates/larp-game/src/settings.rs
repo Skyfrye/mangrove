@@ -60,6 +60,14 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Light mode (`crate::light`, `larp_hle::light`): 0 off, 1 on. People
+    /// and cars follow a change at once; the fields and the render size it
+    /// sets are fixed at the start.
+    LightMode,
+    /// The least part of the output each side renders at while the upscaler
+    /// mode is `console` (`larp_gpu::dlss` `ask_floor`): 0 none, else the
+    /// part. A larger console render size is kept.
+    RenderFloor,
     /// Several fields of the title's settings block set together (a mode):
     /// the choice of value `i` puts `rows[i][j]` into `fields[j]`. A block
     /// whose fields hold one row's values reads as that row's number; one
@@ -84,6 +92,8 @@ impl Target {
             Target::DepthOfField => Some("off"),
             Target::DlssPreset => Some("auto"),
             Target::RefreshRate => Some("the desktop's own"),
+            Target::LightMode => Some("off"),
+            Target::RenderFloor => Some("none, or Light mode's while it is on"),
         }
     }
 
@@ -101,7 +111,9 @@ impl Target {
             | Target::TextureDetail
             | Target::DepthOfField
             | Target::DlssPreset
-            | Target::RefreshRate => false,
+            | Target::RefreshRate
+            | Target::LightMode
+            | Target::RenderFloor => false,
         }
     }
 }
@@ -510,6 +522,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "light_mode",
+        page: Page::Picture,
+        label: "Light mode (low-end PCs)",
+        about: "Fewer people and cars (about half), objects' detail distance at three quarters, slightly more small objects culled and vehicles' detail distance at three quarters; the card time it frees goes to a larger render size (render_scale_floor). People and cars change at once; the distances and the render size from the next start.",
+        target: Target::LightMode,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_LIGHT"),
+    },
+    Setting {
+        key: "render_scale_floor",
+        page: Page::Picture,
+        label: "Render size at least",
+        about: "While the upscaler mode is console, each side renders at least this part of the output (a larger console size is kept: a Series X at 1440p already renders all of it). At default none, or Light mode's (balanced, 0.58) while it is on. Takes the frame reset like the upscaler mode.",
+        target: Target::RenderFloor,
+        choices: &[c("none", 0.0), c("performance", 0.5), c("balanced", 0.58), c("quality", 2.0 / 3.0), c("native", 1.0)],
+        when: When::Reset,
+        env: Some("LARP_RENDER_FLOOR"),
     },
     Setting {
         key: "dlss_model",

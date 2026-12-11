@@ -1,0 +1,221 @@
+//! Light mode (`larp_game::light`): fewer people and cars, a shorter detail distance and a
+//! larger render size, for low-end PCs. On by `light_mode = on` (settings.ini, F10's Picture
+//! page) or `LARP_LIGHT=1` (which wins), which the launcher's choice sets.
+//!
+//! - People and cars: every game frame, on the script thread, the population multipliers for
+//!   the frame are called with the preset's values (`tick`, from the tick the bench uses: the
+//!   entry of `PLAYER_PED_ID`, which the title's scripts call every frame, `crate::bench`). A
+//!   change in F10 takes effect at once while the tick is in; the tick is put in at the start
+//!   only when Light mode is on then.
+//! - The fields of the title's settings block (`lod_scale`, `small_cull_threshold`,
+//!   `vehicle_lod_bias`): their values go into the block at the title's applies
+//!   (`crate::settings` `applying`) where settings.ini and the environment leave them at
+//!   default, as fixed at the start ([`fix_at_start`]).
+//! - The world LOD scale the apply makes of `lod_scale` is held every frame ([`hold_lod_scale`],
+//!   from the settings manager's update condition): the title's LOD start-up stores 1.0 over it
+//!   after the first apply.
+//! - The render size: `render_scale_floor`'s default while Light mode was on at the start
+//!   ([`render_floor`]).
+//!
+//! Log lines (target `larp_hle::light`): the start line `light mode: on (...)` or
+//! `light mode: off`, the first density call, the hold's corrections (at most 16).
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+
+use larp_game::light::PRESET;
+
+/// Light mode now (people and cars follow it).
+static ON: AtomicBool = AtomicBool::new(false);
+/// Light mode at the start (the fields, the LOD hold and the render size follow it).
+static AT_START: AtomicBool = AtomicBool::new(false);
+/// The start was seen ([`fix_at_start`]).
+static FIXED: AtomicBool = AtomicBool::new(false);
+/// The density natives are called each frame (the tick is in).
+static TICKING: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale to hold, f32 bits; 0 = nothing (the title's own).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps its world LOD scale (0 until known).
+static LOD_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far (16 lines a run at most).
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// Corrections made so far.
+static LOD_PUT: AtomicU32 = AtomicU32::new(0);
+
+/// Light mode on or off from now on (the option's value at the start and each change in F10).
+pub fn set(on: bool) {
+    let was = ON.swap(on, Ordering::Relaxed);
+    if FIXED.load(Ordering::Relaxed) && was != on {
+        tracing::info!(
+            "light mode: {} from now on for people and cars{}; the distances and the render size {} until the next start",
+            if on { "on" } else { "off" },
+            if TICKING.load(Ordering::Relaxed) { "" } else { " (not this run: the tick is put in only when Light mode is on at the start)" },
+            if AT_START.load(Ordering::Relaxed) { "stay Light's" } else { "stay the title's" }
+        );
+    }
+}
+
+/// Light mode is on now.
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Light mode was on at the start: what it sets beyond people and cars applies this run.
+pub fn at_start() -> bool {
+    AT_START.load(Ordering::Relaxed)
+}
+
+/// The start's value is the one the run keeps for the fields and the render size.
+pub fn fix_at_start() {
+    if !FIXED.swap(true, Ordering::Relaxed) {
+        AT_START.store(ON.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+/// The value Light mode puts into the field of option `key` this run, if any.
+pub fn field(key: &str) -> Option<f64> {
+    if at_start() { larp_game::light::field(key) } else { None }
+}
+
+/// `render_scale_floor`'s default: Light mode's floor while it was on at the start, else none.
+pub fn render_floor() -> f64 {
+    if at_start() { PRESET.render_floor } else { 0.0 }
+}
+
+/// The start line. `fields`: each Light field's option and its value from settings.ini or the
+/// environment (which wins over Light's); `floor`: `render_scale_floor`'s.
+pub fn said_at_start(fields: &[(&str, Option<f64>)], floor: Option<f64>) {
+    if !at_start() {
+        tracing::info!("light mode: off");
+        return;
+    }
+    let render = match floor {
+        Some(f) => format!("at least {f:.3} (render_scale_floor set; Light's {:.3} not taken)", PRESET.render_floor),
+        None if PRESET.render_floor > 0.0 => format!("at least {:.3} each side while the upscaler mode is console", PRESET.render_floor),
+        None => "the console's".to_owned(),
+    };
+    let kept: Vec<String> = fields
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("{k} {v} (settings.ini or the environment wins)")))
+        .collect();
+    tracing::info!(
+        "light mode: on ({}){}",
+        larp_game::light::describe(&render),
+        if kept.is_empty() { String::new() } else { format!("; kept: {}", kept.join(", ")) }
+    );
+}
+
+/// What F10 says beside the option.
+pub fn status() -> String {
+    match (on(), at_start(), TICKING.load(Ordering::Relaxed)) {
+        (true, true, _) => "on".to_owned(),
+        (true, false, _) => "people and cars from the next start; distances and render size from the next start".to_owned(),
+        (false, true, true) => "people and cars as the title's; distances and render size Light's until the next start".to_owned(),
+        (false, true, false) => "distances and render size Light's until the next start".to_owned(),
+        (false, false, _) => String::new(),
+    }
+}
+
+/// The tick is put in: people and cars follow [`on`] each frame.
+pub fn ticking() {
+    TICKING.store(true, Ordering::Relaxed);
+}
+
+/// The population multipliers for this frame as (native, value), while Light mode is on;
+/// none while it is off. The ped, scenario ped and ambient ped multipliers take the people's
+/// value, the vehicle and random vehicle ones the cars', the parked one the parked cars'.
+pub fn densities() -> Option<[(u64, f32); 6]> {
+    use crate::bench::natives::id;
+    on().then_some([
+        (id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
+        (id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
+        (id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
+        (id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.vehicles),
+        (id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.vehicles),
+        (id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.parked),
+    ])
+}
+
+/// The natives Light mode calls.
+pub const NATIVES: &[u64] = &[
+    crate::bench::natives::id::PLAYER_PED_ID,
+    crate::bench::natives::id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    crate::bench::natives::id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    crate::bench::natives::id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    crate::bench::natives::id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    crate::bench::natives::id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    crate::bench::natives::id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+];
+
+/// Where the title keeps its world LOD scale (`larp_game::hooks::LodScale`, the image's base
+/// added).
+pub fn lod_scale_at(at: usize) {
+    LOD_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the settings block's `lod_scale` gets at the title's apply (`None`: the title's
+/// own, nothing held).
+pub fn lod_want(v: Option<f64>) {
+    LOD_WANT.store(v.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the world LOD scale at `at`: `want` written where it differs; the value found,
+/// when it wrote.
+fn hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: `at` is the title's f32 global the hooks table names (image base added before
+    // the title ran), or a test's cell; read and written whole, as the title's own stores do.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Puts the asked world LOD scale back where the title has replaced it (its LOD start-up
+/// stores 1.0, title+0x1df504d). From the settings manager's update condition, every frame.
+pub fn hold_lod_scale() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = hold(want, LOD_AT.load(Ordering::Relaxed)) else { return };
+    let n = LOD_PUT.fetch_add(1, Ordering::Relaxed) + 1;
+    if LOD_SAID.load(Ordering::Relaxed) < 16 {
+        LOD_SAID.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            "light: object detail distance put back to {} (the title had {}; {n} so far)",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hold_writes_only_a_differing_value() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        assert_eq!(hold(0.75f32.to_bits(), at), Some(1.0f32.to_bits()));
+        // SAFETY: the test's own cell.
+        assert_eq!(f32::from_bits(unsafe { (at as *const u32).read_volatile() }), 0.75);
+        assert_eq!(hold(0.75f32.to_bits(), at), None);
+        assert_eq!(hold(0, at), None, "nothing asked: the title's own stays");
+        assert_eq!(hold(0.75f32.to_bits(), 0), None, "no global known");
+    }
+
+    #[test]
+    fn densities_follow_the_switch_and_the_preset() {
+        set(true);
+        let d = densities().expect("on");
+        assert_eq!(d[0].1, PRESET.peds);
+        assert_eq!(d[3].1, PRESET.vehicles);
+        assert_eq!(d[5].1, PRESET.parked);
+        assert!(d.iter().all(|n| NATIVES.contains(&n.0)));
+        set(false);
+        assert!(densities().is_none());
+    }
+}

@@ -45,6 +45,18 @@
 //! 64 MB (av-tw1) the heaps were at the bound from world + 8 s on (256 MB
 //! kept for 187-203 alive) and the world's slow pass committed its copies
 //! again: 298 us each, as before this.
+//!
+//! **Reuse** (on by default, `LARP_BUFOBJ_REUSE=0` leaves it out, [`reuse`];
+//! item 1l; tt1-third, under the small card's bound: 0 committed at the
+//! bound, 208 MB kept for 194 alive, the world's slow pass 15 us a copy):
+//! the objects' heaps keep a map of their 64 KiB units, a copy is placed in
+//! the first free run of the heaps kept, and a copy's units are free again
+//! once it is let go and the submissions running then have finished
+//! (`crate::host::retire`). So their heaps keep about the copies alive and
+//! no copy goes back to a committed buffer late in a session. A reused
+//! range is not zeroed: an object's copy is sent up whole (its `len`) before
+//! the card reads it; only the bytes past `len` up to the 64 KiB end hold
+//! what was there.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -106,12 +118,37 @@ fn bufobj_on(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }
 
+/// Buffer objects' copies are placed again in ranges of their heaps that
+/// copies let go of, once the card is done with those (on by default,
+/// `LARP_BUFOBJ_REUSE=0` leaves it out; item 1l): their heaps then keep
+/// about the copies alive, and late in a session they no longer reach their bound, past which each
+/// copy was committed again (av-tw1: at the bound from world + 8 s, the
+/// world's slow pass at 298 us a copy). Said once.
+pub(crate) fn reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bufobj() && std::env::var("LARP_BUFOBJ_REUSE").ok().is_none_or(|v| v.trim() != "0");
+        if on {
+            tracing::info!(
+                "host copies: buffer objects' copies placed again in ranges of their heaps that copies let go of, once the \
+                 card is done with them (on by default; LARP_BUFOBJ_REUSE=0 leaves it out)"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the objects' heaps follow [`OBJECTS_SMALL`]: a card of
-/// [`SMALL_CARD`] or less. Settled once the host is there (before, not).
+/// [`SMALL_CARD`] or less (`LARP_BUFOBJ_TIGHT=1`: on any card, to check the
+/// small card's bound on a large one). Settled once the host is there
+/// (before, not).
 fn tight() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&tight) = TIGHT.get() {
         return tight;
+    }
+    if std::env::var("LARP_BUFOBJ_TIGHT").is_ok_and(|v| v.trim() == "1") {
+        return *TIGHT.get_or_init(|| true);
     }
     let Some(host) = crate::host::host() else {
         return false;
@@ -139,10 +176,37 @@ static OBJECT_COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
 };
 
+/// A heap's 64 KiB units, and the words of a map of them.
+const UNITS: u32 = (HEAP / ALIGN) as u32;
+const WORDS: usize = UNITS.div_ceil(64) as usize;
+
 /// A heap's share of `Counts::kept`, given back when the last copy in it
-/// and the heap's turn as the one placed in are over.
+/// and the heap's turn as the one placed in are over; with [`reuse`], its
+/// units in use (a copy's from its placing until the card is done with it).
 struct Book {
     counts: &'static Counts,
+    used: [AtomicU64; WORDS],
+}
+
+impl Book {
+    fn new(counts: &'static Counts) -> Book {
+        Book { counts, used: [const { AtomicU64::new(0) }; WORDS] }
+    }
+
+    fn map(&self) -> [u64; WORDS] {
+        self.used.each_ref().map(|w| w.load(Relaxed))
+    }
+
+    /// Units `[from, from + n)` marked used (`true`) or free.
+    fn mark(&self, from: u32, n: u32, used: bool) {
+        for (word, mask) in unit_masks(from, n) {
+            if used {
+                self.used[word].fetch_or(mask, Relaxed);
+            } else {
+                self.used[word].fetch_and(!mask, Relaxed);
+            }
+        }
+    }
 }
 
 impl Drop for Book {
@@ -151,18 +215,77 @@ impl Drop for Book {
     }
 }
 
+/// The words and bits of units `[from, from + n)`.
+fn unit_masks(from: u32, n: u32) -> impl Iterator<Item = (usize, u64)> {
+    let end = (from + n).min(UNITS);
+    (from / 64..end.div_ceil(64)).map(move |w| {
+        let lo = from.max(w * 64) - w * 64;
+        let hi = end.min(w * 64 + 64) - w * 64;
+        let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+        (w as usize, mask)
+    })
+}
+
+/// The first unit of the first run of `n` free units in `map`.
+fn free_run(map: &[u64; WORDS], n: u32) -> Option<u32> {
+    let used = |u: u32| map[(u / 64) as usize] >> (u % 64) & 1 != 0;
+    let mut at = 0;
+    while at + n <= UNITS {
+        // The units from `at` on: skip a used run, else measure the free one.
+        let mut end = at;
+        while end < UNITS && end - at < n && !used(end) {
+            end += 1;
+        }
+        if end - at >= n {
+            return Some(at);
+        }
+        at = end + 1;
+        while at < UNITS && used(at) {
+            // A word all in use at once.
+            at += if at % 64 == 0 && map[(at / 64) as usize] == u64::MAX { 64 } else { 1 };
+        }
+    }
+    None
+}
+
 /// A copy's place: kept with the copy, it counts the copy's bytes as alive
-/// and its heap as kept until the copy is let go.
+/// and its heap as kept until the copy is let go; with [`reuse`] its units
+/// are handed back once the card is done with them.
 pub(crate) struct Placed {
     book: Arc<Book>,
     bytes: u64,
+    /// Its first unit, when the units go back to the heap's map.
+    unit: Option<u32>,
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+        if let Some(unit) = self.unit {
+            // The copy goes when nothing names it, which the lists that
+            // name it hold until they have run; the units wait besides for
+            // the submissions running now (`crate::host::retire`).
+            crate::host::retire(Freed { book: self.book.clone(), unit, units: (self.bytes / ALIGN) as u32 });
+        }
     }
 }
+
+/// A copy's units, free again when this goes.
+struct Freed {
+    book: Arc<Book>,
+    unit: u32,
+    units: u32,
+}
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        self.book.mark(self.unit, self.units, false);
+    }
+}
+
+/// With [`reuse`]: copies placed in ranges freed before, heaps made, copies
+/// committed at the bound, empty heaps let go, since the last line.
+static REUSE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
@@ -194,9 +317,65 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// With [`reuse`]: every heap kept for placing, oldest first.
+    heaps: Vec<(H, Arc<Book>)>,
 }
 
 impl<H: Clone> Slabs<H> {
+    /// [`Slabs::place`] with [`reuse`]: the first run of free units in the
+    /// heaps kept, oldest first, else a new heap within `bound`. Heaps with
+    /// no unit in use are let go but one.
+    fn place_reusing(&mut self, size: u64, bound: Bound, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        let units = (bytes / ALIGN) as u32;
+        let counts = self.counts;
+        let mut spare = false;
+        // No spare in give-back mode (`crate::cardmem::giving_back`).
+        let no_spare = crate::cardmem::giving_back();
+        self.heaps.retain(|(_, book)| {
+            let empty = book.map().iter().all(|&w| w == 0);
+            let keep = !empty || (!spare && !no_spare);
+            spare |= empty;
+            if !keep {
+                REUSE_COUNTS[3].fetch_add(1, Relaxed);
+            }
+            keep
+        });
+        let found = self.heaps.iter().find_map(|(heap, book)| {
+            let map = book.map();
+            // A full heap (most of them) at a glance.
+            if map.iter().all(|&w| w == u64::MAX) {
+                return None;
+            }
+            free_run(&map, units).map(|unit| (heap.clone(), book.clone(), unit))
+        });
+        let (heap, book, unit) = match found {
+            Some(f) => {
+                REUSE_COUNTS[0].fetch_add(1, Relaxed);
+                f
+            }
+            None => {
+                if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, bound) {
+                    REUSE_COUNTS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+                let heap = make()?;
+                REUSE_COUNTS[1].fetch_add(1, Relaxed);
+                counts.kept.fetch_add(HEAP, Relaxed);
+                let book = Arc::new(Book::new(counts));
+                self.heaps.push((heap.clone(), book.clone()));
+                (heap, book, 0)
+            }
+        };
+        book.mark(unit, units, true);
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed { book, bytes, unit: Some(unit) };
+        Some((heap, u64::from(unit) * ALIGN, placed))
+    }
+
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
@@ -214,6 +393,7 @@ impl<H: Clone> Slabs<H> {
             let placed = Placed {
                 book: n.book.clone(),
                 bytes,
+                unit: None,
             };
             return Some((n.heap.clone(), at, placed));
         }
@@ -224,12 +404,13 @@ impl<H: Clone> Slabs<H> {
         }
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let book = Arc::new(Book::new(counts));
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
             bytes,
+            unit: None,
         };
         self.now = Some(Now {
             heap: heap.clone(),
@@ -243,6 +424,7 @@ impl<H: Clone> Slabs<H> {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
     now: None,
+    heaps: Vec::new(),
 });
 
 /// The bytes of copies placed and alive, and of the heaps kept for them.
@@ -263,17 +445,38 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 static OBJECT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &OBJECT_COUNTS,
     now: None,
+    heaps: Vec::new(),
 });
 
 /// [`place`] for a buffer object's copy (`crate::shadow`'s uploaded copy,
 /// with [`bufobj`]): in heaps of their own, within [`OBJECTS`] (a small
-/// card: [`OBJECTS_SMALL`]).
+/// card: [`OBJECTS_SMALL`]); with [`reuse`] in ranges let go of too, and a
+/// line every 30 s at most.
 pub(crate) fn place_object(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let bound = if tight() { OBJECTS_SMALL } else { OBJECTS };
-    OBJECT_SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, bound, || make("host copies of buffer objects"))
+    let make_one = || make("host copies of buffer objects");
+    let mut slabs = OBJECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    if !reuse() {
+        return slabs.place(size, bound, make_one);
+    }
+    let placed = slabs.place_reusing(size, bound, make_one);
+    static LINE_AT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_us();
+    if now.saturating_sub(LINE_AT.load(Relaxed)) >= 30_000_000 {
+        LINE_AT.store(now, Relaxed);
+        let [kept_in, made, at_bound, let_go] = REUSE_COUNTS.each_ref().map(|a| a.swap(0, Relaxed));
+        let (live, kept) = object_counts();
+        tracing::info!(
+            "host copies: buffer objects' copies (LARP_BUFOBJ_REUSE): {} MB alive, {} MB of heaps kept ({} heaps{}); since \
+             the last line {kept_in} placed in heaps kept, {made} heaps made, {at_bound} committed at the bound, {let_go} \
+             empty heaps let go",
+            live >> 20,
+            kept >> 20,
+            slabs.heaps.len(),
+            if tight() { ", a small card's bound" } else { "" }
+        );
+    }
+    placed
 }
 
 /// The bytes of buffer objects' copies placed and alive, and of their heaps kept.
@@ -350,6 +553,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            heaps: Vec::new(),
         };
         let a = slabs.place(1, OWNED, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, OWNED, || unreachable!()).unwrap();
@@ -378,17 +582,34 @@ mod tests {
 
     /// [`churn`], within `bound`.
     fn churn_with(life: impl Fn(u32) -> Option<u32>, bound: Bound) -> (u32, u32, u64, u64) {
+        churn_all(life, bound, false, |_| ALIGN)
+    }
+
+    /// [`churn_with`], placing again in freed units if `reusing`, the
+    /// `n`th copy of `size(n)` bytes.
+    fn churn_all(
+        life: impl Fn(u32) -> Option<u32>,
+        bound: Bound,
+        reusing: bool,
+        size: impl Fn(u32) -> u64,
+    ) -> (u32, u32, u64, u64) {
         let c = counts();
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            heaps: Vec::new(),
         };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, bound, || Some(n)) {
+            let got = if reusing {
+                slabs.place_reusing(size(n), bound, || Some(n))
+            } else {
+                slabs.place(size(n), bound, || Some(n))
+            };
+            match got {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -467,6 +688,96 @@ mod tests {
     fn buffer_objects_are_placed_unless_the_switch_is_0() {
         for (value, on) in [(None, true), (Some("1"), true), (Some(""), true), (Some("0"), false), (Some(" 0 "), false)] {
             assert_eq!(bufobj_on(value), on, "{value:?}");
+        }
+    }
+
+    /// The units' masks across words, and the first free run of a map.
+    #[test]
+    fn free_runs_of_units_are_found_across_words() {
+        assert_eq!(unit_masks(0, 1).collect::<Vec<_>>(), [(0, 1)]);
+        assert_eq!(unit_masks(62, 4).collect::<Vec<_>>(), [(0, 3 << 62), (1, 3)]);
+        assert_eq!(unit_masks(64, 64).collect::<Vec<_>>(), [(1, u64::MAX)]);
+        assert_eq!(unit_masks(UNITS - 1, 1).collect::<Vec<_>>(), [(WORDS - 1, 1 << 63)]);
+        let mut map = [0u64; WORDS];
+        assert_eq!(free_run(&map, 16), Some(0));
+        map[0] = 0b1011; // units 0, 1 and 3 used
+        assert_eq!(free_run(&map, 1), Some(2));
+        assert_eq!(free_run(&map, 2), Some(4));
+        map[0] = u64::MAX >> 2; // 0..62 used, 62 and 63 free
+        assert_eq!(free_run(&map, 2), Some(62));
+        assert_eq!(free_run(&map, 4), Some(62), "a run across two words");
+        map[1] = 0b100; // unit 66 used
+        assert_eq!(free_run(&map, 5), Some(67));
+        let full = [u64::MAX; WORDS];
+        assert_eq!(free_run(&full, 1), None);
+        let mut last = full;
+        last[WORDS - 1] = !(1 << 63);
+        assert_eq!(free_run(&last, 1), Some(UNITS - 1));
+        assert_eq!(free_run(&last, 2), None);
+    }
+
+    /// With reuse a copy's units are placed again once it is let go (and
+    /// the card is done: no submission runs in a test), the first free run
+    /// first; empty heaps are let go but one.
+    #[test]
+    fn freed_units_are_placed_again() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+            heaps: Vec::new(),
+        };
+        let mut made = 0;
+        let mut make = || {
+            made += 1;
+            Some(made)
+        };
+        let a = slabs.place_reusing(4 * ALIGN, OBJECTS, &mut make).unwrap();
+        let b = slabs.place_reusing(1, OBJECTS, &mut make).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, 4 * ALIGN));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (5 * ALIGN, HEAP));
+        drop(a);
+        let d = slabs.place_reusing(2 * ALIGN, OBJECTS, &mut make).unwrap();
+        assert_eq!((d.0, d.1), (1, 0), "the freed range first");
+        let e = slabs.place_reusing(3 * ALIGN, OBJECTS, &mut make).unwrap();
+        assert_eq!((e.0, e.1), (1, 5 * ALIGN), "too large for the hole left");
+        assert!(slabs.place_reusing(LARGEST + 1, OBJECTS, &mut make).is_none());
+        // Fill the heap; the next copy takes a second one.
+        let mut fill: Vec<_> = (0..(UNITS - 6)).map(|_| slabs.place_reusing(ALIGN, OBJECTS, &mut make).unwrap()).collect();
+        assert!(fill.iter().all(|p| p.0 == 1));
+        let f = slabs.place_reusing(ALIGN, OBJECTS, &mut make).unwrap();
+        assert_eq!((f.0, f.1), (2, 0));
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        // All let go: both heaps empty, one kept as a spare at the next place.
+        drop((b, d, e, f));
+        fill.clear();
+        assert_eq!(c.live.load(Relaxed), 0);
+        let g = slabs.place_reusing(ALIGN, OBJECTS, &mut make).unwrap();
+        assert_eq!((g.0, g.1), (1, 0));
+        assert_eq!(slabs.heaps.len(), 1);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop(g);
+        slabs.heaps.clear();
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// The patterns that pinned heaps without reuse: with it every copy is
+    /// placed (none committed at the bound, even a small card's) and the
+    /// heaps kept stay near the copies alive.
+    #[test]
+    fn with_reuse_long_lived_copies_no_longer_pin_heaps() {
+        for bound in [OBJECTS, OBJECTS_SMALL] {
+            let (placed, committed, live, kept) = churn_all(|n| (n % 7 != 0).then_some(300), bound, true, |_| ALIGN);
+            assert_eq!((placed, committed), (200_000, 0), "{bound:?}");
+            assert!(kept <= live + 2 * HEAP, "kept {kept} live {live} {bound:?}");
+            let (placed, committed, live, kept) =
+                churn_all(|n| Some(n.wrapping_mul(2_654_435_761) % 10_000), bound, true, |n| ALIGN * u64::from(1 + n % 16));
+            assert_eq!(placed + committed, 200_000);
+            assert!(kept <= live * 3 / 2 + bound.slack + HEAP, "kept {kept} live {live} {bound:?}");
+            let (placed, committed, live, kept) =
+                churn_all(|n| Some(200 + n % 300), bound, true, |n| ALIGN * u64::from(1 + n % 16));
+            assert_eq!((placed, committed), (200_000, 0), "kept {kept} live {live} {bound:?}");
+            assert!(kept <= live + live / 2 + 2 * HEAP, "kept {kept} live {live} {bound:?}");
         }
     }
 }
