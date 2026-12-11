@@ -31,25 +31,24 @@ Swap and **V** first person. Keys can be changed in the launcher: **Settings > E
 ## Frame rate: what to expect
 
 Taken from the `mangrove-logs\play.log` of real sessions, ours and testers', counted only once the game world
-is up. **Game fps** is the game's own frame rate. With DLSS frame generation the screen shows 2 or 3 times as
-many frames (**shown fps**, about). **Hitches** are frames over 50 ms, per minute. Testers' processors are not in
+is up. **Frame time** is the average time the game takes per frame (lower is better) and **fps** the same as a
+rate. **1% low** is the frame time of the slowest 1% of frames: the frame drops you feel. With DLSS frame
+generation the screen shows 2 or 3 times as many frames (**shown fps**, about). Testers' processors are not in
 their logs.
 
-| Graphics card | Build | Console, output from render size | Frame gen | Game fps | Shown fps | Hitches/min | Session |
-|---|---|---|---|---|---|---|---|
-| RTX 5080 16 GB (Ryzen 7 9800X3D) | 35 | Series S, 1440p from 1712x960, Ray Reconstruction | 3x | 40-43 | ~120-130 | 0-1 | three 4-min walks |
-| RTX 5080 16 GB | 35 | Series X, 1440p from 1488x832 (DLSS balanced) | 3x | 44-47 | ~130-140 | 1-4 | three 4-min walks |
-| RTX 5080 16 GB | 35 | Series X, native 1440p | off | 39-44 | 39-44 | 0-1 | five 4-min walks |
-| RTX 5080 16 GB | 34 | Series X, 1440p from 1488x832 | 3x | 42 | ~125 | 7 | 48 min of play |
-| RTX 5080 16 GB | 34 | Series S, 1440p from 1712x960, Ray Reconstruction | 2x-3x | 47 | ~95-140 | 16 | 40 min of play |
-| RTX 5080 16 GB | 33 | Series S, 1080p from 960x544 | off | 51 | 51 | 3 | 2-min walk |
-| RTX 4070 Ti 12 GB | 27 | Series S, 1080p from 1120x624 | 2x | 32 | ~64 | 71 | 5 min of play |
-| RTX 5050 Laptop 8 GB | 33 | Series S, 1080p from 640x368 | off | 30-32 | 30-32 | 108-148 | three 20-30 min plays |
-| RTX 5050 Laptop 8 GB | 28 | Series S, 1080p from 960x544 | 3x | 25 | ~75 | 189 | 24 min of play |
+| Graphics card | Build | Console, output from render size | Frame gen | Frame time | fps | 1% low (frame drops) | Shown fps | Session |
+|---|---|---|---|---|---|---|---|---|
+| RTX 5080 16 GB (Ryzen 7 9800X3D) | 35 | Series S, 1440p from 1712x960, Ray Reconstruction | 3x | 23.0-25.0 ms | 40-43 | 31-34 ms (29-32 fps) | ~120-130 | three 4-min walks |
+| RTX 5080 16 GB | 35 | Series X, 1440p from 1488x832 (DLSS balanced) | 3x | 21.5-22.7 ms | 44-47 | 30-31 ms (32-33 fps) | ~130-140 | three 4-min walks |
+| RTX 5080 16 GB | 35 | Series X, native 1440p | off | 22.8-25.4 ms | 39-44 | 28-29 ms (35-36 fps) | 39-44 | five 4-min walks |
+| RTX 5080 16 GB | 34 | Series X, 1440p from 1488x832 | 3x | 23.8 ms | 42 | 32 ms (31 fps) | ~125 | 48 min of play |
+| RTX 4070 Ti 12 GB | 27 | Series S, 1080p from 1120x624 | 2x | 31.1 ms | 32 | 66 ms (15 fps) | ~64 | 5 min of play |
+| RTX 5050 Laptop 8 GB | 33 | Series S, 1080p from 640x368 | off | 31.6-33.3 ms | 30-32 | 56-63 ms (16-18 fps) | 30-32 | three 20-30 min plays |
+| RTX 5050 Laptop 8 GB | 28 | Series S, 1080p from 960x544 | 3x | 40.0 ms | 25 | 59 ms (17 fps) | ~75 | 24 min of play |
 
 The walks are the same scripted walk through the opening area; play sessions include driving and settings
-changes. 8 GB cards are the weak spot: the game fills the card and hitches often. Use Series S and Light mode
-(F10, Picture page) there. Send your `play.log` with your card and processor and we add your numbers.
+changes. 8 GB cards are the weak spot: the game fills the card and the frame drops are deep. Use Series S and
+Light mode (F10, Picture page) there. Send your `play.log` with your card and processor and we add your numbers.
 
 ## What this fork adds
 
