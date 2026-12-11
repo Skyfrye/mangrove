@@ -13,23 +13,48 @@ builds and runs without them.
 You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
 folder that has `game_scarlett_master.exe`).
 
-1. Download `mangrove-build22.zip` from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 35 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
    inside the zip.
-3. Double-click `mangrove.exe`. It finds the game's folder on your drives, or asks you to pick it.
-4. Choose **Series X** (more detail, 10 GB+ cards) or **Series S** (8 GB cards). `series-x.cmd` and
-   `series-s.cmd` start one or the other directly.
-5. **Download them now** fetches DLSS, DLSS frame generation and FSR (about 200 MB). On NVIDIA cards Windows
+3. Double-click `mangrove.exe`. The launcher opens; it finds the game's folder on your drives, or asks you to
+   pick it.
+4. Under **Console** choose **Xbox Series X** (more detail, 10 GB+ cards) or **Xbox Series S** (8 GB cards),
+   then press **PLAY**. `series-x.cmd` and `series-s.cmd` start one or the other directly.
+5. At the first start, **Download them now** fetches DLSS, DLSS frame generation and FSR (about 200 MB). On NVIDIA cards Windows
    asks once for administrator rights for one driver setting; saying no still plays.
 6. The first start compiles the card's shaders behind the loading screen: 5-20 minutes. Later starts are fast.
 
-In the game, **F10** opens Mangrove's settings (picture, upscaler, frame rate, keys) and **F5** the Protagonist
-Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
+In the game, **F10** opens Mangrove's settings (picture, upscaler, frame rate, keys), **F5** the Protagonist
+Swap and **V** first person. Keys can be changed in the launcher: **Settings > Edit Controls**. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
 `<game folder>\mangrove-logs\play.log`.
+
+## Frame rate: what to expect
+
+Taken from the `mangrove-logs\play.log` of real sessions, ours and testers', counted only once the game world
+is up. **Game fps** is the game's own frame rate. With DLSS frame generation the screen shows 2 or 3 times as
+many frames (**shown fps**, about). **Hitches** are frames over 50 ms, per minute. Testers' processors are not in
+their logs.
+
+| Graphics card | Build | Console, output from render size | Frame gen | Game fps | Shown fps | Hitches/min | Session |
+|---|---|---|---|---|---|---|---|
+| RTX 5080 16 GB (Ryzen 7 9800X3D) | 35 | Series S, 1440p from 1712x960, Ray Reconstruction | 3x | 40-43 | ~120-130 | 0-1 | three 4-min walks |
+| RTX 5080 16 GB | 35 | Series X, 1440p from 1488x832 (DLSS balanced) | 3x | 44-47 | ~130-140 | 1-4 | three 4-min walks |
+| RTX 5080 16 GB | 35 | Series X, native 1440p | off | 39-44 | 39-44 | 0-1 | five 4-min walks |
+| RTX 5080 16 GB | 34 | Series X, 1440p from 1488x832 | 3x | 42 | ~125 | 7 | 48 min of play |
+| RTX 5080 16 GB | 34 | Series S, 1440p from 1712x960, Ray Reconstruction | 2x-3x | 47 | ~95-140 | 16 | 40 min of play |
+| RTX 5080 16 GB | 33 | Series S, 1080p from 960x544 | off | 51 | 51 | 3 | 2-min walk |
+| RTX 4070 Ti 12 GB | 27 | Series S, 1080p from 1120x624 | 2x | 32 | ~64 | 71 | 5 min of play |
+| RTX 5050 Laptop 8 GB | 33 | Series S, 1080p from 640x368 | off | 30-32 | 30-32 | 108-148 | three 20-30 min plays |
+| RTX 5050 Laptop 8 GB | 28 | Series S, 1080p from 960x544 | 3x | 25 | ~75 | 189 | 24 min of play |
+
+The walks are the same scripted walk through the opening area; play sessions include driving and settings
+changes. 8 GB cards are the weak spot: the game fills the card and hitches often. Use Series S and Light mode
+(F10, Picture page) there. Send your `play.log` with your card and processor and we add your numbers.
 
 ## What this fork adds
 
-- One program for Series X and Series S, with a first-start launcher (game folder, console, upscaler downloads).
+- One program for Series X and Series S, with a launcher ported from Ignition: game folder, console, upscaler
+  downloads, mods, saves, settings, key rebinding with combinations, a build chooser and play time.
 - Frame rate: card and submit work trimmed (constants read as root constant buffers, fewer state changes,
   lock-free memory tracking), a swap chain of three buffers, caps of 90 and 120, pacing at the game's tick
   for less input lag.
@@ -82,6 +107,9 @@ Swap. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its contributors (GPL-3.0) is the source of
   the mouse and keyboard support: the bindings, the 1:1 look hook, the map and menu hooks and the passenger
   seat's mouse buttons.
+- **[Ignition](https://github.com/zro-zro-zro-zro/Ignition)** by zro (MIT, (c) 2026 zro) is the launcher: ported
+  to Rust file by file and renamed Mangrove. Its key art is fetched from its repository at run time, not kept
+  here.
 - **[iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue)** by neverresetbr (commit `2cee0d1`; no
   licence published, use accepted by the maintainer on 28 November 2026) is the design of the PC key icons. The
   icons are made on the player's PC from their own game files (`larp pc-icons`); none are in this repository.
