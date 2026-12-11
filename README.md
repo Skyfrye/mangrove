@@ -13,7 +13,7 @@ builds and runs without them.
 You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
 folder that has `game_scarlett_master.exe`).
 
-1. Download the newest `mangrove-buildNN.zip` (build 35 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 36 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
    inside the zip.
 3. Double-click `mangrove.exe`. The launcher opens; it finds the game's folder on your drives, or asks you to
