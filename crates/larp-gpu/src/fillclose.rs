@@ -88,6 +88,15 @@ impl AtClose {
             return;
         }
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
+        // (Diagnostics builds keep the per-fill way: they keep each fill's
+        // bytes for [`Self::check`].)
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::perf_flags::fill_batch() {
+            let _ = closed;
+            batched(&self.fills);
+            self.fills.clear();
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         for &(dst, src, len) in &self.fills {
@@ -211,4 +220,104 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+/// The fills of a list at its close (`(dst, src, len)`), their source
+/// checked once over the span they lie in (larpcity ce8bda10, #5409;
+/// `LARP_FILL_BATCH`): each fill's own way (`crate::host::copy_mapped`)
+/// asks whether its source touches a buffer the GPU owns, lies in a heap
+/// committed at its reservation, or is shown by views the runtime mapped
+/// (under the watch's read hold), taking those locks per fill, for fills
+/// of 256 bytes to 4 KiB. A span that passes a check passes it for every
+/// fill in it, so each is copied in place as its own way would
+/// (`crate::safecopy::copy_known`, the same routine), and only a fill whose
+/// read faulted goes its own way. A span that fails a check (the gaps
+/// between fills included) sends every fill its own way, as before.
+#[cfg(not(feature = "diagnostics"))]
+fn batched(fills: &[(usize, usize, usize)]) {
+    // The fills whose copy in place faulted (expected never).
+    let mut failed: Vec<usize> = Vec::new();
+    let in_place = |failed: &mut Vec<usize>| {
+        for (i, &(dst, src, len)) in fills.iter().enumerate() {
+            // `dst` is `len` bytes of the list's scratch memory, which it
+            // holds until its reset, apart from title memory; a fault
+            // reading `src` is the failure return.
+            if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                failed.push(i);
+            }
+        }
+    };
+    let done = match source_bounds(fills) {
+        // Every fill empty: nothing to read.
+        None => true,
+        Some((at, span)) => {
+            if crate::regions::touches_taken(at, span) {
+                false
+            } else if crate::regions::in_committed_heap(at, span) {
+                in_place(&mut failed);
+                true
+            } else if let Some(_held) = crate::watch::title_memory_reading_now(at, span) {
+                // Held over the question and the copies, so views found
+                // there stay mapped until the bytes are read; let go before
+                // any fill goes its own way (the hold is not taken twice by
+                // one thread).
+                if crate::titleviews::shown(at, span) {
+                    in_place(&mut failed);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if !done {
+        for &(dst, src, len) in fills {
+            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+    } else {
+        for i in failed {
+            let (dst, src, len) = fills[i];
+            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+    }
+}
+
+/// The span of title memory the sources of `fills` (`(dst, src, len)`)
+/// lie in: its start and length, from the first byte of the lowest to the
+/// end of the highest, empty fills left out. None when every fill is
+/// empty ([`batched`]).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
+    let mut low = usize::MAX;
+    let mut end = 0usize;
+    for &(_, src, len) in fills {
+        if len > 0 {
+            low = low.min(src);
+            end = end.max(src.saturating_add(len));
+        }
+    }
+    (end > low).then(|| (low, end - low))
+}
+
+#[cfg(test)]
+mod source_bounds_tests {
+    use super::source_bounds;
+
+    /// From the lowest source to the highest end, gaps included, empty
+    /// fills left out; a source at the top of memory does not wrap.
+    #[test]
+    fn the_span_runs_from_the_lowest_source_to_the_highest_end() {
+        assert_eq!(source_bounds(&[]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, 0x9000, 0)]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0x100)]), Some((0x5000, 0x100)));
+        assert_eq!(
+            source_bounds(&[(1, 0x8000, 0x40), (2, 0x5000, 0x100), (3, 0x1000, 0), (4, 0x6000, 0x1000)]),
+            Some((0x5000, 0x3040))
+        );
+        // Overlapping and nested sources.
+        assert_eq!(source_bounds(&[(1, 0x5000, 0x1000), (2, 0x5800, 0x100)]), Some((0x5000, 0x1000)));
+        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 16)]), Some((usize::MAX - 4, 4)));
+    }
 }

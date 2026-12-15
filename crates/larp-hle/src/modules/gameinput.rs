@@ -49,6 +49,7 @@ pub(crate) fn script_playing() -> bool {
 }
 mod latch;
 mod script;
+mod vkeys;
 mod sdl;
 mod stats;
 
@@ -372,6 +373,13 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     let anything = !keys.is_empty() || pad.buttons_pressed();
     let taken = menu::input(held, anything);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    // Reflex 2 Frame Warp (`larp_gpu::framewarp`): the right stick the camera
+    // takes, and whether the player sits in a vehicle (its camera lags more).
+    larp_gpu::framewarp::set_menu_locked(taken);
+    if !taken && larp_gpu::framewarp::active() {
+        larp_gpu::framewarp::set_vehicle(crate::mouselook::vehicle::seat() != crate::mouselook::vehicle::Seat::None);
+        larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+    }
     if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
@@ -834,7 +842,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(vkeys::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

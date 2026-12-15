@@ -50,9 +50,11 @@ pub struct Preset {
 
 /// Light mode's values.
 pub const PRESET: Preset = Preset {
-    peds: 0.45,
-    vehicles: 0.5,
-    parked: 0.5,
+    // User 12-11: the first values (0.45 / 0.5 / 0.5) emptied the streets too much; three
+    // quarters keeps them lived in.
+    peds: 0.75,
+    vehicles: 0.75,
+    parked: 0.75,
     fields: &[("lod_scale", 0.75), ("small_cull_threshold", 2.0), ("vehicle_lod_bias", -0.25)],
     // light1 (12-11, Series X native, walk5): Light saved 1.2 ms of 24.0 ms card time a frame
     // (card 97 % busy) and 157 MB of card memory. Render pixels cost ~1.06 ms per million on
@@ -123,7 +125,7 @@ mod tests {
     #[test]
     fn the_start_line_names_every_value() {
         let d = describe("at least 0.667");
-        assert!(d.starts_with("peds x0.45, vehicles x0.5, parked x0.5, lod_scale 0.75, small_cull_threshold 2, vehicle_lod_bias -0.25"), "{d}");
+        assert!(d.starts_with("peds x0.75, vehicles x0.75, parked x0.75, lod_scale 0.75, small_cull_threshold 2, vehicle_lod_bias -0.25"), "{d}");
         assert!(d.ends_with("render scale at least 0.667"), "{d}");
     }
 }

@@ -46,6 +46,22 @@ static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
 static LIGHT_TABLE: std::sync::OnceLock<HashMap<u64, usize>> = std::sync::OnceLock::new();
 /// Light mode's density calls made (the first is logged).
 static LIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Callbacks other features run on the game's script thread each frame, inside the tick
+/// (the money menu's queued action), and whether one asked for the tick to be put in.
+static TICK_CALLBACKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+static TICK_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks for the tick to be put in by [`install`] (call before it), as Light mode does.
+pub fn want_tick() {
+    TICK_WANTED.store(true, Ordering::Relaxed);
+}
+
+/// Runs `f` on the game's script thread once per game frame, inside the tick. Needs
+/// [`want_tick`] before [`install`].
+pub fn on_tick(f: fn()) {
+    TICK_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
 /// The game frame the bench last stepped on.
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -89,7 +105,7 @@ pub unsafe fn install(base: usize) {
     } else {
         None
     };
-    if scenario.is_none() && !light {
+    if scenario.is_none() && !light && !TICK_WANTED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: the caller's promise.
@@ -131,7 +147,13 @@ pub unsafe fn install(base: usize) {
 /// # Safety
 /// As [`install`].
 unsafe fn tick_in(base: usize, bench: bool) -> Option<HashMap<u64, usize>> {
-    let who = if bench { "bench" } else { "light mode" };
+    let who = if bench {
+        "bench"
+    } else if crate::light::on() {
+        "light mode"
+    } else {
+        "game tick"
+    };
     // SAFETY: the caller's mapped image; its headers give its size.
     let image = unsafe {
         let pe = ((base + 0x3C) as *const u32).read_unaligned() as usize;
@@ -174,7 +196,7 @@ unsafe fn tick_in(base: usize, bench: bool) -> Option<HashMap<u64, usize>> {
     }
     if !bench {
         tracing::info!(
-            "light mode: ticks on PLAYER_PED_ID (t+{:#x}); natives after Kerosene (ACDevkit, MIT) and the GTA VI NativeDB (CC BY 4.0)",
+            "{who}: ticks on PLAYER_PED_ID (t+{:#x}); natives after Kerosene (ACDevkit, MIT) and the GTA VI NativeDB (CC BY 4.0)",
             tick - base
         );
         return Some(table);
@@ -239,6 +261,10 @@ unsafe extern "C" fn ticked(_regs: *mut Regs) {
             bench.step(frame);
         }
         light_step();
+        let callbacks: Vec<fn()> = TICK_CALLBACKS.try_lock().map(|c| c.clone()).unwrap_or_default();
+        for f in callbacks {
+            f();
+        }
     });
     INSIDE.with(|c| c.set(false));
 }

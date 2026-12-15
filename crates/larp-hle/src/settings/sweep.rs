@@ -18,8 +18,10 @@
 //! The log (`sweep          ...` lines): the plan, with the options left
 //! out and why (taken only at a start, fixed by the environment); a line
 //! before each change, which names the option a crash comes after; and one
-//! line per option: its key, kind, values, captures and how long the title
-//! took each change.
+//! line per option: its key, kind, values, captures, how long the title
+//! took each change and the average frame time (`ms=`) before it, in the
+//! second half of each step's hold and after the value is back: a cost
+//! that stays after the value is back is one a restart was needed for.
 //!
 //! The title's idle camera cuts between views after a while without input:
 //! before each option the right stick turns the camera a little right and
@@ -412,8 +414,19 @@ fn noise(n: usize, settle: Duration) {
 
 /// One option: lowest, highest, lowest again, each captured; then its value
 /// back.
+/// The average time between presents over `d` (slept), ms: what a change
+/// costs while it holds, and whether it is given back with the value (the
+/// `ms=` field: before, each step, after the value back).
+fn ms_over(d: Duration) -> f64 {
+    let (f0, t0) = (larp_gpu::bench::presented_frames(), Instant::now());
+    std::thread::sleep(d);
+    let frames = larp_gpu::bench::presented_frames().saturating_sub(f0).max(1);
+    t0.elapsed().as_secs_f64() * 1e3 / frames as f64
+}
+
 fn one(n: usize, it: &Item, settle: Duration) {
     nudge();
+    let mut ms = vec![ms_over(Duration::from_secs(2))];
     let (orig, orig_text) = running(it.o);
     let hold = match (it.slow, it.kind) {
         (true, _) => settle.mul_f64(2.4),
@@ -436,7 +449,9 @@ fn one(n: usize, it: &Item, settle: Duration) {
                 notes.push(format!("{step}: {e}"));
             }
         }
-        std::thread::sleep(hold);
+        // The first half settles; the second is measured.
+        std::thread::sleep(hold / 2);
+        ms.push(ms_over(hold / 2));
         let name = format!("sw{n:03}-{}-{step}", it.key);
         if let Err(e) = capture(&name) {
             notes.push(e);
@@ -448,9 +463,11 @@ fn one(n: usize, it: &Item, settle: Duration) {
         if let Err(e) = give(it.o, orig).and_then(|t| if reset { frame_reset().map(|r| t + r) } else { Ok(t) }) {
             notes.push(format!("back: {e}"));
         }
+        std::thread::sleep(hold / 2);
+        ms.push(ms_over(hold / 2));
     }
     println!(
-        "sweep          {n:03} key={} kind={}{} lo={} hi={} orig={} caps={} took={} notes={}",
+        "sweep          {n:03} key={} kind={}{} lo={} hi={} orig={} caps={} took={} ms={} notes={}",
         it.key,
         it.kind.name(),
         if reset { "+reset" } else { "" },
@@ -459,6 +476,7 @@ fn one(n: usize, it: &Item, settle: Duration) {
         orig_text.replace(' ', "_"),
         caps.join(","),
         took.join("/"),
+        ms.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>().join("/"),
         if notes.is_empty() { "-".to_owned() } else { notes.join("; ") }
     );
 }

@@ -203,10 +203,14 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    // Port of vodka ad61e45 (#385), GPL-3.0.
+    if larp_gpu::closes_game_window(hwnd, message, wparam) {
+        larp_gpu::close_game(hwnd);
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -349,7 +353,16 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+/// What closing the game's window does (`larp_gpu::close_game`): the
+/// title's window or the layer's own, shown before the title has one.
+fn window_closed() {
+    end_title("window closed", Box::new(|| {}));
+}
+
 pub(crate) fn module() -> HleModule {
+    // Before any window: the layer's own window (the start) ends the game
+    // the way the title's does.
+    larp_gpu::on_window_close(window_closed);
     HleModule {
         name: "lifecycle",
         dlls: &[

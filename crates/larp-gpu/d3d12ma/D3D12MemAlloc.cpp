@@ -4988,7 +4988,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // larp: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
+    // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
+    // lists are all empty: neither can hold the allocation, so only the lists between are searched,
+    // with the same result. In a pool of many heaps with fragmented free space every heap that could
+    // not take a texture walked every free block it has (15 ms a frame in the source's trace).
+    // Port of vodka a3afc7a, GPL-3.0.
+    UINT32 searchEnd = m_ListsCount;
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)

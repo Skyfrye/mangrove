@@ -24,6 +24,10 @@
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
+    // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): the read of LDS[0] at
+    //   0x6324, whose address v1 is set to 0 at 0x631c under the EXEC of 0x6318 only (vodka
+    //   ad61e45).
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
     //   the translation leaves out (0xf4 / 0xf8 with the reads 0x11c-0x188, 0x1e4 / 0x1e8 with
@@ -69,4 +73,8 @@
     0xbad01f53f53248e5, // plane-shot
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // - CS_Emit_Static_Sphere: the read at 0x4128 by lanes outside EXEC, whose address register
+    //   still holds a float's bits (larpcity/larp #5329, 94d17b14); its cylinder sibling
+    //   df3cf10a274e26ca is above.
+    0x06cf47dbd76827cd, // CS_Emit_Static_Sphere
 ]

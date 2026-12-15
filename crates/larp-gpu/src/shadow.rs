@@ -701,22 +701,57 @@ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut V
 /// write to a guarded block anywhere waits for. A stretch of values the
 /// card changed in some bytes and not others (floats whose high byte
 /// stays) is a run every few bytes ([`STORED`] counts them). The bytes
-/// stored.
-fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+/// stored; the runs not wholly stored (title memory not writable there,
+/// `crate::host::write_mapped`) are added to `failed`, in order (larp #5122).
+fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut Vec<(usize, usize)>) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
     };
+    let mut stored = 0;
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+                stored += n;
+            } else {
+                failed.push((a, n));
+            }
         }
     });
-    let stored: usize = runs.iter().map(|&(_, n)| n).sum();
     #[cfg(feature = "diagnostics")]
     for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
+}
+
+/// A relay's reference (`held`, the stretch of the copy's reference that
+/// starts at offset `from` of the merged stretch) takes what the card wrote
+/// (`now`), except where a run of the merge could not be stored (`failed`,
+/// offsets in the merged stretch, in order): there it keeps what it held,
+/// so the card's bytes still differ from it and the next merge that looks
+/// at the piece stores them again (larp #5122). Once the range is done
+/// with, a PC copy's snapshot goes, and bytes still not stored are lost.
+///
+/// The cost where title memory stays unwritable (decommitted under us):
+/// every later relay of the range stores those runs again, through the
+/// store's 64 KiB and then 4 KiB pieces, for as long as the range is
+/// relayed (logged for the first few, counted after: `race`).
+fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize)]) {
+    let end = from + held.len();
+    let mut at = from;
+    for &(a, n) in failed {
+        let (a, b) = (a.max(from), (a + n).min(end));
+        if a >= b {
+            continue;
+        }
+        if at < a {
+            held[at - from..a - from].copy_from_slice(&now[at - from..a - from]);
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        held[at - from..].copy_from_slice(&now[at - from..]);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,
@@ -860,6 +895,15 @@ fn keep_in(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, cap: Option<usize>) -> Vec<Vec<u
 
 const NOT_WATCHED: u8 = 2;
 
+/// How many copies turned out not write-watched since the start: a bundle of
+/// the heap pass's refreshes (`crate::bulkrefresh`) made before a change is
+/// made again.
+static UNWATCHED_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unwatched_gen() -> u64 {
+    UNWATCHED_GEN.load(Ordering::Relaxed)
+}
+
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
@@ -972,7 +1016,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = (crate::cpus::logical() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::set_thread_priority(1);
@@ -1607,6 +1651,13 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// How many copies went.
 pub(crate) fn let_go_idle() -> usize {
     const IDLE_FRAMES: u64 = 4;
+    // An empty sweep asks nothing; the memory questions are asked before the
+    // map's lock, not under it (other threads take it to hand copies out).
+    // Port of larpcity larp 0c0e7088 (#6291), GPL-3.0.
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return 0;
+    }
+    let idle_ms = crate::host::cache_idle_ms(crate::host::available_physical_ram(), crate::cardmem::figures());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1614,10 +1665,6 @@ pub(crate) fn let_go_idle() -> usize {
         if map.is_empty() {
             return 0;
         }
-        let idle_ms = crate::host::cache_idle_ms(
-            crate::host::available_physical_ram(),
-            crate::cardmem::figures(),
-        );
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -1797,6 +1844,11 @@ impl Shadow {
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
+    /// `start + len`: where the copy's memory ends (the clamp of an ask).
+    pub(crate) fn end(&self) -> u64 {
+        self.start + self.len
     }
 
     /// The copy's own number (see the field).
@@ -2548,8 +2600,10 @@ impl Shadow {
                 let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
-                // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                // Only the runs the GPU changed ([`merge_piece`]). The last
+                // landing of the range: a run not stored stays in the copy
+                // alone, as where title memory is not there to read.
+                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -2642,8 +2696,12 @@ impl Shadow {
         }
         let mut runs = Vec::new();
         merge_piece(now, held, title, 0, &mut runs);
-        held.copy_from_slice(now);
-        store_runs(start + at, title, &runs)
+        // The snapshot takes the card's bytes only where they reached title
+        // memory ([`take_stored`]), as it does not where it could not be read.
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        take_stored(held, now, 0, &failed);
+        stored
     }
 
     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted
@@ -3029,6 +3087,7 @@ impl Shadow {
                     continue;
                 }
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                UNWATCHED_GEN.fetch_add(1, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
             bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
@@ -3115,6 +3174,7 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                UNWATCHED_GEN.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -3158,7 +3218,10 @@ impl Shadow {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to
+                    // A page with taken bytes in it was copied without them: it stays stale.
+                    && !(reset_copy_fix() && crate::regions::touches_taken(page * PAGE, PAGE))
+                {
                     *at = now;
                 }
                 run.get_or_insert(page);
@@ -3181,11 +3244,15 @@ impl Shadow {
         if from < to {
             crate::regions::read(from, to);
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        let mut bytes = 0;
+        for (a, b) in copy_runs(from, to) {
+            // SAFETY: inside the mapping (`a` and `b` are within the buffer).
+            let at = unsafe { self.data.add(a - start) };
+            crate::host::copy_mapped(at, a as *const u8, b - a, false);
+            bytes += b - a;
+        }
         self.card_changed(from - start, to - start);
-        to - from
+        bytes
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -3362,7 +3429,8 @@ impl Shadow {
             let mut runs = Vec::new();
             merge_piece(gpu, old, title, 0, &mut runs);
             old.copy_from_slice(title);
-            written = store_runs(start + at, title, &runs);
+            // The last landing: a run not stored stays in the copy alone.
+            written = store_runs(start + at, title, &runs, &mut Vec::new());
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
@@ -3425,21 +3493,32 @@ impl Shadow {
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let mut runs = Vec::new();
-        for (a, b) in outside(at, at + n, skip) {
+        let parts = outside(at, at + n, skip);
+        for &(a, b) in &parts {
             let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
-            held[a..b].copy_from_slice(&gpu[a..b]);
-        }
-        if !mapped && !runs.is_empty() {
-            let id = self.id;
-            race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
         }
         if !mapped {
+            // Title memory that is not mapped: the CPU's side keeps what
+            // the card wrote, as before; `title` is scratch then.
+            for &(a, b) in &parts {
+                held[a - at..b - at].copy_from_slice(&gpu[a - at..b - at]);
+            }
+            if !runs.is_empty() {
+                let id = self.id;
+                race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
+            }
             return 0;
         }
-        store_runs(start + at, title, &runs)
+        // The CPU's side takes the card's bytes only where they reached
+        // title memory ([`take_stored`], larp #5122).
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        for &(a, b) in &parts {
+            let (a, b) = (a - at, b - at);
+            take_stored(&mut held[a..b], &gpu[a..b], a, &failed);
+        }
+        stored
     }
 }
 
@@ -4378,22 +4457,73 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A committed buffer of `bytes` zeros in `pool`, named `what`: what nothing writes
+/// and a shader reads in place of a view the title did not give. Its GPU
+/// address and the buffer, or `None` if it could not be made.
+fn zeros_of(bytes: u64, pool: crate::hostmem::Pool, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
+/// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
+/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
+/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+/// Before, one failure under memory pressure was kept for the process, and every later draw
+/// that needed zeros was dropped. Port of larpcity larp c0c3d19b (#6324), GPL-3.0.
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Ordering::Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Ordering::Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB, that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and the most a constant buffer view
+/// can reach. Made at the first ask that can ([`kept_once`]). Its GPU
+/// address, or `None` if this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+/// The bytes of a table the shaders index by a view heap slot
+/// (`larp_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for each of
+/// the [`larp_shader::emit::SLOT_STRIDES_COUNT`] slots a shader can name.
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes, made at the first ask that can
+/// ([`kept_once`]): what a shader that picks buffers by view heap slot reads when no view
+/// heap is bound, for the stride and the shift of every slot it can name (a root view has no
+/// size, so a shorter buffer is read past its end). Its GPU address, or `None` if this ask
+/// could not make it. Port of larpcity larp c0c3d19b (#6324), GPL-3.0.
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(HEAP_TABLE_BYTES, crate::hostmem::Pool::Bind, "zeros for the tables of a view heap that is not set")
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -5801,5 +5931,159 @@ mod ahead_tests {
         let after = count();
         assert_eq!(after[AheadWhy::Made as usize] - before[AheadWhy::Made as usize], 0, "made");
         assert_eq!(after[AheadWhy::Outside as usize] - before[AheadWhy::Outside as usize], 2, "asks outside buffers");
+    }
+}
+
+/// `LARP_RESET_COPY_FIX=1`: a refresh of a host copy of title memory never
+/// reads bytes inside a buffer the GPU owns ([`copy_runs`]). Off by default.
+fn reset_copy_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RESET_COPY_FIX").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "LARP_RESET_COPY_FIX: refreshes of host copies skip taken buffers (=1 on)");
+        on
+    })
+}
+
+/// The parts of title memory `[from, to)` a refresh of a host copy reads.
+fn copy_runs(from: usize, to: usize) -> Vec<(usize, usize)> {
+    copy_runs_by(from, to, reset_copy_fix())
+}
+
+fn copy_runs_by(from: usize, to: usize, fix: bool) -> Vec<(usize, usize)> {
+    if from >= to {
+        Vec::new()
+    } else if fix {
+        crate::regions::outside_taken(from, to)
+    } else {
+        vec![(from, to)]
+    }
+}
+
+#[cfg(test)]
+mod reset_copy_tests {
+    use super::copy_runs_by;
+
+    /// A host copy of title memory made before the title's frame reset
+    /// (here `[0x7a00_0000, +0x2e000)`) lies partly over a buffer the GPU
+    /// took after the reset (`0x7a01_3f00 + 0x2a300`): its refresh must not
+    /// read title memory inside the taken buffer, which the GPU owns.
+    #[test]
+    fn refresh_of_an_old_copy_skips_a_buffer_taken_over_it() {
+        let (from, to) = (0x7a00_0000usize, 0x7a00_0000usize + 188_416);
+        let (taken, len) = (0x7a01_3f00usize, 0x2a300usize);
+        // Before the take: the whole range is read.
+        assert_eq!(copy_runs_by(from, to, true), vec![(from, to)]);
+        assert!(crate::regions::take(taken, len));
+        let runs = copy_runs_by(from, to, true);
+        assert_eq!(runs, vec![(from, taken)], "only the part before the taken buffer");
+        // Off: as before.
+        assert_eq!(copy_runs_by(from, to, false), vec![(from, to)]);
+        // A taken buffer inside the range splits it; one released is read again.
+        let (inner, inner_len) = (0x7a40_1000usize, 0x2000usize);
+        assert!(crate::regions::take(inner, inner_len));
+        assert_eq!(
+            copy_runs_by(0x7a40_0000, 0x7a40_4000, true),
+            vec![(0x7a40_0000, inner), (inner + inner_len, 0x7a40_4000)]
+        );
+        assert!(crate::regions::untake(inner));
+        assert_eq!(copy_runs_by(0x7a40_0000, 0x7a40_4000, true), vec![(0x7a40_0000, 0x7a40_4000)]);
+        assert!(crate::regions::untake(taken));
+        assert_eq!(copy_runs_by(from, to, true), vec![(from, to)]);
+    }
+}
+
+#[cfg(test)]
+mod relay_store_tests {
+    use super::take_stored;
+
+    /// larp #5122: a relay's reference takes the card's bytes where their run
+    /// was stored and keeps its own where it was not, also for a part that
+    /// starts inside the merged stretch or cuts a failed run.
+    #[test]
+    fn a_reference_keeps_its_bytes_where_the_store_failed() {
+        let now: Vec<u8> = (0..32).map(|i| 100 + i).collect();
+        let mut held = vec![0u8; 32];
+        take_stored(&mut held, &now, 0, &[(4, 4), (20, 2)]);
+        for (i, &b) in held.iter().enumerate() {
+            let failed = (4..8).contains(&i) || (20..22).contains(&i);
+            assert_eq!(b, if failed { 0 } else { now[i] }, "byte {i}");
+        }
+        // A part of the stretch from offset 6 on (offsets 6..16).
+        let mut held = vec![0u8; 10];
+        take_stored(&mut held, &now[6..16], 6, &[(4, 4), (14, 8)]);
+        assert_eq!(held, [0, 0, 108, 109, 110, 111, 112, 113, 0, 0]);
+        // Nothing failed: the whole of it.
+        let mut held = vec![0u8; 32];
+        take_stored(&mut held, &now, 0, &[]);
+        assert_eq!(held, now);
+    }
+
+    /// A store into memory that cannot be written says so, and what lies
+    /// outside the piece that failed still lands (which `take_stored` rests
+    /// on); one into our own memory says it is whole.
+    #[test]
+    fn a_store_into_memory_not_there_is_reported() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let bytes = [7u8; 64];
+        // SAFETY: memory of the test's own, reserved and then committed in part.
+        unsafe {
+            let region = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!region.is_null());
+            assert!(!VirtualAlloc(region, 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let at = region.cast::<u8>();
+            assert!(crate::host::write_mapped(at, bytes.as_ptr(), 64));
+            assert_eq!(std::slice::from_raw_parts(at, 64), &bytes);
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &[0u8; 32]);
+            assert!(!crate::host::write_mapped(at.add(0x1000 - 32), bytes.as_ptr(), 64));
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &bytes[..32]);
+            assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
+            assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod kept_once_tests {
+    use super::*;
+
+    /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
+    /// is kept, and no later ask makes again. From larpcity larp c0c3d19b (#6324).
+    #[test]
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, value: Option<u32>| {
+            kept_once(&cell, &failed, frame, || {
+                makes += 1;
+                value
+            })
+            .copied()
+        };
+        assert_eq!(ask(5, None), None);
+        assert_eq!(ask(5, Some(7)), None);
+        assert_eq!(ask(6, None), None);
+        assert_eq!(ask(6, Some(7)), None);
+        assert_eq!(ask(8, Some(7)), Some(7));
+        assert_eq!(ask(8, Some(9)), Some(7));
+        assert_eq!(ask(9, None), Some(7));
+        assert_eq!(makes, 3);
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        assert_eq!(kept_once(&cell, &failed, 0, || None::<u32>), None);
+        assert_eq!(kept_once(&cell, &failed, 0, || Some(1)), None);
+        assert_eq!(kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
+    }
+
+    /// The buffer of zeros standing for a heap table holds the dword of
+    /// every index a shader can name, which the 64 KiB buffer does not.
+    #[test]
+    fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
+        let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        assert!((last + 1) * 4 <= HEAP_TABLE_BYTES);
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
     }
 }

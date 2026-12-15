@@ -53,6 +53,14 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // The AMD compiler guard's SEH frame (`src/pipeline/compiler_guard.rs`), in plain C apart
+    // from the allocator's C++ (port of vodka ad61e45, GPL-3.0).
+    println!("cargo:rerun-if-changed=seh");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        cc::Build::new().file("seh/seh_guard.c").compile("larp_seh_guard");
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let stamp = out.join("d3d12ma.digest");
     let ndebug = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();

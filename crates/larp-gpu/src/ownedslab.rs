@@ -379,7 +379,24 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
+    #[cfg(test)]
     fn place(&mut self, size: u64, bound: Bound, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        let mut gone = None;
+        self.place_letting_go(size, bound, make, &mut gone)
+    }
+
+    /// [`Slabs::place`], with the heap placed in before, if it was let go, put in `gone` for the
+    /// caller to drop once the lock is let go: it may be the last reference to the heap, and its
+    /// release waits in the driver while other placements wait on the lock. The heap made is
+    /// counted kept only once its placement is certain. Port of larpcity larp 134918fa (#6276),
+    /// GPL-3.0.
+    fn place_letting_go(
+        &mut self,
+        size: u64,
+        bound: Bound,
+        make: impl FnOnce() -> Option<H>,
+        gone: &mut Option<H>,
+    ) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
@@ -397,15 +414,16 @@ impl<H: Clone> Slabs<H> {
             };
             return Some((n.heap.clone(), at, placed));
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now; the heap after the lock.
+        *gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, bound) {
             return None;
         }
         let heap = make()?;
+        let (at, end) = fit(0, bytes)?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book::new(counts));
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -436,10 +454,16 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, OWNED, || make("host copies of memory the GPU owns"))
+    let mut gone = None;
+    let placed = SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_letting_go(
+        size,
+        OWNED,
+        || make("host copies of memory the GPU owns"),
+        &mut gone,
+    );
+    // After the lock: the heap let go may be released here.
+    drop(gone);
+    placed
 }
 
 static OBJECT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -457,7 +481,12 @@ pub(crate) fn place_object(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let make_one = || make("host copies of buffer objects");
     let mut slabs = OBJECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
     if !reuse() {
-        return slabs.place(size, bound, make_one);
+        let mut gone = None;
+        let placed = slabs.place_letting_go(size, bound, make_one, &mut gone);
+        // After the lock: the heap let go may be released here.
+        drop(slabs);
+        drop(gone);
+        return placed;
     }
     let placed = slabs.place_reusing(size, bound, make_one);
     static LINE_AT: AtomicU64 = AtomicU64::new(0);

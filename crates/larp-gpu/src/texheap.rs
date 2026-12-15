@@ -112,11 +112,20 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// Whether the pools take the small heaps ([`SMALL_BLOCK`]): a small card, or one with under
+/// 4 GiB of its budget free when the first texture is made. A 10-12 GiB card that starts
+/// crowded saw its budget fall below 10 GiB while streaming (11,175 -> 9,864 MB with 10,195 MB
+/// in use), with the large heaps already chosen for the run. Port of vodka ad61e45 (#871),
+/// GPL-3.0.
+fn crowded_at_start(budget: u64, used: u64) -> bool {
+    crate::cardmem::small_system(budget) || budget.saturating_sub(used) < 4 << 30
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let asked = std::env::var("LARP_TEXHEAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-            let small = host.video_memory().is_some_and(|[budget, ..]| crate::cardmem::small_system(budget));
+            let small = host.video_memory().is_some_and(|[budget, used, ..]| crowded_at_start(budget, used));
             let size = match asked {
                 Some(mb) if (4..=256).contains(&mb) => mb << 20,
                 _ if small => SMALL_BLOCK,
@@ -299,4 +308,20 @@ pub(crate) fn sort_for_relocation() {
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
     // SAFETY: the allocator is live.
     unsafe { larp_d3d12ma_sort(allocator.0) };
+}
+
+#[cfg(test)]
+mod crowded_tests {
+    use super::crowded_at_start;
+
+    #[test]
+    fn crowded_cards_take_the_small_heaps() {
+        const GIB: u64 = 1 << 30;
+        // A 16 GB card with room: the large heaps.
+        assert!(!crowded_at_start(15 * GIB, 2 * GIB));
+        // A 12 GB card that starts with 8.5 GiB in use: the small heaps.
+        assert!(crowded_at_start(11 * GIB, 8 * GIB + GIB / 2));
+        // An 8 GB card: always small.
+        assert!(crowded_at_start(7 * GIB, 0));
+    }
 }

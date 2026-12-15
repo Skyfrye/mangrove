@@ -57,8 +57,16 @@
 //! was stored first) leaves nothing behind.
 
 use std::collections::{BTreeMap, HashMap};
+
+/// Whether the alias pool's heaps are held at high residency priority
+/// (`LARP_RESIDENCY_ALIAS_POOL=0`: the default priority).
+fn alias_pool_high() -> bool {
+    static HIGH: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_RESIDENCY_ALIAS_POOL").as_deref() != Ok("0"));
+    *HIGH
+}
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -201,6 +209,68 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
+}
+
+/// `LARP_ALIAS_INIT` (on; `=0` off): each texture placed in the pool's heap
+/// is initialised once, by a barrier from the undefined layout to the one
+/// it was made in with the discard flag, on the graphics queue ahead of the
+/// first submission after it was made ([`to_init`], `crate::host`
+/// `pool_init_send`). D3D12 asks it of a placed texture before its first
+/// use (a target or depth texture is cleared, discarded or copied into
+/// whole first); a committed one comes ready. The title, whose pool memory
+/// on the console needs nothing of the sort, takes a render target into use
+/// at its first frames with no discard.
+///
+/// Only a pool that shares memory has members placed in a heap
+/// (`crate::cardmem::share_pool`: a budget under 10 GiB, or
+/// `LARP_ALIAS_SHARE=1`); with room, [`place`] places nothing, [`to_init`]
+/// is never called and a submission looks at one flag ([`TO_INIT_ANY`]).
+///
+/// Port of ka1qux/clancy-larp 6944a2dd + 848fdc1f (`CLANCY_ALIAS_INIT`, on
+/// there), GPL-3.0. Their evidence, RX 7800 XT at an 8 GB budget: the device
+/// lost at the world's first frames in 12 of 62 runs without it, 0 of 25
+/// with it, frame times alike, the debug layer clean.
+///
+/// shortcut: host copies are made at a texture's first use, so a member
+/// made late (an effect first turned on) is discarded ahead of the whole
+/// submission, not at its own first command: a member it shares pages with
+/// whose last read is in an earlier list of that same submission would read
+/// discarded memory there (one frame). As clancy-larp has it.
+pub(crate) fn init_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_ALIAS_INIT").as_deref().map(str::trim) != Ok("0");
+        if !on {
+            tracing::info!("alias pool: members placed in its heap are not initialised ahead of their first use (LARP_ALIAS_INIT=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Textures placed in the pool's heap and not initialised yet, with the
+/// host layout each was made in ([`init_on`]).
+static TO_INIT: Mutex<Vec<(ID3D12Resource, u32)>> = Mutex::new(Vec::new());
+
+/// Whether [`TO_INIT`] holds any (set and cleared under its lock): a
+/// submission with none, every one on a card with room, takes no lock.
+static TO_INIT_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Texture `texture`, just placed in the pool's heap in host layout
+/// `layout`, is initialised ahead of the next submission ([`init_on`]).
+pub(crate) fn to_init(texture: &ID3D12Resource, layout: u32) {
+    let mut all = TO_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((texture.clone(), layout));
+    TO_INIT_ANY.store(true, Release);
+}
+
+/// The textures [`to_init`] gave since the last call.
+pub(crate) fn take_to_init() -> Vec<(ID3D12Resource, u32)> {
+    if !TO_INIT_ANY.load(Acquire) {
+        return Vec::new();
+    }
+    let mut all = TO_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    TO_INIT_ANY.store(false, Relaxed);
+    std::mem::take(&mut *all)
 }
 
 /// Private data GUID storing the `u64` alias-pool placement generation on
@@ -521,6 +591,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        // The title's render targets live here: at the default priority
+        // Windows moves this heap to the PC's memory first once the card
+        // passes its budget, and every frame then reads its targets over
+        // the bus (a tester's 8 GB laptop went from 46 to 190 ms a frame,
+        // build 35). As vodka (skuza-oss/vodka 79a6612, GPL-3.0) keeps it:
+        // high, what is cold goes first. `LARP_RESIDENCY_ALIAS_POOL=0`
+        // leaves it at the default.
+        if alias_pool_high() {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -550,7 +630,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
-fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
+pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
@@ -602,4 +682,38 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+    };
+
+    fn texture(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Flags: flags, ..Default::default() }
+    }
+
+    /// On a host whose heaps hold one kind, a member with the render target
+    /// flag added to its unordered access goes to the targets' heap
+    /// (`crate::barriers::clearable`).
+    #[test]
+    fn a_member_with_the_render_target_flag_goes_to_the_targets_heap() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(kind(&texture(unordered)), 1);
+        assert_eq!(kind(&texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0))), 0);
+        assert_eq!(kind(&buffer_desc(1 << 16)), 2);
+    }
+
+    /// The pool places a copy only where the description it is asked for has
+    /// the flags of the member's, so the flag added to one must be added to
+    /// the other.
+    #[test]
+    fn the_flags_of_a_description_tell_two_members_apart() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let flagged = texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0));
+        assert!(same(&flagged, &flagged));
+        assert!(!same(&flagged, &texture(unordered)));
+    }
 }

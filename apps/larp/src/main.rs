@@ -3,26 +3,62 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// `println!` and `eprintln!` for this crate that drop a line they cannot
+/// write: the standard ones panic when the write fails (a closed pipe, a
+/// full disk: "os error 112"), and most lines are said from hooks the title
+/// calls, which cannot unwind, so that panic ended the game. Defined before
+/// the modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.) Port of
+/// larpcity larp e59310e2 (#2755), GPL-3.0, written over `writeln!` here.
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stdout().lock(), $($line)*);
+    }};
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 mod agility;
 mod autoset;
+mod bench;
+mod builds;
 mod census;
+mod compile;
 mod copyback;
 mod corpus;
+mod first_person_fov;
 mod heap_events;
+mod history;
 mod hooks;
 mod inspect;
+mod menyoo;
 mod mips;
 mod mods;
+mod once;
 mod pc_icons;
 mod pcscan;
 mod pcsetup;
 mod pieces;
 mod play;
+mod prepare;
 mod run;
+mod sessions;
 mod shader;
+mod shader_diff;
 mod subrender;
 mod summary;
 mod translate;
+mod ui;
+mod ui_logic;
 mod weather;
 
 use std::path::PathBuf;
@@ -49,9 +85,67 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// The player's launcher (also with no command, a double-click): asks whether the game runs
-    /// as an Xbox Series X or S (remembered on request; Shift at the start asks again), finds the
-    /// game, sets the layer up from options.ini beside the program and starts `run` (`play.rs`).
+    /// Shows the launcher window for a test: PLAY closes it, nothing is started.
+    #[command(hide = true)]
+    LauncherWindow,
+    /// Draws the launcher window into a PNG (nothing is shown or started): the look check.
+    #[command(hide = true)]
+    LauncherPreview {
+        /// The PNG to write.
+        out: PathBuf,
+    },
+    /// Renders the launcher window (`ui/`) at 1400x860 into a PNG: `launcher-shot classic play out.png`.
+    #[command(hide = true)]
+    LauncherShot {
+        /// classic, showcase, dashboard or library.
+        design: String,
+        /// play, mods, saves, settings, controls, controls-controller, log, crash, reshade, builds, survey,
+        /// changelog, update or dialog; `page:step,step` does steps on the page (`mods:reshade`, `saves:window`).
+        page: String,
+        out: PathBuf,
+    },
+    /// Writes the program's icon file from the launcher's own mark (`apps/larp/mangrove.ico`, which
+    /// `build.rs` embeds as the exe's icon).
+    #[command(hide = true)]
+    MarkIcon {
+        /// The logo's PNG (`apps/larp/art/mangrove-logo.png`).
+        png: PathBuf,
+        /// The .ico to write.
+        out: PathBuf,
+    },
+    /// Prints this program's build stamp (`build 34 (e0b6e2d)`), as `summary.rs` and the launcher's
+    /// Builds page name it.
+    Version,
+    /// The launcher's "compile shaders" (`prepare.rs`): every pipeline the game's earlier starts
+    /// recorded, made for its blob as the game's start makes it, with no window. Run as the game's
+    /// program with the game's switches (`LARP_CACHE_DIR` ...).
+    #[command(hide = true)]
+    PrepareShaders {
+        /// Ends early (what was written kept) once this file exists.
+        #[arg(long, value_name = "FILE")]
+        stop: Option<PathBuf>,
+        /// Ends early once this process (the launcher) is gone.
+        #[arg(long, value_name = "PID")]
+        parent: Option<u32>,
+        /// Only says how many it would make.
+        #[arg(long)]
+        count: bool,
+    },
+    /// The builds of Mangrove on this PC (the launcher's folder, its siblings, added folders,
+    /// zips in Downloads) with the play numbers per build from the history (`builds.rs`,
+    /// `history.rs`); with --releases, GitHub's too.
+    Builds {
+        /// The game's folder (else options.ini's, else a look for it).
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Also list the releases on GitHub (needs the network).
+        #[arg(long)]
+        releases: bool,
+    },
+    /// The player's launcher (also with no command, a double-click): a window (or, without one,
+    /// dialogs) asks whether the game runs as an Xbox Series X or S (remembered on request; Shift
+    /// at the start asks again), finds the game, sets the layer up from options.ini beside the
+    /// program and starts `run` (`play.rs`, `launcher.rs`).
     Play {
         /// As an Xbox Series S, without asking.
         #[arg(long, conflicts_with = "series_x")]
@@ -129,6 +223,14 @@ enum Command {
     Corpus {
         #[command(subcommand)]
         op: corpus::Op,
+    },
+    /// Proves a changed translation computes what the old one did: runs two translations of
+    /// the same programs (switch sets, builds, or a replacement HLSL) on random inputs on the
+    /// WARP software device (never the real card) and compares every output
+    /// (`shader_diff`).
+    ShaderDiff {
+        #[command(subcommand)]
+        op: shader_diff::Op,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -288,9 +390,17 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // VIctory's names of the paths, as the VIrage benchmark sets them (user 12-13): taken where
+    // ours are unset. SAFETY: the first thing the process does, before any other thread.
+    for name in ["GAME_DIR", "DATA_DIR", "CACHE_DIR"] {
+        if let (Ok(v), Err(_)) = (std::env::var(format!("VICTORY_{name}")), std::env::var(format!("LARP_{name}"))) {
+            unsafe { std::env::set_var(format!("LARP_{name}"), v) };
+        }
+    }
     // Before any command reads the replacements (`run`, `translate`, the pipelines' names).
     larp_gpu::shader_replace::set_embedded(SHADER_REPLACE);
     larp_core::logging::init();
+    larp_gpu::allocator_setup();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -298,6 +408,16 @@ fn main() -> Result<()> {
         return play::run(play::Args::default());
     };
     match command {
+        Command::LauncherWindow => play::launcher_test_window(),
+        Command::MarkIcon { png, out } => ui::mark::write_ico(&png, &out).map_err(anyhow::Error::msg),
+        Command::LauncherPreview { out } => play::launcher_preview(&out),
+        Command::LauncherShot { design, page, out } => ui::shot::render_png(&design, &page, &out, &play::shot_game_dir()).map_err(anyhow::Error::msg),
+        Command::Version => {
+            println!("{}", summary::build_stamp());
+            Ok(())
+        }
+        Command::PrepareShaders { stop, parent, count } => prepare::command(stop, parent, count),
+        Command::Builds { game, releases } => builds::command(game, releases),
         Command::Play {
             series_s,
             series_x,
@@ -345,6 +465,7 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Corpus { op } => corpus::command(op),
+        Command::ShaderDiff { op } => shader_diff::command(op),
         Command::Run {
             exe,
             unimplemented,
@@ -356,10 +477,13 @@ fn main() -> Result<()> {
             title_args,
         } => {
             larp_loader::dump_stacks_on_schedule();
-            // Native mods from the folder `LARP_MODS_DIR` names (none
-            // unless set), before the title is mapped and started.
+            // `LARP_MODS_DIR` is not read (one line says so; the
+            // Mangrove folder's mods\ load in `run.rs` after Mangrove's
+            // hooks). Then Menyoo DX12 when the launcher installed it
+            // (`menyoo.rs`): before the title is mapped and any device is made.
             if execute {
                 mods::load_mods();
+                menyoo::load();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }

@@ -158,14 +158,24 @@ pub fn set(mode: Mode) {
 /// (`eDLSSGStatusFailReflexNotDetectedAtRuntime`, "sl.reflex must be
 /// enabled and active"): with the mode off by default since 12-09, a
 /// tester's frame generation reported that status on two frames of three
-/// (12-10).
+/// (12-10). On too while Reflex 2 Frame Warp runs (`crate::framewarp`):
+/// NVIDIA's Frame Warp needs the low latency mode on.
 fn wanted() -> u8 {
     let asked = WANTED.load(Relaxed);
-    if asked == Mode::Off as u8 && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)) {
-        Mode::On as u8
-    } else {
-        asked
+    if asked != Mode::Off as u8 {
+        return asked;
     }
+    if matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)) {
+        return Mode::On as u8;
+    }
+    if crate::framewarp::wants_reflex() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("reflex: on for Reflex 2 Frame Warp, which needs it (the menu's NVIDIA Reflex is off; said once)");
+        }
+        return Mode::On as u8;
+    }
+    asked
 }
 
 /// For the settings menu: how the mode stands now.
@@ -209,6 +219,14 @@ fn api() -> Option<Backend> {
 /// The frame the present being made carries (0: none), for its constants
 /// (`crate::dlssfg`, with Streamline).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start (for `crate::flipstat`, whose line is info where the
+/// layer's own debug line is not built): presents with a tick's frame number
+/// and with one of their own, built frames the render thread did not begin,
+/// posted ones the submit thread did not, calls refused. Read, not reset.
+pub(crate) fn marker_counts() -> [u64; 5] {
+    [&OF_A_TICK, &OF_THEIR_OWN, &NOT_BEGUN, &NOT_RUN, &REFUSED].map(|c| c.load(Relaxed))
+}
 
 pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)

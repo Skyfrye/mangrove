@@ -31,6 +31,63 @@ pub(crate) fn opt_shadow_cache() -> bool {
     env_bool(&ON, "LARP_OPT_SHADOW_CACHE", "expanded lock-free TLS shadow cache")
 }
 
+/// A draw's look at a title slot already made from the record it reads, without the
+/// heap's `made` lock (vodka 43d60e8; `crate::descriptor::host`).
+#[inline]
+pub(crate) fn made_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MADE_FAST", "lock-free look at made view slots for draws")
+}
+
+/// A list's fills of table constant views at its close checked once over the span their
+/// sources lie in, not per fill (larpcity ce8bda10; `crate::fillclose`).
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn fill_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FILL_BATCH", "batched region checks of table constant fills at a list's close")
+}
+
+/// A submission's helper lists for the graphics queue (texture events, mip handles, heap
+/// compaction, readback objects' bytes) sent in one `ExecuteCommandLists` instead of one
+/// call each (vodka 0208882; `crate::host`).
+#[inline]
+pub(crate) fn coalesce_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COALESCE_SENDS", "helper lists of a submission sent in one ExecuteCommandLists")
+}
+
+/// `LARP_RECORD_PRIORITY`: 1 (the default: unset or anything but `0`/`off`/`ab`) raises the
+/// title's recording threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s
+/// `recording_priority`); 2 (`ab`) switches that at every frame-rate line, for a measurement in
+/// one run; 0 (`0` or `off`) leaves them as the title made them. Read at the first reset of a
+/// title list. Port of larpcity larp 79a3a467 (#6004), GPL-3.0, on by default here.
+pub(crate) fn record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let mode = record_priority_mode(std::env::var_os("LARP_RECORD_PRIORITY").as_deref());
+        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_RECORD_PRIORITY, 0 off, 2 ab)");
+        mode
+    })
+}
+
+/// [`record_priority`]'s mode, read once.
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`record_priority`]'s mode if it has been read (at the first reset of a title list), else 0,
+/// without reading it: a report line asks this before the title has recorded anything.
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
+/// The mode a value of `LARP_RECORD_PRIORITY` asks for ([`record_priority`]).
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        _ if !flag_on(value) => 0,
+        _ => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -44,4 +101,31 @@ mod tests {
         assert!(!flag_on(Some(OsStr::new("0 "))));
         assert!(!flag_on(Some(OsStr::new("OFF"))));
     }
+
+    #[test]
+    fn record_priority_defaults_on_turns_off_with_zero_and_ab_alternates() {
+        use super::record_priority_mode as mode;
+        assert_eq!(mode(None), 1);
+        assert_eq!(mode(Some(OsStr::new("1"))), 1);
+        assert_eq!(mode(Some(OsStr::new("0"))), 0);
+        assert_eq!(mode(Some(OsStr::new("off "))), 0);
+        assert_eq!(mode(Some(OsStr::new("ab"))), 2);
+        assert_eq!(mode(Some(OsStr::new(" AB"))), 2);
+    }
+}
+
+/// Shared texture upload arenas: a cut short of room takes a spare arena or waits for the one
+/// being made instead of making its own (`crate::texevents`, `LARP_UPLOAD_ARENA_SHARED`, on;
+/// `=0` off). Port of vodka a3afc7a, GPL-3.0.
+pub(crate) fn upload_arena_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
+}
+
+/// The next texture upload arena made ahead on a thread of its own once a quarter of the
+/// current one is cut (`LARP_UPLOAD_ARENA_AHEAD`, on; `=0` off). Port of vodka a3afc7a,
+/// GPL-3.0.
+pub(crate) fn upload_arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "texture upload arenas made ahead")
 }

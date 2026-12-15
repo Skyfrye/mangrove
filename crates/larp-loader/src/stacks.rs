@@ -86,9 +86,16 @@ unsafe extern "system" {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    stacks_lines(|l| eprintln!("{l}"));
+}
+
+/// [`dump_stacks`]'s lines, one at a time to `line` (so a fault part way
+/// loses none before it): for a caller that also keeps them, as the crash
+/// report does after a crash's record (`crash.rs`, `stacks_after`).
+pub(crate) fn stacks_lines(mut line: impl FnMut(String)) {
     // SAFETY: plain queries.
     let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcess()) };
-    eprintln!("larp: stacks of this process's threads follow");
+    line("larp: stacks of this process's threads follow".to_owned());
     let mut threads = Vec::new();
     let mut last: HANDLE = std::ptr::null_mut();
     loop {
@@ -119,16 +126,16 @@ pub fn dump_stacks() {
         }
         last = next;
     }
-    eprintln!("larp: stacks of {} threads", threads.len());
+    line(format!("larp: stacks of {} threads", threads.len()));
     for (id, thread) in threads {
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        line(format!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
-        );
+        ));
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            line(format!("    #{i:<2} {}", locate(pc as usize)));
         }
         // SAFETY: opened by `NtGetNextThread` above, kept until here.
         unsafe { CloseHandle(thread) };

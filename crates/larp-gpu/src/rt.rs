@@ -298,7 +298,7 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -890,6 +890,11 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The title's build flags of its full build (without `PERFORM_UPDATE`), and the layout of
+    /// its geometries or instances ([`geom_signature`]): an update in place must match both
+    /// ([`update_compatible`], larp #5464).
+    build_flags: u32,
+    geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -1065,8 +1070,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
+    let (at, (table, offsets, buffers, leases, spans, ranges)) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1074,32 +1078,78 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let live = m
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone(), s.span.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
+        // Built from the map directly, in the order of the title addresses,
+        // each shared buffer held once.
+        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let items = m.iter().flat_map(|m| m.iter()).filter(|(_, s)| !s.top).map(|(&a, s)| {
+            (a, s.gpu, &s.resource, s.range.as_ref(), s.lease.as_ref(), s.span.as_ref())
+        });
+        (at, live_parts(items, count, |r: &Arc<Range>| r.at as u32, |b: &ID3D12Resource| b.as_raw() as usize))
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
     live
+}
+
+/// The parts of a [`Live`] from the bottom levels in the order of their title addresses
+/// (address, GPU address, buffer, slab range, lease, span): the address table, the ranges'
+/// offsets ([`NONE`] without one), each buffer once by `buffer_key` (a slab or the arena's
+/// block holds many bottom levels: one reference each, not one per bottom level), and the
+/// leases, spans and ranges there are. Port of larpcity larp 559c45bc (#6124), GPL-3.0.
+#[allow(clippy::type_complexity)]
+fn live_parts<'a, B: Clone + 'a, R: Clone + 'a, L: Clone + 'a, S: Clone + 'a>(
+    items: impl IntoIterator<Item = (u64, u64, &'a B, Option<&'a R>, Option<&'a L>, Option<&'a S>)>,
+    count: usize,
+    offset: impl Fn(&R) -> u32,
+    buffer_key: impl Fn(&B) -> usize,
+) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>) {
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    let mut buffers = Vec::new();
+    let mut held = crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
+    let (mut leases, mut spans, mut ranges) = (Vec::new(), Vec::new(), Vec::with_capacity(count));
+    for (address, gpu, buffer, range, lease, span) in items {
+        table.extend_from_slice(&[address, gpu]);
+        offsets.push(range.map_or(NONE, &offset));
+        if held.insert(buffer_key(buffer)) {
+            buffers.push(buffer.clone());
+        }
+        ranges.extend(range.cloned());
+        leases.extend(lease.cloned());
+        spans.extend(span.cloned());
+    }
+    (table, offsets, buffers, leases, spans, ranges)
+}
+
+#[cfg(test)]
+mod live_parts_tests {
+    use super::{NONE, live_parts};
+
+    #[test]
+    fn a_shared_slab_is_held_once_and_no_range_is_dropped() {
+        let (slab, other) = (7u8, 9u8);
+        let ranges = [10u8, 20];
+        let lease = 5u8;
+        let items = [
+            (0x10, 0x110, &slab, Some(&ranges[0]), None, None::<&u8>),
+            (0x20, 0x220, &slab, Some(&ranges[1]), None, None),
+            (0x30, 0x330, &other, None, Some(&lease), None),
+        ];
+        let (table, offsets, buffers, leases, spans, ranges) =
+            live_parts(items, 3, |r: &u8| u32::from(*r), |b: &u8| usize::from(*b));
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        assert_eq!(offsets, [10, 20, NONE]);
+        assert_eq!(buffers, [7, 9]);
+        assert_eq!(leases, [5]);
+        assert!(spans.is_empty());
+        assert_eq!(ranges, [10, 20]);
+    }
 }
 
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
@@ -1230,6 +1280,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    // (a trace: ordered against structure writes on the other host queue, larp #5507)
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -1252,9 +1304,75 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // On AMD (`LARP_DROP_UNBUILT_RT`): a top level in the title's structure memory whose first
+    // build has not been recorded yet drops the dispatch until it has been, instead of binding
+    // the empty one. With a cold driver cache the title's first builds are recorded seconds
+    // after the first dispatches that trace them, and on AMD a program tracing the empty top
+    // level there never ended (device removed 0x887A0006). An address outside that memory
+    // still gets the empty one. Port of vodka ad61e45 (from vodka-rdna 48c2cb4), GPL-3.0.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at - gpu < block.width)
+}
+
+/// `LARP_DROP_UNBUILT_RT`: dispatches over structures nothing has built yet are dropped
+/// ([`structure`], [`walks_unbuilt`]). On by default on AMD hosts only, where such traces ran
+/// without end; other hosts bind the empty top level as before.
+pub(crate) fn drop_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        drop_unbuilt_for(larp_shader::emit::host_is_amd(), std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref())
+    })
+}
+
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    /// vodka ad61e45's test: on for AMD by default, `0`/`1` override.
+    #[test]
+    fn unbuilt_rt_guard_defaults_to_radeon_only() {
+        assert!(super::drop_unbuilt_for(true, None));
+        assert!(!super::drop_unbuilt_for(false, None));
+        assert!(!super::drop_unbuilt_for(true, Some(" OFF ")));
+        assert!(super::drop_unbuilt_for(false, Some("1")));
+        assert!(!super::drop_unbuilt_for(false, Some("invalid")));
+    }
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
+        );
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1866,6 +1984,8 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    // (a trace: ordered against structure writes on the other host queue, larp #5507)
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -1980,8 +2100,15 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// False: the dispatch is dropped ([`drop_unbuilt`], AMD by default): its walks read node
+/// memory no build writes in the console's layout, and on AMD such a walk can run without end
+/// (device removed 0x887A0006 in 6d7fe7745ab9c6d8). Its effect is lost either way.
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2000,6 +2127,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -2027,8 +2155,9 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap,
+    /// the buffer's bytes).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2094,8 +2223,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
+            // (only a structure the update can stand on, [`update_compatible`]: else the full build
+            // [`record_jobs`] makes of it must fit the title's range, larp #5464)
+            let geom_sig = job_signature(&job);
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    map_read()
+                        .as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .filter(|s| update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, geom_sig))
+                        .map(|s| s.size)
+                })
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2429,6 +2567,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2466,6 +2605,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        // (ordered against traces and builds on the other host queue, larp #5507)
+        l.note_rt_write();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
@@ -2505,6 +2646,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                build_flags,
+                geom_sig,
                 holds,
                 range,
                 ranges,
@@ -2599,8 +2742,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -2904,7 +3047,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
-/// corner swap), the quantised positions to decode for it: (host address and bias of the
+/// corner swap, bytes copied), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
@@ -2914,7 +3057,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -2988,12 +3131,14 @@ fn geometry(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
+            // The bytes copied, which [`DECODE`] reads no further than.
+            let ib_bytes = u32::try_from(len).ok().filter(|&n| n <= u32::MAX - 16).ok_or(Refusal::Unreadable)?;
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3152,11 +3297,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -3309,15 +3455,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map_read()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            // buffer and address, its range of a slab, and the build flags and geometry layout
+            // it was built with): the map is not locked over the host's calls below.
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig)
+            });
             let mut flags = job.flags;
+            let geom_sig = job_signature(job);
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            // An update in place only of a structure of the same level built to take updates with
+            // the same flags and geometry layout; else a full build (larp #5464: an update over a
+            // structure of another layout removes the device).
+            if update
+                && !mapped
+                    .as_ref()
+                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+            {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3454,6 +3607,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                     holds,
                     range,
                     ranges,
@@ -3557,6 +3712,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    // (ordered against traces and builds on the other host queue, larp #5507)
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3894,6 +4051,58 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
+/// Whether a structure `(top, updatable, build_flags, geom_sig)` can be updated in place by a
+/// build with `flags` (`PERFORM_UPDATE` set) and geometry layout `geom_sig`: D3D12 asks an
+/// update for the source's level, `ALLOW_UPDATE` on it, the same build flags but
+/// `PERFORM_UPDATE`, and the same geometry count, types, flags, formats, counts and transform
+/// presence (a top level: the same instance count). Ported from larpcity #5464.
+#[inline]
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// [`geom_signature`] of a job, the same before and after its transforms are placed
+/// ([`place_transforms`] sets the addresses of the geometries [`Job::transforms`] names).
+fn job_signature(job: &Job) -> u64 {
+    geom_signature(job.top, job.count, &job.geometries, |g| job.transforms.iter().any(|t| t.0 == g))
+}
+
+/// The layout of a build's geometries (a bottom level) or its instance count (a top level), for
+/// [`update_compatible`]: addresses are left out, they may move between a build and an update.
+/// `placed(g)`: geometry `g` has a transform still to be placed (its address 0 yet).
+fn geom_signature(
+    top: bool,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    placed: impl Fn(usize) -> bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for (g, d) in geometries.iter().enumerate() {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: a triangle description.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0 || placed(g)).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: a description of boxes.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3929,7 +4138,8 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -4003,8 +4213,13 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
+///
+/// Bad data makes a degenerate triangle (0 0 0), never a read past the buffer or an index past
+/// the vertices (larp #2004): a header whose records or triangle dwords run past the
+/// `ib_bytes` copied, a triangle naming a block past the records, a corner past the copy, or
+/// an index not below the geometry's `vertex_count`.
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -4012,17 +4227,23 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint block = tri >> 21;
+    if (block >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * block);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint last = 2u * (base + max(c0, max(c1, c2)));
+    uint stream = ib_bytes - at;
+    if (stream < 4u || (last & ~3u) > stream - 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -4031,8 +4252,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4061,7 +4287,9 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// floats) at -16. A vertex is two dwords d0, d1 at the stride's step: a = d0 bits 31:8, b = d1
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
-/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2). A vertex with a component that is
+/// NaN, infinite or past 1e10 in size is written as NaN in all three, which makes its triangles
+/// inactive in the build rather than huge (larp #2004).
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
@@ -4077,7 +4305,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    // 0x501502F9 is 1e10; past it come the infinities and NaNs.
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -5341,5 +5575,105 @@ mod triangles_tests {
         assert!(made.is_ok(), "TRIANGLES did not compile: {made:?}");
         // SAFETY: a blob D3DCompile returned.
         assert!(unsafe { code.expect("the program").GetBufferSize() } > 0);
+    }
+}
+
+/// The packed-index and quantised-position passes with their bounds (larp #2004) still compile
+/// (cs_5_1, no device needed), and each pass's root takes the constants it reads.
+#[cfg(test)]
+mod meshlet_bounds_tests {
+    use super::{D3DCompile, DECODE, DECODE_ROOT, ID3DBlob, PCSTR, POSITIONS, POSITIONS_ROOT, s};
+
+    #[test]
+    fn decode_and_positions_compile() {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+            let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+            // SAFETY: a static source; the entry and target are literals.
+            let made = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(made.is_ok(), "{name} did not compile: {made:?}");
+            // SAFETY: a blob D3DCompile returned.
+            assert!(unsafe { code.expect("the program").GetBufferSize() } > 0);
+        }
+        let constants = |src: &str| src.split_once('{').unwrap().1.split_once('}').unwrap().0.matches("uint ").count();
+        assert_eq!(constants(DECODE) as u32, DECODE_ROOT.constants);
+        assert_eq!(constants(POSITIONS) as u32, POSITIONS_ROOT.constants);
+    }
+}
+
+#[cfg(test)]
+mod update_compatible_tests {
+    use super::*;
+
+    /// larp #5464: an update in place only over a structure of the same level, built to take
+    /// updates, with the same flags and geometry layout.
+    #[test]
+    fn update_compatible_rejects_flag_and_geometry_mismatches() {
+        let tri = |vertices, indices, index_format, transform, flags| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: flags,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: index_format,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices,
+                    VertexCount: vertices,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        let opaque = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        let base = [tri(100, 300, DXGI_FORMAT_R16_UINT, 0, opaque)];
+        let none = |_: usize| false;
+        let sig = geom_signature(false, 1, &base, none);
+        // ALLOW_UPDATE | PREFER_FAST_TRACE
+        let existing = (false, true, 0x05, sig);
+
+        // The same flags with PERFORM_UPDATE.
+        assert!(update_compatible(existing, false, 0x25, sig));
+        // Moved buffers (addresses are not in the signature).
+        let mut moved = base;
+        moved[0].Anonymous.Triangles.IndexBuffer = 0x1234_0000;
+        assert!(update_compatible(existing, false, 0x25, geom_signature(false, 1, &moved, none)));
+        // Other build flags (PREFER_FAST_BUILD for PREFER_FAST_TRACE).
+        assert!(!update_compatible(existing, false, 0x29, sig));
+        // Another level, or a structure built without ALLOW_UPDATE.
+        assert!(!update_compatible(existing, true, 0x25, sig));
+        assert!(!update_compatible((false, false, 0x05, sig), false, 0x25, sig));
+        // Counts, formats, flags or transform presence changed.
+        for other in [
+            [tri(101, 300, DXGI_FORMAT_R16_UINT, 0, opaque)],
+            [tri(100, 303, DXGI_FORMAT_R16_UINT, 0, opaque)],
+            [tri(100, 300, DXGI_FORMAT_R32_UINT, 0, opaque)],
+            [tri(100, 300, DXGI_FORMAT_R16_UINT, 0x1000, opaque)],
+            [tri(100, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE)],
+        ] {
+            assert!(!update_compatible(existing, false, 0x25, geom_signature(false, 1, &other, none)));
+        }
+        // Another geometry count.
+        let two = [base[0], base[0]];
+        assert!(!update_compatible(existing, false, 0x25, geom_signature(false, 2, &two, none)));
+        // A top level with another instance count.
+        let (ten, eleven) = (geom_signature(true, 10, &[], none), geom_signature(true, 11, &[], none));
+        // A transform still to be placed counts as present.
+        let placed = [tri(100, 300, DXGI_FORMAT_R16_UINT, 0x1000, opaque)];
+        assert_eq!(geom_signature(false, 1, &base, |g| g == 0), geom_signature(false, 1, &placed, none));
+        assert!(update_compatible((true, true, 0x01, ten), true, 0x21, ten));
+        assert!(!update_compatible((true, true, 0x01, ten), true, 0x21, eleven));
     }
 }

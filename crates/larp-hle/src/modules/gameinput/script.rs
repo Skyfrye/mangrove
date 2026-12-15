@@ -356,6 +356,11 @@ impl Source for Scripted {
     }
 }
 
+/// When the process was created (for `super::vkeys`).
+pub(super) fn started() -> Instant {
+    process_start()
+}
+
 /// When the process was created; the script's seconds count from it.
 fn process_start() -> Instant {
     use std::time::{SystemTime, UNIX_EPOCH};

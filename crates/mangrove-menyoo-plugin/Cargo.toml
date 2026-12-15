@@ -1,0 +1,26 @@
+[package]
+name = "mangrove-menyoo-plugin"
+description = "Mangrove's Menyoo DX12 plugin \"Story characters\": Lucia or Jason plays as any of the 312 story characters, through the Protagonist Swap engine in the game's program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The engine and roster it drives are the Protagonist Swap mod's (Sweet-Victory, GPL-3.0-or-later);
+# the plugin SDK it is built against is Menyoo DX12's (joeplenty, MIT, vendored in third-party/).
+license = "GPL-3.0-or-later"
+publish.workspace = true
+
+[lib]
+# The DLL Menyoo loads from menyooStuff\plugins\ (the launcher copies it there); the rlib for the tests.
+name = "mangrove_story_characters"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+menyoo-plugin-sdk.workspace = true
+# The table's layout and constants only (`api::SwapTable`): the calls go to the game's own engine.
+larp-protagonist-swap.workspace = true
+# The mod switches' table (`mangrove_mods_api::ModsTable`): the trainer's Mods submenu calls the game's own store.
+mangrove-mods-api.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[lints]
+workspace = true

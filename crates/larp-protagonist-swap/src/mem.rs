@@ -28,6 +28,17 @@ pub fn u32(address: usize) -> Option<u32> {
     bytes(address, &mut b).then(|| u32::from_le_bytes(b))
 }
 
+/// Writes `value` at `address` in our own process; false when the place cannot be written (a
+/// write that fails instead of faulting).
+pub fn write_u32(address: usize, value: u32) -> bool {
+    let mut done = 0usize;
+    // SAFETY: a write within our own process, of four bytes of ours.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(GetCurrentProcess(), address as *const c_void, std::ptr::addr_of!(value).cast(), 4, &mut done) != 0
+            && done == 4
+    }
+}
+
 pub fn u64(address: usize) -> Option<u64> {
     let mut b = [0; 8];
     bytes(address, &mut b).then(|| u64::from_le_bytes(b))

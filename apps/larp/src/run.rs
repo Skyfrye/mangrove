@@ -18,9 +18,16 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // `LARP_CPU_EMULATE=<n>` (off by default): the process on its first `n`
+    // logical processors, a smaller CPU, before anything here starts a thread.
+    larp_gpu::cpus::emulate_at_start();
     dpi_aware();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    // One game at a time: a second copy brings the first to the front and ends (`once`).
+    if execute && crate::once::game_should_end() {
+        return Ok(());
+    }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -45,6 +52,7 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -66,6 +74,8 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // Where Reflex 2 Frame Warp looks for NVIDIA's library first (`larp_gpu::framewarp`).
+    larp_gpu::framewarp::set_game_dir(title_dir);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -150,6 +160,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::tint_lookup_exit(&hash, image.base());
+    crate::hooks::stream_for_output(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -157,6 +168,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // SAFETY: the mapped title image `hash` names, before the title runs.
+    unsafe { crate::first_person_fov::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -165,6 +178,8 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    // The line on Reflex 2 Frame Warp's library, said by NGX's set-up where it ran.
+    larp_gpu::framewarp::log_discovery();
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
@@ -182,9 +197,16 @@ pub fn run(
     crate::weather::install(&hash, image.base());
     // `LARP_BENCH`: the bench's native table and its tick hook (on the title's PLAYER_PED_ID).
     // SAFETY: the mapped title image, before any title code runs; `install` checks the bytes it changes.
+    // The money menu runs its queued action on that same tick (the game's script thread).
+    if !std::env::var("LARP_MONEY_MENU").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        larp_hle::bench::want_tick();
+    }
     unsafe { larp_hle::bench::install(image.base()) };
     // Last of the hooks: it checks that no other hook stands at its places.
     crate::hooks::protagonist_swap(image.base());
+    crate::hooks::money_menu(image.base());
+    // The Mangrove folder's mods\ (`crate::mods`): after Mangrove's own hooks, before title code.
+    crate::mods::load_folder_mods();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -196,6 +218,9 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Host DLLs a benchmark brings (VIrage's ScriptHook VI), told about the mapped title before
+    // its code runs.
+    load_host_dlls(image.base(), u64::from(image.info().size_of_image), exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -253,6 +278,12 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    // The title's own upscaler is in use with the upscaler off and while the
+    // settings pick it at a frame reset, so its sizes are hooked whatever is
+    // asked at the start (larpcity larp acbe232e).
+    if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) {
+        crate::hooks::own_upscaler_sizes(image.base(), &mode);
+    }
     if !dlss::wanted() {
         return Ok(());
     }
@@ -527,5 +558,85 @@ fn dpi_aware() {
         println!("dpi            not set (the process already has its awareness)");
     } else {
         println!("dpi            per-monitor aware: windows and the screen in their own pixels");
+    }
+}
+
+/// `VICTORY_LOAD_DLLS` / `LARP_LOAD_DLLS` = `<path>;<path>`: each host DLL is loaded and its
+/// `victory_on_title_mapped(&TitleInfo)` export called, if it has one, before any title code
+/// runs (VIctory's interface, as ScriptHook VI's `load_host_dlls.patch` has it; the VIrage
+/// benchmark brings ScriptHook VI this way, user 12-13). A DLL that fails to load, has no such
+/// export or returns nonzero is logged and skipped; the title runs on.
+fn load_host_dlls(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    let Some(list) = ["LARP_LOAD_DLLS", "VICTORY_LOAD_DLLS"].iter().find_map(|n| std::env::var(n).ok()) else {
+        return;
+    };
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    // Kept for the whole run: the DLL may hold on to the path.
+    let exe_w: &'static [u16] = Vec::leak(wide(exe.as_os_str()));
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let path_w = wide(std::ffi::OsStr::new(path));
+        // SAFETY: a NUL-terminated path; the module stays loaded for the run.
+        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!("host dll {path}: not loaded ({})", std::io::Error::last_os_error());
+            continue;
+        }
+        // SAFETY: a NUL-terminated name and a loaded module.
+        let Some(entry) = (unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) }) else {
+            tracing::warn!("host dll {path}: loaded, no victory_on_title_mapped export");
+            continue;
+        };
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: the export's documented signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 = unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        tracing::info!("host dll {path}: victory_on_title_mapped returned {rc}");
+    }
+}
+
+/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }

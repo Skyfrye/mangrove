@@ -1293,6 +1293,8 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1324,6 +1326,10 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// A title object of the alias pool the title gave back at a frame
+    /// reset, whose host copy was let go then ([`reset_let_go`]): none is
+    /// made again (its memory is the title's no more; a view of it is null).
+    let_go: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1688,6 +1694,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !r.host.let_go.load(std::sync::atomic::Ordering::Relaxed)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1786,6 +1793,145 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
     (migrated, migrated_bytes)
 }
 
+/// `LARP_RESET_LET_GO` (on; `=0` off): at the title's frame reset the host
+/// copies of the alias pool's objects are let go at once ([`reset_let_go`]).
+pub(crate) fn reset_let_go_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_RESET_LET_GO").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "frame reset: the old alias pool's host copies let go as the reset begins, not when the title releases \
+             its objects frames later (LARP_RESET_LET_GO=0 keeps them until then)"
+        );
+        on
+    });
+    *ON
+}
+
+/// The host textures [`reset_let_go`] took from the old pool's objects,
+/// kept (a reference each, so no other resource takes their address) until
+/// the submitting thread has made null the host view slots that still show
+/// them ([`reset_let_go_sweep`]), and the bytes they hold.
+static RESET_LET_GO: std::sync::Mutex<(Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>, u64, usize)> =
+    std::sync::Mutex::new((Vec::new(), 0, 0));
+/// [`RESET_LET_GO`] holds something: a submission looks at this flag only.
+static RESET_LET_GO_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's frame reset begins (`crate::dlss::resetting`, its callback
+/// that sets the output and render size, the first thing it makes again):
+/// by then it has given its alias pool back, and every object at an address
+/// in the pool is one of the old pool's, which no frame after the reset
+/// names. Their host copies (the title's render targets, depth and
+/// unordered textures, 5 GB of the card at 1440p with every quality at
+/// ultra) are let go now: retired, freed when the submissions running now
+/// have finished.
+///
+/// Without this the old set lived on until the title released its objects
+/// and the view slots that showed them were handed out again, frames after
+/// the new set's host copies were made at its first frame: the card held
+/// both. A run on a 16 GB card (sw47, 12-14) went from 5.9 GB of texture
+/// objects to 10.9 GB at each reset, the card's use to 17.2-18.8 GB of a
+/// 15.2 GB budget, and the frames to 440-930 ms; and the frames stayed 3x
+/// slower after the old set was gone.
+///
+/// The title's objects are marked ([`Hosted::let_go`]): none gets a host copy
+/// again, so a view slot made from an old record (a table a draw binds whole)
+/// does not bring the old set back; it is null. A texture made for views
+/// placed in the pool's memory ([`PLACED_TEXTURES`], kept for the run) gets
+/// one again at its next use. Textures whose contents come from title
+/// memory ([`Hosted::evented`]) are left as they are.
+pub(crate) fn reset_let_go() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !reset_let_go_on() || crate::regions::pool_ranges().is_empty() {
+        return;
+    }
+    let mut taken: Vec<Made> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under the
+            // lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            let Backing::Address(address) = r.backing else { continue };
+            if r.desc.dimension == BUFFER
+                || r.host.evented.load(Relaxed)
+                || crate::regions::pool_range_of(address as usize).is_none()
+            {
+                continue;
+            }
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(copy) = made.take() else { continue };
+            // The title's own objects end with the pool. A texture made for
+            // views placed in its memory is kept for the run, by address and
+            // description, and found again if the next pool lies there: it
+            // gets a host copy at its next use. (Only objects a frame drew
+            // with are marked: at the start, should the reset's callbacks
+            // run with a pool in place, none has a host copy yet.)
+            if !r.host.placed.load(Relaxed) {
+                r.host.let_go.store(true, Relaxed);
+            }
+            taken.push(copy);
+        }
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let mut g = RESET_LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+    for (host, twin) in taken {
+        g.1 += host.bytes;
+        g.2 += 1;
+        g.0.push(host.texture.clone());
+        if let Some(twin) = &twin {
+            g.0.push(twin.colour.texture.clone());
+            g.1 += twin.colour.bytes;
+            if let Some(plane) = &twin.plane {
+                g.0.push(plane.texture.clone());
+                g.1 += plane.bytes;
+            }
+            if let Some(through) = &twin.through {
+                g.0.push(through.clone());
+            }
+        }
+        // A running submission may still read them.
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+    }
+    RESET_LET_GO_ANY.store(true, Relaxed);
+}
+
+/// What [`reset_let_go`] took, on the submitting thread before a
+/// submission: the host view slots that still show one of those textures
+/// are made null (each slot keeps its resource until it is made again), and
+/// the references kept here are retired. Said once a reset.
+pub(crate) fn reset_let_go_sweep() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !RESET_LET_GO_ANY.swap(false, Relaxed) {
+        return;
+    }
+    let (textures, bytes, copies) = std::mem::take(&mut *RESET_LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
+    if textures.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let raw: std::collections::HashSet<usize> = {
+        use windows::core::Interface;
+        textures.iter().map(|t| t.as_raw() as usize).collect()
+    };
+    let slots = crate::descriptor::unmake_keeping(&raw);
+    for t in textures {
+        crate::host::retire(t);
+    }
+    tracing::info!(
+        "frame reset: the old alias pool's host copies let go as it began: {copies} textures, {} MB; {slots} host view \
+         slots that still showed them made null in {:.1} ms (LARP_RESET_LET_GO=0 keeps them until the title releases \
+         its objects)",
+        bytes >> 20,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
 #[cfg(test)]
 mod alias_migration_tests {
     #[test]
@@ -1814,7 +1960,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make || r.host.refused.load(Relaxed) || r.host.let_go.load(Relaxed) {
             return None;
         }
         let clear = r
@@ -2154,6 +2300,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2191,6 +2338,12 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -2465,6 +2618,27 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// The host description `d` ([`host_desc`]) of a texture in the alias pool,
+/// with the render target flag added where `rule` (flags, format, samples)
+/// takes it ([`crate::barriers::clearable`]): its zeros are then made by a
+/// clear instead of a copy. [`host_desc`] itself stays as it is, as it also
+/// describes textures outside the pool, and a texture is made with this
+/// description only where the pool places it ([`host_texture`]): the member
+/// the pool lays out ([`create_at_address`]) and the copy placed for it must
+/// agree on the flags (`crate::poolheap` compares them).
+fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool) -> ResourceDesc {
+    const TARGET: u32 = 1;
+    if rule(d.flags, d.format, d.sample_count) {
+        d.flags |= TARGET;
+    }
+    d
+}
+
+/// [`clearable_desc_with`] by the host's own rule.
+fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
+    clearable_desc_with(d, crate::barriers::clearable)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2561,7 +2735,31 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
+    // In the pool the copy is made with the render target flag where the
+    // rule gives it ([`clearable_desc`]), as the member was laid out. Where
+    // the pool gives it no place, the copy is made as ever, without the
+    // flag, and is given its zeros by a copy; so is one the pool's heap
+    // refuses below.
+    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let pool_plain = if flagged {
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
+    } else {
+        plain
+    };
+    let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
+    // A read-only texture (no target, depth or unordered flag: 0x7) committed
+    // not resident and handed to the paging queue, the host queues waiting for
+    // it (`crate::asyncres`, `LARP_ASYNC_RESIDENT=1`, off by default; vodka
+    // a3afc7a).
+    let heap_flags = std::cell::Cell::new(if d.flags & 0x7 == 0 {
+        crate::asyncres::texture_heap_flag(&host.device)
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    });
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2574,7 +2772,7 @@ fn host_texture(
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
@@ -2584,6 +2782,11 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *placement) => {
                     pooled.set(true);
+                    // Discarded ahead of the next submission, in the layout
+                    // it was made in (`LARP_ALIAS_INIT`).
+                    if crate::poolheap::init_on() {
+                        crate::poolheap::to_init(&t, state);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2601,6 +2804,16 @@ fn host_texture(
                 }
             }
         }
+        // A render target NVIDIA's driver takes three times the size of when committed: in a heap
+        // of its own (larpcity larp ffd9efe9).
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) = crate::placedrt::make(host, &device, &plain, &desc1, state, clear, casts) {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2608,7 +2821,7 @@ fn host_texture(
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags.get(),
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2620,6 +2833,10 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts);
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !matches!(made, Ok(Some(_))) {
+        heap_flags.set(D3D12_HEAP_FLAG_NONE);
+        made = make(&casts);
+    }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2635,13 +2852,41 @@ fn host_texture(
         casts.clear();
         made = make(&casts);
     }
+    // Not resident: to the paging queue before anything else sees it; if that
+    // is refused, made again resident, as before. (Placed ones keep their
+    // heap's residency.)
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE {
+        let placed = pooled.get() || {
+            let h = own_heap.take();
+            let placed = h.is_some();
+            own_heap.set(h);
+            placed
+        };
+        if !placed
+            && let Ok(Some(t)) = &made
+            && !crate::asyncres::enqueue(&host.device, t)
+        {
+            drop(made);
+            heap_flags.set(D3D12_HEAP_FLAG_NONE);
+            made = make(&casts);
+        }
+    }
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it, and takes its residency priority.)
+                let own_heap = own_heap.take();
+                match &own_heap {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
+                    match &own_heap {
+                        Some(h) => crate::residency::set_heap(&host.device, h, priority),
+                        None => crate::residency::set_resource(&host.device, &t, priority),
+                    }
                 }
             }
             name(&t, !casts.is_empty());
@@ -2804,6 +3049,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            let_go: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
@@ -3109,7 +3355,9 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            // (With the flag [`host_texture`] adds to the copy placed in the
+            // pool: the layout is made for that description.)
+            let d = clearable_desc(host_desc(&desc));
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -3922,5 +4170,47 @@ mod targets_at_tests {
         assert_eq!(newest_by(&at, |t| t == 10), Some((10, false)));
         assert_eq!(newest_by(&at, |_| false), None);
         assert_eq!(newest_by::<usize>(&[], |_| true), None);
+    }
+}
+
+#[cfg(test)]
+mod clearable_desc_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// Where the rule takes a texture the render target flag is added and
+    /// nothing else changes; where it does not, the description is as it was.
+    #[test]
+    fn the_flag_is_added_only_where_the_rule_takes_the_texture() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let taken = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(taken.flags, TARGET | UNORDERED);
+        let expected = ResourceDesc { flags: TARGET | UNORDERED, ..desc(UNORDERED) };
+        assert_eq!(format!("{taken:?}"), format!("{expected:?}"));
+        let left = clearable_desc_with(desc(UNORDERED), |_, _, _| false);
+        assert_eq!(format!("{left:?}"), format!("{:?}", desc(UNORDERED)));
+        // The rule is given the description's flags, format and samples.
+        let seen = std::cell::Cell::new(None);
+        clearable_desc_with(desc(UNORDERED), |flags, format, samples| {
+            seen.set(Some((flags, format, samples)));
+            false
+        });
+        assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
     }
 }

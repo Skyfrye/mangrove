@@ -54,15 +54,32 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to `resume`.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    thunk(before, replaced, resume, false)
+}
+
+/// As [`before_thunk`]. With `aligned`, the stack pointer is aligned for the call of `before`
+/// and put back after it: for a place in the middle of a routine, where the stack stands 8 off
+/// what the plain thunk assumes (it is right only at a routine's first instruction and at a
+/// call site).
+fn thunk(before: usize, replaced: &[u8], resume: usize, aligned: bool) -> Vec<u8> {
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
     c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
     c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
+    if aligned {
+        c.extend([0x48, 0x89, 0xE0]); // mov rax, rsp
+        c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        c.extend([0x48, 0x83, 0xEC, 0x30]); // sub rsp, 0x30
+        c.extend([0x48, 0x89, 0x44, 0x24, 0x28]); // mov [rsp+0x28], rax
+    }
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
+    if aligned {
+        c.extend([0x48, 0x8B, 0x64, 0x24, 0x28]); // mov rsp, [rsp+0x28]
+    }
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
@@ -180,6 +197,23 @@ pub fn hook_entry(entry: usize, prologue: &[u8], before: Before, what: &'static 
     Ok(Patch { at: entry, expected: prologue.to_vec(), new: jump, what })
 }
 
+/// As [`hook_entry`], for a place in the middle of a routine: `bytes` are the whole,
+/// position-independent instructions standing at `place` (at least 5 bytes, nothing jumping
+/// into them past the first). `before` sees the registers as they are there; the address of
+/// `Regs::ret` is the stack pointer at the place (`ret` itself is the word standing there, not
+/// a return address).
+pub fn hook_mid(place: usize, bytes: &[u8], before: Before, what: &'static str) -> Result<Patch, String> {
+    let mut found = vec![0u8; bytes.len()];
+    if bytes.len() < 5 || !crate::mem::bytes(place, &mut found) || found != bytes {
+        return Err(format!("{what}: bytes at {place:#x} are {found:02x?}, expected {bytes:02x?}"));
+    }
+    let code = self::place(place, &thunk(before as usize, bytes, place + bytes.len(), true))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(place + 5, code)?);
+    jump.resize(bytes.len(), 0x90);
+    Ok(Patch { at: place, expected: bytes.to_vec(), new: jump, what })
+}
+
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
@@ -209,12 +243,14 @@ pub fn write_live(patches: &[Patch]) -> Result<(), String> {
                 }
             }
         }
-        let mut result = Ok(());
+        // Nothing is allocated while the threads are held: a failure is kept as two fixed texts
+        // and made into a message after they run again.
+        let mut failed: Option<(&'static str, &'static str, usize)> = None;
         if !inside {
             for p in patches {
                 // SAFETY: the game's mapped code; all other threads are suspended.
-                if let Err(e) = unsafe { write_code(p) } {
-                    result = Err(e);
+                if let Err(why) = unsafe { write_code(p) } {
+                    failed = Some((p.what, why, p.at));
                     break;
                 }
             }
@@ -228,7 +264,10 @@ pub fn write_live(patches: &[Patch]) -> Result<(), String> {
             unsafe { CloseHandle(h) };
         }
         if !inside {
-            return result;
+            return match failed {
+                Some((what, why, at)) => Err(format!("{what}: {why} (at {at:#x})")),
+                None => Ok(()),
+            };
         }
         std::thread::sleep(std::time::Duration::from_millis(5 + attempt));
     }
@@ -236,15 +275,15 @@ pub fn write_live(patches: &[Patch]) -> Result<(), String> {
 }
 
 /// Writes one patch if the bytes are still the expected ones. No allocation.
-unsafe fn write_code(p: &Patch) -> Result<(), String> {
+unsafe fn write_code(p: &Patch) -> Result<(), &'static str> {
     let here = unsafe { std::slice::from_raw_parts(p.at as *const u8, p.expected.len()) };
     if here != p.expected.as_slice() {
-        return Err(format!("{}: the bytes at {:#x} changed before they were written", p.what, p.at));
+        return Err("the bytes changed before they were written");
     }
     let mut old = 0;
     // SAFETY: the game's code range of this patch.
     if unsafe { VirtualProtect(p.at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        return Err(format!("{}: VirtualProtect failed", p.what));
+        return Err("VirtualProtect failed");
     }
     // SAFETY: writable now; every other thread is suspended and none is inside these bytes.
     unsafe {

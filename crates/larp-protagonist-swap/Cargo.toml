@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
-description = "The Protagonist Swap mod (alpha 1.3, Sweet-Victory) built into larp: Lucia or Jason plays as a side character, F5 menu"
+description = "The Protagonist Swap mod (alpha 2.2, Sweet-Victory) built into larp: Lucia or Jason plays as any story character, F5 menu (key can be changed)"
 
 [dependencies]
 windows-sys = { workspace = true, features = [

@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -58,13 +58,62 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] (and [`GI_ULTRA`]) for a program's GFX10 code as stored, on this
+/// host, in the tables' order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let gi = gi_ultra_rules();
     CODE.iter()
+        .filter(move |r| !(gi && (r.len, r.fnv, r.from) == ALPHA_SPARSE))
+        .chain(GI_ULTRA.iter().filter(move |_| gi))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
+/// The reflections at `global_illumination_quality` ultra, traced at the screen's resolution
+/// (the console traces them at half only): the temporal resolves' cache of texels in LDS made
+/// to hold what a group then reads, and the spatial filters' stores and tiles made to cover the
+/// screen. Without them, dark lines every 8 pixels and the right and lower halves of the
+/// screen never filtered. Port of vodka ad61e45 (VODKA #902, from larpcity larp #5225),
+/// GPL-3.0; the comments with the entries say how.
+const GI_ULTRA: &[Code] = include!("by_hash/gi_ultra.rs");
+
+/// `LARP_GI_ULTRA_RULES=0`: leaves out [`GI_ULTRA`] and [`LDS_BYTES`], and takes this layer's
+/// earlier rule for TemporalResolve1_Alpha again ([`ALPHA_SPARSE`]). On by default. The filters'
+/// rule runs a group over up to four passes of its tile (a loop the title's code lacks).
+/// Not one of [`crate::SWITCHES`]: the entries, in or out, are in the programs' own keys
+/// ([`rules_for`]), and no other program's translation reads them.
+fn gi_ultra_rules() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GI_ULTRA_RULES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// (length, FNV-1a, start) of the [`CODE`] rule that took TemporalResolve1_Alpha
+/// (34992f2b65a789a5) to its sparse case at full resolution, so that its 8 x 8 cache held what
+/// a group read: [`GI_ULTRA`] widens the cache instead, and the full-resolution samples stay.
+const ALPHA_SPARSE: (usize, u64, usize) = (9728, 0x4a91_3b36_d8c4_f41d, 0x170);
+
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as [`CODE`]: the allocation in bytes. Port of vodka ad61e45, GPL-3.0.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    if !gi_ultra_rules() {
+        return None;
+    }
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS bytes a compute program is given: the header's, or [`LDS_BYTES`]' for its code
+/// as stored. Only codes of a listed length are hashed.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -357,6 +406,16 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
+/// console's own is not measured), so the host reads the texel that grid rounds to at an edge
+/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
+/// what reading the texel before them breaks.
+///
+/// Ported from larpcity/larp #4426 (659cc5b1; commits 332aebdd and ac74f011 by aptenstudio):
+/// the idea and the program's hash.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -376,6 +435,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -393,6 +454,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && super::rounded_point(),
     }
 }
 
@@ -408,6 +470,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
         }) };
 }
 
@@ -477,13 +540,29 @@ fn classifier_wave_wide() -> bool {
 /// CS_RTConstantCostShadowsTileClassificationNormalCones, of [`classifier_wave_wide`].
 const CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
 
-/// `LARP_SSR_WAVE_WIDE=1`: the screen-space reflections' ray pre-passes ([`SSR_PRE_PASSES`])
-/// run whole, as the console runs them, instead of stripped (their 4x4 squares in reflections
-/// on car paint and glass). Off by default until a run here shows no hang. Not one of
+/// `LARP_SHADOW_RAYS_WAVE_WIDE=0`: leaves out the [`WHOLE`] entry of
+/// CS_TraceShadowRays_ScreenSpaceOnlyFullRes ([`SHADOW_RAYS`]), in by default (vodka ad61e45):
+/// the program then takes its half-wave form again (grainy columns and square blocks in RT
+/// local shadows). For a GPU that hangs in that pass: the whole form exchanges between the two
+/// host waves at group barriers. Not one of [`crate::SWITCHES`]: the entry, in or out, is in
+/// the program's own key ([`rules_for`]).
+fn shadow_rays_wave_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_RAYS_WAVE_WIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// CS_TraceShadowRays_ScreenSpaceOnlyFullRes, of [`shadow_rays_wave_wide`].
+const SHADOW_RAYS: u64 = 0xeb9a_057a_81d1_8c42;
+
+/// `LARP_SSR_WAVE_WIDE` (on; `=0` off): the screen-space reflections' ray pre-passes
+/// ([`SSR_PRE_PASSES`]) run whole, as the console runs them, instead of stripped (their 4x4
+/// squares in reflections on car paint and glass). On by default since 2026-12-12: no hang in
+/// 620 s on the user's save (runs ssr1, ssr2; RTX 5080), frame time unchanged; `=0` for a GPU
+/// that hangs in that pass. Not one of
 /// [`crate::SWITCHES`]: the entry, in or out, is in those programs' own keys ([`rules_for`]).
 fn ssr_wave_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SSR_WAVE_WIDE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_SSR_WAVE_WIDE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, of [`ssr_wave_wide`].
@@ -494,6 +573,9 @@ fn rule_of(h: u64) -> Option<Rule> {
         return None;
     }
     if h == CLASSIFIER && !classifier_wave_wide() {
+        return None;
+    }
+    if h == SHADOW_RAYS && !shadow_rays_wave_wide() {
         return None;
     }
     if SSR_PRE_PASSES.contains(&h) && !ssr_wave_wide() {
@@ -520,21 +602,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     };
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
+    // [`CODE`] and [`GI_ULTRA`], by the code of the program `translate` builds from
+    // (`NativeProgram::patched_code`), on this host, and [`LDS_BYTES`] by the same code
+    let mut any = super::translated_program(&c).is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -564,7 +634,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
+        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, rounded_points } =
             l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -579,6 +649,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        // (only when on, with its own marker: the keys of the programs on the other lists
+        // stay as they were)
+        if rounded_points {
+            f.u64(10);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -615,6 +690,30 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// [`rules_for`]'s part of the code rules for a program's code as stored (`len`, `fnv`):
+/// whether there is any.
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = false;
+    for rule in code_rules_for(len, fnv) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code (tag 11: 10 is the lowering lists')
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(11);
+        f.u32(bytes);
+        any = true;
+    }
+    any
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -665,8 +764,29 @@ impl Feed {
 }
 
 #[cfg(test)]
+mod reflection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sun shadow's min/max mip program gets the move in its lowering details only with the
+    /// switch on, and a program the list does not name never does.
+    #[test]
+    fn rounded_point_samples_reach_the_lowering() {
+        assert!(!ROUNDED_POINT_SAMPLES.is_empty());
+        let on = |v| crate::emit::ROUNDED_POINT_FOR_TEST.with(|c| c.set(v));
+        on(Some(true));
+        for &h in ROUNDED_POINT_SAMPLES {
+            assert!(lowering_of(h).rounded_points, "{h:016x}");
+        }
+        assert!(!lowering_of(0).rounded_points);
+        on(Some(false));
+        for &h in ROUNDED_POINT_SAMPLES {
+            assert!(!lowering_of(h).rounded_points, "{h:016x}: switch off");
+        }
+        on(None);
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
@@ -675,7 +795,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -687,6 +807,7 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -701,11 +822,11 @@ mod tests {
     }
 
     #[test]
-    fn ssr_pre_passes_are_stripped_by_default() {
-        assert!(!ssr_wave_wide());
+    fn ssr_pre_passes_run_whole_by_default() {
+        assert!(ssr_wave_wide());
         for h in SSR_PRE_PASSES {
             assert!(WHOLE.iter().any(|e| e.0 == h && e.1 == Rule::WaveWide));
-            assert_eq!(rule_of(h), None, "{h:016x} must stay stripped by default");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x} runs whole by default");
         }
     }
 

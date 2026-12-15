@@ -185,6 +185,73 @@ pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The texture streamer's choice of its scale s (`tex_stream` scales, in the
+/// job at title+0xB18F20): `cmp byte [flag], 0; je bias_path`, then
+/// `vmovss xmm0, [1.0]`, the s it takes while the flag is set.
+const STREAM_SCALE_TEST: usize = 0x00B1_8F83;
+const STREAM_SCALE_LOAD: usize = 0x00B1_8F8C;
+/// Where the streamer keeps s and s squared (two `f32`).
+const STREAM_SCALES: usize = 0x0712_883C;
+
+/// Lets the texture streamer pick texture levels for the output size where
+/// DLSS or FSR upscales (`larp_gpu::dlss` `set_stream_scale` says why): the
+/// test of the flag becomes a 9-byte no-op and the load of its 1.0 reads a
+/// float of ours instead, the output's width over the render's (1 on the
+/// title's own upscaler and before the first dispatch).
+/// Off by default: `LARP_STREAM_FOR_OUTPUT=1` turns it on. Its A/B (12-10,
+/// Series S at 1080p, the docks balcony, still camera) showed no visible
+/// difference on the near surfaces in view (already at their top level);
+/// what it changes is mid and far texture levels, not yet compared.
+/// Call before the title runs.
+pub fn stream_for_output(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    if !std::env::var("LARP_STREAM_FOR_OUTPUT").is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("hook: the texture streamer picks levels for the render size (LARP_STREAM_FOR_OUTPUT=1: the output size)");
+        larp_hle::dlss::stream_scale_at(0, base + STREAM_SCALES);
+        return;
+    }
+    let ours = match larp_loader::near_data(base + STREAM_SCALE_LOAD, 64) {
+        Ok(at) => at,
+        Err(e) => {
+            tracing::warn!("hook: the texture streamer's scale not aimed at the output: {e}");
+            return;
+        }
+    };
+    // SAFETY: a fresh page of ours.
+    unsafe { (ours as *mut f32).write(1.0) };
+    let Some((old, new)) = stream_scale_code(base, ours) else {
+        tracing::warn!("hook: the texture streamer's scale not aimed at the output: ours is out of reach");
+        return;
+    };
+    // SAFETY: verified retail build hash, and no title code runs yet; the
+    // write checks the exact stock bytes first.
+    match unsafe { larp_loader::patch(base + STREAM_SCALE_TEST, &old, &new) } {
+        Ok(()) => {
+            larp_hle::dlss::stream_scale_at(ours, base + STREAM_SCALES);
+            tracing::info!("hook: the texture streamer picks levels for the output size where DLSS or FSR upscales");
+        }
+        Err(e) => tracing::warn!("hook: the texture streamer's scale not aimed at the output: {e}"),
+    }
+}
+
+/// The stock bytes at [`STREAM_SCALE_TEST`] and ours: `cmp byte [rip+..], 0;
+/// je +10; vmovss xmm0, [rip+..]` becomes a 9-byte no-op and the load from
+/// `ours`.
+fn stream_scale_code(base: usize, ours: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let old = vec![
+        0x80, 0x3D, 0x66, 0xF8, 0x60, 0x06, 0x00, // cmp byte ptr [rip+0x660F866], 0
+        0x74, 0x0A, // je +10
+        0xC5, 0xFA, 0x10, 0x05, 0x44, 0xDF, 0x4A, 0x05, // vmovss xmm0, [rip+0x54ADF44] (1.0)
+    ];
+    let end = base + STREAM_SCALE_LOAD + 8;
+    let disp = i32::try_from(ours as i64 - end as i64).ok()?;
+    let mut new = vec![0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC5, 0xFA, 0x10, 0x05];
+    new.extend(disp.to_le_bytes());
+    Some((old, new))
+}
+
 /// A rel32 from the end of an instruction at `from_end` to `to`.
 fn rel(from_end: usize, to: usize) -> [u8; 4] {
     ((to as i64 - from_end as i64) as i32).to_le_bytes()
@@ -228,6 +295,23 @@ mod tint_tests {
         assert_eq!(lands(&cave, TINT_CAVE, 27), TINT_EXIT as i64, "jne EXIT");
         assert_eq!(lands(&cave, TINT_CAVE, 34), TINT_LOOP as i64, "jmp LOOP");
         assert_eq!(rel(TINT_STEP + 7, TINT_LOOP), [0x37, 0xFE, 0xFF, 0xFF], "the stock step's jump");
+    }
+
+    /// The streamer's patch keeps its length, its load ends where the stock
+    /// load ends (so the `jmp` after it stays), and the stock load's own
+    /// displacement aims at the title's 1.0 (title+0x5FC6ED8).
+    #[test]
+    fn stream_scale_load_reads_ours() {
+        let base = 0x1_4000_0000;
+        let ours = base - 0x1_0000;
+        let (old, new) = stream_scale_code(base, ours).unwrap();
+        assert_eq!(old.len(), 17);
+        assert_eq!(new.len(), old.len());
+        let disp = |code: &[u8]| i64::from(i32::from_le_bytes(code[13..17].try_into().unwrap()));
+        let end = (base + STREAM_SCALE_LOAD + 8) as i64;
+        assert_eq!(end + disp(&new), ours as i64);
+        assert_eq!(STREAM_SCALE_LOAD + 8 + disp(&old) as usize, 0x5FC_6ED8);
+        assert_eq!(STREAM_SCALE_TEST + 9, STREAM_SCALE_LOAD);
     }
 }
 
@@ -334,9 +418,33 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// (0x8000) was not enough for Series X at 3840x2160 native with every
+/// quality option at ultra: the placer (`+0x2473E20`) wanted 0x975D0000
+/// bytes and broke at `+0x2473E88` on every start.
+///
+/// Ported from larpcity/larp #4585 (c885a105, 48aa89de; gamingwithhomie).
+const ALIAS_PAGES: u32 = 0xFFFF;
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra.
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -2863,6 +2971,136 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// The title's own upscaler's render size and resolve size as they were
+/// (the render scale counts with the upscaler off). Port of larpcity larp acbe232e (#5288), GPL-3.0.
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_RESOLVE_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Whether both detours are placed: until then (or if one could not be)
+/// each passes the title's sizes through, so the render size is never
+/// changed without the resolve size.
+static OWN_BOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The render size last said (width in the high half), so that a line is
+/// written only when it changes.
+static OWN_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type OwnSize = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+
+/// In place of the title's own upscaler's (TAA2) render size: the function
+/// itself, which gives two thirds of the output whatever the render scale
+/// says, then, where the settings set the render scale, that part of the
+/// output size (`larp_gpu::dlss` `own_sizes`).
+extern "system" fn own_render_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    // SAFETY: the two results the title's function has just written, not null.
+    let title = unsafe { (width.read(), height.read()) };
+    let taken = own_sizes_if_both(out_width, out_height).map(|(render, _)| render);
+    if let Some((w, h)) = taken {
+        // SAFETY: as above.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    let (w, h) = taken.unwrap_or(title);
+    let said = (u64::from(w as u32) << 32) | u64::from(h as u32);
+    if OWN_SAID.swap(said, Ordering::Relaxed) != said {
+        tracing::info!(
+            "upscaler: the title's own renders at {w}x{h} of a {out_width}x{out_height} output ({})",
+            if taken.is_some() {
+                format!("the render scale set; the title's own would be {}x{}", title.0, title.1)
+            } else {
+                "the title's own scale; set the render scale to change it".to_owned()
+            }
+        );
+    }
+    result
+}
+
+/// In place of the title's own upscaler's resolve size: the function
+/// itself (two thirds of the output on a Series X), then the whole output
+/// where the settings set the render scale, as FidelityFX resolves.
+extern "system" fn own_resolve_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    if let Some((_, (w, h))) = own_sizes_if_both(out_width, out_height) {
+        // SAFETY: the two results the title's function has just written, not null.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    result
+}
+
+/// The sizes the settings set (`larp_gpu::dlss` `own_sizes`), but only
+/// once both detours are placed.
+fn own_sizes_if_both(out_width: i32, out_height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if !OWN_BOTH.load(Ordering::Acquire) {
+        return None;
+    }
+    larp_hle::dlss::own_sizes(out_width, out_height)
+}
+
+/// The first of `fs` whose code in the image at `base` is not the code its
+/// detour was written for, if any.
+fn first_other_code<'a>(base: usize, fs: &[&'a larp_game::hooks::Function]) -> Option<&'a larp_game::hooks::Function> {
+    fs.iter().copied().find(|f| {
+        // SAFETY: the caller's image is mapped at `base`, and each entry
+        // lies in its code.
+        unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) != f.entry }
+    })
+}
+
+/// Detours the title's own upscaler's render and resolve sizes in the
+/// image at `base`, so that a render scale set in the settings counts on
+/// that path. Both or neither: both entries are checked before either is
+/// placed, and the sizes change only once both are. False if they do not,
+/// which leaves the title's sizes. Call before the title runs.
+pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if let Some(f) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
+        tracing::warn!(
+            "upscaler: the title's own upscaler's sizes not placed: the code at title+{:#x} is not the code the \
+             hook was written for; it renders at two thirds of the output whatever the render scale",
+            f.rva
+        );
+        return false;
+    }
+    for (f, entry, slot, name) in [
+        (&mode.own_render_size, own_render_size as *const () as usize, &OWN_RENDER_SIZE, "render size"),
+        (&mode.own_resolve_size, own_resolve_size as *const () as usize, &OWN_RESOLVE_SIZE, "resolve size"),
+    ] {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, slot) } {
+            Ok(()) => tracing::debug!("hook: the title's own upscaler's {name} at title+{:#x}: the render scale set", f.rva),
+            Err(e) => {
+                // A detour placed before this one passes the sizes through:
+                // `OWN_BOTH` stays false.
+                tracing::warn!(
+                    "upscaler: the title's own upscaler's {name} at title+{:#x} not placed: {e}; it renders at two \
+                     thirds of the output whatever the render scale",
+                    f.rva
+                );
+                return false;
+            }
+        }
+    }
+    OWN_BOTH.store(true, Ordering::Release);
+    true
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
@@ -3080,7 +3318,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -3105,7 +3343,10 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, our pressure's uniform levels, or (with
+    // `LARP_STREAM_PRESSURE=1`) the streaming pressure's thinning by distance
+    // where that asks for more (`larp_hle::cardmem::band_drop`; larpcity/larp #5690).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -4308,11 +4549,13 @@ mod backbuffer_budget_tests {
     }
 }
 
-/// The Protagonist Swap mod (alpha 1.3 by Sweet-Victory, GPL-3.0-or-later; built in from its
-/// source, `larp-protagonist-swap`): Lucia or Jason plays as a side character, chosen in its menu
-/// (F5, or RB + D-pad Right). Nothing changes until a character is chosen there. Its
-/// `protagonist-swap.ini` and `.log` are beside the exe (`LARP_PROTAGONIST_SWAP_DIR=<folder>`
-/// elsewhere); `LARP_PROTAGONIST_SWAP=0` leaves it out. It checks the title's bytes at each of its
+/// The Protagonist Swap mod (alpha 2.2 by Sweet-Victory, GPL-3.0-or-later; built in from its
+/// source, `larp-protagonist-swap`): Lucia or Jason plays as any of the game's story characters
+/// (their look, or their own body). They are chosen in its menu (F5), or
+/// in Menyoo DX12's "Story characters" submenu (Mangrove's plugin, `crate::menyoo`), which calls
+/// this engine through `larp_protagonist_swap::api`. Nothing changes until a character is chosen
+/// there. Its `protagonist-swap.ini` and `.log` are beside the exe
+/// (`LARP_PROTAGONIST_SWAP_DIR=<folder>` elsewhere); `LARP_PROTAGONIST_SWAP=0` leaves it out. It checks the title's bytes at each of its
 /// places itself (game_scarlett_master.exe 1.0.2.1 only) and stays off on any other.
 pub fn protagonist_swap(base: usize) {
     if std::env::var("LARP_PROTAGONIST_SWAP").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
@@ -4332,11 +4575,33 @@ pub fn protagonist_swap(base: usize) {
     };
     match larp_protagonist_swap::start(&dir, base) {
         Ok(()) => tracing::info!(
-            "protagonist swap mod {}: hooks placed, F5 opens its menu; files in {}",
+            "protagonist swap mod {}: hooks placed, {} opens its menu; files in {}",
             larp_protagonist_swap::VERSION,
+            larp_protagonist_swap::menu_key_name(),
             dir.display()
         ),
         Err(e) => tracing::warn!("protagonist swap mod: left out: {e}"),
+    }
+}
+
+/// The F6 money menu (`larp-money`, after Kerosene's wallet, MIT): wallet, bank and stash cash
+/// of the story mode, read and added through the game's own inventory functions, only when a
+/// menu row is pressed. No hook is placed. It binds only to game_scarlett_master.exe 1.0.2.1
+/// (timestamp, size and the first bytes of every function used checked); `LARP_MONEY_MENU=0`
+/// leaves it out.
+pub fn money_menu(base: usize) {
+    if std::env::var("LARP_MONEY_MENU").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        tracing::info!("money menu: off (LARP_MONEY_MENU=0)");
+        return;
+    }
+    if let Err(e) = larp_money::bind(base) {
+        tracing::info!("money menu: not for this build, left out ({e})");
+        return;
+    }
+    larp_hle::bench::on_tick(larp_money::tick);
+    match larp_money::start() {
+        Ok(()) => tracing::info!("money menu: F6 opens it (actions run on the game's tick)"),
+        Err(e) => tracing::warn!("money menu: left out: {e}"),
     }
 }
 
@@ -4545,5 +4810,30 @@ mod phase_order_tests {
         assert!((median_ms(&bins) - 15.05).abs() < 1e-9);
         bins[200] = 4;
         assert!((median_ms(&bins) - 20.05).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod own_size_tests {
+    use super::first_other_code;
+
+    #[test]
+    fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {
+        use larp_game::hooks::Function;
+        let render = Function { rva: 0, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0, 0, 0], rip_relative: &[] };
+        let resolve = Function { rva: 8, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0, 0, 0], rip_relative: &[] };
+        let mut image = [0u8; 16];
+        image[..8].copy_from_slice(render.entry);
+        image[8..].copy_from_slice(resolve.entry);
+        let base = image.as_ptr() as usize;
+        assert!(first_other_code(base, &[&render, &resolve]).is_none());
+        // Only the second differs: the first is not placed either.
+        image[8] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(first_other_code(base, &[&render, &resolve]).map(|f| f.rva), Some(8));
+        image[8] = 0xC5;
+        image[0] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(first_other_code(base, &[&render, &resolve]).map(|f| f.rva), Some(0));
     }
 }

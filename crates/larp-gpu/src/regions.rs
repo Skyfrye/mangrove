@@ -872,6 +872,41 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// The parts of `[from, to)` outside taken buffers, in order: what a
+/// refresh of a host copy of title memory may read without reading bytes
+/// the GPU owns (`LARP_RESET_COPY_FIX`, `crate::shadow`).
+pub(crate) fn outside_taken(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    if !ANY_TAKEN.load(Relaxed) || OWNED_FAST.query_touches_taken(from, to) == Some(false) {
+        return vec![(from, to)];
+    }
+    let mut taken: Vec<(usize, usize)> =
+        meeting(&owned_map(), from, to).filter(|r| r.2 == Owner::Taken).map(|r| (r.0, r.1)).collect();
+    taken.reverse();
+    cut_out(from, to, &taken)
+}
+
+/// `[from, to)` without `cut` (in order of start, apart).
+fn cut_out(from: usize, to: usize, cut: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    for &(a, b) in cut {
+        if a > at {
+            out.push((at, a.min(to)));
+        }
+        at = at.max(b);
+        if at >= to {
+            return out;
+        }
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Relaxed) {

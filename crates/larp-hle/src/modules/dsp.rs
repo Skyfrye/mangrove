@@ -12,7 +12,8 @@
 //! Mono convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
 //! the only streams the title activates (one wet-only convolution on each
 //! channel of its two reverb submixes; four 256-frame mixer blocks make one
-//! command, gains 1 and 1, input and output apart). The impulse response is
+//! command, gains 1 and 1; the input may be the output buffer itself, which
+//! `run` allows for). The impulse response is
 //! the title's wave asset as stored, in the coprocessor's own layout:
 //! 2048-float partitions of interleaved complex bins (a last partition
 //! starting with the word 0xFFFFACE1 is a marker, not response), convolved
@@ -203,7 +204,7 @@ unsafe impl Send for Job {}
 fn workers() -> &'static [Mutex<Sender<Job>>] {
     static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        let count = super::apu::threads_for(std::thread::available_parallelism().map_or(2, |n| n.get()), 8, 2);
+        let count = super::apu::threads_for(larp_gpu::cpus::logical(), 8, 2);
         (0..count)
             .filter_map(|i| {
                 let (tx, rx) = channel::<Job>();
@@ -307,8 +308,16 @@ pub mod conv {
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            // A sample that is not finite (NaN, an infinity) is silence:
+            // once in the ring of spectra it would turn every output sample
+            // to NaN for as many blocks as the response has partitions, and
+            // the title's mix carries the NaN on.
+            let mut clean = [0.0f32; BLOCK];
+            for (c, &s) in clean.iter_mut().zip(input) {
+                *c = if s.is_finite() { s } else { 0.0 };
+            }
             let plan = fft_plan();
-            pack_zero_padded_input(input, &mut self.work, plan);
+            pack_zero_padded_input(&clean, &mut self.work, plan);
             fft1024::<false, true>(&mut self.work, plan);
             r2c_unpack(&self.work, &mut self.ring[self.pos], plan);
 
@@ -570,20 +579,25 @@ fn run(job: Job) {
     let mut result = S_OK;
     if !output.is_null() {
         let mut conv = s.conv.lock().unwrap_or_else(|e| e.into_inner());
-        let given = match input.as_deref() {
-            Some(copied) => Some(copied),
-            // SAFETY: where it is submitted: the title's input block is live
-            // and holds one block of the stream.
-            None if !title_input.is_null() && conv.is_some() => Some(unsafe { std::slice::from_raw_parts(title_input, conv::BLOCK) }),
+        // The title may convolve in place (its input buffer is its output
+        // buffer): the input is read whole into a copy of ours before the
+        // output is borrowed, so no sample is borrowed twice.
+        let inline: [f32; conv::BLOCK];
+        let given: Option<&[f32; conv::BLOCK]> = match input.as_deref() {
+            Some(copied) => copied.try_into().ok(),
+            None if !title_input.is_null() && conv.is_some() => {
+                // SAFETY: where it is submitted: the title's input block is
+                // live and holds one block of the stream.
+                inline = unsafe { title_input.cast::<[f32; conv::BLOCK]>().read_unaligned() };
+                Some(&inline)
+            }
             None => None,
         };
         match (conv.as_mut(), given, convolve_on()) {
             (Some(c), Some(block), true) => {
-                // SAFETY: `block` has `conv::BLOCK` floats, the title's output
-                // buffer one block, apart from it.
-                let (block, out) = unsafe {
-                    (&*block.as_ptr().cast::<[f32; conv::BLOCK]>(), std::slice::from_raw_parts_mut(output, conv::BLOCK))
-                };
+                // SAFETY: the title's output buffer holds one block; `block`
+                // is a copy of ours, apart from it.
+                let out = unsafe { std::slice::from_raw_parts_mut(output, conv::BLOCK) };
                 let gain = dsp_gain();
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.process(block, gains.map(|g| g * gain), out)));
                 if ran.is_err() {
@@ -764,5 +778,94 @@ mod tests {
                 out[n]
             );
         }
+    }
+
+    /// A sample that is not finite is silence: the block it is in and the
+    /// blocks after it (while its spectrum is in the ring) come out as for
+    /// the same input with those samples zero, and finite. Upstream's
+    /// larpcity #5132 test.
+    #[test]
+    fn non_finite_input_is_silence() {
+        let h = response(2 * B + 300);
+        let ir = partitioned(&h, false);
+        let mut dirty = conv::Convolver::new(&ir, conv::UNIT_SCALE).unwrap();
+        let mut clean = conv::Convolver::new(&ir, conv::UNIT_SCALE).unwrap();
+        let mut input = vec![0.0f32; B];
+        input[0] = 1.0;
+        input[100] = 0.25;
+        let mut bad = input.clone();
+        bad[7] = f32::NAN;
+        bad[8] = f32::INFINITY;
+        bad[9] = f32::NEG_INFINITY;
+        let mut want = input.clone();
+        want[7..10].fill(0.0);
+        let zeros = vec![0.0f32; B];
+        let (mut a, mut b) = (vec![0.0f32; B], vec![0.0f32; B]);
+        // The block itself, then the blocks it stays in (the ring holds
+        // four partitions here).
+        let blocks = [(&bad, &want), (&zeros, &zeros), (&zeros, &zeros), (&zeros, &zeros)];
+        for (block, (d, c)) in blocks.into_iter().enumerate() {
+            dirty.process(d[..].try_into().unwrap(), [1.0, 1.0], &mut a);
+            clean.process(c[..].try_into().unwrap(), [1.0, 1.0], &mut b);
+            assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
+            assert_eq!(a, b, "block {block}");
+        }
+    }
+
+    /// A command whose input buffer is its output buffer (the title may
+    /// convolve in place) gives what a convolver fed apart gives, with the
+    /// non-finite samples of the damaged block as silence, across blocks.
+    /// From vodka 0585b40's test of the same.
+    #[test]
+    fn in_place_convolution_silences_only_invalid_samples_across_blocks() {
+        let mut dsp = Dsp {
+            max_streams: 1,
+            active: Mutex::new(0),
+        };
+        let h = response(B + 300);
+        let ir = partitioned(&h, false);
+        let mut reference = conv::Convolver::new(&ir, inverse_scale()).unwrap();
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: B as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let mut status = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(&mut dsp, &desc, &mut status, &mut stream), S_OK);
+        // Tests submit where the command is (`crate::modules::apu::asynchronous`
+        // is off under test).
+        for block in 0..4u32 {
+            let mut samples = [0.0f32; B];
+            if block == 0 {
+                samples[23] = 1.0;
+            }
+            let gains = [0.5, 1.0];
+            let mut expected = [0.0f32; B];
+            reference.process(&samples, gains.map(|g| g * dsp_gain()), &mut expected);
+            if block == 0 {
+                samples[0] = f32::NAN;
+                samples[99] = f32::INFINITY;
+                samples[B - 1] = f32::NEG_INFINITY;
+            }
+            let buffer = samples.as_mut_ptr();
+            let command = Command {
+                gains,
+                input: buffer.cast_const(),
+                output: buffer,
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, block + 1);
+            if convolve_on() {
+                assert!(samples.iter().all(|s| s.is_finite()), "block {block}: not finite");
+                assert_eq!(samples, expected, "block {block}");
+            }
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
     }
 }

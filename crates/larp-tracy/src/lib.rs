@@ -24,6 +24,22 @@
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
 
+/// `eprintln!` for this crate that drop a line they cannot
+/// write: the standard ones panic when the write fails (a closed pipe, a
+/// full disk: "os error 112"), and most lines are said from hooks the title
+/// calls, which cannot unwind, so that panic ended the game. Defined before
+/// the modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.) Port of
+/// larpcity larp e59310e2 (#2755), GPL-3.0, written over `writeln!` here.
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 #[cfg(feature = "tracy")]
 compile_error!("larp-port: the profiler's crates are left out of larp-tracy's manifest (offline build); put them back there to build with `tracy`");
 

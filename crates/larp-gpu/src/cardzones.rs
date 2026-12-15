@@ -109,10 +109,33 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// The light timestamps (`LARP_GPU_TIMES=1`, or the smoothing pacer `LARP_PACE_SMOOTH`, which
+/// needs them; off otherwise): each title list takes one at its start and one at its close, so
+/// the frame line and the long-frame lines can say exactly how long the card worked on a frame
+/// ([`crate::longframe`]). Off while the sums or a profiler want the full marks. The values are
+/// read when the list's flight lands, nothing waits for them.
+///
+/// Off by default: they cost the card about 8 ms of a 22 ms frame on the walk (ftc1, 12-11: about
+/// 500 pipeline-draining timestamps and resolves a frame). Without them the card's busy time is
+/// read from the flights' landings ([`crate::longframe::flight_landed`]: free, on unless
+/// `LARP_GPU_TIMES=0`).
+pub(crate) fn light_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GPU_TIMES").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0") || crate::pacesmooth::on()
+    })
+}
+
+/// Whether the list's timestamps are the light two just now.
+#[inline(always)]
+fn light() -> bool {
+    light_on() && !times() && !larp_tracy::connected()
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || light_on()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -189,6 +212,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The frame this recording belongs to (`crate::longframe::presents` at its first mark):
+    /// where its card time is counted.
+    frame: u64,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -216,6 +242,7 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        m.frame = 0;
     }
 }
 
@@ -265,7 +292,12 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
+    let last = list.zones.key.load(Ordering::Relaxed);
+    if last != key {
+        // The light timestamps: the list's start (its first mark) and its close, no more.
+        if last != 0 && light() {
+            return;
+        }
         marked(&list.list, &list.zones, key, scope, name());
     }
 }
@@ -354,17 +386,24 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
-        if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+        let full = times() || larp_tracy::connected();
+        m.on = full || light_on();
+        m.frame = crate::longframe::presents();
+        // A list that began with the light two takes the full marks once they are wanted.
+        let want = if full { limit() as u32 + 2 } else { 3 };
+        if m.on && m.stamps.as_ref().is_none_or(|s| s.count < want) {
+            m.stamps = stamps(want);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+    let room = m.stamps.as_ref().map_or(0, |s| s.count as usize - 2);
+    if m.marks.len() >= room {
+        if room > 1 {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -696,6 +735,14 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if queue == crate::queues::GRAPHICS && !m.marks.is_empty() {
+        // The list's own time on the card, start to close.
+        let ticks = t[m.closed - 1].saturating_sub(t[0]);
+        let us = ticks_to_us(queue, ticks);
+        if us > 0 {
+            crate::longframe::gpu_landed(m.frame, us);
+        }
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -736,6 +783,22 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         }
         i = end;
     }
+}
+
+/// `ticks` of host queue `queue`'s clock, in microseconds.
+fn ticks_to_us(queue: usize, ticks: u64) -> u64 {
+    static HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let mut hz = HZ[queue].load(Ordering::Relaxed);
+    if hz == 0 {
+        // A clock not read is not kept: as 1 Hz it would make every later time a million times
+        // too long.
+        let Some((_, read)) = crate::host::host().and_then(|h| h.queue_clock(queue)).filter(|&(_, hz)| hz > 0) else {
+            return 0;
+        };
+        hz = read;
+        HZ[queue].store(hz, Ordering::Relaxed);
+    }
+    (u128::from(ticks) * 1_000_000 / u128::from(hz)) as u64
 }
 
 /// What the card's time by what ran holds of one kind of work on one queue

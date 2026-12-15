@@ -221,8 +221,20 @@ pub(crate) fn mirror_now(handle: u64) {
 /// slot showed of the texture registry is over (`crate::texevents`
 /// `slot_freed`), told before the free because the pool gives the slot to
 /// the next view made on any thread.
+///
+/// While `crate::slotfree` holds frees back from the pool, a slot holding a
+/// buffer view keeps it until the slot goes back ([`view_slot_returning`];
+/// `host::HostHeap::buffer_slot_freeing`): lists in flight may still pick it
+/// by an index from before the free (larpcity #6652: a median 67 views a
+/// frame were made null under them, black or flickering geometry).
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -233,7 +245,8 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed, at once or, for a slot
+/// held back from the pool ([`view_slot_freeing`]), when it goes back.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
@@ -254,12 +267,18 @@ pub fn view_slot_freed(handle: u64) {
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
 /// here, so in other slots, and the old targets' memory stayed.
+///
+/// A buffer view slot's hold ends first (`host::HostHeap::buffer_slot_returning`),
+/// so the making finds it over, and the next pass over the buffer views
+/// picked by index finds the slot changed.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -316,6 +335,26 @@ pub(crate) fn unmake_stale_pool(before: u64) -> usize {
         // SAFETY: registered heaps are live (removed when dropped).
         if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
             total += host.unmake_stale_pool(before);
+        }
+    }
+    total
+}
+
+/// Makes null every host slot of the shader-visible heaps that keeps one of
+/// `resources` (host resources by their interface pointers), as a slot is
+/// before its view is made: for host textures the layer let go of while
+/// slots still showed them (`crate::resource::reset_let_go`). Each slot's
+/// resource is retired. The slots made null.
+pub(crate) fn unmake_keeping(resources: &std::collections::HashSet<usize>) -> usize {
+    if resources.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_keeping(resources);
         }
     }
     total
@@ -1110,7 +1149,10 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// 4096 stripes, the slot's page of slots folded in: with 64 by a 64-slot stride, unrelated
+// descriptors 2 KiB apart contended on the same writer, and equal offsets in different heaps
+// collided. 512 KiB of statics. Port of vodka bc10254, GPL-3.0 (its parked readers left out).
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -1118,7 +1160,8 @@ const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).

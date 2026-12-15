@@ -15,13 +15,40 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// `println!` and `eprintln!` for this crate that drop a line they cannot
+/// write: the standard ones panic when the write fails (a closed pipe, a
+/// full disk: "os error 112"), and most lines are said from hooks the title
+/// calls, which cannot unwind, so that panic ended the game. Defined before
+/// the modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.) Port of
+/// larpcity larp e59310e2 (#2755), GPL-3.0, written over `writeln!` here.
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stdout().lock(), $($line)*);
+    }};
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 mod submitzones;
 mod background;
+mod amd;
+pub mod cpus;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod bulkrefresh;
 mod texheap;
 mod barriers;
 mod byteviews;
@@ -35,6 +62,9 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
+// Asynchronous residency of new read-only textures (LARP_ASYNC_RESIDENT=1, off).
+mod asyncres;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -55,6 +85,9 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
+pub mod fggate;
+mod flipstat;
 mod drivercache;
 pub mod ffx;
 pub mod fsr;
@@ -90,6 +123,7 @@ mod indirect;
 pub mod list;
 mod loading;
 pub mod longframe;
+pub mod pacesmooth;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -136,6 +170,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+mod tally;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -147,9 +182,10 @@ mod writers;
 
 pub use draw::crash_note;
 pub use list::on_recording_thread;
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{alt_enter, close_game, closes_game_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_close, on_window_input, window_input};
 pub use memreport::on_report as on_memory_report;
 pub use memreport::allocator;
+pub use memreport::allocator_setup;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

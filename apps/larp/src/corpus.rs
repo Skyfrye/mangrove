@@ -366,6 +366,10 @@ pub struct RunArgs {
     /// time (for profiling: steadier numbers).
     #[arg(long, default_value_t = 1)]
     repeat: usize,
+    /// Also write what each finished module holds (instructions by kind, calls
+    /// by `dx.op` name) to `out/stats/<hash>.<n|q>.txt`.
+    #[arg(long)]
+    stats: bool,
 }
 
 pub fn command(op: Op) -> Result<()> {
@@ -386,6 +390,7 @@ pub fn command(op: Op) -> Result<()> {
             only: a.only,
             validate: a.validate,
             pipelines: a.pipelines,
+            stats: a.stats,
         }),
         Op::Compare { golden, run, slowest } => compare(&golden, &run, slowest),
         Op::Digest { run } => digest(&run),
@@ -452,7 +457,7 @@ impl Checked {
 }
 
 /// The decoding of [`encode`] (as the shader cache decodes its entries).
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<HostShader> {
     use larp_shader::resource::RootIndexedView;
     use larp_shader::emit::{StaticSampler, UserData};
     struct Reader<'a>(&'a [u8]);
@@ -1420,6 +1425,7 @@ struct Run {
     long: Duration,
     validate: bool,
     pipelines: bool,
+    stats: bool,
     stack: usize,
     repeat: usize,
 }
@@ -1582,6 +1588,10 @@ fn run(r: &Run) -> Result<()> {
         && old.trim() != config
     {
         println!("WARNING: the golden run was recorded with other settings: {}", old.trim());
+    }
+    emit::set_stats(r.stats);
+    if r.stats {
+        std::fs::create_dir_all(r.out.join("stats"))?;
     }
     let meta = r.out.join("meta");
     let started = r.out.join("started");
@@ -1814,6 +1824,10 @@ fn translate_one(
             }
         }
         let (ms, result) = best.expect("at least once");
+        if r.stats && let Some(s) = emit::take_stats() {
+            let dir = bin.parent().unwrap_or(bin).join("stats");
+            let _ = write_atomic(&dir.join(format!("{hash}.{}.txt", if quad { "q" } else { "n" })), s.as_bytes());
+        }
         let (status, encoded, shader) = match result {
             Ok(Ok(shader)) => ("ok".to_owned(), Some(encode(&shader)), Some(shader)),
             Ok(Err(e)) => (format!("err:{e}"), None, None),

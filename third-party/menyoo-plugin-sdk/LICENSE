@@ -1,0 +1,45 @@
+Menyoo DX12 — Dual License Notice
+=================================
+
+1. Compiled Core Binary (`dxgi.dll`, v3.1.9+) & Core Source
+-----------------------------------------------------------
+Copyright (c) 2026 joeplenty. All Rights Reserved.
+
+The compiled `dxgi.dll` core binary distributed via official Menyoo DX12
+GitHub Releases (starting with v3.1.9) and its private core source code are
+proprietary software. You are granted a free, non-exclusive license to download
+and use official releases for personal, non-commercial use. You may not
+redistribute modified core binaries, resell, reverse engineer, or repackage
+the core binary without prior written permission from the copyright holder.
+
+2. Open-Source Addon Ecosystem (MIT License)
+--------------------------------------------
+The following components in this repository remain 100% free and open-source
+under the MIT License below:
+  - `crates/menyoo-plugin-sdk/`  (Native Rust & C-ABI Plugin SDK v2)
+  - `examples/`                  (Starter plugins & `.ms` macro scripts)
+  - `scripts/`                   (Universal Windows installer & packager)
+  - `config/languages/`          (Community JSON language packs)
+  - `docs/`                      (Documentation & customization guides)
+
+MIT License
+
+Copyright (c) 2026 joeplenty
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

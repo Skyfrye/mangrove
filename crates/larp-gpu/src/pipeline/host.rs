@@ -697,6 +697,10 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's translation without its replacement,
+    /// the host having refused the pipeline with it
+    /// (`Shader::translate_unreplaced`, larpcity larp d490b4bc).
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -849,9 +853,35 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        stage_translation(&self.shader, self.quad, self.fallback).expect("host pipelines are made from translated shaders")
     }
+}
+
+/// A stage's translation: its quad mask variant's with `quad`, else, with
+/// `fallback`, its translation without its replacement where it is replaced
+/// and that one translates, else its own.
+fn stage_translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+    if quad {
+        return s.quad_translated();
+    }
+    if fallback && let Some(t) = s.translate_unreplaced() {
+        return Some(t);
+    }
+    s.translated()
+}
+
+/// Whether a pipeline the host refused is made again from its stages'
+/// translations without their replacements: only on a device that is not
+/// removed (a removed one refuses everything), and only where a stage is
+/// replaced. Port of larpcity larp d490b4bc (#6005), GPL-3.0.
+fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
+    device_healthy && any_replaced
+}
+
+thread_local! {
+    /// Set where the host refuses a root signature or pipeline on this
+    /// thread ([`HostPipeline::new`]), not where one is passed over.
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) struct HostPipeline {
@@ -956,6 +986,26 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        REFUSED.with(|r| r.set(false));
+        if let Some(made) = Self::new_once(shaders, g, quad, false) {
+            return Some(made);
+        }
+        if !REFUSED.with(|r| r.get()) {
+            return None;
+        }
+        // Refused with a replacement (`crate::shader_replace`): once more
+        // from the translations, so that the draws are not lost.
+        let any_replaced = shaders.iter().any(|s| s.translate_unreplaced().is_some());
+        // SAFETY: a plain query of the live device.
+        let healthy = host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        if !should_retry_without_replacement(healthy, any_replaced) {
+            return None;
+        }
+        tracing::warn!(?shaders, "host pipeline: refused with a shader replacement, made again from the translations");
+        Self::new_once(shaders, g, quad, true)
+    }
+
+    fn new_once(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, fallback: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -981,7 +1031,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, fallback)?),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -1001,11 +1051,8 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
-        }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            stage_translation(s, quad, fallback)?;
         }
         let host = host()?;
 
@@ -1019,7 +1066,7 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let translated = stage_translation(shader, quad, fallback)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -1031,8 +1078,10 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: !(fallback && shader.translate_unreplaced().is_some())
+                    && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                fallback: fallback && !quad && shader.translate_unreplaced().is_some(),
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -1216,13 +1265,14 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, table_cbvs, "host root signature: refused");
+                REFUSED.with(|r| r.set(true));
                 return None;
             }
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -1246,14 +1296,17 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
+                // (inside the AMD compiler guard on AMD hosts, `super::compiler_guard`)
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    let desc = with_cached(&desc, cached, |d, c| d.CachedPSO = c);
+                    super::compiler_guard::create(super::compiler_guard::Desc::Compute(&host.device, &desc))
                 },
             );
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    REFUSED.with(|r| r.set(true));
                     host.log_messages();
                     return None;
                 }
@@ -1332,6 +1385,7 @@ impl HostPipeline {
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                    REFUSED.with(|r| r.set(true));
                     form.refused();
                     host.log_messages();
                     return None;
@@ -1365,8 +1419,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback));
+            let vs = &stage_translation(stages[0].0, false, fallback)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1425,8 +1479,10 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
+                // (inside the AMD compiler guard on AMD hosts, `super::compiler_guard`)
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    let desc = with_cached(desc, cached, |d, c| d.CachedPSO = c);
+                    super::compiler_guard::create(super::compiler_guard::Desc::Graphics(&host.device, &desc))
                 },
             )
         };
@@ -1467,6 +1523,7 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                REFUSED.with(|r| r.set(true));
                 form.refused();
                 host.log_messages();
                 return None;
@@ -1583,7 +1640,7 @@ fn stream_pipeline<S>(
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { super::compiler_guard::create(super::compiler_guard::Desc::Stream(&device, &desc)) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1596,7 +1653,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { super::compiler_guard::create(super::compiler_guard::Desc::Stream(&device, &desc)) }
             }
         },
     )
@@ -2136,5 +2193,18 @@ mod tests {
         let a = bits(0.0, 0.01, 1.5);
         assert_eq!(bias_bind(false, None, Some(a)), BiasBind { set_pipeline: true, set_bias: Some(a), has: Some(a) });
         assert_eq!(bias_bind(true, Some(a), Some(a)), BiasBind { set_pipeline: false, set_bias: None, has: Some(a) });
+    }
+}
+
+#[cfg(test)]
+mod replacement_retry_tests {
+    use super::should_retry_without_replacement;
+
+    #[test]
+    fn retries_only_a_replaced_pipeline_on_a_live_device() {
+        assert!(should_retry_without_replacement(true, true));
+        assert!(!should_retry_without_replacement(true, false));
+        assert!(!should_retry_without_replacement(false, true));
+        assert!(!should_retry_without_replacement(false, false));
     }
 }

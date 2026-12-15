@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -443,8 +443,11 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts: FinalGather asks up to eight groups per 16x16 tile,
+/// 240 x 135 x 8 = 259,200 at native 3840x2160, past two parts of 65,535 (the bottom tiles kept
+/// stale light); four cover 32,767 full-rate tiles. Each extra part is one more ExecuteIndirect,
+/// empty when not needed. The clamp's HLSL `SPLIT` must match. Port of vodka ad61e45, GPL-3.0.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -506,13 +509,20 @@ const OVER: &[&str] = &[
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "4a1a6cda9de2974b", // a screen-probe ray pass of GI ultra (see f22a76fcb967ee59)
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cfd83392ec9ae408", // a screen-probe ray pass of GI ultra (see f22a76fcb967ee59)
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar and the two above: at
+    // GI ultra the three ask for 101,792 to 108,871 groups at 1440p; the rays past the limit
+    // were never traced, bright specks on glossy metal (port of a fork's fix, Velox 8f1981dd:
+    // over-limit records 3.0 -> 0.0 a frame, frame time unchanged).
+    "f22a76fcb967ee59",
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -794,7 +804,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, SPLIT, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -802,6 +812,7 @@ mod clamp_shader_tests {
         assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};\n")), "HLSL and host parts agree");
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
         let mut code: Option<ID3DBlob> = None;
@@ -1030,7 +1041,7 @@ mod clamp_shader_tests {
             ));
 
             list.Close().expect("Close");
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            crate::asyncres::execute(&queue, &[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
             queue.Signal(&fence, 1).expect("Signal");
@@ -1086,6 +1097,18 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    #[test]
+    fn the_lists_are_sorted_and_hold_the_gi_ultra_ray_passes() {
+        assert!(super::OVER.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::BOUNDED.windows(2).all(|w| w[0].0 < w[1].0));
+        for h in ["4a1a6cda9de2974b", "cfd83392ec9ae408", "f22a76fcb967ee59"] {
+            assert_eq!(super::bounded(h), None, "{h}");
         }
     }
 }

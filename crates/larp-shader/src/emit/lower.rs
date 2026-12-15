@@ -33,6 +33,34 @@ mod halves;
 
 type Why = &'static str;
 
+/// The split of `1 / (2^w - 1)`, `2 <= w <= 16`, as f32 bits `(hi, lo)` for
+/// [`Lower::norm_quotient`]'s NVIDIA form: `hi` is `f32(1 / d)` with its low `w` mantissa bits
+/// dropped, so `f(a) * hi` has at most 24 significant bits and is exact for every `a < 2^w`;
+/// `lo` is the rest, `f32(1 / d - hi)`. `FMad(f(a), hi, f(a) * lo)` is then the nearest float
+/// to `a / d`, fused or not. Port of larpcity larp fd9ea6be (#5515), GPL-3.0.
+pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
+    debug_assert!((2..=16).contains(&w));
+    let d = (1u64 << w) - 1;
+    let inv = 1.0_f64 / (d as f64);
+    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
+    let lo = (inv - f64::from(f32::from_bits(hi_bits))) as f32;
+    (hi_bits, lo.to_bits())
+}
+
+/// Round to nearest, ties toward +infinity (`v_cvt_rpi_i32_f32`), without adding 0.5 in f32
+/// first: that rounds 0.5's predecessor up to 1 and shifts odd integers in [2^23, 2^24). NaN and
+/// the infinities keep the floor's. Port of vodka ad61e45 / larpcity larp d09d7bbb (#2095),
+/// GPL-3.0.
+fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
+    let down = s.op(c, "unary.f32", Attr::ReadNone, s.t.f32, 27, &[a]);
+    let frac = s.m.bin(c, Bin::Sub, a, down);
+    let half = s.m.f32(0.5f32.to_bits());
+    let up = s.m.cmp(c, pred::OGE, frac, half);
+    let one = s.m.f32(1.0f32.to_bits());
+    let next = s.m.bin(c, Bin::Add, down, one);
+    s.m.select(c, up, next, down)
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -2532,6 +2560,82 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Radeon hosts: port of vodka ad61e45 (Radeon support, from vodka-rdna and larp-amd), GPL-3.0.
+// Every form below is gated on the host being AMD's, so NVIDIA's translations stay as they were;
+// the shader cache adds the AMD settings to its key on AMD only (`larp-gpu` `shader_cache`).
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`): the AMD-only
+/// forms ([`heap_first_lane_enabled`], [`no_live_quads_enabled`], the buffer-only size handle) are on then.
+/// Set when the host device is made, before any translation.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD's.
+pub fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2, `rdna2_device`).
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
+pub fn host_is_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a switch of the AMD forms says: `1` on, `0` off, anything else (or unset) leaves it to
+/// the host. Read once per switch.
+fn amd_switch_asked(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// A switch that is on for AMD hosts and off for others unless it says `0` or `1`.
+fn amd_switch_for(asked: Option<bool>, amd: bool) -> bool {
+    asked.unwrap_or(amd)
+}
+
+// (vodka's `LARP_PLAIN_INTS`, bit fields and 24-bit multiply-adds as shifts, masks and 64-bit
+// multiplies instead of `Ubfe`/`IMad`/`UMul` for amdxc64, is this lowerer's only form already:
+// `bfe`, `mul_hi` and `v_mad_*24` emit no such op on any host.)
+
+/// `LARP_HEAP_FIRST_LANE`: a pixel shader's uniform descriptor index that is not a constant is
+/// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp #151,
+/// #636) can otherwise make an address outside the view heap of it and lose the device
+/// (`0x887A0006`; from larp-amd 5d7f95f). On by default on AMD hosts only.
+pub fn heap_first_lane_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch_for(*ASKED.get_or_init(|| amd_switch_asked("LARP_HEAP_FIRST_LANE")), host_is_amd())
+}
+
+/// `LARP_NO_LIVE_QUADS`: killed pixels leave at the kill rather than go on with their quad. On
+/// AMD hosts by default, where the other form lost the device seconds into the world (larp #353,
+/// #430).
+pub fn no_live_quads_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch_for(*ASKED.get_or_init(|| amd_switch_asked("LARP_NO_LIVE_QUADS")), host_is_amd())
+}
+
+#[cfg(test)]
+mod amd_switch_tests {
+    /// The AMD forms are on for AMD hosts, off for others, and `0`/`1` override either way.
+    #[test]
+    fn amd_switches_follow_the_host_unless_set() {
+        assert!(super::amd_switch_for(None, true));
+        assert!(!super::amd_switch_for(None, false));
+        assert!(super::amd_switch_for(Some(true), false));
+        assert!(!super::amd_switch_for(Some(false), true));
+    }
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA,
 /// in graphics pipeline stages (`LARP_USER_ZERO=0` disables for A/B).
 fn user_zero_wanted(stage: HwStage) -> bool {
@@ -2701,6 +2805,11 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     with_flag(&LANE_PAIRS, true, f)
+}
+
+/// Whether this thread lowers under [`with_lane_pairs`].
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -3031,7 +3140,9 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (by hash: more than the header's, for replaced code that keeps more there:
+            // `by_hash::LDS_BYTES`, vodka ad61e45)
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -5361,6 +5472,32 @@ impl<'a> Lower<'a> {
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k, op)
+    }
+
+    /// Source `k` as bits, with any SDWA selection and its `abs`/`neg` modifiers as sign-bit
+    /// moves (denormals and NaN payloads kept, as the hardware's moves and selects keep them).
+    /// Port of vodka ad61e45 / larpcity larp d09d7bbb (#2095), GPL-3.0.
+    fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, op)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
+    /// Source `k` (`op`) as bits, with any SDWA selection (no modifiers).
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: Operand) -> Result<V, Why> {
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
@@ -5936,7 +6073,11 @@ impl<'a> Lower<'a> {
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// found. A partial host wave (a group of threads not a multiple of 32) owns the group's
+    /// final threads and does not advance the counter: it may reach the counter first, and a
+    /// full wave after it would then run past the group's end and leave a hole. Port of
+    /// larpcity larp 55f2ee00 (#3387), GPL-3.0. Branch-free, in the entry block, which every
+    /// thread runs.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -5952,10 +6093,26 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let partial = if group % 32 != 0 {
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let bits = self.s.op(e, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            let lo = self.s.m.extract(e, bits, 0);
+            let count = self.s.op(e, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[lo]); // Countbits
+            Some(self.s.m.cmp(e, pred::IULT, count, k32))
+        } else {
+            None
+        };
         let add = self.s.m.select(e, first, k32, zero);
+        let add = partial.map_or(add, |small| self.s.m.select(e, small, zero, add));
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let base = partial.map_or(base, |small| {
+            let tail = self.s.m.i32(group / 32 * 32);
+            self.s.m.select(e, small, tail, base)
+        });
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -9523,7 +9680,23 @@ impl<'a> Lower<'a> {
     /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
     /// which take [`Self::exact_norm`]. The host's conversion of a larger
     /// integer is not relied on: WARP rounds those above 2^31 otherwise.
+    ///
+    /// On NVIDIA hosts, widths 2 to 16 take an exact-product split instead:
+    /// `FMad(f(a), hi, f(a) * lo)` ([`norm_quotient_consts`]), two float operations for some
+    /// twenty integer ones and a `UDiv`, the same nearest float for every code
+    /// (`buffer_tests`). Other hosts keep the integer method: a quotient one ulp low there
+    /// would turn a material index into the one below, and no other card is checked. Port of
+    /// larpcity larp fd9ea6be (#5515), GPL-3.0.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if host_nvidia() && (2..=16).contains(&w) {
+            let c = self.cur;
+            let (hi, lo) = norm_quotient_consts(w);
+            let fa = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+            let (hi, lo) = (self.s.m.f32(hi), self.s.m.f32(lo));
+            let low = self.s.m.bin(c, Bin::Mul, fa, lo);
+            let f = self.fmad(fa, hi, low);
+            return self.as_int(f);
+        }
         if matches!(w, 11 | 12) {
             return self.exact_norm(a, w);
         }
@@ -10925,6 +11098,15 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let float = |l: &mut Self, r: V| l.write_f(inst, r, guard);
         let int = |l: &mut Self, r: V| l.write_i(inst, r, guard);
+        // Moves and selects carry raw bits, unless an output modifier needs a float.
+        let write_bits = |l: &mut Self, r: V| {
+            if v.clamp || v.omod != 0 {
+                let a = l.as_float(r);
+                float(l, a)
+            } else {
+                int(l, r)
+            }
+        };
         if let Some(r) = self.valu16(inst, name, guard) {
             return r;
         }
@@ -11113,12 +11295,9 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
-                    return float(self, a);
-                }
-                let a = s(self, 0)?;
-                int(self, a)
+                // abs/neg as sign-bit moves (vodka ad61e45 / larpcity #2095)
+                let a = self.modified_src_bits(inst, 0)?;
+                write_bits(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
@@ -11389,10 +11568,8 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    a = round_rpi(&mut self.s, c, a);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -11624,14 +11801,11 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
-                }
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                // abs/neg as sign-bit moves (vodka ad61e45 / larpcity #2095)
+                let a = self.modified_src_bits(inst, 0)?;
+                let bb = self.modified_src_bits(inst, 1)?;
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                write_bits(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -11822,11 +11996,15 @@ impl<'a> Lower<'a> {
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // The upper half's lane only when the lower half has none; with
+                        // neither half in EXEC the console reads lane 0 (`lo`). One select on
+                        // one condition (larp #5912): on NVIDIA (RTX 5070 Ti, driver 610.88)
+                        // the nested `in_lo ? lo : (in_hi ? hi : lo)` returned `hi` when both
+                        // were false, although the DXIL is right.
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
                     mine
@@ -11834,11 +12012,70 @@ impl<'a> Lower<'a> {
                 let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
+            "v_dot4_i32_i8" | "v_dot4c_i32_i8" => {
+                let r = self.dot4_i8(inst)?;
+                int(self, r)
+            }
             _ => {
                 let r = self.integer(inst, name)?;
                 int(self, r)
             }
         }
+    }
+
+    /// `v_dot4_i32_i8` (VOP3P) and `v_dot4c_i32_i8` (VOP2): the four signed byte products of
+    /// src0 and src1 added to src2 (or, the `c` form, to the destination), wrapping at 32 bits.
+    /// Not lowered before, so programs using them failed translation. The products and their
+    /// sum are exact in f32 (a byte product is at most 2^14, four at most 2^16), and the float
+    /// form runs at full rate where 32-bit integer multiplies run at a quarter; it also keeps
+    /// clear of AMD's own dot4add_i8packed lowering (wrong signs for constant weights on
+    /// gfx1010). Port of larpcity larp 9e562c07 (#5590, from the VIctory rdna1 fork), GPL-3.0.
+    fn dot4_i8(&mut self, inst: &Inst) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.clamp || v.neg != 0 || v.neg_hi != 0 {
+            return Err("modifiers on an integer dot product");
+        }
+        let c = self.cur;
+        let (a, b, acc) = if inst.name() == "v_dot4_i32_i8" {
+            // op_sel / op_sel_hi pick each 16-bit half of a source, as for the other packed
+            // instructions
+            let mut ab = [self.s.m.i32(0); 2];
+            for (k, x) in ab.iter_mut().enumerate() {
+                let lo = self.packed_src(inst, k, false, false)?;
+                let hi = self.packed_src(inst, k, true, false)?;
+                let k16 = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                *x = self.s.m.bin(c, Bin::Or, lo, hi);
+            }
+            (ab[0], ab[1], self.src(inst, 2)?)
+        } else {
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("an accumulator");
+            };
+            let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+            let acc = self.i32_of(acc)?;
+            (self.src(inst, 0)?, self.src(inst, 1)?, acc)
+        };
+        let k24 = self.s.m.i32(24);
+        let f32t = self.s.t.f32;
+        let mut sum: Option<V> = None;
+        for i in 0..4u32 {
+            let byte = |l: &mut Self, x: V| {
+                let up = l.s.m.i32(24 - 8 * i);
+                let t = l.s.m.bin(c, Bin::Shl, x, up);
+                let s = l.s.m.bin(c, Bin::AShr, t, k24);
+                l.s.m.cast(c, Cast::SiToFp, s, f32t)
+            };
+            let (x, y) = (byte(self, a), byte(self, b));
+            sum = Some(match sum {
+                None => self.s.m.bin(c, Bin::Mul, x, y),
+                Some(s) => self.fmad(x, y, s),
+            });
+        }
+        let sum = self.s.m.cast(c, Cast::FpToSi, sum.expect("four products"), self.s.t.i32);
+        Ok(self.s.m.bin(c, Bin::Add, acc, sum))
     }
 
     /// A 64-bit source (a register pair; inline constants sign-extend).
@@ -13972,17 +14209,16 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
+            // Explicit gradients stay 32-bit under a16: only the `_g16` opcodes (not lowered
+            // here) pack them, as the decoder counts the address registers (larpcity larp
+            // 51043419, #3641).
+            let deriv_regs = if op == 63 { grads } else { 0 };
+            let grad_val = |l: &mut Self, base_reg: usize, k: usize| -> Result<V, Why> {
+                let x = addr_u32(l, base_reg + k)?;
+                Ok(l.as_float(x))
             };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
+            // With a16, sampling coordinates, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -13997,9 +14233,13 @@ impl<'a> Lower<'a> {
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
+            // A level query has no array slice: it is not read before the VGPRs are unpacked,
+            // and stays undef for DXIL (vodka ad61e45 / larpcity #2095; the decoder counts the
+            // address registers so too).
+            let read_coords = if op == 81 { spatial } else { coords };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
-                for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                for (k, slot) in cs.iter_mut().enumerate().take(read_coords) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
@@ -14027,7 +14267,7 @@ impl<'a> Lower<'a> {
                 }
                 cs
             };
-            let coord_regs = if *a16 { coords.div_ceil(2) } else { coords };
+            let coord_regs = if *a16 { read_coords.div_ceil(2) } else { read_coords };
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -14040,11 +14280,6 @@ impl<'a> Lower<'a> {
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
-                // Only the spatial coordinates: an array's layer must be
-                // undef (DXIL validation).
-                for slot in cs.iter_mut().skip(spatial) {
-                    *slot = fu;
-                }
                 let f32t = self.s.t.f32;
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
@@ -14100,6 +14335,75 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
+                }
+            }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction;
+            // the host's (D3D's) truncates. On NVIDIA, u = n * (1 / w) a few ULPs above an edge
+            // reads the texel before it, where the console rounds to the one after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (with
+            // `LARP_SHADER_ROUNDED_POINT=1`), the coordinates move up by 1/512 of a texel of the
+            // level the host reads, half the 1/256 grid step PC RDNA2 reads back. That moves only
+            // coordinates within 1/512 of a texel below an edge; a coordinate further below reads
+            // what it read before. Unnormalised coordinates, implicit levels, cubes, samplers with
+            // a linear mip filter, and samplers from the heap or chosen by control flow are left
+            // alone.
+            //
+            // Ported from larpcity/larp #4426 (659cc5b1; 332aebdd, ac74f011 by aptenstudio).
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && shs.len() == 1
+                && let Source::Constant(w) = ss
+                && let Some(&[w0, w1, w2, w3]) = w.get(..4).and_then(|w| <&[u32; 4]>::try_from(w).ok())
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::sampler::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -14200,8 +14504,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = grad_val(self, first + axis * deriv_regs, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -14221,6 +14524,9 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // The console's least level (`_cl`) bounds the level from below, as
+                    // SampleGrad's clamp would (larpcity/larp #3832); SampleLevel has none.
+                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod }; // maximum
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -14228,10 +14534,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = grad_val(self, first, k)?;
+                        g[3 + k] = grad_val(self, first + deriv_regs, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -16068,6 +16372,33 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+///
+/// Ported from larpcity/larp #4426 (659cc5b1; aptenstudio).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
+#[cfg(test)]
+mod point_rounds_tests {
+    use super::point_rounds;
+
+    #[test]
+    fn only_rounding_point_samplers_qualify() {
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert!(point_rounds(clamp, 0));
+        assert!(point_rounds(clamp, 1 << 26), "a point mip filter");
+        assert!(!point_rounds(clamp | 1 << 27, 0), "truncating sampler");
+        assert!(!point_rounds(clamp, 1 << 20), "linear magnification");
+        assert!(!point_rounds(clamp, 1 << 22), "linear minification");
+        assert!(!point_rounds(clamp, 2 << 26), "linear mip filter");
+    }
+}
 
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]

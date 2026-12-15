@@ -113,6 +113,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+/// The most tiles of [`GRID`] pixels a side of the render size has. The title's tiled
+/// lighting lists a tile as `y << 8 | x` with nothing of `x` masked (CS_WriteRasterClassificationResults,
+/// b8f3f7979d6bbc50, its stores at 0x1060): tile 256 of a row is listed as tile 0 of another,
+/// so past pixel 4096 no tile is lit (native 5120x1440 was dark right of x = 4096). Port of
+/// larpcity larp b6326a02 (#6127), GPL-3.0.
+const MAX_TILES: i32 = 256;
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -281,7 +288,8 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -309,6 +317,12 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    // The old alias pool is given back by now: its host copies go at once.
+    crate::resource::reset_let_go();
+    crate::cardmem::frame_reset();
+    OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
+    // The sizes are made again: the streamer's scale too, at the next dispatch.
+    set_stream_scale(1.0);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -326,6 +340,96 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
+/// The title's render scale as the settings set it, for its own temporal
+/// (port of larpcity larp acbe232e (#5288), GPL-3.0)
+/// upscaler (TAA2): the numerator in the high half, the denominator in the
+/// low; 0 while the settings leave it at the title's, which is two thirds
+/// of the output whatever the scale says.
+static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
+/// [`OWN_SCALE`] as the title's last frame reset took it.
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's own upscaler, answering, still has its sizes from
+/// another render scale than the settings ask: its frame reset is then
+/// asked for ([`render_frame_begins`]). The title's settings manager asks
+/// for one only when the value in its block changes, and the console
+/// default leaves the block as it was (1/1 to the console default changes
+/// nothing there).
+fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
+    upscaler == OWN && scale != taken
+}
+
+/// Asks for a render size of `numerator / denominator` of the output size
+/// on the title's own upscaler, or (`None`) for the title's own two thirds.
+/// From any thread, taken at the title's next frame reset.
+pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
+    let packed = match ratio {
+        Some((n, d)) if n > 0 && d > 0 && n <= d => u64::from(n) << 32 | u64::from(d),
+        _ => 0,
+    };
+    OWN_SCALE.store(packed, Relaxed);
+}
+
+/// The render size and the size it resolves to for an output of `width` x
+/// `height` on the title's own upscaler, if the settings set its render
+/// scale: each render side the output's times the scale as the title works
+/// it out (`numerator * side / denominator`, rounding down), resolved to
+/// the whole output as FidelityFX's is.
+pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+}
+
+fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if packed == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
+    Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod own_scale_tests {
+    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
+
+    #[test]
+    fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
+        // 1/1 to the console default: the title's block holds 1/1 both ways.
+        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        // DLSS or FSR answering: the own upscaler's scale is not used.
+        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+    }
+
+    fn packed(n: u64, d: u64) -> u64 {
+        n << 32 | d
+    }
+
+    #[test]
+    fn the_titles_own_two_thirds_is_kept_while_nothing_is_set() {
+        assert_eq!(own_sizes_at(0, 2560, 1440), None);
+    }
+
+    #[test]
+    fn one_to_one_renders_the_whole_output() {
+        assert_eq!(own_sizes_at(packed(1, 1), 2560, 1440), Some(((2560, 1440), (2560, 1440))));
+    }
+
+    #[test]
+    fn a_part_is_of_the_output_not_of_two_thirds_of_it() {
+        // 2/3 of 1440p, not 2/3 of the title's 1706x960.
+        assert_eq!(own_sizes_at(packed(2, 3), 2560, 1440), Some(((1706, 960), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(1, 2), 2560, 1440), Some(((1280, 720), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(29, 30), 3840, 2160), Some(((3712, 2088), (3840, 2160))));
+    }
+
+    #[test]
+    fn no_output_size_is_left_to_the_title() {
+        assert_eq!(own_sizes_at(packed(1, 1), 0, 1440), None);
+    }
+}
+
 /// Whether DLSS or FSR would answer the title's upscaler were it made now, with nothing
 /// taken (unlike [`answers`]). Without one the title's own FSR 4 runs, and its console build
 /// takes only its console's output size: on a Series S, an output of 2560x1440 stopped it
@@ -335,19 +439,92 @@ pub fn would_answer() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
 }
 
+/// Where the title's texture streamer reads its upscaler's scale, a float of
+/// ours its code was aimed at (`apps/larp` `hooks::stream_for_output`); 0,
+/// not aimed.
+static STREAM_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// The title's s and s squared as the streamer last made them (two `f32`),
+/// for the log; 0, not known.
+static STREAM_SCALES: AtomicUsize = AtomicUsize::new(0);
+
+/// The streamer's scale is read at `at` (an `f32` of ours, written here);
+/// `scales` is where the title keeps s and s squared.
+pub fn stream_scale_at(at: usize, scales: usize) {
+    STREAM_SCALE_AT.store(at, Relaxed);
+    STREAM_SCALES.store(scales, Relaxed);
+    set_stream_scale(1.0);
+}
+
+/// The texture streamer's scale: the output's width over the render's on
+/// the path DLSS or FSR answers, 1 on the title's own.
+///
+/// The streamer picks each texture's levels for the render viewport's
+/// projected size (`tex_stream` at title+0x770B10: the viewport's projected
+/// scale over the one at 3840x2160, times s squared). Its s is exp2(-the
+/// samplers' global mip bias) by its code (title+0xB18F96), but 1 wherever
+/// `texture_streaming_quality` is set (title+0x21F9650 sets the flag the code
+/// tests, and the title's settings always set it): the textures stream for
+/// the render size, while the samplers are biased for the output's (-2 at
+/// half each side), so the levels they ask for are not there and textures
+/// stay as a render of that size draws them: at 960x544 for a 1080p
+/// output, one level under a native 1080p picture (s and s squared read 1
+/// and 1 in the 12-10 runs with the samplers' bias at -2). With s the
+/// output over the render they stream as for a native picture of the
+/// output's size (2 and 4 read back with `LARP_STREAM_FOR_OUTPUT=1`). No
+/// visible change in the one view compared, near surfaces already at their
+/// top level.
+fn set_stream_scale(scale: f32) {
+    let at = STREAM_SCALE_AT.load(Relaxed);
+    if at != 0 {
+        // SAFETY: a float of ours (`stream_scale_at`), read by the title's
+        // streamer; an aligned 32-bit store.
+        unsafe { (at as *mut f32).write_volatile(scale) };
+    }
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let taken = taken();
-    let scale = scale_for(f64::from(f32::from_bits(taken as u32)), height).max(floor_for(taken));
+    let asked = scale_for(f64::from(f32::from_bits(taken as u32)), height).max(floor_for(taken));
+    let scale = lit_scale(width, height, asked);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting \
+                 reaches (said once)"
+            );
+        }
+    }
+    let (w, h) = sized(width, height, scale);
+    crate::sampler::upscaled(w, width);
+    (w, h)
+}
+
+/// [`render_size`] for a `scale`: native (1.0) renders the output rectangle itself, a
+/// 1080-line output included (to the grid it rendered 1072 lines and was scaled back up);
+/// a scaled size keeps whole 16x16 tiles. Port of vodka b419376, GPL-3.0.
+fn sized(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    let (w, h) = (side(width), side(height));
-    crate::sampler::upscaled(w, width);
-    (w, h)
+    (side(width), side(height))
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size within [`MAX_TILES`]:
+/// one scale for the two, so the picture keeps its shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
 }
 
 /// The part of an output `height` lines high that `scale` asks for: the
@@ -631,6 +808,12 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// NGX's core once [`prepare`] made it ready (Reflex 2 Frame Warp's
+/// feature, `crate::framewarp`, is made through it).
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
+
 /// A UTF-16 string, terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -889,11 +1072,18 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
+    // The model's folder, searched after the program's own; then the folder
+    // of a Reflex 2 Frame Warp library the player has (`crate::framewarp`:
+    // found and signed by NVIDIA, else none).
     let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
-    // Kept for the run: NGX may look in the folder after init returns.
+    let latewarp = crate::framewarp::latewarp_search_dir();
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model
+            .iter()
+            .chain(latewarp.iter())
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1348,6 +1538,16 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// Ray Reconstruction's preset hints, one per quality mode.
+const RR_PRESET_HINTS: [&std::ffi::CStr; 6] = [
+    c"RayReconstruction.Hint.Render.Preset.DLAA",
+    c"RayReconstruction.Hint.Render.Preset.Quality",
+    c"RayReconstruction.Hint.Render.Preset.Balanced",
+    c"RayReconstruction.Hint.Render.Preset.Performance",
+    c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+    c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+];
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1402,14 +1602,7 @@ fn make_feature(
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        for hint in [
-            c"RayReconstruction.Hint.Render.Preset.DLAA",
-            c"RayReconstruction.Hint.Render.Preset.Quality",
-            c"RayReconstruction.Hint.Render.Preset.Balanced",
-            c"RayReconstruction.Hint.Render.Preset.Performance",
-            c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-            c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-        ] {
+        for hint in RR_PRESET_HINTS {
             map.set_u32(hint, crate::rr::preset());
         }
     } else {
@@ -1435,7 +1628,16 @@ fn make_feature(
     memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
-    let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+    let mut result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+    if rr && (!succeeded(result) || handle.is_null()) && crate::rr::refuse_newest() {
+        // The newest model (F) not in this DLL: NVIDIA's pick.
+        for hint in RR_PRESET_HINTS {
+            map.set_u32(hint, crate::rr::preset());
+        }
+        handle = std::ptr::null_mut();
+        // SAFETY: as above.
+        result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+    }
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1592,6 +1794,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    if render[0] > 0 && upscale[0] > 0 {
+        set_stream_scale((upscale[0] as f32 / render[0] as f32).clamp(1.0, 4.0));
+    }
+    seen(jitter, scale, render, reset);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1915,6 +2121,59 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// What the title gives its upscaler, said in a release build too: its
+/// first 64 jitter offsets in a row (the sequence and its length, which the
+/// title makes itself: it asks no FidelityFX query), and every 1800
+/// dispatches the resets, the jitter's range, the motion vectors' scale and
+/// the render size of that stretch.
+fn seen(jitter: [f32; 2], scale: [f32; 2], render: [u32; 2], reset: bool) {
+    struct Seen {
+        first: Vec<[f32; 2]>,
+        count: u64,
+        resets: u64,
+        range: [f32; 4],
+    }
+    static SEEN: Mutex<Seen> =
+        Mutex::new(Seen { first: Vec::new(), count: 0, resets: 0, range: [f32::MAX, f32::MIN, f32::MAX, f32::MIN] });
+    const FIRST: usize = 64;
+    const SPAN: u64 = 1800;
+    let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if s.first.len() < FIRST {
+        s.first.push(jitter);
+        if s.first.len() == FIRST {
+            let list: Vec<String> = s.first.iter().map(|j| format!("{:.4},{:.4}", j[0], j[1])).collect();
+            tracing::info!("upscaler: the title's first {FIRST} jitter offsets (x,y): {}", list.join(" "));
+        }
+    }
+    s.count += 1;
+    s.resets += u64::from(reset);
+    s.range = [s.range[0].min(jitter[0]), s.range[1].max(jitter[0]), s.range[2].min(jitter[1]), s.range[3].max(jitter[1])];
+    if s.count % SPAN == 0 {
+        tracing::info!(
+            dispatches = SPAN,
+            resets = s.resets,
+            jitter = format_args!("x {:.3}..{:.3}, y {:.3}..{:.3}", s.range[0], s.range[1], s.range[2], s.range[3]),
+            motion_scale = format_args!("{} {}", scale[0], scale[1]),
+            render = format_args!("{}x{}", render[0], render[1]),
+            streamer_scales = %streamer_scales(),
+            "upscaler: the title's dispatches of the last stretch"
+        );
+        s.resets = 0;
+        s.range = [f32::MAX, f32::MIN, f32::MAX, f32::MIN];
+    }
+}
+
+/// The texture streamer's s and s squared now, or "not followed".
+fn streamer_scales() -> String {
+    match STREAM_SCALES.load(Relaxed) {
+        0 => "not followed".to_owned(),
+        // SAFETY: two floats of the title's mapped image (`stream_scale_at`).
+        at => unsafe {
+            format!("{} {}", (at as *const f32).read_volatile(), (at as *const f32).add(1).read_volatile())
+        },
+    }
+}
+
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
 fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
@@ -1935,7 +2194,30 @@ fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
 
 #[cfg(test)]
 mod preset_tests {
-    use super::{rtx_generation, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+    use super::{lit_scale, rtx_generation, sanitize_jitter, sanitize_mv_scale, sanitize_scalars, sized};
+
+    #[test]
+    fn native_renders_the_output_itself_and_scaled_sizes_whole_tiles() {
+        assert_eq!(sized(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(sized(2560, 1440, 1.0), (2560, 1440));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.77, 0.667, 0.58, 0.5, 1.0 / 3.0] {
+                let (w, h) = sized(width, height, scale);
+                assert_eq!((w % 16, h % 16), (0, 0));
+                assert!(w <= width && h <= height);
+            }
+        }
+    }
+
+    /// larpcity larp b6326a02's case: 5120x1440 at native renders 4096x1152; 2560x1440 keeps
+    /// its scale.
+    #[test]
+    fn render_size_stays_within_the_lit_tiles() {
+        let scale = lit_scale(5120, 1440, 1.0);
+        assert_eq!(((5120.0 * scale) as i32, (1440.0 * scale) as i32), (4096, 1152));
+        assert_eq!(lit_scale(2560, 1440, 1.0), 1.0);
+        assert_eq!(lit_scale(7680, 4320, 0.5), 0.5);
+    }
 
     #[test]
     fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {

@@ -713,12 +713,35 @@ thread_local! {
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with [`gone_on`] for the program being translated on this thread.
+/// Runs `f` with [`gone_on`] for the program being translated on this thread. The mode is put
+/// back when `f` ends, also when it panics and a caller catches it (a pipeline worker), so the
+/// thread's next translation does not inherit it: port of larpcity larp cf0996a2 (#1586),
+/// GPL-3.0 (this translator's other modes restore so already).
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GONE.set(self.0);
+        }
+    }
+    let _restore = Restore(GONE.replace(on));
+    f()
+}
+
+#[cfg(test)]
+mod gone_restore_tests {
+    /// larpcity cf0996a2's test, for this mode: put back after an unwind, nested too.
+    #[test]
+    fn with_gone_restores_its_flag_after_unwind() {
+        let unwinds = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+        assert!(unwinds(&|| super::with_gone(true, || panic!("gone"))));
+        assert!(!super::gone_on());
+        super::with_gone(true, || {
+            assert!(unwinds(&|| super::with_gone(false, || panic!("nested gone"))));
+            assert!(super::gone_on());
+        });
+        assert!(!super::gone_on());
+    }
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,

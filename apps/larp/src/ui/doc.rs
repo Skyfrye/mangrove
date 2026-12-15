@@ -1,0 +1,1235 @@
+// Ported from Ignition's MainForm.Graphics.cs, (c) 2026 zro, MIT License (licenses/IGNITION-MIT.txt).
+//! The scrolling card body of Settings and of the Controls window: a column of rows laid out like the
+//! original's `TableLayoutPanel` (group titles, small section labels, notes, option rows with their
+//! choices on the right) and the controls Ignition draws there: `Segments`, `Picker` (with its
+//! `ChoiceList`), `PillRadio` rows, `StopSlider`, `OptionCards`, `BoxCheck`, `PillButton` and the
+//! rounded text field. Heights, margins and fonts are the C#'s. Based on Ignition by zro (MIT).
+
+use super::anim::mix;
+use super::controls::Canvas;
+use super::gdi::{FontSpec, Tf};
+use super::gdip::{Color, Pen, Rect, RectF};
+use super::lang;
+use super::theme::{rounded_exact, th};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Normal,
+    Accent,
+    Good,
+    Bad,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Card {
+    pub title: String,
+    pub maker: String,
+    pub about: String,
+    pub status: Option<String>,
+    pub good: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Widget {
+    Segments(Vec<String>),
+    Picker(Vec<String>),
+    Pills(Vec<String>),
+    Slider(Vec<String>),
+    Cards(Vec<Card>),
+    /// A number with minus and plus (`NumericUpDown`).
+    Stepper(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Btn {
+    pub text: String,
+    pub id: String,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Group { text: String, first: bool },
+    Section { text: String },
+    Note { text: String, tone: Tone, small: bool },
+    Option { label: String, w: Widget },
+    Wide(Widget),
+    Check { text: String, on: bool },
+    Buttons(Vec<Btn>),
+    Field { value: String, browse: Option<String> },
+    Values(Vec<(String, String, Tone)>),
+    /// A line of a key list: the action, its key slots (a key or a combo each, an empty one to
+    /// fill) and a button that puts its default keys back (`reset`). `waiting`: the slot that
+    /// waits for a key press.
+    Keys { label: String, slots: Vec<String>, waiting: Option<usize>, reset: bool },
+    /// A line of small text with a button at its right (a recommendation and its Use).
+    Advice { text: String, button: String },
+    Gap(i32),
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub id: String,
+    pub kind: Kind,
+    pub index: usize,
+    pub enabled: bool,
+    pub visible: bool,
+    /// The section label this row folds under (an index into `rows`).
+    pub under: Option<usize>,
+    pub collapsed: bool,
+    y: i32,
+    h: i32,
+    shown: bool,
+}
+
+impl Row {
+    pub fn new(id: &str, kind: Kind) -> Row {
+        Row { id: id.to_owned(), kind, index: 0, enabled: true, visible: true, under: None, collapsed: false, y: 0, h: 0, shown: true }
+    }
+    pub fn index(mut self, i: usize) -> Row {
+        self.index = i;
+        self
+    }
+}
+
+/// What a click or a key changed: the row's id, the choice or check, the text of a field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub id: String,
+    pub index: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    None,
+    Widget(usize, usize),
+    Title(usize),
+    Browse(usize),
+    Advice(usize),
+    Minus(usize),
+    Plus(usize),
+}
+
+pub struct Doc {
+    pub rows: Vec<Row>,
+    pub scroll: i32,
+    pub content_h: i32,
+    pub view_h: i32,
+    width: i32,
+    k: f32,
+    dirty: bool,
+    hot: Hit,
+    open: Option<usize>,
+    open_hot: Option<usize>,
+    drag: Option<usize>,
+    pub editing: Option<usize>,
+    edit: String,
+    caret: usize,
+    events: Vec<Event>,
+    /// Where the body sits in the window's coordinates the events came in (set at each paint).
+    pub origin: (i32, i32),
+}
+
+/// A key row's slots per line, the hit codes of its slot pills (`n`), their x (`KEYS_CLEAR + n`)
+/// and its reset button.
+pub const KEYS_PER_LINE: usize = 3;
+const KEYS_CLEAR: usize = 100;
+const KEYS_RESET: usize = 1000;
+
+/// Where the pieces of a key row sit, relative to the row's top left.
+struct KeysGeometry {
+    label_w: i32,
+    slot_w: i32,
+    gap: i32,
+    row_h: i32,
+    first_x: i32,
+    reset: Rect,
+}
+
+impl KeysGeometry {
+    fn slot(&self, n: usize) -> Rect {
+        let (line, col) = ((n / KEYS_PER_LINE) as i32, (n % KEYS_PER_LINE) as i32);
+        Rect::new(self.first_x + col * (self.slot_w + self.gap), line * self.row_h + (self.row_h * 4) / 46, self.slot_w, self.row_h - (self.row_h * 8) / 46)
+    }
+}
+
+/// The x of a slot's cross, drawn as two strokes.
+fn g_lines(c: &Canvas, pen: Pen, cx: f32, cy: f32, a: f32) {
+    c.g.draw_lines(pen, &[(cx - a, cy - a), (cx + a, cy + a)]);
+    c.g.draw_lines(pen, &[(cx + a, cy - a), (cx - a, cy + a)]);
+}
+
+const FLAGS1: Tf = Tf(Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0);
+const CENTER: Tf = Tf(Tf::H_CENTER.0 | Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0);
+
+impl Default for Doc {
+    fn default() -> Doc {
+        Doc::new()
+    }
+}
+
+impl Doc {
+    pub fn new() -> Doc {
+        Doc { rows: Vec::new(), scroll: 0, content_h: 0, view_h: 0, width: 0, k: 1.0, dirty: true, hot: Hit::None, open: None, open_hot: None, drag: None, editing: None, edit: String::new(), caret: 0, events: Vec::new(), origin: (0, 0) }
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.dirty = true;
+        self.open = None;
+        self.editing = None;
+    }
+
+    pub fn add(&mut self, r: Row) -> usize {
+        self.rows.push(r);
+        self.dirty = true;
+        self.rows.len() - 1
+    }
+
+    pub fn row(&self, id: &str) -> Option<&Row> {
+        self.rows.iter().find(|r| r.id == id)
+    }
+
+    pub fn row_mut(&mut self, id: &str) -> Option<&mut Row> {
+        self.dirty = true;
+        self.rows.iter_mut().find(|r| r.id == id)
+    }
+
+    pub fn relayout(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Wires each row to the section label before it (for folding), after all rows are added.
+    pub fn link_sections(&mut self) {
+        let mut cur: Option<usize> = None;
+        for i in 0..self.rows.len() {
+            match self.rows[i].kind {
+                Kind::Section { .. } => cur = Some(i),
+                Kind::Group { .. } => cur = None,
+                _ => self.rows[i].under = cur,
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Whether the point (relative to the body) is over something to click.
+    pub fn hot_at(&self, x: i32, y: i32) -> bool {
+        self.hit(x, y) != Hit::None
+    }
+
+    fn keys_geometry(&self, _r: &Row) -> KeysGeometry {
+        let (slot_w, gap, row_h) = (self.s(132.0), self.s(6.0), self.s(46.0));
+        let reset_w = self.s(62.0);
+        let first_x = self.width - reset_w - gap - KEYS_PER_LINE as i32 * slot_w - (KEYS_PER_LINE as i32 - 1) * gap;
+        KeysGeometry { label_w: (first_x - self.s(12.0)).max(self.s(80.0)), slot_w, gap, row_h, first_x, reset: Rect::new(self.width - reset_w, self.s(4.0), reset_w, row_h - self.s(8.0)) }
+    }
+
+    pub fn needs_frames(&self) -> bool {
+        false
+    }
+
+    fn s(&self, v: f32) -> i32 {
+        (v * self.k).round() as i32
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Layout
+    // ---------------------------------------------------------------------------------------------
+
+    fn note_font(small: bool) -> FontSpec {
+        if small { th().small() } else { th().body() }
+    }
+
+    fn max_text(&self) -> i32 {
+        self.s(660.0).min(self.width)
+    }
+
+    fn pill_w(c: &Canvas, text: &str) -> i32 {
+        c.measure(&th().case(text), &th().pick("Display Bold", 9.75), 0, FLAGS1).0 + (52.0 * c.k) as i32
+    }
+
+    fn layout(&mut self, c: &Canvas, width: i32) {
+        self.width = width;
+        self.k = c.k;
+        let k = c.k;
+        let t = th();
+        let shelled = t.d.shelled();
+        let mut y = 0;
+        let hidden: Vec<bool> = (0..self.rows.len()).map(|i| self.rows[i].visible && self.rows[i].under.is_some_and(|u| matches!(self.rows[u].kind, Kind::Section { .. }) && self.rows[u].collapsed)).collect();
+        for i in 0..self.rows.len() {
+            let h = {
+                let r = &self.rows[i];
+                if !r.visible || hidden[i] {
+                    0
+                } else {
+                    self.row_height(c, r, width)
+                }
+            };
+            let r = &mut self.rows[i];
+            r.shown = r.visible && !hidden[i];
+            r.y = y;
+            r.h = h;
+            y += h;
+        }
+        let _ = shelled;
+        self.content_h = y + (26.0 * k) as i32;
+        self.dirty = false;
+        let max = (self.content_h - self.view_h).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+    }
+
+    fn row_height(&self, c: &Canvas, r: &Row, w: i32) -> i32 {
+        let k = c.k;
+        let s = |v: f32| (v * k).round() as i32;
+        let t = th();
+        match &r.kind {
+            Kind::Group { first, .. } => {
+                let sh = t.d.shelled();
+                (if *first { if sh { 40.0 } else { 34.0 } } else if sh { 74.0 } else { 64.0 } * k).round() as i32 + s(2.0)
+            }
+            Kind::Section { text } => c.measure(&t.case(text), &t.section(), 0, FLAGS1).1 + s(22.0),
+            Kind::Note { text, small, .. } => {
+                let hh = c.measure(text, &Self::note_font(*small), self.max_text() - s(1.0), Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1;
+                hh + if *small { s(12.0) } else { s(16.0) } + if *small { 0 } else { 0 }
+            }
+            Kind::Option { w: wd, .. } => match wd {
+                Widget::Cards(cards) => self.cards_height(c, cards, w) + s(12.0),
+                _ => s(44.0) + s(6.0),
+            },
+            Kind::Wide(wd) => match wd {
+                Widget::Cards(cards) => self.cards_height(c, cards, w) + s(12.0),
+                Widget::Pills(items) => {
+                    let (_, rows) = pill_grid(c, items, w);
+                    rows as i32 * s(46.0) + (rows as i32 - 1).max(0) * s(6.0) + s(6.0)
+                }
+                _ => s(44.0) + s(6.0),
+            },
+            Kind::Check { text, .. } => {
+                let tw = c.measure(text, &t.body(), 0, FLAGS1);
+                s(6.0) + (s(28.0)).max(tw.1 + s(6.0)) + s(4.0)
+            }
+            Kind::Buttons(_) => s(44.0) + s(2.0),
+            Kind::Field { .. } => s(44.0) + s(2.0),
+            Kind::Values(v) => {
+                let mut h = 0;
+                for (_, val, _) in v {
+                    h += c.measure(val, &t.body_bold(), s(470.0).min(w - s(190.0)), Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1.max(c.measure("X", &t.body(), 0, FLAGS1).1) + s(12.0);
+                }
+                h + s(4.0)
+            }
+            Kind::Keys { slots, .. } => s(46.0) * slots.len().max(1).div_ceil(KEYS_PER_LINE) as i32,
+            Kind::Advice { text, .. } => {
+                let hh = c.measure(text, &t.small(), (w - s(130.0)).max(s(100.0)), Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1;
+                hh.max(s(30.0)) + s(10.0)
+            }
+            Kind::Gap(g) => s(*g as f32),
+        }
+    }
+
+    fn cards_height(&self, c: &Canvas, cards: &[Card], w: i32) -> i32 {
+        let k = c.k;
+        let (gap, pad) = (8.0 * k, 12.0 * k);
+        let n = cards.len().max(1) as f32;
+        let cell = (w as f32 - gap * (n - 1.0)) / n;
+        let text_w = ((cell - pad * 2.0) as i32).max(10);
+        let af = th().pick("Text Regular", 8.25);
+        let about = cards.iter().map(|d| c.measure(&d.about, &af, text_w, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1).max().unwrap_or(0);
+        let status = cards.iter().map(|d| d.status.as_ref().map_or(0, |s| c.measure(s, &af, text_w - (12.0 * k) as i32, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1)).max().unwrap_or(0);
+        let tf = th().pick("Text Bold", 11.0);
+        let mf = th().pick("Text Bold", 8.0);
+        let th_ = c.measure("Xg", &tf, 0, FLAGS1).1 as f32;
+        let mh = c.measure("Xg", &mf, 0, FLAGS1).1 as f32;
+        (pad * 2.0 + th_ * 1.15 + mh * 1.1 + 8.0 * k + about as f32 + 10.0 * k + status as f32) as i32
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Geometry of the widgets (document coordinates: x from the body's left, y from its top)
+    // ---------------------------------------------------------------------------------------------
+
+    fn widget_rect(&self, r: &Row) -> Rect {
+        let s = |v: f32| self.s(v);
+        match &r.kind {
+            Kind::Option { w, .. } => match w {
+                Widget::Cards(_) => Rect::new(0, r.y, self.width, r.h - s(12.0)),
+                _ => Rect::new(s(190.0), r.y + s(3.0), (self.width - s(190.0)).max(10), s(38.0)),
+            },
+            Kind::Wide(w) => match w {
+                Widget::Cards(_) => Rect::new(0, r.y, self.width, r.h - s(12.0)),
+                _ => Rect::new(0, r.y, self.width, r.h - s(6.0)),
+            },
+            _ => Rect::new(0, r.y, self.width, r.h),
+        }
+    }
+
+    fn cell_at(&self, r: &Row, rect: Rect, x: i32) -> usize {
+        let n = match &r.kind {
+            Kind::Option { w, .. } | Kind::Wide(w) => match w {
+                Widget::Segments(v) | Widget::Picker(v) | Widget::Pills(v) | Widget::Slider(v) => v.len(),
+                Widget::Cards(v) => v.len(),
+                Widget::Stepper(_) => 1,
+            },
+            _ => 1,
+        };
+        let n = n.max(1) as i32;
+        let (gap, inset) = match &r.kind {
+            Kind::Option { w: Widget::Cards(_), .. } | Kind::Wide(Widget::Cards(_)) => (self.s(8.0), 0),
+            Kind::Wide(Widget::Pills(_)) => (self.s(12.0), 0),
+            _ => (0, self.s(4.0)),
+        };
+        let cell = ((rect.w - inset * 2 - gap * (n - 1)) as f32 / n as f32).max(1.0);
+        (((x - rect.x - inset) as f32 / (cell + gap as f32)).floor() as i32).clamp(0, n - 1) as usize
+    }
+
+    fn slider_track(&self, rect: Rect) -> (f32, f32) {
+        let k = self.k;
+        (rect.x as f32 + 10.0 * k, rect.x as f32 + rect.w as f32 - 96.0 * k - 14.0 * k)
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Hit {
+        let doc_y = y + self.scroll;
+        for (i, r) in self.rows.iter().enumerate() {
+            if !r.shown || doc_y < r.y || doc_y >= r.y + r.h {
+                continue;
+            }
+            let rect = self.widget_rect(r);
+            match &r.kind {
+                Kind::Section { .. } => return Hit::Title(i),
+                Kind::Option { w, .. } | Kind::Wide(w) => {
+                    if !r.enabled {
+                        return Hit::None;
+                    }
+                    if rect.contains(x, doc_y) {
+                        if let Widget::Pills(p) = w {
+                            let (per, _) = pill_grid_raw(self.k, p, rect.w);
+                            let _ = per;
+                            if let Some(i2) = self.pill_at(p, rect, x, doc_y) {
+                                return Hit::Widget(i, i2);
+                            }
+                            return Hit::None;
+                        }
+                        if let Widget::Stepper(_) = w {
+                            let (m, p) = self.stepper_rects(rect);
+                            if m.contains(x, doc_y) {
+                                return Hit::Minus(i);
+                            }
+                            if p.contains(x, doc_y) {
+                                return Hit::Plus(i);
+                            }
+                            return Hit::None;
+                        }
+                        return Hit::Widget(i, self.cell_at(r, rect, x));
+                    }
+                }
+                Kind::Check { text, .. } => {
+                    if r.enabled && x < self.s(32.0) + self.text_w_guess(text) {
+                        return Hit::Widget(i, 0);
+                    }
+                }
+                Kind::Buttons(b) => {
+                    let mut bx = 0;
+                    for (j, btn) in b.iter().enumerate() {
+                        let w = self.btn_w(&btn.text);
+                        if x >= bx && x < bx + w && doc_y < r.y + self.s(44.0) {
+                            return Hit::Widget(i, j);
+                        }
+                        bx += w + self.s(12.0);
+                    }
+                }
+                Kind::Field { browse, .. } => {
+                    if let Some(b) = browse {
+                        let bw = self.btn_w(b);
+                        if x >= self.width - bw && doc_y < r.y + self.s(44.0) {
+                            return Hit::Browse(i);
+                        }
+                    }
+                    if doc_y < r.y + self.s(44.0) {
+                        return Hit::Widget(i, 0);
+                    }
+                }
+                Kind::Keys { slots, reset, .. } => {
+                    let g = self.keys_geometry(r);
+                    let ry = doc_y - r.y;
+                    if *reset && g.reset.contains(x, ry) {
+                        return Hit::Widget(i, KEYS_RESET);
+                    }
+                    for n in 0..slots.len() {
+                        let sr = g.slot(n);
+                        if sr.contains(x, ry) {
+                            let filled = !slots[n].is_empty();
+                            let clear = filled && x >= sr.x + sr.w - self.s(28.0);
+                            return Hit::Widget(i, if clear { KEYS_CLEAR + n } else { n });
+                        }
+                    }
+                }
+                Kind::Advice { button, .. } => {
+                    let _ = button;
+                    if x >= self.width - self.s(96.0) {
+                        return Hit::Advice(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Hit::None
+    }
+
+    // text widths need a Canvas; these use the widths measured at the last paint
+    fn text_w_guess(&self, text: &str) -> i32 {
+        (text.chars().count() as f32 * 7.2 * self.k) as i32
+    }
+
+    fn btn_w(&self, text: &str) -> i32 {
+        ((text.chars().count() as f32 * 8.6 + 52.0) * self.k) as i32
+    }
+
+    fn stepper_rects(&self, rect: Rect) -> (Rect, Rect) {
+        let b = self.s(38.0);
+        (Rect::new(rect.x + self.s(110.0), rect.y, b, rect.h), Rect::new(rect.x + self.s(110.0) + b + self.s(100.0), rect.y, b, rect.h))
+    }
+
+    fn pill_at(&self, items: &[String], rect: Rect, x: i32, y: i32) -> Option<usize> {
+        let (per, _) = pill_grid_raw(self.k, items, rect.w);
+        let gap = self.s(12.0);
+        let rh = self.s(46.0);
+        let n = items.len();
+        for i in 0..n {
+            let (col, row) = (i % per, i / per);
+            let in_row = per.min(n - row * per);
+            let bw = (rect.w - (in_row as i32 - 1) * gap) / in_row as i32;
+            let b = Rect::new(rect.x + col as i32 * (bw + gap), rect.y + row as i32 * (rh + gap / 2), bw, rh);
+            if b.contains(x, y) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Input (coordinates relative to the body, not scrolled)
+    // ---------------------------------------------------------------------------------------------
+
+    pub fn mouse_move(&mut self, x: i32, y: i32) -> bool {
+        if let Some(i) = self.drag {
+            self.slide_to(i, x);
+            return true;
+        }
+        if let Some(o) = self.open {
+            let h = self.popup_row(o, x, y);
+            let changed = h != self.open_hot;
+            self.open_hot = h;
+            return changed;
+        }
+        let h = self.hit(x, y);
+        let changed = h != self.hot;
+        self.hot = h;
+        changed
+    }
+
+    pub fn leave(&mut self) -> bool {
+        let c = self.hot != Hit::None;
+        self.hot = Hit::None;
+        c
+    }
+
+    fn slide_to(&mut self, i: usize, x: i32) {
+        let r = &self.rows[i];
+        let Kind::Option { w: Widget::Slider(l), .. } = &r.kind else { return };
+        let rect = self.widget_rect(r);
+        let (a, b) = self.slider_track(rect);
+        let n = l.len();
+        let idx = (((x as f32 - a) / (b - a).max(1.0)) * (n as f32 - 1.0)).round().clamp(0.0, n as f32 - 1.0) as usize;
+        if idx != self.rows[i].index {
+            self.rows[i].index = idx;
+            let id = self.rows[i].id.clone();
+            self.events.push(Event { id, index: idx, text: String::new() });
+        }
+    }
+
+    pub fn mouse_down(&mut self, x: i32, y: i32) -> bool {
+        // an open list takes the click
+        if let Some(o) = self.open.take() {
+            if let Some(i) = self.popup_row(o, x, y) {
+                if i != self.rows[o].index {
+                    self.rows[o].index = i;
+                    self.events.push(Event { id: self.rows[o].id.clone(), index: i, text: String::new() });
+                }
+            }
+            return true;
+        }
+        if let Some(e) = self.editing {
+            let h = self.hit(x, y);
+            if !matches!(h, Hit::Widget(i, _) if i == e) {
+                self.commit_edit();
+            }
+        }
+        match self.hit(x, y) {
+            Hit::Widget(i, sub) => {
+                let (kind_slider, kind_picker) = match &self.rows[i].kind {
+                    Kind::Option { w: Widget::Slider(_), .. } => (true, false),
+                    Kind::Option { w: Widget::Picker(_), .. } => (false, true),
+                    _ => (false, false),
+                };
+                if kind_slider {
+                    self.drag = Some(i);
+                    self.slide_to(i, x);
+                } else if kind_picker {
+                    self.open = Some(i);
+                    self.open_hot = None;
+                    return true;
+                }
+                let _ = sub;
+                true
+            }
+            Hit::None => false,
+            _ => true,
+        }
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32) -> bool {
+        self.drag = None;
+        let hit = self.hit(x, y);
+        let id_of = |d: &Doc, i: usize| d.rows[i].id.clone();
+        match hit {
+            Hit::Title(i) => {
+                let c = self.rows[i].collapsed;
+                self.rows[i].collapsed = !c;
+                self.dirty = true;
+                self.events.push(Event { id: id_of(self, i), index: usize::from(!c), text: "fold".into() });
+                true
+            }
+            Hit::Widget(i, sub) => {
+                match self.rows[i].kind.clone() {
+                    Kind::Option { w: Widget::Segments(_) | Widget::Pills(_) | Widget::Cards(_), .. } | Kind::Wide(Widget::Segments(_) | Widget::Pills(_) | Widget::Cards(_)) => {
+                        if sub != self.rows[i].index {
+                            self.rows[i].index = sub;
+                            self.events.push(Event { id: id_of(self, i), index: sub, text: String::new() });
+                        }
+                    }
+                    Kind::Check { on, .. } => {
+                        if let Kind::Check { on: o, .. } = &mut self.rows[i].kind {
+                            *o = !on;
+                        }
+                        self.events.push(Event { id: id_of(self, i), index: usize::from(!on), text: String::new() });
+                    }
+                    Kind::Buttons(b) => {
+                        if let Some(btn) = b.get(sub) {
+                            self.events.push(Event { id: btn.id.clone(), index: sub, text: String::new() });
+                        }
+                    }
+                    Kind::Field { value, .. } => {
+                        if self.editing != Some(i) {
+                            self.editing = Some(i);
+                            self.edit = value.clone();
+                            self.caret = self.edit.chars().count();
+                        }
+                    }
+                    Kind::Keys { .. } => {
+                        let (text, index) = match sub {
+                            KEYS_RESET => ("reset", 0),
+                            n if n >= KEYS_CLEAR => ("clear", n - KEYS_CLEAR),
+                            n => ("pick", n),
+                        };
+                        self.events.push(Event { id: id_of(self, i), index, text: text.into() });
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Hit::Browse(i) => {
+                self.events.push(Event { id: format!("{}#browse", id_of(self, i)), index: 0, text: String::new() });
+                true
+            }
+            Hit::Advice(i) => {
+                self.events.push(Event { id: id_of(self, i), index: 0, text: String::new() });
+                true
+            }
+            Hit::Minus(i) | Hit::Plus(i) => {
+                let plus = matches!(hit, Hit::Plus(_));
+                self.events.push(Event { id: id_of(self, i), index: usize::from(plus), text: "step".into() });
+                true
+            }
+            Hit::None => false,
+        }
+    }
+
+    pub fn right_click(&mut self, x: i32, y: i32) -> bool {
+        // a right click on a key slot empties it
+        if let Hit::Widget(i, sub) = self.hit(x, y) {
+            if matches!(self.rows[i].kind, Kind::Keys { .. }) && sub != KEYS_RESET {
+                let index = if sub >= KEYS_CLEAR { sub - KEYS_CLEAR } else { sub };
+                self.events.push(Event { id: self.rows[i].id.clone(), index, text: "clear".into() });
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        let step = self.s(60.0) * (-delta / 120).max(-6).min(6) + if delta.abs() < 120 { -delta / 2 } else { 0 };
+        let max = (self.content_h - self.view_h).max(0);
+        let old = self.scroll;
+        self.scroll = (self.scroll + step).clamp(0, max);
+        self.open = None;
+        old != self.scroll
+    }
+
+    pub fn scroll_to_row(&mut self, id: &str) {
+        if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+            self.scroll = (r.y - self.s(10.0)).clamp(0, (self.content_h - self.view_h).max(0));
+        }
+    }
+
+    pub fn key(&mut self, vk: u32) -> bool {
+        if self.editing.is_some() {
+            let n = self.edit.chars().count();
+            match vk {
+                0x0D => self.commit_edit(),
+                0x1B => {
+                    self.editing = None;
+                }
+                0x08 => {
+                    if self.caret > 0 {
+                        let at = self.byte_at(self.caret - 1);
+                        self.edit.remove(at);
+                        self.caret -= 1;
+                    }
+                }
+                0x2E => {
+                    if self.caret < n {
+                        let at = self.byte_at(self.caret);
+                        self.edit.remove(at);
+                    }
+                }
+                0x25 => self.caret = self.caret.saturating_sub(1),
+                0x27 => self.caret = (self.caret + 1).min(n),
+                0x24 => self.caret = 0,
+                0x23 => self.caret = n,
+                _ => return false,
+            }
+            return true;
+        }
+        if self.open.is_some() && vk == 0x1B {
+            self.open = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn char_in(&mut self, ch: char) -> bool {
+        if self.editing.is_none() || ch.is_control() {
+            return false;
+        }
+        let at = self.byte_at(self.caret);
+        self.edit.insert(at, ch);
+        self.caret += 1;
+        true
+    }
+
+    fn byte_at(&self, ci: usize) -> usize {
+        self.edit.char_indices().nth(ci).map_or(self.edit.len(), |(b, _)| b)
+    }
+
+    pub fn commit_edit(&mut self) {
+        if let Some(i) = self.editing.take() {
+            let text = std::mem::take(&mut self.edit);
+            if let Kind::Field { value, .. } = &mut self.rows[i].kind {
+                if *value != text {
+                    *value = text.clone();
+                    self.events.push(Event { id: self.rows[i].id.clone(), index: 0, text });
+                }
+            }
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn popup_geom(&self, i: usize) -> Option<(Rect, i32, i32)> {
+        let r = &self.rows[i];
+        let Kind::Option { w: Widget::Picker(items), .. } = &r.kind else { return None };
+        let rect = self.widget_rect(r);
+        let row_h = self.s(44.0);
+        let pad = self.s(5.0);
+        let h = items.len() as i32 * row_h + 2 * pad;
+        Some((Rect::new(rect.x, rect.y + rect.h + self.s(4.0), rect.w, h), row_h, pad))
+    }
+
+    fn popup_row(&self, i: usize, x: i32, y: i32) -> Option<usize> {
+        let (p, rh, pad) = self.popup_geom(i)?;
+        let doc_y = y + self.scroll;
+        if !p.contains(x, doc_y) {
+            return None;
+        }
+        let n = ((doc_y - p.y - pad) / rh.max(1)) as usize;
+        let Kind::Option { w: Widget::Picker(items), .. } = &self.rows[i].kind else { return None };
+        (doc_y - p.y >= pad && n < items.len()).then_some(n)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Painting
+    // ---------------------------------------------------------------------------------------------
+
+    /// Lays the rows out for `view` without painting (to scroll to a row before the first paint).
+    pub fn prepare(&mut self, c: &Canvas, view: Rect) {
+        self.view_h = view.h;
+        self.layout(c, view.w);
+    }
+
+    /// Paints the rows that show in `view` (card coordinates); lays them out first when needed.
+    pub fn paint(&mut self, c: &Canvas, view: Rect) {
+        self.view_h = view.h;
+        self.origin = (view.x, view.y);
+        if self.dirty || self.width != view.w || (self.k - c.k).abs() > 0.001 {
+            self.layout(c, view.w);
+        }
+        let g = c.g;
+        // GDI's text ignores GDI+'s clip: both are cut to the body, or a row scrolled half out writes its
+        // words over the card's header
+        let saved = c.clip(view);
+        let (ox, oy) = (view.x, view.y - self.scroll);
+        for i in 0..self.rows.len() {
+            let r = &self.rows[i];
+            if !r.shown || r.h == 0 {
+                continue;
+            }
+            let top = oy + r.y;
+            if top + r.h < view.y - 4 || top > view.y + view.h + 4 {
+                continue;
+            }
+            self.paint_row(c, i, ox, oy);
+        }
+        // the open list over everything
+        if let Some(o) = self.open {
+            self.paint_popup(c, o, ox, oy);
+        }
+        c.unclip(saved);
+        // the scrollbar thumb at the card's right edge
+        if self.content_h > view.h {
+            let k = c.k;
+            let track_h = view.h as f32;
+            let th_ = (track_h * view.h as f32 / self.content_h as f32).max(24.0 * k);
+            let ty = view.y as f32 + (track_h - th_) * self.scroll as f32 / (self.content_h - view.h).max(1) as f32;
+            g.smooth(true);
+            let r = RectF::new((view.x + view.w) as f32 + 30.0 * k, ty, 5.0 * k, th_);
+            g.fill_path(&rounded_exact(r, 2.5 * k), th().p().control_line);
+        }
+    }
+
+    fn paint_row(&self, c: &Canvas, i: usize, ox: i32, oy: i32) {
+        let r = &self.rows[i];
+        let k = c.k;
+        let s = |v: f32| (v * k).round() as i32;
+        let t = th();
+        let p = t.p();
+        let g = c.g;
+        let (x, y) = (ox, oy + r.y);
+        g.smooth(true);
+        match &r.kind {
+            Kind::Group { text, first } => self.paint_group(c, text, *first, Rect::new(x, y, self.width, r.h - s(2.0))),
+            Kind::Section { text } => {
+                let hot = matches!(self.hot, Hit::Title(h) if h == i);
+                let col = if hot { p.heading } else { p.label };
+                let f = t.section();
+                let shown = t.case(text);
+                c.text(&shown, &f, Rect::new(x + s(1.0), y + s(14.0), self.width, r.h), col, Tf::NO_PADDING);
+                // the fold arrow after the words
+                if self.has_members(i) {
+                    let tw = c.measure(&shown, &f, 0, FLAGS1).0;
+                    let (cx, cy, a) = ((x + tw) as f32 + 12.0 * k, (y + s(14.0)) as f32 + c.measure(&shown, &f, 0, FLAGS1).1 as f32 / 2.0, 3.2 * k);
+                    let pen = Pen::new(col, 1.4 * k);
+                    if r.collapsed {
+                        g.draw_lines(pen, &[(cx - a / 2.0, cy - a), (cx + a / 2.0, cy), (cx - a / 2.0, cy + a)]);
+                    } else {
+                        g.draw_lines(pen, &[(cx - a, cy - a / 2.0), (cx, cy + a / 2.0), (cx + a, cy - a / 2.0)]);
+                    }
+                }
+            }
+            Kind::Note { text, tone, small } => {
+                let col = match tone {
+                    Tone::Normal => p.body,
+                    Tone::Accent => p.accent,
+                    Tone::Good => t.good,
+                    Tone::Bad => t.bad,
+                };
+                let top = if *small { 0 } else { s(8.0) };
+                c.text(text, &Self::note_font(*small), Rect::new(x + s(1.0), y + top, self.max_text(), r.h - top), col, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0));
+            }
+            Kind::Option { label, w } => {
+                let lab = lang::sentence(label);
+                if !matches!(w, Widget::Cards(_)) {
+                    c.text(&lab, &t.body(), Rect::new(x + s(1.0), y, s(190.0) - s(9.0), s(44.0)), if r.enabled { p.text } else { p.muted }, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+                } else {
+                    c.text(&lab, &t.body(), Rect::new(x + s(1.0), y, self.width, r.h), p.text, Tf::NO_PADDING);
+                }
+                let rect = self.widget_rect(r);
+                self.paint_widget(c, i, w, Rect::new(x + rect.x, y + (rect.y - r.y), rect.w, rect.h));
+            }
+            Kind::Wide(w) => {
+                let rect = self.widget_rect(r);
+                self.paint_widget(c, i, w, Rect::new(x + rect.x, y + (rect.y - r.y), rect.w, rect.h));
+            }
+            Kind::Check { text, on } => {
+                let d = 19.0 * k;
+                let top = s(6.0);
+                let hh = r.h - top - s(4.0);
+                let boxr = RectF::new(x as f32 + 1.0, (y + top) as f32 + (hh as f32 - d) / 2.0, d, d);
+                let hot = matches!(self.hot, Hit::Widget(h, _) if h == i) && r.enabled;
+                let line = mix(p.muted, p.control_text, if hot { 1.0 } else { 0.0 });
+                g.draw_rect(boxr, Pen::new(line, 1.2 * k));
+                if *on {
+                    g.fill_rect(boxr, if r.enabled { p.primary } else { p.disabled });
+                    let pen = Pen::new(p.on_primary, 2.0 * k).round();
+                    g.draw_lines(pen, &[(boxr.x + d * 0.24, boxr.y + d * 0.52), (boxr.x + d * 0.42, boxr.y + d * 0.70), (boxr.x + d * 0.77, boxr.y + d * 0.32)]);
+                }
+                c.text(text, &t.body(), Rect::new(x + s(32.0), y + top, self.width, hh), if r.enabled { p.control_text } else { p.disabled }, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0));
+            }
+            Kind::Buttons(list) => {
+                let mut bx = x;
+                for (j, b) in list.iter().enumerate() {
+                    let w = Self::pill_w(c, &b.text);
+                    let hot = matches!(self.hot, Hit::Widget(h, hj) if h == i && hj == j) && r.enabled;
+                    self.paint_pill(c, Rect::new(bx, y, w, s(44.0)), &b.text, b.primary, hot, r.enabled, 9.75);
+                    bx += w + s(12.0);
+                }
+            }
+            Kind::Field { value, browse } => {
+                let bw = browse.as_ref().map_or(0, |b| Self::pill_w(c, b));
+                let fw = self.width - if bw > 0 { bw + s(12.0) } else { 0 };
+                let fr = RectF::new(x as f32 + 1.0, y as f32 + 1.0, fw as f32 - 3.0, s(44.0) as f32 - 3.0);
+                let path = t.rounded(fr, fr.h / 2.0);
+                g.fill_path(&path, p.control);
+                let focus = self.editing == Some(i);
+                g.draw_path(&path, Pen::new(if focus { p.control_line_focus } else { p.surface_line }, 1.2 * k));
+                let shown = if focus { self.edit.as_str() } else { value.as_str() };
+                let tr = Rect::new(x + s(18.0), y, fw - s(36.0), s(44.0));
+                c.text(shown, &t.body(), tr, p.control_text, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+                if focus {
+                    let before: String = shown.chars().take(self.caret).collect();
+                    let cw = c.measure(&before, &t.body(), 0, FLAGS1).0;
+                    let ch = c.measure("Xg", &t.body(), 0, FLAGS1).1;
+                    let cx = (tr.x + cw) as f32;
+                    g.draw_line(Pen::new(p.control_text, 1.0), cx, (y + (s(44.0) - ch) / 2) as f32, cx, (y + (s(44.0) + ch) / 2) as f32);
+                }
+                if let Some(b) = browse {
+                    let hot = matches!(self.hot, Hit::Browse(h) if h == i);
+                    self.paint_pill(c, Rect::new(x + self.width - bw, y, bw, s(44.0)), b, false, hot, true, 9.75);
+                }
+            }
+            Kind::Values(v) => {
+                let mut yy = y;
+                for (cap, val, tone) in v {
+                    let col = match tone {
+                        Tone::Bad => t.bad,
+                        _ => p.heading,
+                    };
+                    let vw = s(470.0).min(self.width - s(190.0));
+                    let hv = c.measure(val, &t.body_bold(), vw, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0)).1.max(c.measure("X", &t.body(), 0, FLAGS1).1);
+                    c.text(&lang::sentence(cap), &t.body(), Rect::new(x + s(1.0), yy + s(6.0), s(180.0), hv), p.text, Tf::NO_PADDING);
+                    c.text(val, &t.body_bold(), Rect::new(x + s(190.0), yy + s(6.0), vw, hv), col, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0));
+                    yy += hv + s(12.0);
+                }
+            }
+            Kind::Keys { label, slots, waiting, reset } => {
+                let g = self.keys_geometry(r);
+                c.text(label, &t.body(), Rect::new(x, y, g.label_w, s(46.0)), p.text, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+                for (n, text) in slots.iter().enumerate() {
+                    let sr = g.slot(n);
+                    let rect = Rect::new(x + sr.x, y + sr.y, sr.w, sr.h);
+                    let is_waiting = *waiting == Some(n);
+                    let hot = matches!(self.hot, Hit::Widget(h, sub) if h == i && (sub == n || sub == KEYS_CLEAR + n));
+                    let clear_hot = matches!(self.hot, Hit::Widget(h, sub) if h == i && sub == KEYS_CLEAR + n);
+                    let filled = !text.is_empty() && !is_waiting;
+                    self.paint_pill(c, rect, "", is_waiting, hot, true, 8.5);
+                    // the words inside the pill, clear of the x that empties the slot
+                    let shown = if text.is_empty() && !is_waiting { "+".to_owned() } else { text.to_uppercase() };
+                    let (left, right) = if filled { (s(12.0), s(34.0)) } else { (s(10.0), s(10.0)) };
+                    let ink = if is_waiting { p.on_primary } else { p.control_text };
+                    c.text(&shown, &t.pick("Display Regular", 8.5), Rect::new(rect.x + left, rect.y, rect.w - left - right, rect.h), ink, Tf(Tf::H_CENTER.0 | Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+                    if filled {
+                        // the x that empties the slot
+                        let cx = (rect.x + rect.w - s(20.0)) as f32;
+                        let cy = (rect.y + rect.h / 2) as f32;
+                        let pen = Pen::new(if clear_hot { p.heading } else { p.muted }, 1.4 * k);
+                        g_lines(c, pen, cx, cy, 3.2 * k);
+                    }
+                }
+                if *reset {
+                    let hot = matches!(self.hot, Hit::Widget(h, sub) if h == i && sub == KEYS_RESET);
+                    self.paint_pill(c, Rect::new(x + g.reset.x, y + g.reset.y, g.reset.w, g.reset.h), &lang::t("Reset"), false, hot, true, 8.0);
+                }
+            }
+            Kind::Advice { text, button } => {
+                let bw = s(84.0);
+                c.text(text, &t.small(), Rect::new(x + s(1.0), y + s(2.0), self.width - s(130.0), r.h), p.body, Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0));
+                let hot = matches!(self.hot, Hit::Advice(h) if h == i);
+                self.paint_pill(c, Rect::new(x + self.width - bw, y, bw, s(30.0)), button, false, hot, true, 8.5);
+            }
+            Kind::Gap(_) => {}
+        }
+    }
+
+    fn has_members(&self, i: usize) -> bool {
+        self.rows.iter().any(|r| r.under == Some(i) && r.visible)
+    }
+
+    fn paint_group(&self, c: &Canvas, text: &str, first: bool, r: Rect) {
+        let t = th();
+        let p = t.p();
+        let k = c.k;
+        let g = c.g;
+        let line = Pen::new(p.surface_line, k.max(1.0));
+        let shell = t.d.shell();
+        if shell == "classic" {
+            if !first {
+                g.draw_line(line, r.x as f32, r.y as f32 + k * 14.0, (r.x + r.w) as f32, r.y as f32 + k * 14.0);
+            }
+            let f = t.pick("Display Medium", 15.0);
+            let hh = c.measure(text, &f, 0, FLAGS1).1;
+            c.text(text, &f, Rect::new(r.x, r.y + r.h - hh - (k * 2.0) as i32, r.w, hh + 4), p.heading, Tf::NO_PADDING);
+            return;
+        }
+        let f = match shell {
+            "showcase" => t.pick("Display Bold", 16.0),
+            "library" => t.display(21.0),
+            _ => t.display(19.0),
+        };
+        let ts = c.measure(text, &f, 0, FLAGS1);
+        let mut y = r.y + r.h - ts.1 - (k * 6.0) as i32;
+        match shell {
+            "showcase" => {
+                let d = 8.0 * k;
+                g.fill_ellipse(RectF::new(r.x as f32, y as f32 + ts.1 as f32 / 2.0 - d / 2.0, d, d), p.accent);
+                c.text(text, &f, Rect::new(r.x + (16.0 * k) as i32, y, r.w, ts.1), p.heading, Tf::NO_PADDING);
+            }
+            "dashboard" => {
+                c.text(text, &f, Rect::new(r.x, y, r.w, ts.1), p.heading, Tf::NO_PADDING);
+                let ly = y as f32 + ts.1 as f32 / 2.0 + k;
+                g.draw_line(line, (r.x + ts.0) as f32 + 14.0 * k, ly, (r.x + r.w) as f32, ly);
+            }
+            _ => {
+                y -= (6.0 * k) as i32;
+                c.text(text, &f, Rect::new(r.x, y, r.w, ts.1), p.heading, Tf::NO_PADDING);
+                g.fill_rect(RectF::new(r.x as f32, (y + ts.1) as f32 + 3.0 * k, 24.0 * k, 3.0 * k), p.accent);
+            }
+        }
+    }
+
+    /// `PillButton`: round-ended; white with dark text when primary.
+    fn paint_pill(&self, c: &Canvas, r: Rect, text: &str, primary: bool, hover: bool, enabled: bool, pt: f32) {
+        let t = th();
+        let p = t.p();
+        let k = c.k;
+        let g = c.g;
+        let h = if hover && enabled { 1.0 } else { 0.0 };
+        if t.d.shell() == "rafa" {
+            // the Rafa design's buttons, as `mods_kit::Pill` draws them there
+            let label = t.case(text);
+            if !enabled {
+                let path = super::theme::rounded_exact(r.f(), 8.0 * k);
+                g.fill_path(&path, super::gdip::Color::argb(0x10, 255, 255, 255));
+                c.text(&label, &t.pick("Display Bold", pt * 0.95), r, super::gdip::Color::argb(0x70, 255, 255, 255), CENTER);
+            } else if primary {
+                super::rafa::cta_button(c, r, &label, h > 0.5);
+            } else {
+                super::rafa::ghost_button(c, r, &label, h > 0.5);
+            }
+            return;
+        }
+        let rr = RectF::new(r.x as f32 + 1.0, r.y as f32 + 1.0, r.w as f32 - 3.0, r.h as f32 - 3.0);
+        let path = t.rounded(rr, rr.h / 2.0);
+        let dark = mix(p.control, p.control_hover, h);
+        let light = if enabled { mix(p.primary, p.primary_hover, h) } else { p.disabled };
+        g.fill_path(&path, if primary { light } else { dark });
+        if !primary {
+            g.draw_path(&path, Pen::new(mix(p.control_line, p.control_line_focus, h), 1.2 * k));
+        }
+        let ink = if primary { p.on_primary } else if enabled { p.control_text } else { p.disabled };
+        let f = if primary { t.pick("Display Bold", pt) } else { t.pick("Display Regular", pt) };
+        c.text(&t.case(text), &f, Rect::new(r.x + 1, r.y + 1, r.w - 3, r.h - 3), ink, CENTER);
+    }
+
+    fn paint_widget(&self, c: &Canvas, i: usize, w: &Widget, r: Rect) {
+        let t = th();
+        let p = t.p();
+        let k = c.k;
+        let g = c.g;
+        let row = &self.rows[i];
+        let enabled = row.enabled;
+        let accent = if enabled { p.accent } else { p.muted };
+        let hot_sub = match self.hot {
+            Hit::Widget(h, s) if h == i => Some(s),
+            _ => None,
+        };
+        match w {
+            Widget::Segments(items) => {
+                let rr = RectF::new(r.x as f32 + 0.5, r.y as f32 + 0.5, r.w as f32 - 1.0, r.h as f32 - 1.0);
+                let path = rounded_exact(rr, rr.h / 2.0);
+                g.fill_path(&path, p.control);
+                g.draw_path(&path, Pen::new(p.surface_line, 1.0));
+                let cell = (r.w as f32 - 8.0 * k) / items.len().max(1) as f32;
+                let (top, hh) = (r.y as f32 + 4.0 * k, r.h as f32 - 8.0 * k);
+                if let Some(h) = hot_sub.filter(|&h| h != row.index && enabled) {
+                    g.fill_path(&rounded_exact(RectF::new(r.x as f32 + 4.0 * k + h as f32 * cell, top, cell, hh), hh / 2.0), Color::argb(22, p.heading.r, p.heading.g, p.heading.b));
+                }
+                g.fill_path(&rounded_exact(RectF::new(r.x as f32 + 4.0 * k + row.index as f32 * cell, top, cell, hh), hh / 2.0), accent);
+                for (j, s) in items.iter().enumerate() {
+                    let on = j == row.index;
+                    let ink = if on { p.on_accent } else if !enabled { p.muted } else if hot_sub == Some(j) { p.heading } else { p.body };
+                    let f = t.pick(if on { "Text Bold" } else { "Text Medium" }, 8.75);
+                    let cr = Rect::new((r.x as f32 + 4.0 * k + j as f32 * cell).round() as i32, top.round() as i32, cell.round() as i32, hh.round() as i32);
+                    c.text(s, &f, cr, ink, Tf(CENTER.0 | Tf::END_ELLIPSIS.0));
+                }
+            }
+            Widget::Picker(items) => {
+                let open = self.open == Some(i);
+                let hot = hot_sub.is_some() && enabled;
+                let rr = RectF::new(r.x as f32 + 0.5, r.y as f32 + 0.5, r.w as f32 - 1.0, r.h as f32 - 1.0);
+                let path = rounded_exact(rr, rr.h / 2.0);
+                g.fill_path(&path, if hot || open { p.control_hover } else { p.control });
+                g.draw_path(&path, Pen::new(if open { p.accent } else { p.surface_line }, 1.0));
+                let ink = if enabled { p.heading } else { p.muted };
+                let txt = items.get(row.index).map_or("", String::as_str);
+                c.text(txt, &t.pick("Text Medium", 9.25), Rect::new(r.x + (16.0 * k) as i32, r.y, r.w - (48.0 * k) as i32, r.h), ink, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+                let (ax, ay, a) = (r.x as f32 + r.w as f32 - 22.0 * k, r.y as f32 + r.h as f32 / 2.0, 4.0 * k);
+                g.draw_lines(Pen::new(if enabled { p.text } else { p.muted }, 1.6 * k).round(), &[(ax - a, ay - a / 2.0), (ax, ay + a / 2.0), (ax + a, ay - a / 2.0)]);
+            }
+            Widget::Pills(items) => {
+                let (per, _) = pill_grid_raw(k, items, r.w);
+                let gap = (12.0 * k).round() as i32;
+                let rh = (46.0 * k).round() as i32;
+                let n = items.len();
+                for (j, s) in items.iter().enumerate() {
+                    let (col, rw) = (j % per, j / per);
+                    let in_row = per.min(n - rw * per) as i32;
+                    let bw = (r.w - (in_row - 1) * gap) / in_row;
+                    let b = Rect::new(r.x + col as i32 * (bw + gap), r.y + rw as i32 * (rh + gap / 2), bw, rh);
+                    self.paint_pill(c, b, s, j == row.index, hot_sub == Some(j) && enabled, enabled, 10.0);
+                }
+            }
+            Widget::Slider(labels) => {
+                let (a, b) = self.slider_track(r);
+                let cy = r.y as f32 + r.h as f32 / 2.0;
+                let th_ = 4.0 * k;
+                let x_of = |j: usize| a + (b - a) * j as f32 / (labels.len().max(2) - 1) as f32;
+                g.fill_path(&rounded_exact(RectF::new(a, cy - th_ / 2.0, b - a, th_), th_ / 2.0), p.control);
+                let x = x_of(row.index);
+                g.fill_path(&rounded_exact(RectF::new(a, cy - th_ / 2.0, (x - a).max(th_), th_), th_ / 2.0), accent);
+                for j in 0..labels.len() {
+                    g.fill_ellipse(RectF::new(x_of(j) - 2.0 * k, cy - 2.0 * k, 4.0 * k, 4.0 * k), if j <= row.index { accent } else { p.surface_line });
+                }
+                let rad = if hot_sub.is_some() || self.drag == Some(i) { 10.0 } else { 9.0 } * k;
+                g.fill_ellipse(RectF::new(x - rad, cy - rad, rad * 2.0, rad * 2.0), accent);
+                g.fill_ellipse(RectF::new(x - rad / 2.6, cy - rad / 2.6, rad / 1.3, rad / 1.3), p.surface);
+                c.text(labels.get(row.index).map_or("", String::as_str), &t.pick("Text Bold", 9.25), Rect::new(r.x + r.w - (96.0 * k) as i32, r.y, (96.0 * k) as i32, r.h), if enabled { p.heading } else { p.muted }, Tf(Tf::V_CENTER.0 | Tf::RIGHT.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0));
+            }
+            Widget::Cards(cards) => self.paint_cards(c, i, cards, r, hot_sub),
+            Widget::Stepper(text) => {
+                let (m, pl) = self.stepper_rects(Rect::new(0, 0, r.w, r.h));
+                let (m, pl) = (Rect::new(r.x + m.x, r.y + m.y, m.w, m.h), Rect::new(r.x + pl.x, r.y + pl.y, pl.w, pl.h));
+                let vr = Rect::new(m.x + m.w, r.y, pl.x - m.x - m.w, r.h);
+                let hm = matches!(self.hot, Hit::Minus(h) if h == i);
+                let hp = matches!(self.hot, Hit::Plus(h) if h == i);
+                self.paint_pill(c, m, "-", false, hm, enabled, 11.0);
+                self.paint_pill(c, pl, "+", false, hp, enabled, 11.0);
+                c.text(text, &t.body_bold(), vr, p.heading, CENTER);
+            }
+        }
+    }
+
+    fn paint_cards(&self, c: &Canvas, i: usize, cards: &[Card], r: Rect, hot: Option<usize>) {
+        let t = th();
+        let p = t.p();
+        let k = c.k;
+        let g = c.g;
+        let row = &self.rows[i];
+        let enabled = row.enabled;
+        let (gap, pad) = (8.0 * k, 12.0 * k);
+        let n = cards.len().max(1) as f32;
+        let cell = (r.w as f32 - gap * (n - 1.0)) / n;
+        for (j, cd) in cards.iter().enumerate() {
+            let rr = RectF::new(r.x as f32 + j as f32 * (cell + gap) + 1.0, r.y as f32 + 1.0, cell - 2.0, r.h as f32 - 2.0);
+            let on = j == row.index;
+            let over = hot == Some(j) && enabled && !on;
+            let accent = if enabled { p.accent } else { p.muted };
+            let path = rounded_exact(rr, 10.0 * k);
+            let fill = if on { mix(p.control, accent, 0.12) } else if over { p.control_hover } else { p.control };
+            g.fill_path(&path, fill);
+            g.draw_path(&path, Pen::new(if on { accent } else { p.surface_line }, if on { 2.0 * k } else { 1.0 }));
+            if on {
+                let d = 18.0 * k;
+                let (x, y) = (rr.x + rr.w - pad - d + 4.0 * k, rr.y + pad - 2.0 * k);
+                g.fill_ellipse(RectF::new(x, y, d, d), accent);
+                g.draw_lines(Pen::new(p.on_accent, 1.8 * k).round(), &[(x + d * 0.28, y + d * 0.52), (x + d * 0.44, y + d * 0.68), (x + d * 0.73, y + d * 0.35)]);
+            }
+            let (left, width) = ((rr.x + pad) as i32, (rr.w - pad * 2.0) as i32);
+            let mut top = (rr.y + pad) as i32;
+            let tf = t.pick("Text Bold", 11.0);
+            let th_ = (c.measure("Xg", &tf, 0, FLAGS1).1 as f32 * 1.15) as i32;
+            c.text(&cd.title, &tf, Rect::new(left, top, width - (22.0 * k) as i32, th_), if !enabled { p.muted } else if on { p.heading } else { p.text }, Tf(FLAGS1.0 | Tf::END_ELLIPSIS.0));
+            top += th_;
+            let mf = t.pick("Text Bold", 8.0);
+            let mh = (c.measure("Xg", &mf, 0, FLAGS1).1 as f32 * 1.1) as i32;
+            c.text(&t.case(&cd.maker), &mf, Rect::new(left, top, width, mh), if enabled && on { accent } else { p.label }, Tf(FLAGS1.0 | Tf::END_ELLIPSIS.0));
+            top += mh + (8.0 * k) as i32;
+            let af = t.pick("Text Regular", 8.25);
+            let wb = Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0);
+            let status_h = cd.status.as_ref().map_or(0, |s| c.measure(s, &af, width - (12.0 * k) as i32, wb).1);
+            let bottom = (rr.y + rr.h - pad) as i32;
+            c.text(&cd.about, &af, Rect::new(left, top, width, bottom - status_h - (10.0 * k) as i32 - top), if enabled { p.body } else { p.muted }, Tf(wb.0 | Tf::END_ELLIPSIS.0));
+            if let Some(st) = &cd.status {
+                let ink = if !enabled { p.muted } else if cd.good { t.good } else { t.bad };
+                let sy = bottom - status_h;
+                let dot = 6.0 * k;
+                g.fill_ellipse(RectF::new(left as f32, sy as f32 + c.measure("Xg", &af, 0, FLAGS1).1 as f32 / 2.0 - dot / 2.0, dot, dot), ink);
+                c.text(st, &af, Rect::new(left + (12.0 * k) as i32, sy, width - (12.0 * k) as i32, status_h), ink, wb);
+            }
+        }
+    }
+
+    fn paint_popup(&self, c: &Canvas, i: usize, ox: i32, oy: i32) {
+        let Some((p, rh, pad)) = self.popup_geom(i) else { return };
+        let Kind::Option { w: Widget::Picker(items), .. } = &self.rows[i].kind else { return };
+        let t = th();
+        let pal = t.p();
+        let k = c.k;
+        let g = c.g;
+        let r = RectF::new((ox + p.x) as f32, (oy + p.y) as f32, p.w as f32, p.h as f32);
+        g.smooth(true);
+        let path = t.rounded(r, 4.0 * k);
+        g.fill_path(&path, pal.control);
+        g.draw_path(&path, Pen::new(pal.surface_line, 1.0));
+        for (j, s) in items.iter().enumerate() {
+            let rr = RectF::new(r.x + pad as f32, r.y + pad as f32 + (j as i32 * rh) as f32, r.w - 2.0 * pad as f32, rh as f32);
+            let hot = self.open_hot == Some(j);
+            if hot {
+                g.fill_path(&t.rounded(rr, 3.0 * k), pal.control_hover);
+            }
+            let ink = if j == self.rows[i].index || hot { pal.heading } else { pal.text };
+            c.text(s, &t.pick("Text Medium", 9.25), Rect::new(rr.x as i32 + (16.0 * k) as i32, rr.y as i32, rr.w as i32 - (16.0 * k) as i32, rr.h as i32), ink, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
+        }
+    }
+}
+
+/// How many pills go in a row, and how many rows (`SegmentRow`: pills go on more rows when their words
+/// don't fit side by side).
+fn pill_grid(c: &Canvas, items: &[String], w: i32) -> (usize, usize) {
+    let (per, _) = pill_grid_raw(c.k, items, w);
+    (per, items.len().div_ceil(per.max(1)))
+}
+
+fn pill_grid_raw(k: f32, items: &[String], w: i32) -> (usize, usize) {
+    // a width estimate per word (the C# measures the text; 8.4 px a letter at 10 pt, plus the round ends)
+    let need = items.iter().map(|s| (s.chars().count() as f32 * 8.6 * k) as i32).max().unwrap_or(0) + (46.0 * k) as i32 + (12.0 * k) as i32;
+    let mut per = items.len().max(1);
+    let gap = (12.0 * k) as i32;
+    while per > 1 && (w - (per as i32 - 1) * gap) / per as i32 > 0 && (w - (per as i32 - 1) * gap) / (per as i32) < need {
+        per -= 1;
+    }
+    (per, items.len().div_ceil(per.max(1)))
+}

@@ -1,8 +1,10 @@
 //! The performance panel, in the output's top left corner
-//! ([`super::show_in_corner`]): the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it
-//! runs, in brackets after the title's) and a graph of the last frames'
-//! times, the same pair
+//! ([`super::show_in_corner`]): the frames that reach the screen each second
+//! (large; with frame generation the presents Streamline or FSR made, and
+//! without tearing no more than the display's refresh, since a present
+//! replaced before the next refresh is never shown), the game's own rate
+//! after it where that differs, the game's frame time over the last second
+//! and a graph of the last frames' times, the same pair
 //! for the slowest hundredth and thousandth of the last minute's frames and
 //! for its longest frame, how busy the card is and what a frame copies, how
 //! busy the processors are (this process, the whole PC and its busiest
@@ -441,6 +443,8 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// The display's refresh rate, read when the panel was shown.
+        hz: Option<f32>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -473,6 +477,7 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                hz: crate::pacesmooth::desktop_hz().map(|h| h as f32),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -527,6 +532,17 @@ mod sampler {
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
+    /// The frames that reach the screen each second: the presents frame generation made while it
+    /// runs (`sent`), else the game's; held under the display's refresh where presents cannot tear,
+    /// since one replaced before the next refresh is never shown.
+    pub(super) fn on_screen(game: f32, sent: Option<f32>, hz: Option<f32>, tearing: bool) -> f32 {
+        let sent = sent.unwrap_or(game);
+        match hz {
+            Some(hz) if !tearing && hz >= 24.0 => sent.min(hz),
+            _ => sent,
+        }
+    }
+
     fn rate_and_time(ms: f32) -> String {
         let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
@@ -642,16 +658,16 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let game = n as f32 * 1000.0 / sum;
+                let screen = on_screen(game, shown.map(|s| s as f32), self.hz, crate::host::tearing_allowed());
+                let rate = format!("{screen:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
                 head.push(span(after, "fps", Tone::Dim));
+                after += 4;
+                if shown.is_some() || (screen - game).abs() >= 1.0 {
+                    head.push(span(after, format!("game {game:.0}"), Tone::Rgb(GENERATED)));
+                }
                 head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
@@ -743,6 +759,20 @@ mod sampler {
 mod tests {
     use super::cpu::{Reading, between, pack, threads_of, unpack};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_large_figure_is_what_reaches_the_screen() {
+        use super::sampler::on_screen;
+        // No frame generation, under the refresh: the game's rate.
+        assert_eq!(on_screen(58.0, None, Some(170.0), false), 58.0);
+        // Frame generation 2x: its presents, which tear onto a variable-refresh screen.
+        assert_eq!(on_screen(58.0, Some(116.0), Some(170.0), true), 116.0);
+        // 4x over a fixed 170 Hz refresh without tearing: what is shown is the refresh.
+        assert_eq!(on_screen(58.0, Some(232.0), Some(170.0), false), 170.0);
+        // Uncapped past the refresh without tearing; refresh unknown leaves the presents.
+        assert_eq!(on_screen(240.0, None, Some(165.0), false), 165.0);
+        assert_eq!(on_screen(240.0, None, None, false), 240.0);
+    }
 
     #[test]
     fn cpu_figures_are_packed_in_one_word() {

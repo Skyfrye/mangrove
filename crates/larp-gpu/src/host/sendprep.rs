@@ -68,7 +68,7 @@ fn summary(
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
-        let d = h.deferred();
+        let d = h.deferred_expanded();
         s.weight += 1;
         for step in &d.copies {
             s.weight += 1;
@@ -120,7 +120,7 @@ fn summary(
                     s.writes.push((std::sync::Arc::as_ptr(copy) as usize, wa, wb));
                 }
                 Step::Run(_) => s.run = true,
-                Step::Host(_) => {}
+                Step::Host(_) | Step::RefreshMany(_) => {}
             }
         }
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
@@ -269,7 +269,7 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
     let mut weight = 0u64;
     for group in hosts {
         for h in group {
-            let d = h.deferred();
+            let d = h.deferred_expanded();
             weight += 1 + d.copies.len() as u64;
             if weight >= MIN_WEIGHT {
                 return true;

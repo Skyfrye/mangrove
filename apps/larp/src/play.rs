@@ -76,8 +76,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
+/// The launcher window (`launcher.rs`): the console question's place at a double-click.
+#[path = "launcher.rs"]
+pub mod launcher;
+
 /// The title's executable in its folder.
-const TITLE_EXE: &str = "game_scarlett_master.exe";
+pub(crate) const TITLE_EXE: &str = "game_scarlett_master.exe";
 /// `CREATE_NO_WINDOW`: a console program started with no console window.
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -136,11 +140,11 @@ impl Say {
 }
 
 /// The logs' folder in the game's folder.
-const LOG_FOLDER: &str = "mangrove-logs";
+pub(crate) const LOG_FOLDER: &str = "mangrove-logs";
 
 /// The program's name in its boxes and log, and its folder in `%LOCALAPPDATA%`.
 const APP: &str = "Mangrove";
-const APP_DIR: &str = "mangrove";
+pub(crate) const APP_DIR: &str = "mangrove";
 
 /// The folder in `%LOCALAPPDATA%` of the builds before the rename (18 to 21).
 const OLD_APP_DIR: &str = "larp-port";
@@ -193,13 +197,14 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-const OPTIONS: [(&str, &str, &str); 15] = [
+pub(crate) const OPTIONS: [(&str, &str, &str); 21] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
-    ("console", "ask", "ask (a choice at every start), x (Xbox Series X) or s (Xbox Series S); hold Shift while starting to choose again"),
+    ("console", "ask", "the console the launcher window starts with: ask (the one suggested for this PC), x (Xbox Series X) or s (Xbox Series S)"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
     ("resolution", "default", "default (the game's own setting) or 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720"),
     ("stream_budget", "default", "default (the console's own) or a number of MB, lower, for a card with less memory"),
     ("licenses", "all", "the add-ons you own: all, none, or ultimate,vcp"),
+    ("mods_off", "", "the mods of the Mangrove folder's mods\\ that are off, their names there separated by | (the Mods page and Menyoo's Mods submenu write it)"),
     ("pc_icons", "auto", "keyboard and mouse pictures in place of the Xbox buttons: auto (unless a controller is connected at the start), on, off"),
     ("light", "off", "Light mode for low-end PCs: on (fewer people and cars, a shorter detail distance, a larger render size; LARP_LIGHT=1) or off (settings.ini's light_mode, F10's Picture page, decides); also a choice in the console question"),
     ("texture_detail", "auto", "auto (one or two levels down on cards with little memory) or full"),
@@ -208,6 +213,11 @@ const OPTIONS: [(&str, &str, &str); 15] = [
     ("nvprofile", "ask", "on NVIDIA cards (or with switches = LARP_NV_PROFILE=1; LARP_NV_PROFILE=0 never): NVIDIA's shader heap setting (1 GiB) for mangrove-game.exe: ask (Windows' administrator prompt once, while it is not set) or skip"),
     ("pc_checks", "ask", "Windows settings that slow or close the game (pagefile, GPU scheduling): ask (offer the fix while one is wrong) or skip; the log has them either way"),
     ("rebar_notice", "ask", "the notice that Resizable BAR is off (the card's memory is then not written straight from the processor): ask (shown once, then this says shown) or shown"),
+    ("link_notice", "ask", "the notice that the graphics card runs on 4 or fewer of its slot's 16 PCIe lanes: ask (shown once, then this says shown) or shown"),
+    ("build", "", "the build PLAY starts: the path of its mangrove.exe (empty: this program); chosen in the launcher's Builds page (builds.rs)"),
+    ("build_folders", "", "more folders to look for builds in, separated by | (the Builds page adds them)"),
+    ("build_library", "", "the folder builds are kept in (downloads, unpacked zips, added builds), outside the game's folder; empty: %LOCALAPPDATA%\\mangrove\\builds (the Builds page changes it)"),
+    ("survey", "ask", "the small questionnaire after a run (how it played, picture problems): ask or off"),
     ("switches", "", "more of the layer's switches, LARP_NAME=value separated by commas (only when asked to by whoever made the package)"),
 ];
 
@@ -245,7 +255,7 @@ impl Options {
             let k = k.trim().to_ascii_lowercase();
             // The folder's name is the rest of its line (it may hold a ; or a #); any other value
             // ends where a comment starts.
-            let v = if k == "game_dir" {
+            let v = if matches!(k.as_str(), "game_dir" | "build" | "build_folders" | "build_library") {
                 v.trim().trim_matches('"').to_owned()
             } else {
                 v.split([';', '#']).next().unwrap_or("").trim().to_owned()
@@ -266,21 +276,35 @@ impl Options {
         self.get(key).to_ascii_lowercase()
     }
 
+    /// `key` = `value` for this start only: nothing is written to the file.
+    fn set_memory(&mut self, key: &str, value: &str) {
+        if let Some(slot) = self.values.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value.to_owned();
+        }
+    }
+
     /// `key = value` in place of the key's line, every other line kept; at the end when missing.
     fn set(&mut self, key: &str, value: &str, say: &mut Say) {
         if let Some(slot) = self.values.iter_mut().find(|(k, _)| k == key) {
             slot.1 = value.to_owned();
         }
-        let text = std::fs::read_to_string(&self.ini).unwrap_or_default();
+        let text = match launcher::ini::read_text(&self.ini) {
+            Ok(t) => t,
+            Err(e) => {
+                say.line(&format!("options.ini: {key} not written, the file could not be read ({e})"));
+                return;
+            }
+        };
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let at = lines.iter().rposition(|l| {
-            l.trim_start().trim_start_matches('\u{feff}').split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            let t = l.trim_start().trim_start_matches('\u{feff}');
+            !t.starts_with([';', '#']) && t.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
         });
         match at {
             Some(i) => lines[i] = format!("{key} = {value}"),
             None => lines.push(format!("{key} = {value}")),
         }
-        if let Err(e) = std::fs::write(&self.ini, lines.join("\r\n") + "\r\n") {
+        if let Err(e) = launcher::ini::write_atomic(&self.ini, (lines.join("\r\n") + "\r\n").as_bytes()) {
             say.line(&format!("options.ini: {key} not written ({e})"));
         }
     }
@@ -420,7 +444,7 @@ fn without_colours(text: &str) -> String {
 
 /// The game's own words for why it stopped, from the end of its log: the last `Error: ...` line
 /// (`larp run`'s error, with its causes) or else the last panic; shortened for a box.
-fn error_in_log(log: &Path) -> Option<String> {
+pub(crate) fn error_in_log(log: &Path) -> Option<String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut f = File::open(log).ok()?;
     let len = f.metadata().ok()?.len();
@@ -535,7 +559,7 @@ fn pick_folder(title: &str) -> Option<PathBuf> {
 
 /// The controllers connected now: XInput's four slots, then SDL's gamepads (bin\SDL3.dll), which
 /// also sees PlayStation, Switch and other pads.
-fn controllers(bin: &Path) -> Vec<String> {
+pub(crate) fn controllers(bin: &Path) -> Vec<String> {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
     let mut found = Vec::new();
     for i in 0..4u32 {
@@ -627,6 +651,10 @@ fn game_folder(opt: &mut Options, root: &Path, say: &mut Say) -> Option<PathBuf>
 }
 
 /// The first folder with the game on any drive (`X:\`, `X:\*`, `X:\*\*`) or above the package.
+pub(crate) fn find_game_folder(root: &Path) -> Option<PathBuf> {
+    find_game(root)
+}
+
 fn find_game(root: &Path) -> Option<PathBuf> {
     let has = |d: &Path| d.join(TITLE_EXE).is_file();
     let mut look: Vec<PathBuf> = root.ancestors().skip(1).take(3).map(Path::to_path_buf).collect();
@@ -667,7 +695,7 @@ fn find_game(root: &Path) -> Option<PathBuf> {
 }
 
 /// The title's folder in a data folder (`data/<title id>`), its saves in `saves`.
-const TITLE_ID: &str = "7952987A";
+pub(crate) const TITLE_ID: &str = "7952987A";
 
 /// The save slots (`SARC*` containers with files) under a title's `saves` folder: how many,
 /// and when the newest file was written.
@@ -824,8 +852,26 @@ const UPSCALERS: [(&str, &[&str]); 3] = [
     ("fsr", &["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"]),
 ];
 
-fn missing_upscalers(bin: &Path) -> Vec<&'static str> {
+pub(crate) fn missing_upscalers(bin: &Path) -> Vec<&'static str> {
     UPSCALERS.iter().filter(|(dir, files)| files.iter().any(|f| !bin.join(dir).join(f).is_file())).map(|(d, _)| *d).collect()
+}
+
+/// Downloads the upscalers' libraries (`bin\libraries.ps1`, a window shows the progress); waits for
+/// it. The dialog's "Download them now" and the launcher window's button.
+pub(crate) fn download_upscalers(bin: &Path) -> Result<u32, String> {
+    let script = format!(
+        "& {{ . '{0}\\libraries.ps1'; Get-UpscalerLibraries '{0}' -Yes; Start-Sleep -Seconds 3 }}",
+        bin.to_string_lossy().replace('\'', "''")
+    );
+    // Through the shell, a console of its own: a started-by-a-double-click launcher has
+    // let its console go (`FreeConsole`), and a child given its stale standard handles
+    // is refused (os error 50, every tester's download on 2026-12-08).
+    shell_run(
+        "open",
+        "powershell.exe",
+        &format!("-NoProfile -ExecutionPolicy Bypass -Command \"{script}\""),
+        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    )
 }
 
 /// The UTC time as `2026-12-07T10:20:30Z` (gpu-watch.ps1's `-Since`).
@@ -892,7 +938,7 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
 }
 
 /// The game's run folder, in the game's folder ([`run_copy`]).
-const RUN_FOLDER: &str = "mangrove-run";
+pub(crate) const RUN_FOLDER: &str = "mangrove-run";
 
 /// The file name the game runs as there: one no NVIDIA driver profile had before build 34. Put
 /// into our profile only where [`profile_wanted`] (every NVIDIA card by default).
@@ -1111,20 +1157,24 @@ fn pc_checks(cache: &Path, opt: &mut Options, say: &mut Say) {
     for check in &checks {
         say.line(&check.line());
     }
-    // Resizable BAR off: no fix from here (the PC's firmware), so a notice of its own, shown
-    // once (options.ini: rebar_notice = shown; ask shows it again).
-    let rebar = checks.iter().find(|c| c.id == crate::pcsetup::REBAR && c.status == Status::Warn);
-    if let Some(rebar) = rebar
-        && opt.lower("rebar_notice") != "shown"
-        && dialogs()
-    {
-        message(APP, &format!("{}: {}\n\nThis notice is shown once.", rebar.title, rebar.detail), false);
-        opt.set("rebar_notice", "shown", say);
-        say.line("PC check: Resizable BAR notice shown (once; options.ini rebar_notice)");
+    // Resizable BAR off, or the card on few lanes of its slot: no fix from here (the PC's
+    // firmware, the PC itself), so a notice of its own each, shown once (options.ini:
+    // rebar_notice, link_notice = shown; ask shows it again).
+    const NOTICES: [(&str, &str); 2] = [(crate::pcsetup::REBAR, "rebar_notice"), (crate::pcsetup::LINK, "link_notice")];
+    for (id, key) in NOTICES {
+        let found = checks.iter().find(|c| c.id == id && c.status == Status::Warn);
+        if let Some(check) = found
+            && opt.lower(key) != "shown"
+            && dialogs()
+        {
+            message(APP, &format!("{}: {}\n\nThis notice is shown once.", check.title, check.detail), false);
+            opt.set(key, "shown", say);
+            say.line(&format!("PC check: {} notice shown (once; options.ini {key})", check.title));
+        }
     }
     let wrong: Vec<_> = checks
         .iter()
-        .filter(|c| matches!(c.status, Status::Warn | Status::Bad) && c.id != crate::pcsetup::REBAR)
+        .filter(|c| matches!(c.status, Status::Warn | Status::Bad) && NOTICES.iter().all(|(id, _)| c.id != *id))
         .collect();
     let fixes: Vec<_> = wrong.iter().filter_map(|c| c.fix.as_ref()).collect();
     if fixes.is_empty() || opt.lower("pc_checks") == "skip" || !dialogs() {
@@ -1212,12 +1262,76 @@ fn shell_run(verb: &str, file: &str, args: &str, show: i32) -> Result<u32, Strin
 /// The launcher (the module's comment). Its errors and panics, which would end it with no word to
 /// a player (the console is let go), are shown in a box; a stopped start ends the process with a
 /// non-zero code (the game's when it ran).
+/// The launcher window ([`launcher`]) for this PC and this package: `Some(Some(choices))` PLAY,
+/// `Some(None)` closed, `None` it could not be shown (the dialogs follow).
+#[allow(clippy::too_many_arguments)]
+fn launcher_window(
+    scan: &crate::pcscan::Scan,
+    opt: &Options,
+    game_dir: &Path,
+    bin: &Path,
+    _cache: &Path,
+    logs: &Path,
+    data: &Path,
+    say: &mut Say,
+) -> Option<Option<launcher::Choices>> {
+    let nv_wanted = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), scan.card.as_ref()).0;
+    let title_data = data.join(TITLE_ID);
+    let root = bin.parent().unwrap_or(bin);
+    let paths = launcher::Paths::new(root, data, logs, game_dir);
+    let status = launcher::Status::read(&paths, nv_wanted);
+    let model = launcher::Model::new(scan, status, game_dir);
+    let settings = launcher::read_settings(&title_data.join("settings.ini"));
+    let saved = launcher::Saved::read(opt.get("console"), opt.get("light"), settings.as_deref());
+    let initial = launcher::Choices::initial(&model.rec.choices, &saved);
+    match crate::ui::show(game_dir, initial.series_s) {
+        Ok(crate::ui::Outcome::Play { series_s }) => {
+            // the window's Settings page writes options.ini and settings.ini (console, light, frame
+            // generation, upscaler): PLAY goes by the files as they are now, not as they were when it opened
+            let now = Options::read(&opt.ini, say);
+            let settings = launcher::read_settings(&title_data.join("settings.ini"));
+            let saved = launcher::Saved::read(now.get("console"), now.get("light"), settings.as_deref());
+            Some(Some(launcher::Choices { series_s, ..launcher::Choices::initial(&model.rec.choices, &saved) }))
+        }
+        Ok(crate::ui::Outcome::Closed) => Some(None),
+        Err(e) => {
+            say.line(&format!("launcher window: {e}; the dialogs instead"));
+            None
+        }
+    }
+}
+
+/// `larp launcher-window`: the window itself, for a test; PLAY starts nothing.
+pub fn launcher_test_window() -> Result<()> {
+    match crate::ui::show(&shot_game_dir(), false).map_err(anyhow::Error::msg)? {
+        crate::ui::Outcome::Play { series_s } => println!("PLAY pressed (series_s {series_s}); nothing was started"),
+        crate::ui::Outcome::Closed => println!("closed"),
+    }
+    Ok(())
+}
+
+/// `larp launcher-preview`: the Play page of the classic design drawn into a PNG, nothing shown.
+pub fn launcher_preview(out: &Path) -> Result<()> {
+    crate::ui::shot::render_png("classic", "play", out, &shot_game_dir()).map_err(anyhow::Error::msg)
+}
+
 pub fn run(args: Args) -> Result<()> {
+    // A second start while Mangrove runs: the running copy comes to the front and this one ends
+    // before it touches a log (two copies split the card's memory between them; `once`).
+    if crate::once::launcher_should_end() {
+        return Ok(());
+    }
     let policy = dialogs_policy();
     let _ = DIALOGS.set(policy.is_ok());
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         before(info);
+        // While the launcher window is open, no box: a panic of its thread closes it and the dialogs
+        // follow (`ui::show`); one of a worker thread ends only that work. The log has it either way.
+        if crate::ui::window::window_open() {
+            note_in_log(&format!("the launcher window's code stopped on an error: {info}"));
+            return;
+        }
         let text = format!("Mangrove stopped on an error of its own:\n\n{info}");
         note_in_log(&text);
         message(APP, &format!("{text}{}\n\nSend the log with your report.", log_named()), true);
@@ -1232,6 +1346,289 @@ pub fn run(args: Args) -> Result<()> {
             Err(e)
         }
     }
+}
+
+/// What the game's switches follow from (step 5 of [`launch`]), so the launcher's shader compile
+/// (`compile_command`) runs with what PLAY would give the game.
+struct StartFrom<'a> {
+    exe: &'a Path,
+    exe_dir: &'a Path,
+    root: &'a Path,
+    bin: &'a Path,
+    cache: &'a Path,
+    data: &'a Path,
+    logs: &'a Path,
+    program: &'a Path,
+    nv_profile: bool,
+    scan: &'a crate::pcscan::Scan,
+    series_s: bool,
+    picked_env: &'a [(String, String)],
+    handed: bool,
+}
+
+/// `k=v` in the game's switches, in place of one `k` had.
+fn put_in(env: &mut Vec<(String, String)>, k: &str, v: &str) {
+    env.retain(|(key, _)| key != k);
+    env.push((k.to_owned(), v.to_owned()));
+}
+
+/// Step 5 of [`launch`]: the game's switches from the choices, and the rule table's decision (its
+/// lines for the log).
+fn switches(f: &StartFrom, opt: &Options) -> (Vec<(String, String)>, crate::autoset::Decision) {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: &str| put_in(&mut env, k, v);
+    put("LARP_CACHE_DIR", &f.cache.to_string_lossy());
+    put("LARP_DATA_DIR", &f.data.to_string_lossy());
+    let rate = match opt.get("frame_rate") {
+        r @ ("30" | "40" | "60" | "90" | "120") => r.to_owned(),
+        _ => "60".to_owned(),
+    };
+    put("LARP_FRAME_RATE", &rate);
+    // Light mode (`larp_hle::light`): only when chosen here; off leaves settings.ini's (F10's).
+    if opt.lower("light") == "on" {
+        put("LARP_LIGHT", "1");
+    }
+    let resolution = opt.lower("resolution");
+    if resolution != "default" && !resolution.is_empty() {
+        put("LARP_RESOLUTION", &resolution);
+    }
+    put("LARP_DLSS_PATH", &f.bin.join("dlss").to_string_lossy());
+    put("LARP_FSR_PATH", &f.bin.join("fsr").to_string_lossy());
+    put("LARP_STREAMLINE_DIR", &f.bin.join("streamline").to_string_lossy());
+    if f.bin.join("SDL3.dll").is_file() {
+        put("LARP_SDL_PATH", &f.bin.to_string_lossy());
+    } else if f.exe_dir.join("SDL3.dll").is_file() {
+        put("LARP_SDL_PATH", &f.exe_dir.to_string_lossy());
+    }
+    // What the game finds beside its program, named, so a game run from the run folder has the
+    // package's: the driver profile's choice, the Protagonist Swap mod's .ini and .log beside
+    // this program as before, and the package's replacement shaders where this program carries none.
+    put("LARP_NV_PROFILE", if f.nv_profile { "1" } else { "0" });
+    // The Mangrove folder, one of the places Reflex 2 Frame Warp looks for NVIDIA's library.
+    put("LARP_MANGROVE_DIR", &f.root.to_string_lossy());
+    put("LARP_PROTAGONIST_SWAP_DIR", &f.exe_dir.to_string_lossy());
+    if f.program != f.exe
+        && crate::SHADER_REPLACE.is_empty()
+        && let Some(dir) = package_shaders(f.exe_dir)
+    {
+        put("LARP_SHADER_REPLACE", &dir.to_string_lossy());
+    }
+    let owned = match opt.lower("licenses").as_str() {
+        "none" => String::new(),
+        "all" | "" => "9PN4LLBR8RCH,9PLVSSH8849X".to_owned(),
+        list => list
+            .split(',')
+            .filter_map(|n| match n.trim() {
+                "ultimate" => Some("9PN4LLBR8RCH"),
+                "vcp" => Some("9PLVSSH8849X"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    if !owned.is_empty() {
+        put("LARP_OWNED", &owned);
+    }
+    // The replacement shaders are the program's own (`larp_gpu::shader_replace`): no folder is
+    // named, so none of another build's is run.
+    // The game's crash reports beside its log.
+    put("LARP_CRASH_LOG", &f.logs.join("crashes.log").to_string_lossy());
+    // The rule table's choices for this PC (`autoset.rs`), each in the log; what the player set
+    // wins: settings.ini (and so F10), options.ini, and the rules' switches in the environment this
+    // was started with (passed on, the only ones taken from it).
+    let mut player = crate::autoset::Player::default();
+    if let Ok(bytes) = std::fs::read(f.data.join(TITLE_ID).join("settings.ini")) {
+        player.read_settings(&bytes);
+    }
+    if opt.lower("texture_detail") == "full" {
+        player.add("texture_detail", "full", "options.ini");
+    }
+    if opt.lower("light") == "on" {
+        player.add("light_mode", "on", "options.ini");
+    }
+    for s in opt.get("switches").split(',').map(str::trim) {
+        if let Some((k, v)) = s.split_once('=') {
+            player.add(k.trim(), v.trim(), "options.ini switches");
+        }
+    }
+    for name in crate::autoset::rule_names() {
+        if let Ok(v) = std::env::var(name) {
+            player.add(name, &v, "the environment");
+            put(name, &v);
+        }
+    }
+    // The launcher window's choices for this start (not remembered): the player's own values.
+    for (k, v) in f.picked_env {
+        player.add(k, v, if f.handed { "the launcher window (handed over)" } else { "the launcher window" });
+        put(k, v);
+    }
+    let auto = crate::autoset::decide(f.scan, f.series_s, &player);
+    for (k, v) in &auto.switches {
+        put(k, v);
+    }
+    let auto_settings = auto.auto_settings();
+    if let Some(a) = &auto_settings {
+        put("LARP_AUTO_SETTINGS", a);
+    }
+    (env, auto)
+}
+
+/// options.ini's `switches` (`LARP_NAME=value, ...`), last of the game's switches; what is not one
+/// is left out, its line returned.
+fn ini_switches(opt: &Options, env: &mut Vec<(String, String)>) -> Vec<String> {
+    let mut said = Vec::new();
+    for s in opt.get("switches").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match s.split_once('=') {
+            Some((k, v)) if k.trim().starts_with("LARP_") => put_in(env, k.trim(), v.trim()),
+            _ => said.push(format!("options.ini switches: not LARP_NAME=value, left out: {s}")),
+        }
+    }
+    said
+}
+
+/// What the launcher's shader compile ([`compile_command`]) needs of this start, kept while the
+/// launcher window is open.
+#[derive(Clone)]
+struct CompileFrom {
+    exe: PathBuf,
+    exe_dir: PathBuf,
+    root: PathBuf,
+    bin: PathBuf,
+    cache: PathBuf,
+    data: PathBuf,
+    logs: PathBuf,
+    game_dir: PathBuf,
+    options_ini: PathBuf,
+    scan: crate::pcscan::Scan,
+    /// What a build that handed this start over said for it.
+    this_start: Vec<(String, String)>,
+    env: Vec<(String, String)>,
+}
+
+static COMPILE_FROM: std::sync::Mutex<Option<CompileFrom>> = std::sync::Mutex::new(None);
+
+/// The launcher's shader compile, as PLAY would start the game now for `series_s` (`compile.rs`):
+/// the game's program (the run folder's copy, made current as PLAY makes it; its NVIDIA profile
+/// written as PLAY writes it, with no administrator prompt), the game's switches from the same
+/// choices (the window's, options.ini's and settings.ini's as they are now, written nowhere), the
+/// game's folder; `prepare-shaders` with no window. `count`: only how many it would make, run as
+/// this program with the same switches, nothing copied or written. With it the records it reads
+/// and the folder of the logs. `Err`: why not.
+pub(crate) fn compile_command(series_s: bool, count: bool) -> Result<(Command, PathBuf, PathBuf), String> {
+    let (c, program, env) = start_env(series_s, count)?;
+    let mut cmd = Command::new(if count { &c.exe } else { &program });
+    cmd.arg("prepare-shaders");
+    if count {
+        cmd.arg("--count");
+    }
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.current_dir(&c.root).stdin(Stdio::null()).creation_flags(NO_WINDOW);
+    Ok((cmd, c.cache.join("pipelines").join(crate::prepare::RECORDS), c.logs.clone()))
+}
+
+/// What the launcher's benchmark (`bench.rs`) gives VIrage to start the game with: the game's
+/// program as PLAY would start it now (the run folder's copy made current, its NVIDIA profile
+/// written), PLAY's switches without the folders (VIrage gives its own data folder, with a copy of
+/// the saves; the pipeline cache is given back to it as `--cache`, so the run is warm), the game's
+/// program file, the player's saves, the cache and the logs folder.
+pub(crate) struct BenchStart {
+    pub program: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub game_exe: PathBuf,
+    pub saves: PathBuf,
+    pub cache: PathBuf,
+    pub logs: PathBuf,
+    pub root: PathBuf,
+}
+
+pub(crate) fn bench_start(series_s: bool) -> Result<BenchStart, String> {
+    let (c, program, mut env) = start_env(series_s, false)?;
+    env.retain(|(k, _)| !matches!(k.to_ascii_uppercase().as_str(), "LARP_DATA_DIR" | "LARP_GAME_DIR" | "LARP_CACHE_DIR"));
+    Ok(BenchStart {
+        program,
+        env,
+        game_exe: c.game_dir.join(TITLE_EXE),
+        saves: c.data.join(TITLE_ID).join("saves"),
+        cache: c.cache.clone(),
+        logs: c.logs.clone(),
+        root: c.root.clone(),
+    })
+}
+
+/// The launcher's root and logs folders while its window is open (`bench.rs`).
+pub(crate) fn launcher_folders() -> Option<(PathBuf, PathBuf)> {
+    COMPILE_FROM.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| (c.root.clone(), c.logs.clone()))
+}
+
+/// The start's program and switches as PLAY would make them now (`compile_command`, `bench_start`).
+fn start_env(series_s: bool, count: bool) -> Result<(CompileFrom, PathBuf, Vec<(String, String)>), String> {
+    let c = COMPILE_FROM.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the launcher window is not open")?;
+    if let Some(other) = crate::builds::chosen(&c.options_ini)
+        && !other.to_string_lossy().eq_ignore_ascii_case(&c.exe.to_string_lossy())
+    {
+        return Err(format!("another build plays ({}): it compiles at its own start", other.display()));
+    }
+    let mut say = Say::new(false);
+    let mut opt = Options::read(&c.options_ini, &mut say);
+    for (k, v) in &c.this_start {
+        opt.set_memory(k, v);
+    }
+    // The window's choices as PLAY takes them (`launcher_window`), and their plan, kept in memory.
+    let nv_wanted = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), c.scan.card.as_ref()).0;
+    let title_data = c.data.join(TITLE_ID);
+    let paths = launcher::Paths::new(&c.root, &c.data, &c.logs, &c.game_dir);
+    let model = launcher::Model::new(&c.scan, launcher::Status::read(&paths, nv_wanted), &c.game_dir);
+    let settings = launcher::read_settings(&title_data.join("settings.ini"));
+    let saved = launcher::Saved::read(opt.get("console"), opt.get("light"), settings.as_deref());
+    let plan = launcher::Choices { series_s, ..launcher::Choices::initial(&model.rec.choices, &saved) }.plan();
+    for (k, v) in plan.options.iter().chain(&plan.this_start) {
+        opt.set_memory(k, v);
+    }
+    let mut picked_env = c.env.clone();
+    picked_env.extend(plan.env.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    let (nv_profile, _) = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), c.scan.card.as_ref());
+    // The count writes nothing: this program (the same bytes the copy gets) with the copy's switches.
+    let program = if count {
+        c.game_dir.join(RUN_FOLDER).join(RUN_EXE)
+    } else {
+        run_copy(&c.exe, &c.exe_dir, &c.game_dir.join(RUN_FOLDER)).map_or_else(|_| c.exe.clone(), |(p, _)| p)
+    };
+    if nv_profile && !count && std::env::var("LARP_LAUNCH_DRY").is_err() {
+        let _ = Command::new(&program)
+            .args(["nvprofile", "--write"])
+            .creation_flags(NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let from = StartFrom {
+        exe: &c.exe,
+        exe_dir: &c.exe_dir,
+        root: &c.root,
+        bin: &c.bin,
+        cache: &c.cache,
+        data: &c.data,
+        logs: &c.logs,
+        program: &program,
+        nv_profile,
+        scan: &c.scan,
+        series_s,
+        picked_env: &picked_env,
+        handed: !c.this_start.is_empty() || !c.env.is_empty(),
+    };
+    let (mut env, _) = switches(&from, &opt);
+    let _ = ini_switches(&opt, &mut env);
+    if count {
+        // (no driver profile written for this program's name: not in the pipelines' identity)
+        put_in(&mut env, "LARP_NV_PROFILE", "0");
+    }
+    Ok((c, program, env))
 }
 
 /// The launcher's steps; the process's exit code: 0, the game's own when it failed, or 1 when
@@ -1281,7 +1678,19 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     for d in [&cache, &data] {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
-    let mut opt = Options::read(&root.join("options.ini"), &mut say);
+    // Started by another build's launcher for the build chosen there (`builds::hand_off`): that
+    // launcher's options.ini (the player's choices) and its window's choices for this start.
+    let handed = crate::builds::this_start();
+    let options_ini = handed.as_ref().map(|h| h.options_ini.clone()).filter(|p| p.is_file()).unwrap_or_else(|| root.join("options.ini"));
+    let mut opt = Options::read(&options_ini, &mut say);
+    let mut picked_env: Vec<(String, String)> = Vec::new();
+    if let Some(h) = &handed {
+        say.line(&format!("handed over by another build: options from {}; for this start {:?} {:?}", options_ini.display(), h.this_start, h.env));
+        for (k, v) in &h.this_start {
+            opt.set_memory(k, v);
+        }
+        picked_env.extend(h.env.iter().cloned());
+    }
 
     // 1. The game, and the logs in its folder.
     let Some(game_dir) = game_folder(&mut opt, &root, &mut say) else {
@@ -1310,7 +1719,77 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         "s" | "series-s" | "seriess" => Some(true),
         _ => None,
     };
-    let series_s = match (args.console, named) {
+    // The launcher window opens at every start by a double-click: a remembered console only picks
+    // the window's choice. It used to stay away once Play had remembered one (Shift brought it
+    // back), so from the second click on the game started with no window, which testers took for a
+    // launcher that does not open. `play --series-x|--series-s` (another build's hand-off, scripts)
+    // still starts the game at once. `None`: no window (`LARP_LAUNCHER_WINDOW=0`, or it could not
+    // be made), the dialogs follow. `Some(None)`: closed.
+    let asks = args.console.is_none() && dialogs();
+    let from_window = if asks && launcher::enabled() {
+        *COMPILE_FROM.lock().unwrap_or_else(|e| e.into_inner()) = Some(CompileFrom {
+            exe: exe.clone(),
+            exe_dir: exe_dir.clone(),
+            root: root.clone(),
+            bin: bin.clone(),
+            cache: cache.clone(),
+            data: data.clone(),
+            logs: logs.clone(),
+            game_dir: game_dir.clone(),
+            options_ini: options_ini.clone(),
+            scan: scan.clone(),
+            this_start: handed.as_ref().map(|h| h.this_start.clone()).unwrap_or_default(),
+            env: picked_env.clone(),
+        });
+        let picked = launcher_window(&scan, &opt, &game_dir, &bin, &cache, &logs, &data, &mut say);
+        // The Library page's shader compile ends with the window: PLAY starts the game after it.
+        if let Some(line) = crate::compile::end() {
+            say.line(&line);
+        }
+        if let Some(line) = crate::bench::end() {
+            say.line(&line);
+        }
+        if matches!(picked, Some(Some(_))) {
+            // this start goes by options.ini as the window's Settings page left it (frame rate,
+            // resolution, licenses ...), with what a handing-over build said for this start on top
+            opt = Options::read(&options_ini, &mut say);
+            if let Some(h) = &handed {
+                for (k, v) in &h.this_start {
+                    opt.set_memory(k, v);
+                }
+            }
+        }
+        picked
+    } else {
+        None
+    };
+    // This start's options from the window (not written), for a build handed the start.
+    let mut this_start: Vec<(String, String)> = Vec::new();
+    let series_s = if let Some(picked) = from_window {
+        let Some(c) = picked else {
+            say.line("launcher window closed: nothing started");
+            return Ok(0);
+        };
+        let plan = c.plan();
+        for (k, v) in &plan.options {
+            opt.set(k, v, &mut say);
+        }
+        for (k, v) in &plan.this_start {
+            opt.set_memory(k, v);
+            this_start.push(((*k).to_owned(), v.clone()));
+        }
+        if !plan.settings.is_empty() {
+            let ini = data.join(TITLE_ID).join("settings.ini");
+            match launcher::write_settings(&ini, &plan.settings) {
+                Ok(()) => say.line(&format!("launcher window: {} written to {}", launcher::keys(&plan.settings), ini.display())),
+                Err(e) => say.line(&format!("launcher window: {} not written ({e})", ini.display())),
+            }
+        }
+        say.line(&format!("launcher window: {c:?}"));
+        picked_env.extend(plan.env.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        c.series_s
+    } else {
+        match (args.console, named) {
         (Some(c), _) => matches!(c, crate::Console::SeriesS),
         (None, Some(s)) if !args.ask && !shift_held() => s,
         // Nobody to ask: options.ini's, else the one the card suggests (the question's default).
@@ -1370,6 +1849,7 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
                 }
             }
         }
+        }
     };
     say.line(&format!("game: {}, as an Xbox Series {}", title.display(), if series_s { "S" } else { "X" }));
     if let Some(line) = &suggested {
@@ -1378,6 +1858,9 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
 
     // 3. The upscalers' libraries.
     let missing = missing_upscalers(&bin);
+    // Asked after the launcher window too: its Best settings page has a Download button, but a player
+    // who never opens it got no DLSS at all (an RTX 5080 tester's window said DLSS wasn't
+    // supported, 12-12: the files had never been offered since the window took the console question).
     if !missing.is_empty() && opt.lower("upscalers") != "skip" && bin.join("libraries.ps1").is_file() && dialogs() {
         const GET: i32 = 2001;
         const SKIP: i32 = 2002;
@@ -1394,19 +1877,7 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
             Some("Don't ask again (options.ini: upscalers = ask asks again)"),
         );
         if got == Some(GET) {
-            let script = format!(
-                "& {{ . '{0}\\libraries.ps1'; Get-UpscalerLibraries '{0}' -Yes; Start-Sleep -Seconds 3 }}",
-                bin.to_string_lossy().replace('\'', "''")
-            );
-            // Through the shell, a console of its own: a started-by-a-double-click launcher has
-            // let its console go (`FreeConsole`), and a child given its stale standard handles
-            // is refused (os error 50, every tester's download on 2026-12-08).
-            let done = shell_run(
-                "open",
-                "powershell.exe",
-                &format!("-NoProfile -ExecutionPolicy Bypass -Command \"{script}\""),
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-            );
+            let done = download_upscalers(&bin);
             say.line(&format!("upscalers' download: {done:?}; missing now: {:?}", missing_upscalers(&bin)));
         } else if never {
             opt.set("upscalers", "skip", &mut say);
@@ -1418,6 +1889,20 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     // driver profile, else nothing is written into the driver's settings (the module's comment).
     let (nv_profile, why) =
         profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), scan.card.as_ref());
+    // Another build chosen in the Builds page (options.ini's `build`): that program plays (builds.rs),
+    // with the same console, intro and this start's choices. Not for `play --series-x|--series-s`
+    // (scripts and the hand-off itself): a named console runs this program, as before.
+    if args.console.is_none() {
+        let over = crate::builds::HandOver { options_ini: options_ini.clone(), this_start: this_start.clone(), env: picked_env.clone() };
+        match crate::builds::hand_off(crate::builds::chosen(&options_ini).as_deref(), &exe, series_s, args.intro, &over) {
+            Some(Ok(code)) => {
+                say.line(&format!("build: handed over to the chosen program; it ended with {code}"));
+                return Ok(code);
+            }
+            Some(Err(e)) => say.line(&format!("build: the chosen program did not start ({e}); this one plays")),
+            None => {}
+        }
+    }
     let program = match run_copy(&exe, &exe_dir, &game_dir.join(RUN_FOLDER)) {
         Ok((program, said)) => {
             say.line(&format!("game program: {} ({said})", program.display()));
@@ -1437,6 +1922,12 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         format!("nothing written ({why}; LARP_NV_PROFILE=1 writes); {}", nv_lookup(&program))
     };
     say.line(&format!("NVIDIA driver profile: {nv}"));
+    // Menyoo DX12, when the Mods page installed it in the run folder: the Story characters plugin
+    // copied into its plugins folder when this package's changed (`ui_logic::menyoo`).
+    let menyoo_plugin = crate::ui_logic::menyoo::plugin_in_package(&root, &exe_dir);
+    if let Some(line) = crate::ui_logic::menyoo::sync_plugin(&game_dir.join(RUN_FOLDER), menyoo_plugin.as_deref()) {
+        say.line(&line);
+    }
     if program != exe {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         carry_cache(&cache, &root, local.as_deref(), &mut say);
@@ -1446,94 +1937,10 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     pc_checks(&cache, &mut opt, &mut say);
 
     // 5. The switches: only these, none taken over from where this was started.
-    let mut env: Vec<(String, String)> = Vec::new();
-    let mut put = |k: &str, v: &str| {
-        env.retain(|(key, _)| key != k);
-        env.push((k.to_owned(), v.to_owned()));
-    };
-    put("LARP_CACHE_DIR", &cache.to_string_lossy());
-    put("LARP_DATA_DIR", &data.to_string_lossy());
-    let rate = match opt.get("frame_rate") {
-        r @ ("30" | "40" | "60" | "90" | "120") => r.to_owned(),
-        _ => "60".to_owned(),
-    };
-    put("LARP_FRAME_RATE", &rate);
-    // Light mode (`larp_hle::light`): only when chosen here; off leaves settings.ini's (F10's).
-    if opt.lower("light") == "on" {
-        put("LARP_LIGHT", "1");
-    }
-    let resolution = opt.lower("resolution");
-    if resolution != "default" && !resolution.is_empty() {
-        put("LARP_RESOLUTION", &resolution);
-    }
-    put("LARP_DLSS_PATH", &bin.join("dlss").to_string_lossy());
-    put("LARP_FSR_PATH", &bin.join("fsr").to_string_lossy());
-    put("LARP_STREAMLINE_DIR", &bin.join("streamline").to_string_lossy());
-    if bin.join("SDL3.dll").is_file() {
-        put("LARP_SDL_PATH", &bin.to_string_lossy());
-    } else if exe_dir.join("SDL3.dll").is_file() {
-        put("LARP_SDL_PATH", &exe_dir.to_string_lossy());
-    }
-    // What the game finds beside its program, named, so a game run from the run folder has the
-    // package's: the driver profile's choice, the Protagonist Swap mod's .ini and .log beside
-    // this program as before, and the package's replacement shaders where this program carries none.
-    put("LARP_NV_PROFILE", if nv_profile { "1" } else { "0" });
-    put("LARP_PROTAGONIST_SWAP_DIR", &exe_dir.to_string_lossy());
-    if program != exe
-        && crate::SHADER_REPLACE.is_empty()
-        && let Some(dir) = package_shaders(&exe_dir)
-    {
-        put("LARP_SHADER_REPLACE", &dir.to_string_lossy());
-    }
-    let owned = match opt.lower("licenses").as_str() {
-        "none" => String::new(),
-        "all" | "" => "9PN4LLBR8RCH,9PLVSSH8849X".to_owned(),
-        list => list
-            .split(',')
-            .filter_map(|n| match n.trim() {
-                "ultimate" => Some("9PN4LLBR8RCH"),
-                "vcp" => Some("9PLVSSH8849X"),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-    };
-    if !owned.is_empty() {
-        put("LARP_OWNED", &owned);
-    }
-    // The replacement shaders are the program's own (`larp_gpu::shader_replace`): no folder is
-    // named, so none of another build's is run.
-    // The game's crash reports beside its log.
-    put("LARP_CRASH_LOG", &logs.join("crashes.log").to_string_lossy());
-    // The rule table's choices for this PC (`autoset.rs`), each in the log; what the player set
-    // wins: settings.ini (and so F10), options.ini, and the rules' switches in the environment this
-    // was started with (passed on, the only ones taken from it).
-    let mut player = crate::autoset::Player::default();
-    if let Ok(bytes) = std::fs::read(data.join(TITLE_ID).join("settings.ini")) {
-        player.read_settings(&bytes);
-    }
-    if opt.lower("texture_detail") == "full" {
-        player.add("texture_detail", "full", "options.ini");
-    }
-    for s in opt.get("switches").split(',').map(str::trim) {
-        if let Some((k, v)) = s.split_once('=') {
-            player.add(k.trim(), v.trim(), "options.ini switches");
-        }
-    }
-    for name in crate::autoset::rule_names() {
-        if let Ok(v) = std::env::var(name) {
-            player.add(name, &v, "the environment");
-            put(name, &v);
-        }
-    }
-    let auto = crate::autoset::decide(&scan, series_s, &player);
-    for (k, v) in &auto.switches {
-        put(k, v);
-    }
+    let from = StartFrom { exe: &exe, exe_dir: &exe_dir, root: &root, bin: &bin, cache: &cache, data: &data, logs: &logs, program: &program, nv_profile, scan: &scan, series_s, picked_env: &picked_env, handed: handed.is_some() };
+    let (mut env, auto) = switches(&from, &opt);
+    let mut put = |k: &str, v: &str| put_in(&mut env, k, v);
     let auto_settings = auto.auto_settings();
-    if let Some(a) = &auto_settings {
-        put("LARP_AUTO_SETTINGS", a);
-    }
     for l in &auto.lines {
         say.line(l);
     }
@@ -1606,11 +2013,8 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         )
     };
     say.line(&format!("PC key icons: {icons}"));
-    for s in opt.get("switches").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match s.split_once('=') {
-            Some((k, v)) if k.trim().starts_with("LARP_") => put(k.trim(), v.trim()),
-            _ => say.line(&format!("options.ini switches: not LARP_NAME=value, left out: {s}")),
-        }
+    for l in ini_switches(&opt, &mut env) {
+        say.line(&l);
     }
     say.line(&format!(
         "switches: {}",
@@ -1738,9 +2142,38 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         add(&format!("---- {summary} ----"));
         say.line(summary);
     }
+    // The session in the play history (history.rs), whatever its end: a crash is one too.
+    let (history_line, session) = crate::history::record_session_rec(&log, &logs, &exe);
+    say.line(&history_line);
+    // and in the play time the launcher's Play page shows (sessions.rs)
+    if crate::sessions::record_log(&log) {
+        say.line("play time: the session is in the ledger");
+    }
+    // The run's end in the launcher's log before anything waits on the player.
     say.line(&format!("exit {code:?} after {:.0} s", played.as_secs_f64()));
     if let Some(said) = &said {
         say.line(&format!("the game said: {said}"));
+    }
+    // The small questionnaire (survey.rs): only where dialogs are allowed, the player has not turned
+    // it off (options.ini `survey`, or LARP_SURVEY=0), the game was really played (five minutes:
+    // a game closed during its start brings no window up after it), and it never blocks: Esc or
+    // closing the window is a skip.
+    if let Some(r) = session.filter(|_| {
+        status.is_ok()
+            && played >= SURVEY_AFTER
+            && dialogs()
+            && launcher::enabled()
+            && opt.lower("survey") != "off"
+            && std::env::var("LARP_SURVEY").map_or(true, |v| v.trim() != "0")
+    }) {
+        let crashed = !matches!(r.end, crate::history::End::Exit);
+        match launcher::ask_survey(&scan, &root, &data, &logs, &game_dir, crashed) {
+            Some(answers) => {
+                let stored = crate::history::history_path().is_some_and(|p| crate::history::set_survey(&p, &r.session_id(), &answers));
+                say.line(&format!("questionnaire: answered ({}); {}", launcher::survey_line(&answers), if stored { "kept in the history" } else { "not kept (the history line was not found)" }));
+            }
+            None => say.line("questionnaire: skipped"),
+        }
     }
     match (status, code) {
         (Err(e), _) => {
@@ -1761,6 +2194,9 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
         }
     }
 }
+
+/// How long a session runs before the questionnaire is offered after it.
+const SURVEY_AFTER: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 mod saves_tests {
@@ -1997,4 +2433,12 @@ mod carry_cache_tests {
         assert_eq!(say.early.last().map(String::as_str), Some("cache: new (no earlier build's cache to carry)"));
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+/// The game folder the window shot shows (the package's, or a folder beside it).
+pub fn shot_game_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let root = if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { dir.parent().map(Path::to_path_buf).unwrap_or(dir) } else { dir };
+    find_game_folder(&root).unwrap_or(root)
 }

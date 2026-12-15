@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use larp_pc_icons::bindings::{self as model, SprintMode};
+use larp_pc_icons::bindings::{self as model, Chord, ChordState, SprintMode};
 pub use larp_pc_icons::bindings::{ActionKeys, Context, SettingInfo};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -307,6 +307,28 @@ struct Table {
     /// (`RightStickDrag`, `LeftStickDrag`; larp's, no pad button).
     right_drag: Vec<u8>,
     left_drag: Vec<u8>,
+    /// The combos (`Shift+X`) of each of the above, with the button each presses. A combo fires
+    /// when its last key goes down with its modifiers held and stays until that key is let go;
+    /// while it is down, its last key's single keys do nothing ([`ChordState`]).
+    chord_buttons: Vec<(Chord, u32)>,
+    chord_axes: [Vec<Chord>; 10],
+    chord_sprint: Vec<Chord>,
+    chord_first_person: Vec<Chord>,
+    chord_right_drag: Vec<Chord>,
+    chord_left_drag: Vec<Chord>,
+}
+
+/// What a table's keys and combos make of the keys held now ([`Table::resolve`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Resolved {
+    /// The buttons keys and combos press (the run key's not among them).
+    buttons: u32,
+    /// Each of [`AXES`]: down or not.
+    axes: [bool; 10],
+    sprint: bool,
+    first_person: bool,
+    right_drag: bool,
+    left_drag: bool,
 }
 
 impl Table {
@@ -322,7 +344,68 @@ impl Table {
         t.first_person = b.keys(ctx, "FirstPerson");
         t.right_drag = b.keys(ctx, "RightStickDrag");
         t.left_drag = b.keys(ctx, "LeftStickDrag");
+        for (name, bit) in BUTTONS {
+            t.chord_buttons.extend(b.chords(ctx, name).into_iter().map(|c| (c, *bit)));
+        }
+        for (i, name) in AXES.iter().enumerate() {
+            t.chord_axes[i] = b.chords(ctx, name);
+        }
+        t.chord_sprint = b.chords(ctx, "Sprint");
+        t.chord_first_person = b.chords(ctx, "FirstPerson");
+        t.chord_right_drag = b.chords(ctx, "RightStickDrag");
+        t.chord_left_drag = b.chords(ctx, "LeftStickDrag");
         t
+    }
+
+    /// Every combo of the table, each once.
+    fn chords(&self) -> Vec<Chord> {
+        let mut all: Vec<Chord> = Vec::new();
+        let lists = self
+            .chord_axes
+            .iter()
+            .chain([&self.chord_sprint, &self.chord_first_person, &self.chord_right_drag, &self.chord_left_drag]);
+        for c in self.chord_buttons.iter().map(|(c, _)| c).chain(lists.flatten()) {
+            if !all.contains(c) {
+                all.push(c.clone());
+            }
+        }
+        all
+    }
+
+    /// What the keys `held` (as virtual keys; Shift, Ctrl and Alt by side or not) and the combos
+    /// down in `cs` do here. A single key does nothing while a combo with it as its last key is
+    /// down.
+    fn resolve(&self, held: &[u8], cs: &ChordState) -> Resolved {
+        let on = |k: u8| held.iter().any(|h| model::overlaps(k, *h)) && !cs.blocks(k);
+        let any = |keys: &[u8], chords: &[Chord]| keys.iter().any(|k| on(*k)) || chords.iter().any(|c| cs.active(c));
+        let mut r = Resolved {
+            buttons: self.buttons.iter().filter(|(k, _)| on(*k)).fold(0, |v, (_, bit)| v | bit)
+                | self.chord_buttons.iter().filter(|(c, _)| cs.active(c)).fold(0, |v, (_, bit)| v | bit),
+            sprint: any(&self.sprint, &self.chord_sprint),
+            first_person: any(&self.first_person, &self.chord_first_person),
+            right_drag: any(&self.right_drag, &self.chord_right_drag),
+            left_drag: any(&self.left_drag, &self.chord_left_drag),
+            ..Resolved::default()
+        };
+        for (i, keys) in self.axes.iter().enumerate() {
+            r.axes[i] = any(keys, &self.chord_axes[i]);
+        }
+        r
+    }
+
+    /// [`Table::outputs`] with the combos down in `cs`: what `vk`, held, does here.
+    fn outputs_with(&self, vk: u8, cs: &ChordState) -> Outputs {
+        let mut o = if cs.blocks(vk) { Outputs::default() } else { self.outputs(vk) };
+        for c in cs.latched().iter().filter(|c| model::overlaps(c.key, vk)) {
+            o.buttons |= self.chord_buttons.iter().filter(|(k, _)| k == c).fold(0, |v, (_, bit)| v | bit);
+            for (i, list) in self.chord_axes.iter().enumerate() {
+                if list.contains(c) {
+                    o.axes |= 1 << i;
+                }
+            }
+            o.sprint |= self.chord_sprint.contains(c);
+        }
+        o
     }
 
     /// What `vk`, a key as held (Shift, Ctrl and Alt by side or not), does here.
@@ -728,22 +811,25 @@ fn context_of(menu: bool, seat: Seat, aiming: bool) -> Context {
 /// The keys of `held` to ignore from a change of context (`from` to `to`)
 /// until let go: those that press a button there, or run, that they did not
 /// before. A stick way or trigger carries over (W held into a car drives).
-fn swallowed_at_change(from: &Table, to: &Table, held: &[u8]) -> Vec<u8> {
+fn swallowed_at_change(from: &Table, to: &Table, held: &[u8], cs: &ChordState) -> Vec<u8> {
     held.iter()
         .copied()
         .filter(|&k| {
-            let (a, b) = (from.outputs(k), to.outputs(k));
+            // A combo down carries over where the new table has it (its key then does the same
+            // there); one it does not have is gone, and its key's single keys press anew.
+            let (a, b) = (from.outputs_with(k, cs), to.outputs_with(k, &cs.carried(&to.chords())));
             (b.buttons != 0 || b.sprint) && (a.buttons, a.sprint) != (b.buttons, b.sprint)
         })
         .collect()
 }
 
 /// The poll's own state: the context of the last poll and the keys it
-/// ignores until let go.
+/// ignores until let go, and the combos down.
 #[derive(Default)]
 struct Poll {
     context: Option<Context>,
     swallowed: Vec<u8>,
+    chords: ChordState,
 }
 
 fn poll_state() -> MutexGuard<'static, Poll> {
@@ -886,15 +972,22 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let mut poll = poll_state();
     if RELOADED.swap(false, Relaxed) {
         poll.swallowed = pressed.clone();
+        poll.chords.clear();
     }
     poll.swallowed.retain(|k| pressed.contains(k));
     let held_keys: Vec<u8> = pressed.iter().copied().filter(|k| !poll.swallowed.contains(k)).collect();
-    let aim_keys = &b.table(Context::OnFoot).axes[0];
-    let aiming = held_keys.iter().any(|p| aim_keys.iter().any(|k| model::overlaps(*k, *p)));
+    let on_foot = b.table(Context::OnFoot);
+    let aim_keys = &on_foot.axes[0];
+    // The aim's own combos (`Shift+Mouse2`) count as the poll will find them.
+    let down_combos = poll.chords.peek(&on_foot.chords(), &held_keys);
+    let aiming = held_keys.iter().any(|p| {
+        aim_keys.iter().any(|k| model::overlaps(*k, *p))
+            && !down_combos.iter().any(|c| model::overlaps(c.key, *p))
+    }) || on_foot.chord_axes[0].iter().any(|c| down_combos.contains(c));
     let ctx = context_of(menu, seat, aiming);
     let held_keys = match poll.context {
         Some(prev) if prev != ctx => {
-            let new = swallowed_at_change(b.table(prev), b.table(ctx), &held_keys);
+            let new = swallowed_at_change(b.table(prev), b.table(ctx), &held_keys, &poll.chords);
             if matches!((prev, ctx), (Context::OnFoot, Context::Aiming) | (Context::Aiming, Context::OnFoot)) {
                 tracing::debug!(from = ?prev, to = ?ctx, "mouse and keyboard: context");
             } else if let Some(skipped) = log_gate(&CONTEXT_LOG, now) {
@@ -921,6 +1014,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         tracing::info!(context = ?ctx, ?seat, "mouse and keyboard: first context");
     }
     poll.context = Some(ctx);
+    let table_chords = b.table(ctx).chords();
+    poll.chords.step(&table_chords, &held_keys);
+    let chords = poll.chords.clone();
     // Fire pressed where it does nothing: why, for the log.
     if fire_pressed {
         let fire_key = fire_keys.iter().copied().find(|&k| pressed.iter().any(|p| model::overlaps(k, *p)));
@@ -944,7 +1040,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
                 Some(k) if poll.swallowed.contains(&k) => {
                     Some(format!("{} is held from before a change of context, ignored until let go", model::key_name(k)))
                 }
-                Some(k) if b.table(ctx).outputs(k) == Outputs::default() => {
+                Some(k) if b.table(ctx).outputs_with(k, &chords) == Outputs::default() => {
                     Some(format!("{} is bound to nothing in {ctx:?}", model::key_name(k)))
                 }
                 Some(_) => None,
@@ -957,13 +1053,14 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     drop(poll);
     let held = |vk: u8| held_keys.iter().any(|p| model::overlaps(vk, *p));
     let t = b.table(ctx);
-    let axes = t.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let r = t.resolve(&held_keys, &chords);
+    let axes = r.axes.map(|a| f32::from(u8::from(a)));
     let moving = axes[2..6].iter().any(|a| *a != 0.0);
-    let sprint_wanted = ctx.on_foot() && moving && t.sprint.iter().copied().any(held);
+    let sprint_wanted = ctx.on_foot() && moving && r.sprint;
     // The first-person key: each press switches the view (not on the
     // title's menus, where no context binds it by default).
     static FIRST_PERSON_HELD: AtomicBool = AtomicBool::new(false);
-    let first_person = ctx != Context::Menu && t.first_person.iter().copied().any(held);
+    let first_person = ctx != Context::Menu && r.first_person;
     if FIRST_PERSON_HELD.swap(first_person, Relaxed) != first_person && first_person {
         crate::settings::firstperson::toggle();
     }
@@ -1001,7 +1098,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // a bindings file by an older build is read, not used.
     let entry_key = axes[3] != 0.0;
     let entering = !menu && vehicle_entry.active() && entry_key;
-    let drag_keys = [!menu && t.right_drag.iter().copied().any(held), !menu && t.left_drag.iter().copied().any(held)];
+    let drag_keys = [!menu && r.right_drag, !menu && r.left_drag];
     let mut d = drags();
     d.hotwire(entering && vehicle_entry.hotwiring);
     let entry = d.entry(entering, now);
@@ -1034,14 +1131,14 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     } else {
         right_drag.unwrap_or(m.stick)
     };
-    let keyed = t.buttons.iter().filter(|(vk, _)| held(*vk)).fold(0, |v, (_, bit)| v | bit);
+    let keyed = r.buttons;
     // Focus: Ctrl+C or Shift+C press both sticks in (L3 + R3).
     let modifier = held(0x10) || held(0x11);
-    let stick_key = t.buttons.iter().any(|(vk, bit)| bit & RIGHT_STICK != 0 && held(*vk));
+    let stick_key = r.buttons & RIGHT_STICK != 0;
     let modifier_bits = t
         .buttons
         .iter()
-        .filter(|(vk, _)| held(*vk) && (model::overlaps(*vk, 0x10) || model::overlaps(*vk, 0x11)))
+        .filter(|(vk, _)| held(*vk) && !chords.blocks(*vk) && (model::overlaps(*vk, 0x10) || model::overlaps(*vk, 0x11)))
         .fold(0, |v, (_, bit)| v | bit);
     let keyed = lock_focus().step(keyed, modifier_bits, modifier, !menu && stick_key, now);
     let sprint_buttons = if focus_latched() { 0 } else { sprint_buttons };
@@ -1373,6 +1470,12 @@ pub fn bindings_file() -> Option<PathBuf> {
     Some(active)
 }
 
+/// A key or combo as `bindings.ini` writes it, from any spelling (`shift + x`: `Shift+X`).
+#[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
+pub fn entry_name(text: &str) -> Option<String> {
+    model::entry_name(text)
+}
+
 /// A key's name as `bindings.ini` writes it (`Space`, `Mouse1`, `W`).
 #[allow(dead_code)] // The keybinding page's (crate::settings), wired on its own branch.
 pub fn key_name(vk: u8) -> String {
@@ -1386,7 +1489,7 @@ pub fn key_from_name(name: &str) -> Option<u8> {
 }
 
 /// Binds the action `id` ([`ActionKeys::id`]: `<context>.<name>`, as
-/// `OnFoot.A` or `Vehicle.RT`) to `keys` (key names; none: nothing there),
+/// `OnFoot.A` or `Vehicle.RT`) to `keys` (key names or combos such as `Shift+X`; none: nothing there),
 /// in its context's section of the player's file ([`bindings_file`]; made
 /// from the defaults when missing), and applies it now ([`reload`]). With
 /// the PC key icons on, the file larp reads is made again from the player's,
@@ -1399,10 +1502,11 @@ pub fn set_binding(id: &str, keys: &[&str]) -> Result<(), String> {
     let action = model::action(id).ok_or_else(|| format!("no action {id}"))?;
     let keys = keys
         .iter()
-        .map(|k| model::vk(k).map(model::key_name).ok_or_else(|| format!("{k} is no key")))
+        .map(|k| model::Entry::parse(k).map(|e| e.name()))
         .collect::<Result<Vec<_>, _>>()?;
     if let Some((layout, mode)) = icons_shown() {
-        for k in &keys {
+        // A combo (`Shift+X`) is no icon's key: only a single key can take one's.
+        for k in keys.iter().filter(|k| !k.contains('+')) {
             if let Some((button, shown)) = model::icon_holding(&layout, action.context, action.name, k, mode) {
                 return Err(icon_refusal(&layout, action.context, button, shown));
             }
@@ -1939,17 +2043,114 @@ mod tests {
         let t = |ctx| c.table(ctx);
         let k = |n| model::vk(n).unwrap();
         // Esc paused: held into the menu it does not go back.
-        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Menu), &[k("Esc")]), [k("Esc")]);
+        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Menu), &[k("Esc")], &ChordState::default()), [k("Esc")]);
         // W held into a car drives on; F (interact, then exit) is Y in both.
-        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[k("W"), k("F")]).is_empty());
+        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[k("W"), k("F")], &ChordState::default()).is_empty());
         // Running with Shift into a car does not sound the horn; firing does not drive-by.
-        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[0xA0, 1]), [0xA0, 1]);
+        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[0xA0, 1], &ChordState::default()), [0xA0, 1]);
         // Aiming keeps everything.
         let held = [k("W"), 0xA0, 2, k("Up")];
-        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Aiming), &held).is_empty());
-        assert!(swallowed_at_change(t(Context::Aiming), t(Context::OnFoot), &held).is_empty());
+        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Aiming), &held, &ChordState::default()).is_empty());
+        assert!(swallowed_at_change(t(Context::Aiming), t(Context::OnFoot), &held, &ChordState::default()).is_empty());
         // Back from the menu, Esc (B there) held does not pause again.
-        assert_eq!(swallowed_at_change(t(Context::Menu), t(Context::OnFoot), &[k("Esc")]), [k("Esc")]);
+        assert_eq!(swallowed_at_change(t(Context::Menu), t(Context::OnFoot), &[k("Esc")], &ChordState::default()), [k("Esc")]);
+    }
+
+    /// A poll of `table` with `held` keys: the combos stepped, then what the table makes of them.
+    fn poll_table(t: &Table, cs: &mut ChordState, held: &[&str]) -> Resolved {
+        let held: Vec<u8> = held.iter().map(|n| model::vk(n).unwrap()).collect();
+        cs.step(&t.chords(), &held);
+        t.resolve(&held, cs)
+    }
+
+    const COMBOS: &str = "MoveUp = W\nRT = Mouse1\nA = Space, Shift+X\nB = X\nLS = Shift\nY = Ctrl+F\nLookUp = Alt+I\n\
+                          [Vehicle]\nA = Ctrl+Space\n[Aiming]\nLT = Mouse2, Shift+Mouse3\n";
+
+    #[test]
+    fn combos_press_their_button_per_context() {
+        let c = Config::parse(COMBOS.to_string()).unwrap();
+        let on_foot = c.table(Context::OnFoot);
+        assert_eq!(on_foot.chords().len(), 3, "Shift+X, Ctrl+F, Alt+I");
+        assert_eq!(c.table(Context::Vehicle).chords().len(), 3, "Ctrl+Space; Ctrl+F and Alt+I (shared)");
+        assert!(c.table(Context::Menu).chords().contains(&Chord::parse("Ctrl+F").unwrap()), "shared lines hold in menus too");
+        // On foot: Shift+X presses A (not B, X's own), with Shift's own run/stick binding on.
+        let mut cs = ChordState::default();
+        let t = c.table(Context::OnFoot);
+        assert_eq!(poll_table(t, &mut cs, &[]).buttons, 0);
+        assert_eq!(poll_table(t, &mut cs, &["Shift"]).buttons, LEFT_STICK, "a modifier bound alone works");
+        let r = poll_table(t, &mut cs, &["Shift", "X"]);
+        assert_eq!(r.buttons, A | LEFT_STICK, "the combo, and Shift's own");
+        // Shift let go first: the combo stays until X is let go, and X's own B never fires.
+        assert_eq!(poll_table(t, &mut cs, &["X"]).buttons, A);
+        assert_eq!(poll_table(t, &mut cs, &["X", "Shift"]).buttons, A | LEFT_STICK);
+        assert_eq!(poll_table(t, &mut cs, &[]).buttons, 0, "nothing stuck");
+        // X without Shift is B, Shift pressed after changes nothing for B.
+        assert_eq!(poll_table(t, &mut cs, &["X"]).buttons, B);
+        assert_eq!(poll_table(t, &mut cs, &["X", "Shift"]).buttons, B | LEFT_STICK);
+        poll_table(t, &mut cs, &[]);
+        // Another context, another table: in a vehicle Shift+X is no combo (B's X, as bound).
+        let mut cs = ChordState::default();
+        let v = c.table(Context::Vehicle);
+        poll_table(v, &mut cs, &[]);
+        poll_table(v, &mut cs, &["Shift"]);
+        assert_eq!(poll_table(v, &mut cs, &["Shift", "X"]).buttons, B | LEFT_STICK);
+        poll_table(v, &mut cs, &[]);
+        assert_eq!(poll_table(v, &mut cs, &["Ctrl", "Space"]).buttons, A, "Ctrl+Space is the handbrake there");
+        // A combo on a stick way and one on the run key's table.
+        let mut cs = ChordState::default();
+        poll_table(t, &mut cs, &[]);
+        let r = poll_table(t, &mut cs, &["Alt", "I"]);
+        assert!(r.axes[8] || r.axes[9] || r.axes.iter().any(|a| *a), "Alt+I pushes the right stick up: {r:?}");
+        // Aiming has its own combo for LT.
+        let mut cs = ChordState::default();
+        let a_t = c.table(Context::Aiming);
+        poll_table(a_t, &mut cs, &[]);
+        poll_table(a_t, &mut cs, &["Shift"]);
+        assert!(poll_table(a_t, &mut cs, &["Shift", "Mouse3"]).axes[0], "Shift+Mouse3 aims");
+    }
+
+    #[test]
+    fn a_combo_wins_over_a_single_key_with_the_same_last_key_and_modifier_order_is_free() {
+        let c = Config::parse("A = Shift+X, Space\nB = X\nY = Ctrl+Shift+X\n".to_string()).unwrap();
+        let t = c.table(Context::OnFoot);
+        let mut cs = ChordState::default();
+        poll_table(t, &mut cs, &[]);
+        // Ctrl then Shift then X, or Shift then Ctrl then X: the most specific (Y) wins.
+        poll_table(t, &mut cs, &["Shift"]);
+        poll_table(t, &mut cs, &["Shift", "Ctrl"]);
+        assert_eq!(poll_table(t, &mut cs, &["Shift", "Ctrl", "X"]).buttons, Y);
+        poll_table(t, &mut cs, &[]);
+        assert_eq!(poll_table(t, &mut cs, &["Shift", "X"]).buttons, A, "not B");
+        assert_eq!(poll_table(t, &mut cs, &["Shift", "X", "Space"]).buttons, A);
+        poll_table(t, &mut cs, &[]);
+        assert_eq!(poll_table(t, &mut cs, &["X"]).buttons, B);
+        // The right-hand Ctrl and the plain Shift the poll reads both do.
+        poll_table(t, &mut cs, &[]);
+        poll_table(t, &mut cs, &["RShift"]);
+        assert_eq!(poll_table(t, &mut cs, &["RShift", "X"]).buttons, A);
+    }
+
+    #[test]
+    fn a_combo_held_into_a_context_without_it_waits_to_be_let_go() {
+        let c = Config::parse(COMBOS.to_string()).unwrap();
+        let t = |ctx| c.table(ctx);
+        let x = model::vk("X").unwrap();
+        let mut cs = ChordState::default();
+        poll_table(t(Context::OnFoot), &mut cs, &[]);
+        poll_table(t(Context::OnFoot), &mut cs, &["Shift", "X"]);
+        // Into a vehicle, where Shift+X is no combo and X alone is B: X waits, not a new B.
+        assert_eq!(swallowed_at_change(t(Context::OnFoot), t(Context::Vehicle), &[x], &cs), [x]);
+        // Into aiming, which has the combo too (A there as well): it carries on.
+        assert!(swallowed_at_change(t(Context::OnFoot), t(Context::Aiming), &[x], &cs).is_empty());
+    }
+
+    #[test]
+    fn a_file_with_combos_reads_and_the_old_format_reads_the_same() {
+        assert!(Config::parse(COMBOS.to_string()).is_ok());
+        assert!(Config::parse("A = Shift+Nope\n".to_string()).is_err(), "a bad combo refuses the file as a bad key does");
+        let d = defaults();
+        assert!(d.table(Context::OnFoot).chords().is_empty());
+        assert_eq!(d.table(Context::OnFoot).resolve(&[model::vk("Space").unwrap()], &ChordState::default()).buttons, A);
     }
 
     #[test]

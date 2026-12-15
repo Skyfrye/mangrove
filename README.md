@@ -13,7 +13,7 @@ builds and runs without them.
 You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
 folder that has `game_scarlett_master.exe`).
 
-1. Download the newest `mangrove-buildNN.zip` (build 37 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 48 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
    inside the zip.
 3. Double-click `mangrove.exe`. The launcher opens; it finds the game's folder on your drives, or asks you to
@@ -82,18 +82,24 @@ Light mode (F10, Picture page) there. Send your `play.log` with your card and pr
   colour-before-transparency input (off by default) and keeping the title's reflection denoiser under it.
 - **[Kerosene](https://github.com/ACDevkit/Kerosene)** by ACDevkit (MIT) and
   **[first-person-native](https://github.com/ChuangHoward902/first-person-native)** by ChuangHoward902 (MIT): the
-  camera fields and the call behind first person.
+  camera fields and the call behind first person; Kerosene's wallet (which credits KillianG/gta6-mod-sdk and VISE,
+  MIT) is the F6 money menu.
 - **[vodka](https://github.com/skuza-oss/vodka)** by skuza-oss and its contributors (GPL-3.0), another fork of
   the same base: 13 of its hand-written replacement shaders and its ray-tracing structure mark, its heap-pass and
   bind-path savings, the launcher's PC checks, and its fixes for XMA decoding, Windows 10 power throttling,
   pipelines kept at exit, the stream budget, borderless letterboxing, HDR, mods, touchpad and the passenger seat's
-  mouse buttons (ported by hand, each
+  mouse buttons, and its Radeon support (from vodka-rdna and larp-amd) (ported by hand, each
   commit names its source). Its choice of **[mimalloc](https://github.com/microsoft/mimalloc)** (Microsoft, MIT) as
   the allocator is taken too.
 - **[larp](https://github.com/larpcity/larp)** by larpcity and its contributors (GPL-3.0): ballot fixes in the
   tiled shadow shaders (#5604), the fence wait safety net (#5602), write-lock balance (#5591), subresource range
   clamps (#5576, #5557) and unaligned pipeline stream bytecode (e221ce2a, by way of
-  [joojoooo/larp-slopsoup](https://github.com/joojoooo/larp-slopsoup) 92b9daba).
+  [joojoooo/larp-slopsoup](https://github.com/joojoooo/larp-slopsoup) 92b9daba). Builds 35 to 48 port about 60 more
+  of its changes, among them the crash stack and title watchdog switches `LARP_STACKS_AT_KILL` (d46c566) and
+  `LARP_TITLE_WATCHDOG=0` (59bffbb), the alias pool page count (#4585, by gamingwithhomie) and a dot-product
+  lowering from the VIctory rdna1 fork (#5590).
+- **[MiniXS](https://github.com/Androtim/MiniXS)** by Androtim (GPL-3.0-or-later): NaN and divide-by-zero guards
+  in three replacement shaders (#637, #638), by way of larp-slopsoup d0aea01.
 - **[larp](https://github.com/SamHDQ/larp)** by SamHDQ (GPL-3.0): discarded render targets in the shared alias
   pool cleared as the console leaves them (86ec149f).
 - **[luna-emu](https://github.com/immutex/luna-emu)** by immutex (GPL-3.0): stale loose memory windows not served
@@ -109,6 +115,12 @@ Light mode (F10, Picture page) there. Send your `play.log` with your card and pr
 - **[Ignition](https://github.com/zro-zro-zro-zro/Ignition)** by zro (MIT, (c) 2026 zro) is the launcher: ported
   to Rust file by file and renamed Mangrove. Its key art is fetched from its repository at run time, not kept
   here.
+- **[Launcher do Rafa](https://github.com/RParagon/Launcher-do-rafa)** by RParagon (MIT, commit `1ec9ac0`) is the
+  design of the launcher window. None of its images, logos or fonts are included
+  (`licenses/LAUNCHER-DO-RAFA-MIT.txt`).
+- **[Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)** by joeplenty: its plugin SDK (MIT) is vendored in
+  `third-party/menyoo-plugin-sdk` (commit `032049e`). Menyoo's closed-source core is not part of this repository;
+  the launcher downloads the official release when the player asks for it.
 - **[iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue)** by neverresetbr (commit `2cee0d1`; no
   licence published, use accepted by the maintainer on 28 November 2026) is the design of the PC key icons. The
   icons are made on the player's PC from their own game files (`larp pc-icons`); none are in this repository.

@@ -114,7 +114,7 @@ pub(crate) fn of_log(text: &str) -> Summary {
 }
 
 /// The line without the terminal's colour codes.
-fn plain(line: &str) -> String {
+pub(crate) fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

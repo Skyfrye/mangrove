@@ -110,6 +110,13 @@ fn normalized_quotients_are_nearest_for_every_code() {
                 let got = model_quotient(a, w);
                 assert_eq!(got, want, "norm_quotient: {w}-bit code {a}: {got:#010x}, want {want:#010x}");
             }
+            // NVIDIA's split form (larpcity larp fd9ea6be), fused and unfused.
+            let (hi, lo) = super::lower::norm_quotient_consts(w);
+            let (fa, hi, lo) = (a as f32, f32::from_bits(hi), f32::from_bits(lo));
+            let fused = fa.mul_add(hi, fa * lo).to_bits();
+            assert_eq!(fused, want, "split, fused: {w}-bit code {a}: {fused:#010x}, want {want:#010x}");
+            let unfused = (fa * hi + fa * lo).to_bits();
+            assert_eq!(unfused, want, "split, unfused: {w}-bit code {a}: {unfused:#010x}, want {want:#010x}");
         }
     }
 }

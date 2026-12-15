@@ -270,14 +270,13 @@ fn act_on(s: &mut State, act: u32) {
         }
         return;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
-            }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+        // An option the start gave by its variable (the launcher's frame generation, render size,
+        // Light mode) is the player's to change here too (the user, 12-12: "let people do what they
+        // want"): the choice overrides the variable for this run and is saved to the file.
+        if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            s.menu.note = Some(format!("Started with {var}; a choice here overrides it for this run and is saved."));
         }
+        s.menu.edit = Some(index(s.opts[o].wanted));
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -307,8 +306,12 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to && opt.env.is_none() {
         return;
+    }
+    // the start's variable gives way to the player's choice for the rest of the run
+    if let Some((text, _)) = opt.env.take() {
+        println!("settings       menu: {} was {text} from {}; F10's choice overrides it", opt.def.key, opt.def.env.unwrap_or("the environment"));
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
@@ -433,11 +436,11 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
+            (Some((text, _)), None) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             }
-            (None, Some(e)) => {
+            (_, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
                     format!("< {} >", opt.text(pick(e))),
@@ -476,7 +479,7 @@ fn show(s: &State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                format!("Started with {var}={text}; A/Enter to choose another value for this run (saved to the file)."),
                 Tone::Fixed,
                 String::new(),
             ),

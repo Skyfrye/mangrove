@@ -82,6 +82,9 @@ pub struct Facts {
     /// (`D3D12_OPTIONS16.GPUUploadHeapSupported`: Resizable BAR on and used); `None`: not
     /// asked or no answer.
     pub upload_heaps: Option<bool>,
+    /// The lanes of an NVIDIA card's PCIe link now, and the most the card and its slot have
+    /// ([`link_width`]); `None`: another vendor's card, or no answer.
+    pub link: Option<(u32, u32)>,
     /// The PC's memory in GB (0: not read).
     pub ram_gb: f64,
 }
@@ -183,6 +186,9 @@ pub fn facts() -> Facts {
             }
             facts.upload_heaps = chosen.as_ref().and_then(|a| upload_heaps(a));
         }
+    }
+    if facts.vendor == NVIDIA {
+        facts.link = link_width();
     }
     #[repr(C)]
     struct MemoryStatus {
@@ -303,6 +309,79 @@ fn check_gpus(facts: &Facts) -> Option<Check> {
     (facts.adapters >= 2).then(|| Check::new("gpus", "GPUs", Status::Ok, format!("{} in this PC: the game runs on the fastest one.", facts.adapters)))
 }
 
+/// The lanes of the PCIe link of the NVIDIA card with the most memory (the one [`facts`] takes
+/// as the game's), now and the most (`nvidia-smi`, which comes with the driver and needs no
+/// administrator rights; the game's own log has the same line 45 s into a run). The width
+/// alone: the link's generation drops by itself while the card idles, as it does here before
+/// the game starts. No answer within 4 s is no answer, and `nvidia-smi` is ended.
+fn link_width() -> Option<(u32, u32)> {
+    let mut child = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total,pcie.link.width.current,pcie.link.width.max", "--format=csv,noheader,nounits"])
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // (Its answer is a line a card: far under what the pipe holds, so it ends without a reader.)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut said).ok()?;
+    parse_link(&said)
+}
+
+/// `(now, most)` of the card with the most memory, from `nvidia-smi`'s lines of `memory, width,
+/// widest`; `None` when no line reads as three numbers.
+fn parse_link(text: &str) -> Option<(u32, u32)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut numbers = line.split(',').map(|n| n.trim().parse::<u32>().ok());
+            Some((numbers.next()??, numbers.next()??, numbers.next()??))
+        })
+        .max_by_key(|&(memory, _, _)| memory)
+        .map(|(_, now, most)| (now, most))
+}
+
+/// The id of [`check_link`]'s check: a notice of its own, once ([`crate::play`]).
+pub const LINK: &str = "link";
+
+/// The card's PCIe link: a card on a riser, loose in its slot or sharing its lanes with an M.2
+/// drive runs on 1 to 4 of its 16. (A slot wired for 4 lanes may be reported as 4 of 4, which
+/// this does not warn of: the most is what the card and the PC have together.) Each frame's buffers, the
+/// textures that stream in and what the card keeps in the PC's memory all cross that link. One
+/// tester's 12 GB card ran on 1 lane of 16 through two sessions (12-13) and needed about twice
+/// the card time a frame of another tester's card of the same class; that the link is the cause
+/// there is not yet shown by a run on 16 lanes. A warning at 4 lanes or fewer of 16 or more: a
+/// laptop's card on all 4 or 8 lanes of its own is as built. Put right in the PC, not from here.
+fn check_link(facts: &Facts) -> Option<Check> {
+    let (now, most) = facts.link?;
+    let title = "Graphics card slot";
+    Some(if most >= 16 && (1..=4).contains(&now) {
+        Check::new(
+            LINK,
+            title,
+            Status::Warn,
+            format!(
+                "The card's PCIe link runs on {now} of its {most} lanes, so everything the game sends to the card each \
+                 frame crosses a narrow link, which can cost a large part of the frame rate. Put the card in the \
+                 motherboard's main x16 slot (usually the top one), press it fully into the slot, take out a riser cable \
+                 if there is one, or free the lanes an M.2 drive shares with that slot (the motherboard's manual says \
+                 which), then start the game again."
+            ),
+        )
+    } else {
+        Check::new(LINK, title, Status::Ok, format!("The card's PCIe link runs on {now} of its {most} lanes."))
+    })
+}
+
 /// The id of [`check_rebar`]'s check: a notice of its own, once ([`crate::play`]).
 pub const REBAR: &str = "rebar";
 
@@ -320,7 +399,9 @@ fn check_rebar(facts: &Facts) -> Option<Check> {
             "Off: the card has no memory the processor writes straight into (no GPU upload heaps), so the game copies \
              more each frame, which costs frame time. Turn on Resizable BAR (also called Smart Access Memory or Re-Size BAR \
              Support; it needs Above 4G Decoding and UEFI boot, no CSM) in the PC's UEFI/BIOS settings, then start the \
-             game again.",
+             game again. Before turning CSM off, check that Windows is installed in UEFI mode: in System Information \
+             (msinfo32), BIOS Mode must say UEFI. A Windows installed in Legacy mode (an MBR disk) does not start with \
+             CSM off; leave the setting as it is on such a PC.",
         ),
     })
 }
@@ -428,6 +509,7 @@ pub fn checks(cache_dir: &Path) -> Vec<Check> {
     checks.extend(check_driver(&facts));
     checks.extend(check_hags(&facts));
     checks.extend(check_rebar(&facts));
+    checks.extend(check_link(&facts));
     checks.push(check_remappers(&procs));
     checks.push(check_overlays(&procs));
     checks.push(check_memory(&facts, cache_dir));
@@ -479,6 +561,35 @@ mod tests {
         let off = check_rebar(&facts(Some(false))).expect("a check");
         assert_eq!((off.id, off.status), (REBAR, Status::Warn));
         assert!(off.fix.is_none() && off.detail.contains("UEFI/BIOS"));
+        // The advice says what to check before CSM goes off.
+        assert!(off.detail.contains("msinfo32"));
+    }
+
+    #[test]
+    fn the_link_is_read_and_warned_of_at_four_lanes_or_fewer_of_sixteen() {
+        assert_eq!(parse_link("12282, 1, 16\r\n"), Some((1, 16)));
+        // Two NVIDIA cards: the one with the most memory, as `facts` takes the game's.
+        assert_eq!(parse_link("8192, 4, 16\n16303, 16, 16\n"), Some((16, 16)));
+        assert_eq!(parse_link("16303, 4, 16\n8192, 16, 16\n"), Some((4, 16)));
+        assert_eq!(parse_link("8151, [N/A], [N/A]\n"), None);
+        assert_eq!(parse_link("1, 16\n"), None);
+        assert_eq!(parse_link(""), None);
+        let facts = |link| Facts { link, ..Facts::default() };
+        assert!(check_link(&facts(None)).is_none());
+        for (link, status) in [
+            ((1, 16), Status::Warn),
+            ((4, 16), Status::Warn),
+            ((8, 16), Status::Ok),
+            ((16, 16), Status::Ok),
+            // A laptop's card on every lane it has.
+            ((4, 4), Status::Ok),
+            ((4, 8), Status::Ok),
+            ((0, 16), Status::Ok),
+        ] {
+            let check = check_link(&facts(Some(link))).expect("a check");
+            assert_eq!((check.id, check.status), (LINK, status), "{link:?}");
+            assert!(check.fix.is_none());
+        }
     }
 
     #[test]

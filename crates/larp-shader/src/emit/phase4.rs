@@ -7,7 +7,7 @@
 //! A switch's value is its level: unset, `0` or not a number is off; a
 //! number above the switch's last level is that level.
 
-use super::bitcode::opt::{DEAD, EDGE_BLOCKS, Extra, FOLD, GUARD_RUNS, SHIFT_OPT};
+use super::bitcode::opt::{ADDR_FUSE, DEAD, EDGE_BLOCKS, Extra, FOLD, GUARD_RUNS, LEGACY_MUL, LICM, SHIFT_OPT};
 
 /// The phase-4 switches, read once from the environment ([`Phase4::get`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -26,6 +26,17 @@ pub(crate) struct Phase4 {
     /// skips `SLOT_SHIFTS` (`t253`) loads when the view is in the fed heap
     /// (bit 31 set). Off by default.
     pub shift_opt: u8,
+    /// `LARP_SHADER_ADDR_FUSE` ([`ADDR_FUSE`]): 1 fuses the wrap guard of a
+    /// view-shifted raw offset with its clamp (`UMin(UMin(a, K) + shift, K)`):
+    /// the same value, one instruction and a compare less. Off by default.
+    pub addr_fuse: u8,
+    /// `LARP_SHADER_LEGACY_MUL` ([`LEGACY_MUL`]): 1 turns a multiply where a
+    /// zero factor gives zero, by a constant of magnitude >= 1 or by itself,
+    /// into the plain multiply (`+ 0.0` for the constant). Off by default.
+    pub legacy_mul: u8,
+    /// `LARP_SHADER_LICM` ([`LICM`]): 1 computes what a loop does not change
+    /// before the loop. Off by default.
+    pub licm: u8,
 }
 
 #[cfg(test)]
@@ -55,6 +66,9 @@ impl Phase4 {
             // translations cost testers a ~12 min first-start compile. `=1` / `=2` turn them on.
             guard_runs: level(var("LARP_SHADER_GUARD_RUNS").as_deref(), 2) as u8,
             shift_opt: level(var("LARP_SHADER_SHIFT_OPT").as_deref(), 2) as u8,
+            addr_fuse: level(var("LARP_SHADER_ADDR_FUSE").as_deref(), 1) as u8,
+            legacy_mul: level(var("LARP_SHADER_LEGACY_MUL").as_deref(), 1) as u8,
+            licm: level(var("LARP_SHADER_LICM").as_deref(), 1) as u8,
         }
     }
 
@@ -78,6 +92,15 @@ impl Phase4 {
         if self.shift_opt > 0 {
             extra.passes |= SHIFT_OPT;
             extra.shift_level = self.shift_opt;
+        }
+        if self.addr_fuse > 0 {
+            extra.passes |= ADDR_FUSE;
+        }
+        if self.legacy_mul > 0 {
+            extra.passes |= LEGACY_MUL;
+        }
+        if self.licm > 0 {
+            extra.passes |= LICM;
         }
         extra
     }
@@ -127,7 +150,7 @@ mod tests {
     /// and fold constants; none are added with every switch off.
     #[test]
     fn the_passes_need_dead_and_fold() {
-        let on = Phase4 { edge_blocks: 1, guard_runs: 0, shift_opt: 0 };
+        let on = Phase4 { edge_blocks: 1, guard_runs: 0, shift_opt: 0, ..Phase4::default() };
         assert_eq!(
             on.extra(MODULE),
             Extra {
@@ -137,8 +160,8 @@ mod tests {
                 shift_level: 0,
             }
         );
-        assert_eq!(Phase4 { edge_blocks: 2, guard_runs: 0, shift_opt: 0 }.extra(MODULE).edge_level, 2);
-        let guard = Phase4 { edge_blocks: 0, guard_runs: 2, shift_opt: 0 };
+        assert_eq!(Phase4 { edge_blocks: 2, guard_runs: 0, shift_opt: 0, ..Phase4::default() }.extra(MODULE).edge_level, 2);
+        let guard = Phase4 { edge_blocks: 0, guard_runs: 2, shift_opt: 0, ..Phase4::default() };
         assert_eq!(
             guard.extra(MODULE),
             Extra {
@@ -148,7 +171,7 @@ mod tests {
                 shift_level: 0,
             }
         );
-        let shift = Phase4 { edge_blocks: 0, guard_runs: 0, shift_opt: 2 };
+        let shift = Phase4 { edge_blocks: 0, guard_runs: 0, shift_opt: 2, ..Phase4::default() };
         assert_eq!(
             shift.extra(MODULE),
             Extra {
@@ -169,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_test_sets_the_switches_for_its_thread() {
-        let on = Phase4 { edge_blocks: 2, guard_runs: 1, shift_opt: 2 };
+        let on = Phase4 { edge_blocks: 2, guard_runs: 1, shift_opt: 2, ..Phase4::default() };
         PHASE4_FOR_TEST.with(|p| p.set(Some(on)));
         assert_eq!(Phase4::get(), on);
         PHASE4_FOR_TEST.with(|p| p.set(None));

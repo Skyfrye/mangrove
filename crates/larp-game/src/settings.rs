@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`): 0 off, 1 on,
+    /// where the player has NVIDIA's `nvngx_latewarp.dll`.
+    FrameWarp,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR, 3 DLSS Ray Reconstruction.
     Upscaler,
@@ -44,12 +47,18 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The rate DLSS's dynamic frame generation aims for (`larp_gpu::dlssfg`
+    /// `ask_target`): 0 the screen's refresh, else frames a second.
+    FrameGenerationTarget,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
     /// The title's depth of field (`larp_gpu::pipeline`
     /// `set_depth_of_field`): 0 left out, 1 drawn.
     DepthOfField,
+    /// The first-person view's field of view (`larp_hle::settings::firstperson`
+    /// `set_fov`): 0 the game's own, else horizontal degrees at 16:9 (70 to 120).
+    FirstPersonFov,
     /// DLSS's model (`larp_gpu::dlss` `ask_preset`): 0 by card, else a
     /// preset's number (E 5, J 10, K 11, L 12, M 13).
     DlssPreset,
@@ -86,10 +95,13 @@ impl Target {
             Target::UpscalerScale => Some("console"),
             Target::Sharpening => Some("off"),
             Target::Reflex => Some("off"),
+            Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationTarget => Some("the screen's refresh rate"),
             Target::TextureDetail => Some("full"),
             Target::DepthOfField => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
             Target::DlssPreset => Some("auto"),
             Target::RefreshRate => Some("the desktop's own"),
             Target::LightMode => Some("off"),
@@ -104,12 +116,15 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::FirstPersonFov
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
@@ -235,6 +250,10 @@ pub const TAB_AT_START: &[(usize, usize)] = &[
     (0x5C4, 1), // transfer_queues_enabled: a queue switch, as the asynchronous compute one
 ];
 
+/// The reflection quality field, held for the next start by the menu too
+/// ([`Setting::held_for_start`]).
+const REFLECTION_QUALITY: usize = 0x4C4;
+
 /// Whether a change of the field at `at` made in the title's Settings
 /// screen waits for the next start: on the restart list or
 /// [`TAB_AT_START`].
@@ -327,6 +346,12 @@ impl Setting {
     pub fn held_for_start(&self) -> Option<&'static str> {
         let held = |at: usize| TAB_AT_START.iter().any(|&(a, _)| a == at);
         match self.target {
+            // Reflection quality is on the title's restart list (its Settings screen already holds
+            // it), but the menu would take it to a live frame reset: a crash was reported after
+            // one. Port of vodka ad61e45 (#931), GPL-3.0.
+            Target::Field { at: REFLECTION_QUALITY, .. } => {
+                Some("a crash was reported after changing reflections during play")
+            }
             Target::Field { at, .. } if held(at) => Some(match at {
                 // The see-through and particle shadows' switches.
                 0x5A0 | 0x5A9 => "turned on while the game runs, the title reads a texture it makes only at a start and crashes",
@@ -579,9 +604,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Dynamic: NVIDIA's DLSS picks how many each frame, to reach the target below (RTX 50 cards, driver 595.41 or later). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("dynamic", 9.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -596,6 +621,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
+        key: "frame_generation_target",
+        page: Page::Picture,
+        label: "Dynamic frame generation target",
+        about: "With frame generation on dynamic: the frames a second DLSS aims for, generating more when the game runs slower. Auto: the screen's refresh rate.",
+        target: Target::FrameGenerationTarget,
+        choices: &[c("auto", 0.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("144", 144.0), c("165", 165.0), c("170", 170.0), c("240", 240.0)],
+        when: When::Now,
+        env: Some("LARP_FG_TARGET"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
@@ -604,6 +639,18 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    // After vodka's Frame Warp option (skuza-oss/vodka, GPL-3.0); the library is NVIDIA's,
+    // never shipped: the row stays in the menu, and its line says when it is missing.
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "NVIDIA Reflex 2 Frame Warp",
+        about: "Shifts each finished picture to your newest mouse or stick aim just before it is shown, so turning the camera answers sooner; for RTX cards with NVIDIA's nvngx_latewarp.dll, it turns NVIDIA Reflex on and stays off while frame generation is on.",
+        target: Target::FrameWarp,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP"),
     },
     Setting {
         key: "depth_of_field",
@@ -614,6 +661,29 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "The field of view in first person (the first-person key), in horizontal degrees at 16:9; zooms and aiming keep their ratio to it. Default is the game's own. Only on foot or in a vehicle with the gameplay camera alone in charge, on the 1.0.2.1 game build. After vodka's first-person FOV slider.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("default", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "texture_detail",
@@ -629,7 +699,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own upscaler's render size (upscaler off) as a part of the output size, 1/1 the whole output. Default renders at 2/3: on Series S the title's upscaler takes it to the full output, on Series X only to 2/3 and the rest is stretched, so picking 2/3 is sharper there. While DLSS or FSR upscales its size is used instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -872,7 +942,7 @@ mod tests {
 
     #[test]
     fn fields_the_screen_holds_wait_for_the_next_start_in_the_menu_too() {
-        for key in ["shadow_alpha_tinted_shadows", "shadow_particle_shadows", "lighting_quality", "bvh_quality", "async_compute_enabled", "transfer_queues_enabled", "rt_local_shadows", "graphics_preset", "rt_quality"] {
+        for key in ["shadow_alpha_tinted_shadows", "shadow_particle_shadows", "lighting_quality", "bvh_quality", "async_compute_enabled", "transfer_queues_enabled", "rt_local_shadows", "graphics_preset", "rt_quality", "reflection_quality"] {
             assert!(matches!(named(key).when_running(), When::Start(_)), "{key}");
             assert!(!named(key).at_launch(), "{key} stays in the file and the menu");
         }

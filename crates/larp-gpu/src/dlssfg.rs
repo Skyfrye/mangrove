@@ -233,9 +233,45 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// 9: dynamic, DLSS generating as many as it takes to reach the target
+/// ([`ask_target`]) up to its most, where Streamline has it
+/// (`crate::streamline::set_dynamic`); elsewhere the most, fixed.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    let dynamic = count == DYNAMIC_ASK;
+    {
+        let _asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if count > 0 {
+            // Asked for again: the next off is not the memory governor's.
+            crate::streamline::off_for_memory(false);
+        }
+        crate::streamline::set_dynamic(dynamic);
+        ASKED.store(if dynamic { MOST_GENERATED } else { count.min(MOST_GENERATED) }, Relaxed);
+    }
     wanted().1
+}
+
+/// The memory governor's off (`crate::cardmem` `pressure`): as [`ask`] of
+/// 0, and said to be the governor's, so DLSS-G gives its resources back on
+/// any card (`crate::streamline::off_for_memory`). Whose the off is and the
+/// ask are set together ([`ASKING`]): an [`ask`] from the menu at the same
+/// moment comes wholly before or wholly after.
+pub(crate) fn ask_off_for_memory() {
+    let _asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    crate::streamline::off_for_memory(true);
+    crate::streamline::set_dynamic(false);
+    ASKED.store(0, Relaxed);
+}
+
+/// Held while an ask and whose it is are set ([`ask`], [`ask_off_for_memory`]).
+static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The menu's value for dynamic frame generation.
+const DYNAMIC_ASK: u32 = 9;
+
+/// The frames a second dynamic frame generation aims for (0: the screen's
+/// refresh), from any thread at any time.
+pub fn ask_target(fps: u32) {
+    crate::streamline::set_dynamic_target(fps);
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
@@ -274,7 +310,7 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
-    let count = asked.min(most);
+    let count = crate::fggate::limit(asked.min(most));
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         format!("{}: taken at the title's next present.", generator.name())
     } else {
@@ -286,6 +322,15 @@ pub fn status() -> String {
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
     }
+    if generator == Generator::Dlss {
+        match crate::streamline::dynamic_status() {
+            Some((true, 0)) => said.push_str(" Dynamic: as many as it takes to reach the screen's refresh rate."),
+            Some((true, fps)) => said.push_str(&format!(" Dynamic: as many as it takes to reach {fps} frames a second.")),
+            Some((false, _)) => said.push_str(" Dynamic is not there on this card or driver (RTX 50, driver 595.41 or later): the most, fixed."),
+            None => {}
+        }
+    }
+    said.push_str(&crate::fggate::note());
     said
 }
 
@@ -301,6 +346,12 @@ fn fsr_version() -> String {
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
+}
+
+/// Whether frames are asked to be generated (the settings' count, before
+/// any present): for what the card's memory keeps free (`crate::cardmem`).
+pub(crate) fn generation_asked() -> bool {
+    asked() > 0
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -467,9 +518,22 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The mouse and pad input the frame's camera took, for Reflex 2 Frame
+    /// Warp (`crate::framewarp`).
+    consumed: crate::framewarp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Our sets of input copies, one per frame between its dispatch and the end
+/// of the list that tags it at its present. One set for all frames let the
+/// next frame's copy, recorded by the title on its own list, land before a
+/// present's tags were read: a generated picture then had the next frame's
+/// motion under this frame's colour, and what the camera circled (the
+/// player's character) jumped sideways for one picture (user 12-13, DLSS-G
+/// 3x). A set is free when only this table holds it.
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+/// Sets at most; with none free past it, the oldest is written again (as
+/// before, with one).
+const COPY_SETS: usize = 12;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -497,6 +561,9 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+/// Dispatches that found every set of copies still in use and wrote the
+/// oldest again.
+static COPIES_BUSY: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -536,9 +603,24 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let mut sets = held(&COPIES);
+    sets.retain(|c| c.made_for == [depth_key, vectors_key]);
+    if let Some(i) = sets.iter().position(|c| Arc::strong_count(c) == 1) {
+        // Used longest ago at the back: this one goes there.
+        let copies = sets.remove(i);
+        sets.push(copies.clone());
+        return Some(copies);
+    }
+    if sets.len() >= COPY_SETS {
+        // Made only as needed; 12 as vodka 0.5.2 (a set rewritten while
+        // still to be read puts the next frame's vectors under this one's
+        // picture: a jump in the generated frames).
+        if COPIES_BUSY.fetch_add(1, Relaxed) == 0 {
+            tracing::info!("frame generation: all {COPY_SETS} depth and motion vector copies were still to be read; the oldest is rewritten (said once; counted)");
+        }
+        let copies = sets.remove(0);
+        sets.push(copies.clone());
+        return Some(copies);
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -558,7 +640,16 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if sets.len() == 1 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: a frame's depth and motion vectors were copied while the last frame's copies \
+                 were still to be read: each frame has its own (up to {COPY_SETS})"
+            );
+        }
+    }
+    sets.push(made.clone());
     Some(made)
 }
 
@@ -566,7 +657,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    if generated_each() == 0 && !crate::framewarp::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -608,7 +699,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    if crate::framewarp::active() {
+        let view = inputs
+            .camera
+            .as_ref()
+            .filter(|_| !inputs.reset)
+            .and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted));
+        crate::framewarp::publish_view(view, inputs.consumed);
+    }
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -642,9 +742,30 @@ pub(crate) fn submitted(lists: &[This]) {
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
-type M4 = [[f64; 4]; 4];
+/// The inputs of the frame last submitted, taken for Reflex 2 Frame Warp
+/// (`crate::framewarp`) by a present frame generation did not show: our
+/// depth copy (in [`INPUT_REST`]), its render size and the frame's camera.
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let view = i.camera.as_ref().and_then(|camera| View::of(camera, i.planes, i.fov, i.depth_inverted))?;
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: i.copies.depth.clone(),
+        depth_size: i.render,
+        depth_inverted: i.depth_inverted,
+        reset: i.reset,
+        view,
+        consumed: i.consumed,
+    })
+}
 
-#[cfg(test)]
+/// Whether frame generation runs or is to run at the title's next present
+/// (asked and offered by its generator): Reflex 2 Frame Warp then stays off.
+pub(crate) fn generation_wanted() -> bool {
+    generated_each() > 0 || wanted().1 > 0
+}
+
+pub(crate) type M4 = [[f64; 4]; 4];
+
 fn mul(a: &M4, b: &M4) -> M4 {
     let mut out = [[0.0; 4]; 4];
     for (i, row) in out.iter_mut().enumerate() {
@@ -661,19 +782,19 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
-#[derive(Clone, Copy)]
-struct View {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -732,6 +853,11 @@ impl View {
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
         Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+    }
+
+    /// This camera's clip space to `other`'s.
+    fn clip_to_clip_of(&self, other: &View) -> M4 {
+        mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
     /// The camera in the world: its right, up and forward axes and its
@@ -1177,7 +1303,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1267,7 +1393,9 @@ pub(crate) fn present(
         let desc = unsafe { c.GetDesc() };
         over.is_empty() && [desc.Width as u32, desc.Height] == size && desc.Format == format
     });
-    let target = wanted();
+    let mut target = wanted();
+    // `LARP_FG_GATE`: a base rate too low for generation steps the count down ([`crate::fggate`]).
+    target.1 = crate::fggate::present(target.1);
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1314,6 +1442,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        crate::fggate::spoil();
         p.anew = true;
         p.earlier = None;
         false
@@ -1520,6 +1649,20 @@ pub(crate) fn present(
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+
+/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+/// clip-to-clip transforms and a camera at the origin whatever the title's
+/// camera is (as before 12-13).
+fn streamline_without_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SLFG_NO_CAMERA").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
+        }
+        on
+    })
+}
 /// The sizes (render, motion vectors, back buffer) of the last frame given
 /// tags; none after a frame without them (so the next one resets history).
 static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
@@ -1678,6 +1821,7 @@ fn streamline_frame(
     count: u32,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
+    crate::flipstat::watch(swap_chain);
     if count != SL_EACH.load(Relaxed) {
         if count == 0 {
             streamline_off();
@@ -1702,6 +1846,7 @@ fn streamline_frame(
     let mut earlier = held(&SL_EARLIER);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        crate::fggate::spoil();
         *earlier = None;
         *held(&SL_SIZES) = None;
         if SL_TAGGED.swap(false, Relaxed) {
@@ -1753,13 +1898,27 @@ fn streamline_frame(
     let reset = inputs.reset || changed || cut;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
-    // Camera motion is left to the motion vectors, which carry it
-    // (`camera_motion_included`): the clip-to-clip matrices stay the
-    // identity and the camera stands at the origin (larpcity/larp #554, #590:
-    // the title's camera motion taken twice ghosted every object's edge).
-    // Those are the defaults of `Constants`.
+    // The title's camera, with the transforms between its clip space and the
+    // last frame's, as our own generation gives NGX. The vectors carry the
+    // camera's motion (`camera_motion_included`), but DLSS-G still reprojects
+    // depth with these: with identities, what stands still on screen while
+    // the camera moves (the player while the camera circles him) jumped in
+    // the generated frames (user 12-13; larpcity/larp #3838, vodka 0.5.2).
+    // Without a camera (or `LARP_SLFG_NO_CAMERA=1`, the identities and a
+    // camera at the origin of #554/#590): the dispatch's projection.
     constants.view_to_clip = single(&projection.to_clip);
     constants.clip_to_view = single(&projection.from_clip);
+    if let Some(view) = camera.as_ref().filter(|_| !streamline_without_camera()) {
+        let before = earlier.as_ref().filter(|_| !reset).unwrap_or(view);
+        let given = [single(&view.clip_to_clip_of(before)), single(&before.clip_to_clip_of(view))];
+        if given.iter().flatten().flatten().all(|v| v.is_finite()) {
+            let [right, up, forward, position] = view.axes();
+            constants.view_to_clip = single(&view.to_clip);
+            constants.clip_to_view = single(&view.from_clip);
+            [constants.clip_to_prev_clip, constants.prev_clip_to_clip] = given;
+            (constants.right, constants.up, constants.forward, constants.position) = (right, up, forward, position);
+        }
+    }
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -1901,6 +2060,23 @@ fn streamline_frame(
                  2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
             );
         }
+        // A change between one frame a present and more, with who has the
+        // front then: the log said only "running" every ten seconds, and a
+        // drop to one frame a present was found at the moment the game lost
+        // the front, by lining up two logs.
+        static SHOWING: AtomicU32 = AtomicU32::new(0);
+        let showing = u32::from(presented >= 2) + 1;
+        let before = SHOWING.swap(showing, Relaxed);
+        if before != showing {
+            tracing::info!(
+                presented_each = presented,
+                status = format_args!("{status:#x}"),
+                title_frame = crate::reflex::presenting_frame(),
+                "DLSS frame generation: {} (the front: {})",
+                if showing == 2 { "showing the generated frames" } else { "showing one frame a present" },
+                crate::cardmem::foreground_owner()
+            );
+        }
         static STUCK: AtomicU32 = AtomicU32::new(0);
         static TRIES: AtomicU32 = AtomicU32::new(0);
         const SL_STUCK_AFTER: u32 = 90;
@@ -1910,7 +2086,23 @@ fn streamline_frame(
             TRIES.store(0, Relaxed);
         } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
+            // Build 35-fgh: the off-and-on retry is off by default (`LARP_FG_RETRY=1` brings it
+            // back). In the testq run fgh1b it fired 3 times 2.6 s apart, the title's frames
+            // around each ran 55-133 ms, and DLSS-G still showed one frame a present for the
+            // rest of the walk, so the retry cost hitches and gained nothing. The mode the
+            // player set stays given; the state is said once per episode.
+            static RETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let retry = *RETRY.get_or_init(|| std::env::var("LARP_FG_RETRY").is_ok_and(|v| v.trim() == "1"));
+            if stuck >= SL_STUCK_AFTER && !retry {
+                STUCK.store(0, Relaxed);
+                TRIES.store(SL_STUCK_TRIES, Relaxed);
+                tracing::warn!(
+                    presents = SL_STUCK_AFTER,
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: showed one frame a present for a while; left as asked, no off-and-on \
+                     retry (LARP_FG_RETRY=1 retries)"
+                );
+            } else if stuck >= SL_STUCK_AFTER {
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
                 crate::streamline::dlssg(false, count, false);
@@ -2007,7 +2199,7 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} FSR contexts made, {} input copy pairs",
+         start {} FSR contexts made, {} input copy pairs ({} dispatches found all {COPY_SETS} in use)",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -2028,6 +2220,7 @@ pub(crate) fn report(frames: f64) {
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
+        COPIES_BUSY.load(Relaxed),
     );
 }
 

@@ -210,6 +210,9 @@ fn identity() -> [u8; 32] {
     }
     // LARP_BCPACK_BC7_FIX changes what the decoder writes for BC7
     hash.update(&[u8::from(larp_formats::bcpack::bc7_fix())]);
+    // LARP_FAST_BCPACK picks the decoder; the crate's version fixes its output
+    hash.update(&[u8::from(larp_formats::bcpack::fast())]);
+    hash.update(larp_formats::bcpack::FAST_VERSION.as_bytes());
     *hash.finalize().as_bytes()
 }
 
@@ -430,6 +433,11 @@ impl FileId {
             size: meta.file_size(),
             time: meta.last_write_time(),
         })
+    }
+
+    /// The path as the title gave it (lower case), for the log.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
     }
 }
 

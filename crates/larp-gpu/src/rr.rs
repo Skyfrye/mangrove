@@ -113,7 +113,9 @@
 //!   the title's denoisers held off; `LARP_DLSS_RR_RAW_<NAME>=0|1` (upper
 //!   case) decides one. Default: [`RAW`].
 //! - `LARP_DLSS_RR_PRESET`: NGX's preset for Ray Reconstruction, `D`, `E`,
-//!   `F` or its number; default 0, NVIDIA's own pick (the guide's advice).
+//!   `F` or its number, `0` NVIDIA's own pick; default `F`, the newest model
+//!   (DLSS 4.5's second-gen transformer, DLLs from 310.7), NVIDIA's pick when
+//!   the DLL can't make it.
 //! - `LARP_DLSS_RR_HIT=0`: no hit distances (nor matrices).
 //! - `LARP_DLSS_RR_GLASS=<0..1>`: the glass guides' blend (above).
 //! - `LARP_DLSS_RR_SHOW=<guide>[,<guide>...][@<from s>/<each s>]`: a guide
@@ -237,7 +239,10 @@ pub(crate) fn switch() -> Option<bool> {
 /// switch, else on an RTX 40 card or later where [`DEFAULT_ON_RTX40`], or in
 /// the Series S mode on such a card with room ([`crate::dlss::roomy_card`]):
 /// crisp1 (12-11) measured it there at no frame cost (+620 MB) with the
-/// sharpest water reflections; the user made it the default (12-11).
+/// sharpest water reflections; the user made it the default (12-11). Not in
+/// the Series X mode: it steadied the traced light's speckle on sunlit floors
+/// but cost about 2.5 ms a frame there (mem2 25.1 against mem5 27.4 ms), too
+/// much for the user (12-14).
 pub(crate) fn by_default() -> bool {
     static CARD: OnceLock<bool> = OnceLock::new();
     switch().unwrap_or_else(|| {
@@ -292,11 +297,40 @@ fn raw_from(all: Option<&str>, one: impl Fn(&str) -> Option<String>) -> [bool; 4
     wanted
 }
 
-/// `LARP_DLSS_RR_PRESET`: a letter (`D` is 4) or the number; else 0,
-/// NVIDIA's pick.
+/// The newest Ray Reconstruction model: DLSS 4.5's second-gen transformer, NGX preset F.
+pub(crate) const NEWEST_PRESET: u32 = 6;
+
+/// The DLL could not make [`NEWEST_PRESET`]: NVIDIA's pick from then on.
+static NEWEST_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_DLSS_RR_PRESET` as set: a letter (`D` is 4) or the number (0: NVIDIA's pick).
+fn preset_set() -> Option<u32> {
+    static PRESET: OnceLock<Option<u32>> = OnceLock::new();
+    *PRESET.get_or_init(|| var("LARP_DLSS_RR_PRESET").map(|v| parse_preset(&v)))
+}
+
+/// The preset asked for: `LARP_DLSS_RR_PRESET`, else the newest model (F), else (refused by
+/// the DLL) NVIDIA's pick.
 pub(crate) fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| var("LARP_DLSS_RR_PRESET").map_or(0, |v| parse_preset(&v)))
+    preset_or(preset_set(), NEWEST_REFUSED.load(Relaxed))
+}
+
+fn preset_or(set: Option<u32>, newest_refused: bool) -> u32 {
+    match set {
+        Some(p) => p,
+        None if newest_refused => 0,
+        None => NEWEST_PRESET,
+    }
+}
+
+/// Making the feature with the newest model failed: whether to try NVIDIA's pick (only when the
+/// preset was not set by hand), which [`preset`] then answers.
+pub(crate) fn refuse_newest() -> bool {
+    if preset_set().is_some() || NEWEST_REFUSED.swap(true, Relaxed) {
+        return false;
+    }
+    tracing::warn!("DLSS Ray Reconstruction: the DLL did not make preset F (the newest model); NVIDIA's pick instead");
+    true
 }
 
 fn parse_preset(v: &str) -> u32 {
@@ -1780,6 +1814,17 @@ fn note_progress() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn rr_preset_newest_by_default() {
+        assert_eq!(preset_or(None, false), 6, "F, the newest model");
+        assert_eq!(preset_or(None, true), 0, "NVIDIA's pick when the DLL refuses F");
+        assert_eq!(preset_or(Some(4), false), 4, "D set by hand");
+        assert_eq!(preset_or(Some(0), false), 0, "NVIDIA's pick set by hand");
+        assert_eq!(parse_preset("f"), 6);
+    }
+
     use super::*;
 
     #[test]

@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The translation without its replacement, made once if a pipeline with
+    /// the replacement is refused ([`Shader::translate_unreplaced`]).
+    unreplaced: OnceLock<Option<Translated>>,
     /// Claimed by the pipeline maker that makes the translation, and the
     /// quad mask variant's ([`Shader::busy_elsewhere`]).
     claimed: [std::sync::atomic::AtomicBool; 2],
@@ -129,6 +132,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
                 claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
                 translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
             })
@@ -299,6 +303,29 @@ impl Shader {
         )
     }
 
+    /// The program's translation without its replacement
+    /// (`crate::shader_replace`), for a pipeline the host refused with the
+    /// replacement ([`super::host`]): made once per program, shared by every
+    /// pipeline that falls back. None for a program that is not replaced, or
+    /// whose translation fails. Port of larpcity larp d490b4bc (#6005), GPL-3.0.
+    pub(crate) fn translate_unreplaced(&self) -> Option<&Translated> {
+        if !self.translated()?.replaced {
+            return None;
+        }
+        timed(&self.unreplaced, || {
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, false);
+            drop(zone);
+            match done {
+                Ok(t) => Some(t),
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -438,9 +465,16 @@ fn depth_first(container: &[u8]) -> bool {
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. With `fallback` its input
+/// signature is made from the first stage's translation without its
+/// replacement, the one a refused pipeline is made again with
+/// (larpcity larp d490b4bc).
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = match fallback.then(|| first.translate_unreplaced()).flatten() {
+        Some(t) => t,
+        None => first.translated()?,
+    };
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -460,10 +494,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        unreplaced: OnceLock::new(),
         claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
         translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
         cull: false,
@@ -712,6 +747,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// The title's watchdog in one line, for a crash record or a stall report
+/// (`make::watchdog_note`; empty when its heartbeat is not known).
+pub(crate) fn watchdog_note() -> String {
+    make::watchdog_note()
 }
 
 /// The line after the frame line: pipelines made on the draw path since
@@ -1184,12 +1225,43 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// A builder for threads that translate shaders or make pipelines, with an 8 MiB stack
+/// (`LARP_WORKER_STACK_MB`, `0` leaves the size to Rust, at most 1024): the translator and the
+/// driver's compiler overflowed the 2 MiB default (vodka #905, #481). Address space only; the
+/// stack is committed as it is used. Port of vodka ad61e45 `worker_builder`, GPL-3.0.
+pub(crate) fn worker_builder() -> std::thread::Builder {
+    static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let mb = *MB.get_or_init(|| worker_stack_mb(std::env::var("LARP_WORKER_STACK_MB").ok().as_deref()));
+    let builder = std::thread::Builder::new();
+    if mb == 0 { builder } else { builder.stack_size(mb << 20) }
+}
+
+fn worker_stack_mb(asked: Option<&str>) -> usize {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(8).min(1024)
+}
+
+#[cfg(test)]
+mod worker_stack_tests {
+    #[test]
+    fn worker_stack_default_override_zero_and_cap() {
+        for asked in [None, Some(""), Some("invalid"), Some("-1")] {
+            assert_eq!(super::worker_stack_mb(asked), 8);
+        }
+        assert_eq!(super::worker_stack_mb(Some("0")), 0);
+        assert_eq!(super::worker_stack_mb(Some(" 32 ")), 32);
+        assert_eq!(super::worker_stack_mb(Some("4096")), 1024);
+    }
+}
+
 pub(crate) mod blobs;
+pub(crate) mod compiler_guard;
 mod created;
 mod drawn;
 pub(crate) mod host;
 mod make;
 mod names;
+
+pub(crate) use make::{glass_prepass_left_out, set_glass_safe_device};
 pub(crate) mod samplers;
 mod seed;
 
@@ -1263,6 +1335,22 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+}
+
+pub use make::Prepared;
+
+/// The launcher's shader compile, with no title (`prepare-shaders`): every
+/// pipeline of the records of earlier runs made for its blob as the game's
+/// start makes it, unless its blob is known on disk (`make::prepare`). The
+/// pipeline cache is in use ([`use_pipeline_cache`]).
+pub fn prepare_pipelines(stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Prepared {
+    make::prepare(stop, progress)
+}
+
+/// What [`prepare_pipelines`] would make, and those left out with their blob
+/// known on disk (`make::count`).
+pub fn pipelines_to_prepare() -> (u64, u64) {
+    make::count()
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

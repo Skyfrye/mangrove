@@ -928,6 +928,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -954,6 +955,118 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// The title's recording threads (`LARP_RECORD_PRIORITY`, on by default, `=0` off, `=ab` for an
+/// A/B in one run): a thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting asks, and put back to
+/// the priority it had when it no longer does.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads that record its lists
+/// at `NORMAL`. On the console each has a processor of its own; on a host with fewer cores than
+/// the title keeps busy the scheduler lets any ready job thread go first, and the long
+/// recording tasks at the end of a frame wait. Measured by the source on a Ryzen 7 3700X / RTX
+/// 3080 (city, `ab` mode): -3.6 ms a frame on 8 cores, -6.1 ms on 6, no change GPU-bound. Only
+/// the recording threads are touched: a thread already at `HIGHEST` or above (the render
+/// thread) is left as it is, and nothing is lowered below where it was.
+///
+/// The `ab` switch is lazy per thread: a thread follows at its next list reset, so one that
+/// stops recording while raised carries it into the next segment.
+///
+/// Port of larpcity larp 79a3a467 (#6004), GPL-3.0; on by default here (theirs is opt-in).
+fn recording_priority() {
+    let mode = crate::perf_flags::record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    use std::cell::Cell;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    /// Not looked at yet.
+    const UNSEEN: i32 = i32::MIN;
+    /// At `HIGHEST` or above already, or its priority unreadable: left as it is for the run.
+    const LEFT: i32 = i32::MAX;
+    thread_local! {
+        /// `UNSEEN`, `LEFT`, or the priority the thread had when it was raised.
+        static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+        /// Whether this thread was named in the log yet.
+        static NAMED: Cell<bool> = const { Cell::new(false) };
+    }
+    RAISED_FROM.with(|from| {
+        let was = from.get();
+        if was == LEFT || (!want && was == UNSEEN) {
+            return;
+        }
+        // SAFETY: the pseudo-handle of this thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            if want && was == UNSEEN {
+                // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                let now = GetThreadPriority(thread);
+                let raised = now < THREAD_PRIORITY_HIGHEST.0 && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                from.set(if raised { now } else { LEFT });
+                // Once a thread (eight at most): which threads these are.
+                if !NAMED.with(|n| n.replace(true)) {
+                    tracing::info!(
+                        thread = GetCurrentThreadId(),
+                        priority = now,
+                        "recording threads: a thread that records the title's lists {}",
+                        if raised { "raised to HIGHEST" } else { "left as it is" },
+                    );
+                }
+            } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                from.set(UNSEEN);
+            }
+        }
+    });
+}
+
+/// `LARP_RECORD_PRIORITY=ab`: whether the recording threads run raised until the next
+/// frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]), for a setting
+/// `mode` ([`crate::perf_flags::record_priority`]) at `ab` phase `phase`.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+/// At each frame-rate line of the log: with `LARP_RECORD_PRIORITY=ab`, says how the recording
+/// threads ran over its frames and switches for the next ones (each thread follows at its next
+/// list reset).
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    /// From larpcity larp 79a3a467 (#6004).
+    #[test]
+    fn off_never_raises_on_always_does_and_ab_follows_the_phase() {
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -977,9 +1090,19 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
+    // The list holds what it names this way until it is reset: the barrier
+    // names the texture by a raw pointer, the list's other holds are its
+    // draws', and a texture the title releases is retired after the
+    // submissions running then, not after a list still being recorded
+    // (found in a review of the ports, 12-14).
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        Some(if copy.rest().is_some() {
+            list.keep(&copy.texture);
+            copy.texture.as_raw().cast_const().cast()
+        } else {
+            std::ptr::null()
+        })
     };
     match b.kind {
         0 => {
@@ -1015,7 +1138,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },
@@ -1714,11 +1840,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1737,7 +1860,10 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
+                // `list7`, cast once when the list was made, is a CommandList1 too (larpcity
+                // larp 62cdad99).
+                let list1 = &list.list7;
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,

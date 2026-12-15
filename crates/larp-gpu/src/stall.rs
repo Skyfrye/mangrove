@@ -128,6 +128,19 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// When the watching thread last saw a new frame ([`now_ms`]; 0: it does
+/// not run, or saw none yet).
+static FRAME_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since a frame last began, to the watching thread's tenth of
+/// a second; `None` when it does not run (`LARP_STALL_S=0`) or saw no frame.
+pub(crate) fn no_frame_ms() -> Option<u64> {
+    match FRAME_AT.load(Relaxed) {
+        0 => None,
+        at => Some(now_ms().saturating_sub(at)),
+    }
+}
+
 fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
@@ -266,6 +279,7 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    FRAME_AT.store(now_ms().max(1), Relaxed);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
@@ -433,15 +447,33 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
+    // The title's watchdog: whether it is fed during this stall, and by what
+    // (a fed watchdog does not end the run; an unfed one does, 30 s in).
+    let dog = crate::pipeline::watchdog_note();
+    if !dog.is_empty() {
+        queues.push(dog);
+    }
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
-    // longer reads the output), the lines below never come out.
+    // longer reads the output), the lines below never come out. And beside
+    // the crash log (`LARP_CRASH_LOG`'s folder, the one a player sends):
+    // the play log is replaced at the next start, and no tester's log
+    // covered a watchdog kill (12-11 to 12-13).
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+        dirs.push(dir.into());
+    }
+    if let Some(dir) = std::env::var_os("LARP_CRASH_LOG").map(std::path::PathBuf::from).and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+        && !dir.as_os_str().is_empty()
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
+    }
+    for dir in dirs {
         use std::io::Write;
-        if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
-        {
-            let _ = writeln!(file, "{head}");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stalls.log")) {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = writeln!(file, "unix time {at}, process {}: {head}", std::process::id());
             for line in lines.iter().chain(&queues) {
                 let _ = writeln!(file, "  {line}");
             }

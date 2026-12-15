@@ -300,7 +300,9 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair || name.contains("cmpst") || name.contains("mskor") || name.starts_with("ds_wrap") {
+                    // (ds_wrap_rtn_b32 takes the wrap limit and the value to add: data0 and
+                    // data1; larpcity larp 51043419, #3641)
                     2
                 } else {
                     1
@@ -589,7 +591,11 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                // A VOP3 `v_cmpx` writes EXEC, whatever its VDST field holds (port of vodka
+                // ad61e45, GPL-3.0).
+                v.dst = Some(if name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
@@ -770,7 +776,11 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. `a16` packs the coordinates and LOD/clamp/mip in pairs;
+/// the derivatives are packed only by the `_g16` opcodes, each direction on its own (as
+/// LLVM's GFX10 address count). Port of larpcity larp 51043419 (#3641), GPL-3.0: a 2D
+/// `image_sample_d_g16` took six address registers, not four, and an NSA form read past
+/// its own dwords.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -785,6 +795,10 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         (4, 2),
     ];
     let (coords, grads) = DIMS[usize::from(dim & 7)];
+    // A level query takes the spatial coordinates only: an array's slice is not an address
+    // register (before a16 packing and the NSA register count). Port of vodka ad61e45 /
+    // larpcity larp d09d7bbb (#2095), GPL-3.0.
+    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) { coords - 1 } else { coords };
     match name {
         "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
         "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
@@ -792,6 +806,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -801,15 +816,88 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
+    let derivs = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + derivs + packed
+}
+
+#[cfg(test)]
+mod operand_count_tests {
+    use super::*;
+
+    const DIM_2D: u8 = 1;
+    const DIM_3D: u8 = 2;
+
+    /// larpcity larp 51043419's tests (#3641): the `_g16` forms pack their derivatives two to
+    /// a dword, `a16` alone does not; ds_wrap_rtn_b32 has two data operands.
+    #[test]
+    fn g16_derivatives_are_packed_two_to_a_dword() {
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, false), 6);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, false), 4);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_3D, false), 9);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_3D, false), 7);
+        assert_eq!(image_addr_dwords("image_sample_c_d_g16", DIM_2D, false), 5);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, true), 5);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, true), 3);
+    }
+
+    #[test]
+    fn a16_coordinates_keep_full_gradients_without_g16() {
+        // image_sample_d v10, [v1,v7,v5,v9,v11], s[0:7], s[8:11] dmask:0x1 dim:2D a16, then
+        // s_endpgm.
+        let words = [0xf088_010au32, 0x4040_0a01, 0x0b09_0507, 0xbf81_0000];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let list = crate::gfx10::decode(&code).unwrap();
+        assert_eq!(list[0].name(), Some("image_sample_d"));
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        for wave64 in [false, true] {
+            let Fields::Image { addr, .. } = list[0].fields(wave64) else {
+                panic!("expected image operands");
+            };
+            assert_eq!(addr, [1, 7, 5, 9, 11].map(|r| vector(r, 1)));
+        }
+    }
+
+    fn ds_data_operands(opcode: u32) -> usize {
+        // addr v1, data0 v2, data1 v3, vdst v4; then s_endpgm
+        let words: [u32; 3] = [(0x36 << 26) | (opcode << 18), 0x0403_0201, 0xBF81_0000];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        match list[0].fields(false) {
+            Fields::Ds { data, .. } => data.len(),
+            other => panic!("not a DS instruction: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ds_wrap_takes_two_data_operands() {
+        assert_eq!(ds_data_operands(0x34), 2, "ds_wrap_rtn_b32");
+        assert_eq!(ds_data_operands(0x20), 1, "ds_add_rtn_u32");
+    }
+
+    /// An NSA image_sample_d_g16 (2D) then s_endpgm: its four addresses are the four VGPRs
+    /// it names, and the next instruction decodes where it starts.
+    #[test]
+    fn nsa_g16_addresses_are_the_ones_encoded() {
+        let w0 = (0x3C << 26) | ((0xa2 & 0x7F) << 18) | (0xa2 >> 7) | (1 << 1) | (u32::from(DIM_2D) << 3) | (0xF << 8);
+        // vaddr v1, vdata v10, srsrc s[0:7], ssamp s[0:3]; the NSA dword: v7, v5, v9
+        let words: [u32; 4] = [w0, 0x0000_0A01, 0x0009_0507, 0xBF81_0000];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name(), Some("image_sample_d_g16"));
+        assert_eq!(list[0].words.len(), 3);
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        match list[0].fields(false) {
+            Fields::Image { addr, .. } => assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1))),
+            other => panic!("not an image instruction: {other:?}"),
+        }
     }
 }

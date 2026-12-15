@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+members = ["crates/*", "apps/*", "third-party/menyoo-plugin-sdk"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,11 @@ larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-pc-icons = { path = "crates/larp-pc-icons" }
 larp-protagonist-swap = { path = "crates/larp-protagonist-swap" }
+larp-money = { path = "crates/larp-money" }
+# The C-ABI table of the mod switches (the game's program and its Menyoo plugin's Mods submenu).
+mangrove-mods-api = { path = "crates/mangrove-mods-api" }
+# Menyoo DX12's plugin SDK (joeplenty, MIT), vendored: the Story characters plugin is built against it.
+menyoo-plugin-sdk = { path = "third-party/menyoo-plugin-sdk" }
 
 # External crates
 anyhow = "1.0.104"
@@ -40,6 +45,8 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# BCPack decoding, AVX2 with a scalar fallback (MIT OR Apache-2.0).
+fast-bcpack = "=0.2.0"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
@@ -54,6 +61,8 @@ mimalloc = { version = "0.1.52", default-features = false }
 flate2 = "1.1.11"
 roxmltree = "0.20"
 resvg = { version = "0.45", default-features = false }
+# The launcher window's shapes (`apps/larp/src/launcher.rs`): the version resvg already draws with.
+tiny-skia = "0.11"
 sha2 = "0.10"
 
 [workspace.lints.rust]
@@ -94,3 +103,15 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# The release build with whole-program optimization: every crate optimized as
+# one unit at link time ("fat" LTO, one code-generation unit), for the CPU
+# time of our own code (submit thread, heap pass, translator). Slower to
+# build. Measured 12-12 against `release` (thin LTO), same commit, Series S
+# walk5: no gain (world 21.1 vs 19.5 ms, preparing 2.60 vs 2.50 ms, both
+# within the walk's spread), so releases stay on `release`. Kept for a later
+# try with profile-guided optimization.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

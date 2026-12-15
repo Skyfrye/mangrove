@@ -759,14 +759,18 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // Read locks never open an entry in `OPEN` (`locked` returns before it
+    // for `mode == 1`), so unlocking one must not decrement or remove the
+    // entry of a write lock open at the same pointer (larp #5466).
+    if lock.mode == 1 {
+        return;
+    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
     // One that left the class while a write lock was open still has its open count balanced,
     // so `Object::lock_open()` does not stay true for good (larpcity bbebd794).
-    if lock.mode != 1
-        && let Some(object) = lock_object_any(&lock)
-    {
+    if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
             crate::bufobj::lock_closing(&object);
             let how = crate::shadow::object_written(&object);
@@ -800,7 +804,7 @@ pub fn unlocking(lock: Lock) {
     let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1582,4 +1586,62 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     use crate::memreport::push;
     push(out, "wcheap_registry", REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).len());
     push(out, "wcheap_open", OPEN.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// larp #5466: a read lock opens no `OPEN` entry, so its unlock must not
+    /// decrement or remove a write lock's entry at the same pointer.
+    #[test]
+    fn read_unlock_leaves_an_open_write_lock_alone() {
+        const BASE: usize = 0x7000_1000_0000;
+        const LEN: usize = 0x1000;
+        // A reservation as the title makes the write-combined heap's.
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+        let final_at = |at| crate::finals::in_class(Class::WcHeap, at);
+
+        // Owned from the write-combined heap, not a texture.
+        let resource = Resource { mem_flags: 4, bind: 0, memory: BASE, len: LEN };
+        let write = Lock { ptr: BASE, size: 256, mode: 2, resource: Some(resource) };
+        let read = Lock { ptr: BASE, size: 256, mode: 1, resource: Some(resource) };
+        let openers = || open().get(&BASE).map(|e| e.openers);
+
+        // A read lock on its own leaves `OPEN` and the final ranges alone.
+        locked(read);
+        assert_eq!(openers(), None);
+        unlocking(read);
+        assert_eq!(openers(), None);
+        assert!(!final_at(BASE));
+
+        // A read unlock while a write lock is open keeps its entry.
+        locked(write);
+        assert_eq!(openers(), Some(1));
+        locked(read);
+        unlocking(read);
+        assert_eq!(openers(), Some(1));
+        assert!(!final_at(BASE));
+
+        // The write lock's own close still finds its entry and makes the
+        // written range final.
+        unlocking(write);
+        assert_eq!(openers(), None);
+        assert!(final_at(BASE));
+
+        // Nested write locks stay balanced across an interleaved read unlock.
+        locked(write);
+        locked(write);
+        assert_eq!(openers(), Some(2));
+        unlocking(read);
+        assert_eq!(openers(), Some(2));
+        unlocking(write);
+        assert_eq!(openers(), Some(1));
+        assert!(!final_at(BASE));
+        unlocking(write);
+        assert_eq!(openers(), None);
+        assert!(final_at(BASE));
+
+        crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
 }

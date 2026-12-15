@@ -480,6 +480,30 @@ pub fn allocator() -> &'static str {
     }
 }
 
+/// mimalloc's purge delay set to 0, so freed memory goes back to the system
+/// at once rather than after 10 ms (100 ms in its arenas), which on our
+/// threads that free and then sleep left it resident: mem4 (12-14) at the
+/// user's settings, working set 12.46 -> 11.16 GB (the system's heap: 11.23),
+/// frame time 28.0 ms against 27.7 with the system's heap. Kept where
+/// `MIMALLOC_PURGE_DELAY` says otherwise or the system's heap is asked for.
+pub fn allocator_setup() {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if counting::system_asked() || std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        unsafe extern "C" {
+            fn mi_option_set(option: i32, value: std::ffi::c_long);
+        }
+        // `mi_option_purge_delay` in mimalloc 2.3's `mi_option_e`.
+        const PURGE_DELAY: i32 = 15;
+        // SAFETY: mimalloc's own setter of a plain option, which it reads at
+        // each purge; the library is linked as Rust's allocator.
+        unsafe { mi_option_set(PURGE_DELAY, 0) };
+        tracing::info!("allocator: mimalloc gives freed memory back at once (MIMALLOC_PURGE_DELAY=10 for its default)");
+    }
+}
+
 #[cfg(not(feature = "diagnostics"))]
 mod counting {
     use std::alloc::{GlobalAlloc, Layout, System};

@@ -307,6 +307,23 @@ mod view {
     static READY: AtomicBool = AtomicBool::new(false);
     /// The player wants first person.
     static WANT: AtomicBool = AtomicBool::new(false);
+    /// The key is on (Menyoo's Mods submenu turns it off and on while the game runs).
+    static KEY_ON: AtomicBool = AtomicBool::new(true);
+
+    /// The key on or off while the game runs: off goes back to third person and the key does
+    /// nothing until it is on again.
+    pub fn set_key_enabled(on: bool) {
+        KEY_ON.store(on, Ordering::Relaxed);
+        if !on && WANT.swap(false, Ordering::Relaxed) {
+            larp_gpu::framewarp::set_first_person(false);
+        }
+        println!("firstperson    the first-person key turned {} (Menyoo's Mods)", if on { "on" } else { "off" });
+    }
+
+    /// Whether the view switch is hooked (the key can work in this run).
+    pub fn key_ready() -> bool {
+        READY.load(Ordering::Relaxed)
+    }
 
     /// `LARP_FIRST_PERSON`: `None` off (`0`), else whether to begin in first person (`start`).
     fn switch() -> Option<bool> {
@@ -356,6 +373,7 @@ mod view {
             Ok(()) => {
                 READY.store(true, Ordering::Relaxed);
                 WANT.store(start, Ordering::Relaxed);
+                larp_gpu::framewarp::set_first_person(on());
                 println!(
                     "firstperson    the first-person key switches the game's own first-person view (begins in {}; in vehicles {}); \
                      after Kerosene (ACDevkit, MIT) and ChuangHoward902/first-person-native (MIT)",
@@ -369,6 +387,9 @@ mod view {
 
     /// Switches between first and third person (the bindings' `FirstPerson`).
     pub fn toggle() {
+        if !KEY_ON.load(Ordering::Relaxed) {
+            return;
+        }
         if !READY.load(Ordering::Relaxed) {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
@@ -377,6 +398,7 @@ mod view {
             return;
         }
         let on = !WANT.fetch_xor(true, Ordering::Relaxed);
+        larp_gpu::framewarp::set_first_person(on);
         println!("firstperson    {} person (the first-person key)", if on { "first" } else { "third" });
     }
 
@@ -494,7 +516,41 @@ mod view {
     }
 }
 
-pub use view::{on, toggle};
+pub use view::{key_ready, on, set_key_enabled, toggle};
+
+/// The first-person field of view asked for (`first_person_fov`): 0 the game's own, else
+/// horizontal degrees at 16:9.
+static FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The camera hook that applies it is in (`apps/larp` `first_person_fov`).
+static FOV_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the first-person field of view: 0 the game's own, else horizontal degrees (70 to 120;
+/// others are the game's own).
+pub fn set_fov(degrees: u32) {
+    FOV.store(if (70..=120).contains(&degrees) { degrees } else { 0 }, Ordering::Relaxed);
+}
+
+/// The first-person field of view asked for, in horizontal degrees; `None`: the game's own.
+pub fn fov() -> Option<f32> {
+    match FOV.load(Ordering::Relaxed) {
+        0 => None,
+        d => Some(d as f32),
+    }
+}
+
+/// The camera hook that applies [`fov`] is in.
+pub fn fov_hooked() {
+    FOV_HOOKED.store(true, Ordering::Relaxed);
+}
+
+/// A line for the menu: whether the field of view applies.
+pub fn fov_status() -> String {
+    match (FOV_HOOKED.load(Ordering::Relaxed), fov()) {
+        (false, _) => "not on this game build (the camera hook is not in)".to_owned(),
+        (true, None) => String::new(),
+        (true, Some(d)) => format!("{d:.0} degrees in first person"),
+    }
+}
 
 /// Points the jump table's entry of flag 0x1d at the constant-true case.
 ///

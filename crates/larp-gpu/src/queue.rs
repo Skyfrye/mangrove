@@ -330,6 +330,51 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    release_held_forcing(if all { Force::All } else { Force::None }, by);
+}
+
+/// Which queues a release pass runs past unmet waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Force {
+    /// None: each queue runs as far as its waits are met.
+    None,
+    /// Every queue (a present, by default).
+    All,
+    /// Only this queue (a present on it, `LARP_PRESENT_FORCES_PRESENTER=1`).
+    Queue(usize),
+}
+
+impl Force {
+    fn forces(self, q: usize) -> bool {
+        match self {
+            Force::None => false,
+            Force::All => true,
+            Force::Queue(p) => p == q,
+        }
+    }
+}
+
+/// `LARP_PRESENT_FORCES_PRESENTER=1` (off by default): a present runs past
+/// unmet waits only what the presenting queue holds; other queues keep their
+/// waits until a fence or the value watcher meets them, so a consumer on
+/// another queue is not run before its producer has published. Hang-prone:
+/// work on another queue whose wait is never met stays held (the "a queue
+/// still held a submission" line). Port of larpcity larp 2f0df2bf (#6286),
+/// GPL-3.0.
+fn present_forces_presenter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_FORCES_PRESENTER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "queues: a present runs past unmet waits only on the presenting queue (LARP_PRESENT_FORCES_PRESENTER=1)"
+            );
+        }
+        on
+    })
+}
+
+fn release_held_forcing(force_by: Force, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -343,6 +388,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            let all = force_by.forces(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -457,7 +503,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
+                            crate::fence::set_late(fence.as_this(), value);
                         }
                     }
                 }
@@ -975,7 +1021,7 @@ unsafe fn hdr_base(
 }
 
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1010,8 +1056,10 @@ extern "system" fn present(
     // present, everything a queue still holds, the wait passed unmet. A
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
-    release_held(true, Releaser::Present);
+    // still held a submission at a present" (once). With
+    // `LARP_PRESENT_FORCES_PRESENTER=1` only the presenting queue is run so.
+    let force = if present_forces_presenter() { Force::Queue(this as usize) } else { Force::All };
+    release_held_forcing(force, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1205,6 +1253,19 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 /// For the memory report (`crate::memreport`): the lengths of the tables.
 pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     crate::memreport::push(out, "queue_waiting", WAITING.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+#[cfg(test)]
+mod force_tests {
+    use super::Force;
+
+    #[test]
+    fn a_present_forces_every_queue_or_only_its_own() {
+        assert!(!Force::None.forces(1));
+        assert!(Force::All.forces(1) && Force::All.forces(2));
+        assert!(Force::Queue(1).forces(1));
+        assert!(!Force::Queue(1).forces(2));
+    }
 }
 
 #[cfg(test)]

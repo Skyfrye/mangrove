@@ -131,6 +131,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{heap_first_lane_enabled, host_is_amd, host_is_rdna2, no_live_quads_enabled, set_host_amd, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -257,6 +258,8 @@ thread_local! {
     pub(crate) static BUFFER_FORMATS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`raw_load_opt`] for the tests on this thread, in place of the environment's.
     pub(crate) static RAW_LOAD_OPT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`rounded_point`] for the tests on this thread, in place of the environment's.
+    pub(crate) static ROUNDED_POINT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_RAW_OPT=0` disables raw buffer load optimizations (on by
@@ -295,6 +298,24 @@ pub fn raw_load_opt() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_raw_load_opt(std::env::var("LARP_SHADER_RAW_OPT").ok().as_deref()))
+}
+
+/// `LARP_SHADER_ROUNDED_POINT=1`: the sun shadow's min/max mip program
+/// (`by_hash::ROUNDED_POINT_SAMPLES`) moves its rounding point samples half a
+/// 1/256 step of a texel up, so NVIDIA reads the texel the console reads
+/// (dark 16x16 squares with soft shadows on). Off by default until a run
+/// checks the picture. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]), and with it off every program translates as before.
+///
+/// Ported from larpcity/larp #4426 (659cc5b1; commits 332aebdd, ac74f011 by
+/// aptenstudio).
+pub fn rounded_point() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROUNDED_POINT_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_ROUNDED_POINT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_SHADER_PAGE_SPLIT=1`: a global or scalar access of two to four
@@ -1011,6 +1032,12 @@ fn translate_built(c: &Container, native: &NativeProgram, form: &Form, facts: &F
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, form, false, facts));
     }
+    // On AMD hosts killed lanes leave at the kill at once (`LARP_NO_LIVE_QUADS`, port of vodka
+    // ad61e45, GPL-3.0): the form where they go on with their quad lost the device seconds into
+    // the world there (larp #353, #430). Other hosts try that form first, as before.
+    if lower::no_live_quads_enabled() {
+        return structure::without_live_quads(|| translate_structured(c, native, form, false, facts));
+    }
     match translate_structured(c, native, form, true, facts) {
         Err(e) if form.live_sources() => {
             form.release(true);
@@ -1018,6 +1045,29 @@ fn translate_built(c: &Container, native: &NativeProgram, form: &Form, facts: &F
             structure::without_live_quads(|| translate_structured(c, native, form, false, facts))
         }
         r => r,
+    }
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
+/// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
+/// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
+/// RDNA 3 begins at `0x7440` (Navi 31). APU graphics are not counted. Port of vodka ad61e45
+/// (Radeon support), GPL-3.0.
+pub fn rdna2_device(device: u32) -> bool {
+    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+#[cfg(test)]
+mod rdna2_tests {
+    /// RX 6000 cards by their device ids, and the cards beside them that are not (vodka's test).
+    #[test]
+    fn rdna2_cards_are_told_by_device_id() {
+        for rdna2 in [0x73A5, 0x73BF, 0x73AB, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
+            assert!(super::rdna2_device(rdna2), "{rdna2:#06x}");
+        }
+        for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+            assert!(!super::rdna2_device(other), "{other:#06x}");
+        }
     }
 }
 
@@ -1488,6 +1538,65 @@ fn emit_forms(x: &Emit) -> Result<HostShader, ShaderError> {
     emit_program(x, &p, &st, &io, &res).map(|(shader, _)| shader)
 }
 
+const BARRIER_IN_WIDE_WHAT: &str = "a group barrier in a wave-wide branch in a thread group of several console waves";
+
+/// What [`widen`] stops with where [`barrier_in_wide`] holds.
+const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported { offset: 0, what: BARRIER_IN_WIDE_WHAT };
+
+/// Whether a group barrier (`s_barrier`) stands where a branch of `wide` would leave some
+/// waves of a group out (larp #5980): in a widened branch's region, or in the branch's own
+/// block when that block can be reached again from itself or its region (a loop header: a
+/// wave that leaves the loop leaves the others waiting there). Fails closed: true where the
+/// regions cannot be made (an indirect exit) or a walk leaves the known blocks.
+fn barrier_in_wide(p: &ir::Program, st: &structure::Structured, wide: &std::collections::HashSet<usize>) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    let exits_of = |b: usize, stack: &mut Vec<usize>| -> bool {
+        match st.exits.get(b) {
+            Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+            Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => stack.extend([taken, not_taken]),
+            Some(&structure::LaneExit::Indirect) => return true,
+            _ => {}
+        }
+        false
+    };
+    // whether `target` is reached by a walk from the exits of `starts`
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            if exits_of(from, &mut stack) {
+                return true;
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target || u >= seen.len() {
+                return true;
+            }
+            if std::mem::replace(&mut seen[u], true) {
+                continue;
+            }
+            if exits_of(u, &mut stack) {
+                return true;
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+        let in_region = |b: usize| region.get(b).copied().unwrap_or(true);
+        region.iter().enumerate().any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier) && (in_region(d) || {
+                let starts: Vec<usize> = (0..st.exits.len()).filter(|&b| b == d || in_region(b)).collect();
+                can_reach(&starts, d)
+            }))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1495,6 +1604,14 @@ fn emit_forms(x: &Emit) -> Result<HostShader, ShaderError> {
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+///
+/// A program whose console waves are the host's (the first arm of the group check) is taken
+/// wave-wide in a group of several waves too: each wave then takes a widened branch on its
+/// own, as the console's waves do, and nothing has the waves meet. That holds only while no
+/// group barrier stands in a widened branch's region or in a loop header it can reach again
+/// ([`barrier_in_wide`]): a wave that skips the region or leaves the loop would leave the
+/// others waiting. Widening then stops with [`BARRIER_IN_WIDE`] and the caller tries the
+/// program's other forms (larp #5980).
 ///
 /// `per_lane_resources`: the resources are tracked on the per-lane form of the program
 /// instead of the widened one. A waterfall loop is proven on what a lane knows where it
@@ -1527,6 +1644,13 @@ fn widen(
         crate::native::StageIo::Cs(cs) if lower::group_threads(cs.threads) == Some(64) => {}
         _ => return Err(NOT),
     }
+    // (a thread group of several console waves: see above)
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            lower::group_threads(cs.threads).is_none_or(|n| n > if native.wave64 { 64 } else { 32 })
+        }
+        _ => false,
+    };
     let mut wide = std::collections::HashSet::new();
     let tracked_per_lane;
     let per_lane = match (per_lane_resources, known) {
@@ -1568,6 +1692,9 @@ fn widen(
                 &tracked
             }
         };
+        if several_waves && barrier_in_wide(p, st, &wide) {
+            return Err(BARRIER_IN_WIDE);
+        }
         lower::take_needs();
         let (r, needs) = match first.take() {
             // (only in the first round, where `st`, `io` and `res` are `known`'s; not one
@@ -1940,4 +2067,192 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+static STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// What the last finished module on this thread held ([`take_stats`]).
+    static LAST_STATS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make each finished module note what it holds ([`take_stats`]). Reads
+/// the module only: no translation changes.
+pub fn set_stats(on: bool) {
+    STATS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn stats_on() -> bool {
+    STATS_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn note_stats(s: String) {
+    LAST_STATS.with(|l| *l.borrow_mut() = Some(s));
+}
+
+/// The kinds of instructions in the last module this thread finished
+/// (`name=count` words), once.
+pub fn take_stats() -> Option<String> {
+    LAST_STATS.with(|l| l.borrow_mut().take())
+}
+
+/// [`barrier_in_wide`] on programs of the console's code (larp #5980): an SCC of a mask
+/// operation read after a per-lane skip, with a group barrier inside the skipped region, after
+/// the join, in a loop header or after the loop.
+#[cfg(test)]
+mod barrier_in_wide_tests {
+    use super::barrier_in_wide;
+    use crate::{ir, structure};
+    use std::collections::HashSet;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+
+    /// The per-lane skip around a mask operation whose SCC is read after the join:
+    /// `v_cmp_eq_u32 vcc, 0, v0`, `s_and_saveexec` into s20, `s_cbranch_execz` over the region,
+    /// in the region `s_and` of VCC and EXEC (and an `s_barrier` with `barrier`), then after
+    /// the join `s_cselect_b32 s23, 1, 0`, EXEC restored and `v0 = s23`.
+    fn scc_after_skip(wave64: bool, barrier: bool) -> Vec<u32> {
+        let (saveexec, and, or) = if wave64 { (0x24, 0x0F, 0x11) } else { (0x3C, 0x0E, 0x10) };
+        let mut body = vec![
+            0x7C00_0000 | 0xC2 << 17 | 128,
+            0xBE80_0000 | 20 << 16 | saveexec << 8 | VCC_LO,
+            0xBF80_0000 | 8 << 16 | (1 + u32::from(barrier)),
+            0x8000_0000 | and << 23 | 22 << 16 | EXEC_LO << 8 | VCC_LO,
+        ];
+        if barrier {
+            body.push(S_BARRIER);
+        }
+        body.extend([
+            0x8000_0000 | 0x0A << 23 | 23 << 16 | 128 << 8 | 129,
+            0x8000_0000 | or << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
+            0x7E00_0000 | 0x001 << 9 | 23,
+        ]);
+        body
+    }
+
+    /// A loop that shrinks EXEC on each backedge around [`scc_after_skip`], with a barrier in
+    /// its header or after it.
+    fn scc_in_loop(wave64: bool, barrier_in_header: bool) -> Vec<u32> {
+        let mov = if wave64 { 0x04 } else { 0x03 };
+        let and = if wave64 { 0x0F } else { 0x0E };
+        let inner = scc_after_skip(wave64, false);
+        let mut body = vec![0xBE80_0000 | 24 << 16 | mov << 8 | EXEC_LO];
+        let header = body.len();
+        if barrier_in_header {
+            body.push(S_BARRIER);
+        }
+        body.push(0xBF88_0000 | (inner.len() as u32 + 3));
+        body.extend(inner);
+        body.extend([0x7C00_0000 | 0xC2 << 17 | 129, 0x8000_0000 | and << 23 | EXEC_LO << 16 | EXEC_LO << 8 | VCC_LO]);
+        let backedge = header as i32 - (body.len() as i32 + 1);
+        body.push(0xBF82_0000 | u32::from(backedge as u16));
+        body.push(0xBE80_0000 | EXEC_LO << 16 | mov << 8 | 24);
+        if !barrier_in_header {
+            body.push(S_BARRIER);
+        }
+        body
+    }
+
+    /// `body` between a descriptor load and a store, built and structured.
+    fn built(body: &[u32], wave64: bool) -> (ir::Program, structure::Structured) {
+        let mut words = vec![0xBE80_0000 | 5 << 16 | 0x03 << 8 | 0x80];
+        words.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | (4 >> 1), 125 << 25]);
+        words.extend_from_slice(body);
+        words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | (8 >> 2) << 16]);
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, wave64, 8).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        (p, st)
+    }
+
+    /// Every branch of `st`, as if all were widened.
+    fn every_branch(st: &structure::Structured) -> HashSet<usize> {
+        (0..st.exits.len()).filter(|&b| matches!(st.exits[b], structure::LaneExit::Branch { .. })).collect()
+    }
+
+    fn barrier_block(p: &ir::Program) -> usize {
+        p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == "s_barrier")).expect("a barrier")
+    }
+
+    #[test]
+    fn a_barrier_in_a_widened_region_is_found_and_one_after_the_join_is_not() {
+        for wave64 in [false, true] {
+            let (p, st) = built(&scc_after_skip(wave64, true), wave64);
+            let wide = every_branch(&st);
+            assert!(!wide.is_empty(), "the skip is a branch");
+            assert!(barrier_in_wide(&p, &st, &wide), "wave64 {wave64}: barrier in the skipped region");
+            assert!(!barrier_in_wide(&p, &st, &HashSet::new()), "nothing widened");
+
+            let (p, st) = built(&scc_after_skip(wave64, false), wave64);
+            assert!(!barrier_in_wide(&p, &st, &every_branch(&st)), "no barrier at all");
+
+            let mut after = scc_after_skip(wave64, false);
+            after.push(S_BARRIER);
+            let (p, st) = built(&after, wave64);
+            assert!(!barrier_in_wide(&p, &st, &every_branch(&st)), "wave64 {wave64}: barrier after the join");
+        }
+    }
+
+    #[test]
+    fn a_barrier_in_a_widened_loop_header_is_found_and_one_after_the_loop_is_not() {
+        for wave64 in [false, true] {
+            let (p, st) = built(&scc_in_loop(wave64, true), wave64);
+            let wide = every_branch(&st);
+            assert!(wide.contains(&barrier_block(&p)), "the loop header is a branch");
+            assert!(barrier_in_wide(&p, &st, &wide), "wave64 {wave64}: the backedge makes the header barrier conditional");
+
+            let (p, st) = built(&scc_in_loop(wave64, false), wave64);
+            assert!(!barrier_in_wide(&p, &st, &every_branch(&st)), "wave64 {wave64}: barrier after the loop");
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_an_indirect_exit_and_ignores_unknown_blocks() {
+        let (p, mut st) = built(&scc_in_loop(false, true), false);
+        let mut wide = HashSet::new();
+        wide.insert(p.blocks.len() + 99);
+        assert!(!barrier_in_wide(&p, &st, &wide));
+        if let Some(exit) = st.exits.first_mut() {
+            *exit = structure::LaneExit::Indirect;
+        }
+        wide.clear();
+        wide.insert(0);
+        assert!(barrier_in_wide(&p, &st, &wide));
+    }
+
+    /// d (barrier) -> body or q, body -> q, q -> d or the end: q post-dominates d, so it is
+    /// outside d's region, yet it leads back to d.
+    #[test]
+    fn a_backedge_through_a_post_dominator_is_found() {
+        let (base, base_st) = built(&scc_in_loop(false, true), false);
+        let with = base.blocks[barrier_block(&base)].clone();
+        let plain = base.blocks.iter().find(|b| !b.insts.iter().any(|i| i.name() == "s_barrier")).expect("plain").clone();
+        let p = ir::Program { blocks: vec![with, plain.clone(), plain.clone(), plain], ..base.clone() };
+        let when = base_st
+            .exits
+            .iter()
+            .find_map(|e| match e {
+                structure::LaneExit::Branch { when, .. } => Some(when.clone()),
+                _ => None,
+            })
+            .expect("a branch condition");
+        let mut st = base_st.clone();
+        st.exits = vec![
+            structure::LaneExit::Branch { when: when.clone(), taken: 1, not_taken: 2 },
+            structure::LaneExit::Jump(2),
+            structure::LaneExit::Branch { when, taken: 0, not_taken: 3 },
+            structure::LaneExit::End,
+        ];
+        let regions = super::lower::branch_regions(&st, true).expect("regions");
+        let (_, region0) = regions.iter().find(|(b, _)| *b == 0).expect("d's region");
+        assert!(!region0[2], "q post-dominates d");
+        let wide: HashSet<usize> = [0].into_iter().collect();
+        assert!(barrier_in_wide(&p, &st, &wide), "q leads back to d's barrier");
+        st.exits[2] = structure::LaneExit::Jump(3);
+        assert!(!barrier_in_wide(&p, &st, &wide), "without the backedge d runs once");
+    }
 }

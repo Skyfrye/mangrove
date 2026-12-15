@@ -5,6 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
+//! t min = +0 where it is at or below 0 (NaN kept)
 //! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
@@ -185,26 +186,59 @@ impl<'a> Lower<'a> {
         };
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
+        // A t min at or below 0 is +0: the console walks from a negative one, the host's
+        // TraceRayInline leaves it undefined (larpcity/larp #3586). NaN stays NaN, so the
+        // validity test still skips the ray; a t max below 0 then makes it invalid (a miss).
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let at_most_zero = self.s.m.cmp(c, pred::OLE, x[7], zero);
+        let tmin = self.s.m.select(c, at_most_zero, zero, x[7]);
         Ok(Ray {
             handle,
             tmax: x[0],
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
-            tmin: x[7],
+            tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
     }
 
     /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    ///
+    /// t min <= t max is compared on the endpoints' bits (as ordered integers, -0 taken as +0),
+    /// so the guard agrees with the range the host traces even where the GPU's float compare
+    /// flushes subnormals to zero: a ray whose t min > t max is undefined for `TraceRayInline`.
+    /// Port of vodka ad61e45 / larpcity larp 3c5225dc (#4550), GPL-3.0.
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        let lo = self.order_key(tmin);
+        let hi = self.order_key(tmax);
+        let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
+        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
         valid
+    }
+
+    /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): -0 becomes +0, a
+    /// negative value's magnitude bits are flipped so it sorts below every positive one.
+    fn order_key(&mut self, v: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, v, i32t);
+        let neg_zero = self.s.m.i32((-0.0_f32).to_bits());
+        let zero = self.s.m.i32(0);
+        let is_neg_zero = self.s.m.cmp(c, pred::EQ, bits, neg_zero);
+        let bits = self.s.m.select(c, is_neg_zero, zero, bits);
+        let k31 = self.s.m.i32(31);
+        let sign = self.s.m.bin(c, Bin::AShr, bits, k31);
+        let low = self.s.m.i32(0x7fff_ffff);
+        let flip = self.s.m.bin(c, Bin::And, sign, low);
+        self.s.m.bin(c, Bin::Xor, bits, flip)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at

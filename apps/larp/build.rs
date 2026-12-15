@@ -46,6 +46,12 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The build's stamp as text in the program (`builds.rs`, `STAMP_MARK`), which the launcher reads
+    // from a program's bytes without starting it.
+    println!("cargo:rerun-if-env-changed=MANGROVE_BUILD");
+    println!("cargo:rerun-if-env-changed=MANGROVE_COMMIT");
+    let stamp = |k: &str| std::env::var(k).unwrap_or_default().trim().to_owned();
+    println!("cargo:rustc-env=MANGROVE_STAMP_MARK=<<MANGROVE-STAMP build={} commit={}>>", stamp("MANGROVE_BUILD"), stamp("MANGROVE_COMMIT"));
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -55,8 +61,130 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
         );
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        resources();
+    }
     let made = replacements();
     write_embedded(&made);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The exe's resources: its icon (`mangrove.ico`, made from the launcher's own mark by
+// `larp mark-icon`) and its version information. No resource crate is in the lock file, so the
+// compiled resource file (`.res`) is written here and handed to the linker, which takes it as an
+// input like an object file.
+// ---------------------------------------------------------------------------------------------
+
+/// The resource id of the icon group the window classes load (`ui/window.rs`).
+const ICON_GROUP_ID: u16 = 1;
+
+/// One entry of a `.res` file: type and name as numbers, language neutral.
+fn res_entry(out: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&32u32.to_le_bytes()); // header size
+    for id in [kind, name] {
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // data version
+    out.extend_from_slice(&0x0030u16.to_le_bytes()); // MOVEABLE | PURE
+    out.extend_from_slice(&0u16.to_le_bytes()); // language neutral
+    out.extend_from_slice(&0u32.to_le_bytes()); // version
+    out.extend_from_slice(&0u32.to_le_bytes()); // characteristics
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+fn utf16z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
+}
+
+/// A block of a version resource: length, value length, type, key, then the value and children.
+fn ver_block(key: &str, value_len: u16, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; 6];
+    b.extend_from_slice(&utf16z(key));
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b.extend_from_slice(value);
+    for c in children {
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.extend_from_slice(c);
+    }
+    let len = b.len() as u16;
+    b[0..2].copy_from_slice(&len.to_le_bytes());
+    b[2..4].copy_from_slice(&value_len.to_le_bytes());
+    b[4..6].copy_from_slice(&(text as u16).to_le_bytes());
+    b
+}
+
+fn version_info() -> Vec<u8> {
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let nums: Vec<u32> = version.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect();
+    let n = |i: usize| nums.get(i).copied().unwrap_or(0);
+    let (ms, ls) = ((n(0) << 16) | n(1), (n(2) << 16) | n(3));
+    let mut fixed = Vec::new();
+    for v in [0xFEEF04BDu32, 0x0001_0000, ms, ls, ms, ls, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0] {
+        fixed.extend_from_slice(&v.to_le_bytes());
+    }
+    let build = std::env::var("MANGROVE_BUILD").unwrap_or_default();
+    let product = if build.trim().is_empty() { version.clone() } else { format!("build {}", build.trim()) };
+    let strings = [
+        ("FileDescription", "Mangrove".to_owned()),
+        ("FileVersion", version.clone()),
+        ("InternalName", "mangrove".to_owned()),
+        ("ProductName", "Mangrove".to_owned()),
+        ("ProductVersion", product),
+    ];
+    let items: Vec<Vec<u8>> = strings
+        .iter()
+        .map(|(k, v)| {
+            let value = utf16z(v);
+            ver_block(k, (value.len() / 2) as u16, true, &value, &[])
+        })
+        .collect();
+    let table = ver_block("040904B0", 0, true, &[], &items);
+    let string_info = ver_block("StringFileInfo", 0, true, &[], &[table]);
+    let translation = ver_block("Translation", 4, false, &0x04B0_0409u32.to_le_bytes(), &[]);
+    let var_info = ver_block("VarFileInfo", 0, true, &[], &[translation]);
+    ver_block("VS_VERSION_INFO", fixed.len() as u16, false, &fixed, &[string_info, var_info])
+}
+
+/// Writes `mangrove.res` (the icon, from `mangrove.ico` when it is there, and the version information)
+/// into `OUT_DIR` and gives it to the linker.
+fn resources() {
+    let ico_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mangrove.ico");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+    let mut res = Vec::new();
+    // the empty first entry every resource file starts with
+    res.extend_from_slice(&[0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]);
+    res.extend_from_slice(&[0u8; 16]);
+    if let Ok(ico) = std::fs::read(&ico_path) {
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let mut group = vec![0, 0, 1, 0];
+        group.extend_from_slice(&(count as u16).to_le_bytes());
+        for i in 0..count {
+            let e = &ico[6 + 16 * i..6 + 16 * (i + 1)];
+            let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+            let offset = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+            let id = i as u16 + 1;
+            res_entry(&mut res, 3, id, &ico[offset..offset + size]); // RT_ICON
+            group.extend_from_slice(&e[..8]); // width, height, colours, reserved, planes, bit count
+            group.extend_from_slice(&(size as u32).to_le_bytes());
+            group.extend_from_slice(&id.to_le_bytes());
+        }
+        res_entry(&mut res, 14, ICON_GROUP_ID, &group); // RT_GROUP_ICON
+    }
+    res_entry(&mut res, 16, 1, &version_info()); // RT_VERSION
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("mangrove.res");
+    if std::fs::read(&out).ok().as_deref() != Some(res.as_slice()) {
+        std::fs::write(&out, &res).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    }
+    println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
 /// `shader_replace_embedded.rs` in `OUT_DIR`: `&[("<file name>", include_bytes!(<its path>) as &[u8]), ..]`

@@ -736,6 +736,22 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On AMD hosts (`LARP_HEAP_FIRST_LANE`) a pixel program's uniform index that is not a
+        // constant is read from the first lane before the clamp below: amdxc64 could otherwise
+        // make an address outside the view heap of it and lose the device (larp #151, #636).
+        // Port of vodka ad61e45 (from larp-amd 5d7f95f), GPL-3.0.
+        let index = if self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+            && super::lower::heap_first_lane_enabled()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -886,6 +902,9 @@ impl Shader {
         let extra = super::phase4::Phase4::get().extra(passes);
         if passes != 0 || extra.passes != 0 {
             self.m.optimise(passes, &extra);
+            if super::stats_on() {
+                super::note_stats(self.m.stats());
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

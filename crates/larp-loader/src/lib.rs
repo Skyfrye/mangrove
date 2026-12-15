@@ -21,6 +21,38 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// `println!`, `eprintln!` and `eprint!` for this crate that drop a line they cannot
+/// write: the standard ones panic when the write fails (a closed pipe, a
+/// full disk: "os error 112"), and most lines are said from hooks the title
+/// calls, which cannot unwind, so that panic ended the game. Defined before
+/// the modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.) Port of
+/// larpcity larp e59310e2 (#2755), GPL-3.0, written over `writeln!` here.
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stdout().lock(), $($line)*);
+    }};
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($text:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::write!(::std::io::stderr().lock(), $($text)*);
+    }};
+}
+
 pub mod callhook;
 mod console_insn;
 mod crash;
@@ -47,7 +79,7 @@ pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, re
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::watchdog_heartbeat;
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{core_masks, dump_stacks, dump_stacks_on_schedule, pin_me, pin_others, profile_thread};
 pub use threads::disable_thread_calls;

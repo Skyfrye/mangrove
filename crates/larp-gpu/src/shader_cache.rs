@@ -113,6 +113,8 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages add
         // `USER_ZERO` to user-data rows (#2811).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And the AMD forms, on AMD only: other hosts' keys stay as they were.
+        hash_amd_settings(&mut hash);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -128,6 +130,17 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// The AMD part of the translations' key ([`build`]): on an AMD host only, so
+/// other hosts' keys stay as they were. The AMD forms' switches
+/// (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`) default on there, and a
+/// switch set is keyed by `larp_shader::SWITCHES` already. Port of vodka
+/// ad61e45 `hash_amd_settings`, GPL-3.0.
+fn hash_amd_settings(hash: &mut blake3::Hasher) {
+    if larp_shader::emit::host_is_amd() {
+        hash.update(b"amd");
+    }
 }
 
 /// This translator's identity ([`build`]): part of what the names of the

@@ -50,6 +50,14 @@
     // as the console runs it, the host waves exchanging. `LARP_CLASSIFIER_WAVE_WIDE=0` leaves
     // the entry out (`by_hash::rule_of`).
     (0x2620_6188_6907_2a85, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), the trace pass of the same local shadows. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC
+    // choose the whole tile's path ("some pixel needs a ray", "every pixel is below the
+    // cut-off"); split into half-waves on a 32-lane host, each half chose for its own four rows:
+    // grainy columns and square blocks in RT local shadows. Port of vodka ad61e45 (VODKA #468 via
+    // tequila 94e3ef88), GPL-3.0. `LARP_SHADOW_RAYS_WAVE_WIDE=0` leaves the entry out
+    // (`by_hash::rule_of`).
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
@@ -323,8 +331,9 @@
     // stair-steps: small square blocks in the reflections on paint and glass. Run as the console
     // runs them, every skip kept and the two host waves exchanging, the squares were gone in every
     // capture of larp-frontier 96e6ddc (RTX 4080, native Windows D3D12; from the GitHub larp
-    // project's PR #4059). Of [`ssr_wave_wide`]: off unless LARP_SSR_WAVE_WIDE=1 until a run here
-    // shows no hang (an exchange form with skips kept waits at its group barriers).
+    // project's PR #4059). Of [`ssr_wave_wide`]: on by default since 2026-12-12 (no hang in 620 s
+    // here); LARP_SSR_WAVE_WIDE=0 leaves it out (an exchange form with skips kept waits at its
+    // group barriers).
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

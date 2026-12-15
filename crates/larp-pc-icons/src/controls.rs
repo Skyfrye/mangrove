@@ -64,7 +64,7 @@ pub fn used_labels(text: &str) -> Vec<&'static str> {
     };
     let mut out: Vec<&'static str> = Vec::new();
     for line in &b.lines {
-        for &vk in &line.keys {
+        for vk in line.keys() {
             let label = match vk {
                 b'0'..=b'9' | b'A'..=b'Z' => crate::bindings::static_key_name(vk),
                 0x08 => Some("Bksp"),

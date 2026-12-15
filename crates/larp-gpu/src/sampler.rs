@@ -97,6 +97,36 @@ fn level_bias(first: f32, second: f32) -> f32 {
     (number(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
+/// The title's upscaler bias after the layer's correction: `fix` levels added to
+/// a negative second bias, never past 0. The title's bias is the AMD formula,
+/// `log2(render / output) - 1` (-2 at half, -1.585 at two thirds), one level
+/// sharper than the render size asks (`log2(render / output)`, -1 at half): a
+/// texture sampled that sharp aliases and DLSS cannot resolve it, so it looks
+/// soft and shimmers. `fix` = 1 gives the render size's own bias. A second bias
+/// of 0 (no upscaler bias asked) is left alone.
+fn corrected_second(second: f32, fix: f32) -> f32 {
+    if second < 0.0 && fix.is_finite() && fix != 0.0 { (second + fix).min(0.0) } else { second }
+}
+
+/// `LARP_MIP_SECOND_FIX`: the levels [`corrected_second`] adds (0, none, unset;
+/// `1` is the correction the launcher gives cards under 11.5 GB), while DLSS
+/// upscales: the AMD formula is what FSR and the title's own upscaler ask for,
+/// so under them the title's bias stays.
+fn second_fix_now() -> f32 {
+    match crate::dlss::upscaler() {
+        crate::dlss::DLSS | crate::dlss::DLSS_RR => second_fix(),
+        _ => 0.0,
+    }
+}
+
+fn second_fix() -> f32 {
+    static FIX: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FIX.get_or_init(|| {
+        let v = std::env::var("LARP_MIP_SECOND_FIX").ok().and_then(|t| t.trim().parse::<f32>().ok());
+        v.filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0))
+    })
+}
+
 /// `LARP_SAMPLER_SECOND_BIAS`: on unless `0`.
 fn second_bias_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -109,7 +139,7 @@ fn second_bias_on() -> bool {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    let mut bias = level_bias(f(11), f(12));
+    let mut bias = level_bias(f(11), corrected_second(f(12), second_fix_now()));
     let mipped = words[3] == 2 && (words[2] == 1 || words[2] == 3);
     if mipped {
         probe(f(11), f(12));
@@ -134,6 +164,76 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
+
+/// The last step for every sampler the title makes in a heap (both forms, the
+/// host's description and the console's): notes each kind of filter and
+/// anisotropy the title asks for once, and raises anisotropy with
+/// `LARP_ANISO=<2-16>`: an anisotropic sampler of 2 or more samples gets at
+/// least that many, and with `LARP_ANISO_TRILINEAR=1` a plain mipmapped trilinear one
+/// (no comparison, more than one level) is made anisotropic with that many.
+/// What a PC driver's "force 16x" does, for heap samplers only: the samplers
+/// a shader declares itself are part of its pipeline and are left as the
+/// title has them (changing them would make every pipeline again).
+pub(crate) fn finish(mut d: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let f = d.Filter.0 as u32;
+    let reduction = (f >> 7) & 3;
+    let aniso = f & 0x40 != 0;
+    probe_kind(f, if aniso { d.MaxAnisotropy } else { 0 });
+    let n = aniso_floor();
+    if n > 1 {
+        if aniso && d.MaxAnisotropy >= 2 {
+            // 1 is left: the title's anisotropic samplers held to one sample (vis2 12-12 saw
+            // 1, 2, 4, 8 and 16) may be atlas or page reads where a wider footprint bleeds.
+            d.MaxAnisotropy = d.MaxAnisotropy.max(n);
+        } else if aniso_trilinear() && f & 0x7f == 0x15 && reduction == 0 && d.MaxLOD > d.MinLOD {
+            d.Filter = D3D12_FILTER(0x55);
+            d.MaxAnisotropy = n;
+        }
+    }
+    d
+}
+
+/// `LARP_ANISO`: 2 to 16 (0 or unset: the title's own).
+fn aniso_floor() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(16);
+        if n > 1 {
+            tracing::info!(
+                at_least = n,
+                trilinear_too = aniso_trilinear(),
+                "samplers: anisotropic filtering raised (LARP_ANISO, LARP_ANISO_TRILINEAR)"
+            );
+        }
+        n
+    })
+}
+
+/// `LARP_ANISO_TRILINEAR=1`.
+fn aniso_trilinear() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ANISO_TRILINEAR").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Each (filter, anisotropy) the title's heap samplers ask for, noted once
+/// (the first 32 kinds), with how many samplers were made by then.
+fn probe_kind(filter: u32, anisotropy: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    let made = MADE.fetch_add(1, Relaxed) + 1;
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.len() < 32 && !seen.contains(&(filter, anisotropy)) {
+        seen.push((filter, anisotropy));
+        tracing::info!(
+            filter = format_args!("{filter:#x}"),
+            anisotropy,
+            samplers_made = made,
+            "samplers: a kind of heap sampler the title asks for (filter 0x55 anisotropic, 0x15 trilinear, \
+             0x14 bilinear; +0x80 comparison)"
+        );
+    }
+}
 
 /// The upscaler's bias the layer adds (`LARP_MIP_BIAS`), as f32 bits:
 /// `auto` takes `log2` of the render width over the output's at the
@@ -193,7 +293,30 @@ fn probe(first: f32, second: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{console, level_bias};
+    use super::{console, corrected_second, level_bias};
+
+    #[test]
+    fn finish_leaves_samplers_alone_without_the_switch() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FILTER, D3D12_SAMPLER_DESC};
+        let d = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x55), MaxAnisotropy: 4, MaxLOD: 15.0, ..Default::default() };
+        let out = super::finish(d);
+        assert_eq!((out.Filter.0, out.MaxAnisotropy), (0x55, 4));
+        let t = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x15), MaxAnisotropy: 1, MaxLOD: 15.0, ..Default::default() };
+        assert_eq!(super::finish(t).Filter.0, 0x15);
+    }
+
+    #[test]
+    fn the_second_bias_fix_moves_the_amd_formula_to_the_render_sizes_own() {
+        assert_eq!(corrected_second(-2.0, 1.0), -1.0);
+        assert!((corrected_second(-1.585, 1.0) + 0.585).abs() < 1e-6);
+        // Never past 0, and an unasked (0) or positive bias is left.
+        assert_eq!(corrected_second(-0.4, 1.0), 0.0);
+        assert_eq!(corrected_second(0.0, 1.0), 0.0);
+        assert_eq!(corrected_second(1.5, 1.0), 1.5);
+        // No fix, no change; a non-number fix is none.
+        assert_eq!(corrected_second(-2.0, 0.0), -2.0);
+        assert_eq!(corrected_second(-2.0, f32::NAN), -2.0);
+    }
 
     /// A console description with these two bias words and nothing else.
     fn described(first: f32, second: f32) -> [u32; 27] {

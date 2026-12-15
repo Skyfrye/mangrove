@@ -1,1 +1,4 @@
 /target
+
+# the game's small logo the owner puts beside the program (never in the repository)
+bin/art/

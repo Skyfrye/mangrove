@@ -14,14 +14,19 @@ static REAL_ASYNC: AtomicUsize = AtomicUsize::new(0);
 static REAL_XINPUT: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW: AtomicUsize = AtomicUsize::new(0);
 
-/// The keys the menu uses; hidden from the game while it is open.
+/// The keys the menu uses; hidden from the game while it is open. While its picker is open a
+/// name is typed into its search, so every key is the menu's then (or typing "w" would walk).
 fn menu_key(vk: i32) -> bool {
-    matches!(vk, 0x25..=0x28 | 0x0D | 0x74) // arrows, Enter, F5
+    // Arrows, Enter, and the menu key (F5 unless the settings say otherwise).
+    crate::ui::picking() || crate::ui::capturing() || matches!(vk, 0x25..=0x28 | 0x0D) || vk == i32::from(crate::settings::menu_key())
 }
 
 unsafe extern "system" fn async_key_state(vk: i32) -> i16 {
     if crate::ui::is_open() && menu_key(vk) {
         return 0;
+    }
+    if REMOTE_ON.load(Relaxed) && REMOTE_KEYS.lock().is_ok_and(|k| k.contains(&vk)) {
+        return i16::MIN; // held down
     }
     let real: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(REAL_ASYNC.load(Relaxed)) };
     unsafe { real(vk) }
@@ -29,12 +34,158 @@ unsafe extern "system" fn async_key_state(vk: i32) -> i16 {
 
 unsafe extern "system" fn xinput_get_state(user: u32, state: *mut u8) -> u32 {
     let real: unsafe extern "system" fn(u32, *mut u8) -> u32 = unsafe { std::mem::transmute(REAL_XINPUT.load(Relaxed)) };
-    let r = unsafe { real(user, state) };
+    let mut r = unsafe { real(user, state) };
     if r == 0 && !state.is_null() && crate::ui::is_open() {
         // XINPUT_STATE: dwPacketNumber (4), then XINPUT_GAMEPAD (12): all of it reads as idle.
         unsafe { std::ptr::write_bytes(state.add(4), 0, 12) };
     }
+    if REMOTE_ON.load(Relaxed) && user == 0 && !state.is_null() {
+        REMOTE_POLLS.fetch_add(1, Relaxed);
+        if r != 0 {
+            // No pad there: the remote control is one.
+            unsafe { std::ptr::write_bytes(state, 0, 16) };
+            r = 0;
+        }
+        let pad = REMOTE_PAD.load(Relaxed);
+        // SAFETY: the caller's XINPUT_STATE: the packet number, then the pad (buttons u16,
+        // triggers u8 x2, sticks i16 x4).
+        unsafe {
+            let packet = state as *mut u32;
+            std::ptr::write_unaligned(packet, std::ptr::read_unaligned(packet).wrapping_add(REMOTE_CHANGES.load(Relaxed)));
+            let buttons = state.add(4) as *mut u16;
+            std::ptr::write_unaligned(buttons, std::ptr::read_unaligned(buttons) | pad as u16);
+            if pad & 0x1_0000 != 0 {
+                *state.add(6) = 255;
+            }
+            if pad & 0x2_0000 != 0 {
+                *state.add(7) = 255;
+            }
+            for (bit, at, value) in [(18, 10, i16::MAX), (19, 10, i16::MIN), (20, 8, i16::MIN), (21, 8, i16::MAX), (22, 14, i16::MAX), (23, 14, i16::MIN), (24, 12, i16::MIN), (25, 12, i16::MAX)] {
+                if pad & (1 << bit) != 0 {
+                    std::ptr::write_unaligned(state.add(at) as *mut i16, value);
+                }
+            }
+        }
+    }
     r
+}
+
+// RESEARCH (test 19): a remote control for test runs nobody sits at. Only where the file
+// `autotest.on` stands beside the DLL (the test copy): the file `protagonist-swap.keys` beside it
+// is read ten times a second, taken away, and its lines are carried out one after another:
+//   `<buttons> [ms]`   the pad buttons, joined with `+`, held for that long (300 ms if not said):
+//                      a b x y up down left right start back lb rb ls rs lt rt, the sticks
+//                      lsup lsdown lsleft lsright rsup rsdown rsleft rsright; a name starting
+//                      with `k` is a keyboard key instead: kenter kback kesc ktab kup kdown kleft
+//                      kright kq ke kspace
+//   `wait <ms>`        nothing for that long
+//   `dump`             what F6 writes (the game's outfit record and the watch's counts)
+// The pad is the one the runtime reads with XInputGetState (user 0): where none is plugged in,
+// the remote control is the pad.
+static REMOTE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REMOTE_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static REMOTE_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static REMOTE_POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static REMOTE_KEYS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+fn remote_button(name: &str) -> Option<(u32, i32)> {
+    Some(match name {
+        "up" => (0x0001, 0),
+        "down" => (0x0002, 0),
+        "left" => (0x0004, 0),
+        "right" => (0x0008, 0),
+        "start" => (0x0010, 0),
+        "back" => (0x0020, 0),
+        "ls" => (0x0040, 0),
+        "rs" => (0x0080, 0),
+        "lb" => (0x0100, 0),
+        "rb" => (0x0200, 0),
+        "a" => (0x1000, 0),
+        "b" => (0x2000, 0),
+        "x" => (0x4000, 0),
+        "y" => (0x8000, 0),
+        "lt" => (1 << 16, 0),
+        "rt" => (1 << 17, 0),
+        "lsup" => (1 << 18, 0),
+        "lsdown" => (1 << 19, 0),
+        "lsleft" => (1 << 20, 0),
+        "lsright" => (1 << 21, 0),
+        "rsup" => (1 << 22, 0),
+        "rsdown" => (1 << 23, 0),
+        "rsleft" => (1 << 24, 0),
+        "rsright" => (1 << 25, 0),
+        "kenter" => (0, 0x0D),
+        "kback" => (0, 0x08),
+        "kesc" => (0, 0x1B),
+        "ktab" => (0, 0x09),
+        "kup" => (0, 0x26),
+        "kdown" => (0, 0x28),
+        "kleft" => (0, 0x25),
+        "kright" => (0, 0x27),
+        "kq" => (0, 0x51),
+        "ke" => (0, 0x45),
+        "kspace" => (0, 0x20),
+        _ => return None,
+    })
+}
+
+/// The remote control's own thread (see above). Returns at once where `autotest.on` is not there.
+pub fn remote_run() {
+    let Some(path) = crate::SELF_PATH.get() else { return };
+    if !path.with_file_name("autotest.on").exists() {
+        return;
+    }
+    REMOTE_ON.store(true, Relaxed);
+    crate::log("remote control: ON (autotest.on stands beside the DLL); the file protagonist-swap.keys is carried out");
+    let file = path.with_file_name("protagonist-swap.keys");
+    let sleep = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    loop {
+        sleep(100);
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let _ = std::fs::remove_file(&file);
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let mut words = line.split_whitespace();
+            let what = words.next().unwrap_or("").to_ascii_lowercase();
+            let ms = words.next().and_then(|w| w.parse::<u64>().ok());
+            if what == "wait" {
+                sleep(ms.unwrap_or(1000).min(600_000));
+                continue;
+            }
+            if what == "dump" {
+                crate::watch::dump();
+                crate::log("remote control: dump");
+                continue;
+            }
+            let (mut pad, mut keys) = (0u32, Vec::new());
+            let mut unknown = false;
+            for name in what.split('+') {
+                match remote_button(name) {
+                    Some((mask, 0)) => pad |= mask,
+                    Some((_, vk)) => keys.push(vk),
+                    None => unknown = true,
+                }
+            }
+            if unknown {
+                crate::log(&format!("remote control: not understood: {line}"));
+                continue;
+            }
+            let ms = ms.unwrap_or(300).min(60_000);
+            let polls = REMOTE_POLLS.load(Relaxed);
+            if let Ok(mut k) = REMOTE_KEYS.lock() {
+                *k = keys;
+            }
+            REMOTE_PAD.store(pad, Relaxed);
+            REMOTE_CHANGES.fetch_add(1, Relaxed);
+            sleep(ms);
+            REMOTE_PAD.store(0, Relaxed);
+            if let Ok(mut k) = REMOTE_KEYS.lock() {
+                k.clear();
+            }
+            REMOTE_CHANGES.fetch_add(1, Relaxed);
+            crate::log(&format!("remote control: {what} held {ms} ms (the pad was read {} times meanwhile)", REMOTE_POLLS.load(Relaxed).wrapping_sub(polls)));
+            sleep(150);
+        }
+    }
 }
 
 unsafe extern "system" fn raw_input_data(input: *mut c_void, command: u32, data: *mut u8, size: *mut u32, header: u32) -> u32 {
@@ -45,7 +196,10 @@ unsafe extern "system" fn raw_input_data(input: *mut c_void, command: u32, data:
         // RAWINPUTHEADER (24 bytes on x64): dwType first; 1 is a keyboard. RAWKEYBOARD: MakeCode,
         // Flags, Reserved, VKey (u16 each), ...
         let kind = unsafe { std::ptr::read_unaligned(data as *const u32) };
-        if kind == 1 {
+        // A release (RI_KEY_BREAK, bit 0 of Flags) always reaches the game: a key it saw go down
+        // before the menu opened (the menu key itself, if the game uses it too) must not stay held.
+        let release = unsafe { std::ptr::read_unaligned(data.add(24 + 2) as *const u16) } & 1 != 0;
+        if kind == 1 && !release {
             let vkey = unsafe { data.add(24 + 6) } as *mut u16;
             if menu_key(i32::from(unsafe { std::ptr::read_unaligned(vkey) })) {
                 unsafe { std::ptr::write_unaligned(vkey, 0xFF) };

@@ -108,6 +108,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The same file parsed by the fast-bcpack crate, with [`fast`].
+    fast: Option<fast_bcpack::Tables>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -274,6 +276,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            fast: if fast() { Some(fast_bcpack::Tables::parse(bytes).map_err(|_| Error("fast-bcpack refused the tables"))?) } else { None },
         })
     }
 }
@@ -293,6 +296,30 @@ pub fn bc7_fix() -> bool {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if let Some(fast) = &tables.fast {
+        return fast_bcpack::decode(bc, src, dst, fast).map_err(|_| Error("fast-bcpack refused the stream"));
+    }
+    decode_here(bc, src, dst, tables)
+}
+
+/// `LARP_FAST_BCPACK`: unset or anything but `0`, BCPack streams are decoded by the
+/// fast-bcpack crate (pinned `=0.2.0`, MIT OR Apache-2.0): AVX2 with a scalar fallback, about
+/// 4.5x faster unpacking in the intro in the source's measurement, and it decodes BC1/BC4
+/// streams the decoder here refuses (larpcity #1855). Its output was checked against GDK
+/// `BCPackDecompress` for BC3/BC5/BC6H/BC7, so BC7 is read the console's way whatever
+/// [`bc7_fix`] says. `=0`: the decoder here, as before. Part of the decoded-bytes store's
+/// identity. Port of larpcity larp 9791c96c (#3784), GPL-3.0 (the in-tree decoder is kept as
+/// the fallback rather than removed).
+pub fn fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FAST_BCPACK").is_none_or(|v| v != "0"))
+}
+
+/// The fast-bcpack crate's version, for the decoded-bytes store's identity.
+pub const FAST_VERSION: &str = fast_bcpack::VERSION;
+
+/// [`decode`] by the decoder here.
+fn decode_here(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -1196,6 +1223,28 @@ fn bc6<'a>(
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fast_tests {
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    const BC1: &str = "101010101010101003030303030303030101204020204020010104100404100400000000000000000202051105051105101010100303030301010101010101010000000002020202";
+    const BC4: &str = "101010101010101003030303030303030101010140404040010101011010101000000000000000000202020211111111101010100303030340404040101010100000000011111111";
+
+    /// larpcity #1855's streams, which the decoder here refuses; the expected blocks are GDK
+    /// `BCPackDecompress` output.
+    #[test]
+    fn the_fast_decoder_decodes_the_bc1_and_bc4_streams_of_issue_1855() {
+        let tables = fast_bcpack::Tables::parse(super::BUILTIN).unwrap();
+        for (bc, packed, expected) in [(1, BC1, "00000000aaaaaaaa"), (4, BC4, "8080499224499224")] {
+            let mut out = [0; 8];
+            fast_bcpack::decode(bc, &unhex(packed), &mut out, &tables).unwrap();
+            assert_eq!(out[..], unhex(expected)[..], "BC{bc}");
+        }
+    }
 }
 
 #[cfg(test)]

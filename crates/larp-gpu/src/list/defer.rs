@@ -68,7 +68,7 @@ pub(super) fn on() -> bool {
         // pictures clean in 9 runs) on PCs with 12 or more logical CPUs,
         // whose cores the title's recording threads leave idle;
         // `LARP_DEFER=0` off, `=1` on whatever the count.
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let cpus = crate::cpus::logical();
         let on = match std::env::var("LARP_DEFER").ok().as_deref().map(str::trim) {
             Some("0") => false,
             Some("1") => true,
@@ -166,7 +166,7 @@ fn step_of(op: &Op) -> usize {
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let cpus = crate::cpus::logical();
         env_u32("LARP_DEFER_THREADS", (cpus / 2).saturating_sub(2).clamp(2, 8) as u32) as usize
     })
 }
@@ -894,7 +894,8 @@ fn pool() -> &'static Pool {
     let made = POOL.get_or_init(|| Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() });
     STARTED.call_once(|| {
         for i in 0..threads() {
-            let _ = std::thread::Builder::new().name(format!("larp deferred recording {i}")).spawn(|| {
+            // (8 MiB stacks: a recording may translate and make pipelines, `pipeline::worker_builder`)
+            let _ = crate::pipeline::worker_builder().name(format!("larp deferred recording {i}")).spawn(|| {
                 // Above the title's ordinary threads: a recording thread of the
                 // title's waits for the pieces at its list's close.
                 // SAFETY: the calling thread's own handle.

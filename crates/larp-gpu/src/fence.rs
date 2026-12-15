@@ -222,11 +222,45 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     crate::copystat::fence_asked(event as usize);
     S_OK
 }
-/// Moves the fence to `value` and sets the events that waited for it.
+/// Moves the fence to `value` and sets the events that waited for it: a
+/// signal that runs where the title called it (the fence's own `Signal`,
+/// and a queue's with nothing ahead of it). The title may set a fence
+/// back with these.
 pub(crate) fn set(this: This, value: u64) {
+    move_to(this, value, false);
+}
+
+/// As [`set`], for a queue's signal that runs after the call that asked
+/// for it returned: one a waiting queue held, or one behind submissions
+/// sent to the card and not waited for (`crate::host::late_signal`). The
+/// fence moves up to `value` and never back: by the time it runs, a signal
+/// the title called later may have set a higher value, and storing the
+/// lower one over it left every waiter for the higher one waiting for a
+/// signal that had already been given (found in a review of the ports,
+/// 12-14; three of them split the store this way). [`BEHIND`] counts the
+/// times it would have gone back.
+pub(crate) fn set_late(this: This, value: u64) {
+    move_to(this, value, true);
+}
+
+/// Queue signals that ran late with a value under the fence's ([`set_late`]).
+static BEHIND: crate::tally::Tally =
+    crate::tally::Tally::new("a queue's fence signal ran late with a value under the fence's; the fence kept the higher value");
+
+/// [`set`] (`late`: [`set_late`]).
+fn move_to(this: This, value: u64, late: bool) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    let value = if late {
+        let before = fence.value.fetch_max(value, Ordering::AcqRel);
+        if before > value {
+            BEHIND.seen(|| format!(": signalled {value}, the fence was at {before}"));
+        }
+        before.max(value)
+    } else {
+        fence.value.store(value, Ordering::Release);
+        value
+    };
     if let Some(wake) = address_wait().1 {
         // SAFETY: the live value's address, a key for the threads waiting on it.
         unsafe { wake((&raw const fence.value).cast()) };

@@ -309,6 +309,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
+        // auto (0), or frames a second.
+        Target::FrameGenerationTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => t.parse::<u32>().ok().filter(|v| (30..=1000).contains(v)).map(f64::from),
+        },
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
@@ -323,6 +328,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // On or off, or 1 / 0 (and vodka's other words for them).
+        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -330,6 +337,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            t if t.eq_ignore_ascii_case("dynamic") || t == "9" => Some(9.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the mode's choices, by its text.
@@ -360,6 +368,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // default (or 0), or horizontal degrees 70 to 120.
+        Target::FirstPersonFov => match text.trim() {
+            t if t.eq_ignore_ascii_case("default") || t == "0" => Some(0.0),
+            t => match t.trim_end_matches(|c: char| c == '°' || c.is_ascii_alphabetic() || c == ' ').parse::<f64>() {
+                Ok(v) if (70.0..=120.0).contains(&v) => Some(v),
+                _ => None,
+            },
         },
         // On or off, or 1 / 0.
         Target::LightMode => match text.trim() {
@@ -404,6 +420,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::Off,
         }),
+        Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(value.unwrap_or(0.0) as u8)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -411,8 +428,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.0)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenerationTarget => larp_gpu::dlssfg::ask_target(value.unwrap_or(0.0) as u32),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::DepthOfField => larp_gpu::pipeline::set_depth_of_field(value == Some(1.0)),
+        Target::FirstPersonFov => firstperson::set_fov(value.unwrap_or(0.0) as u32),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::RefreshRate => crate::refresh::ask(value.unwrap_or(0.0) as u32),
         Target::LightMode => crate::light::set(value == Some(1.0)),
@@ -427,12 +446,14 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
-        Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenerator | Target::FrameGenerationTarget => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DepthOfField => larp_gpu::pipeline::depth_of_field_status(),
+        Target::FirstPersonFov => firstperson::fov_status(),
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::RefreshRate => crate::refresh::status(),
         Target::LightMode => crate::light::status(),
@@ -987,12 +1008,15 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             ),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::FirstPersonFov
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
@@ -1025,17 +1049,42 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::FirstPersonFov
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
             | Target::RenderFloor => {}
         }
+    }
+}
+
+/// The render scale's choice of value `value` as a fraction (its text,
+/// `2/3`), if one is set. Port of larpcity larp acbe232e (#5288), GPL-3.0.
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
+#[test]
+fn every_render_scale_choice_is_its_fraction() {
+    let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+    assert_eq!(render_scale(scale, None), None);
+    assert_eq!(render_scale(scale, Some(0.0)), Some((1, 1)));
+    assert_eq!(render_scale(scale, Some(1.0)), Some((1, 2)));
+    assert_eq!(render_scale(scale, Some(2.0)), Some((2, 3)));
+    for c in scale.choices {
+        let (n, d) = render_scale(scale, Some(c.value)).unwrap_or_else(|| panic!("{} is a fraction", c.text));
+        assert!(n > 0 && n <= d, "{}", c.text);
     }
 }
 
@@ -1065,6 +1114,11 @@ pub unsafe fn applying(block: *mut u8) {
     unsafe { adopt(s, block, first) };
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "scaling_mode" {
+            // The title's own upscaler renders at two thirds whatever its
+            // render scale says; one set here is made to count there.
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1108,8 +1162,12 @@ pub unsafe fn applying(block: *mut u8) {
                 o.written()
             }
         } else {
-            // Light mode's value where neither the file nor the environment sets the option.
-            o.written().or_else(|| crate::light::field(o.def.key))
+            // Light mode's value where neither the file nor the environment sets the option; else
+            // the Series X look's floor ([`x_look_floor`]) where it is above the title's value.
+            o.written()
+                .or_else(|| crate::light::field(o.def.key))
+                .or_else(|| x_look(o.def.key).filter(|&v| v > was))
+                .or_else(|| low_look(o.def.key).filter(|&v| v < was))
         };
         if o.def.key == "lod_scale" {
             // Held every frame at what goes into the block (`crate::light`).
@@ -1493,6 +1551,13 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "scaling_mode" {
+            // Also where the title takes no change (1/1 and the console
+            // default leave its block alike) and so runs no apply
+            // ([`applying`]): the scale is asked for here, and the frame
+            // reset follows (`larp_gpu::dlss` `render_frame_begins`).
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1680,6 +1745,103 @@ fn thread() -> String {
 /// Minimum value enforced on `rt_directional_shadows` (`LARP_RT_SUN_SHADOW_FLOOR`).
 /// Default `0` since 12-08: no floor, the title's own value as on the console (shf0, and a
 /// 1000 s soak shlo, showed no tile staircases); `=1` raises it to Medium again.
+/// The Series X look: fog and water above the console's own values where neither settings.ini nor
+/// the environment sets them and Light mode is off; never lowers the title's value. The user's
+/// 48-minute Series X play on build 34 with these values (12-11): "this build play was good",
+/// 42 fps before frame generation on an RTX 5080 at 1440p, frame-to-frame change p95 4 ms. The
+/// console's Series X values left water reflections at 512x256 and fog ray-marched at a
+/// reduced size ("water still look like smudged", "fog still looks weird"). `LARP_X_LOOK=0`
+/// leaves the title's values. `LARP_X_LOOK=all` gives the same values to a Series S too (its
+/// water reflection 512x256 and fog at the console's lowest), for cards with room for them.
+fn x_look(key: &str) -> Option<f64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_X_LOOK").ok();
+        let mode = asked.as_deref().map(str::trim);
+        let consoles = match mode {
+            Some("0") => false,
+            Some(m) if m.eq_ignore_ascii_case("all") => true,
+            _ => crate::console::current() == crate::console::Console::SeriesX,
+        };
+        let on = consoles && !crate::light::at_start();
+        if on && crate::console::current() == crate::console::Console::SeriesS {
+            tracing::info!("settings: the Series X look's fog and water on a Series S (LARP_X_LOOK=all)");
+        }
+        on
+    });
+    if on { x_look_floor(key) } else { s_water(key) }
+}
+
+/// The Series S's water reflection above the console's 512x256 (`LARP_S_WATER=WxH`, the
+/// launcher gives 1024x512 to cards under 11.5 GB: about 6 MB of card memory more, estimated
+/// from 8 bytes colour + 4 bytes depth a pixel with its mips; the picture's softest water on
+/// those cards was this target, crisp1 12-11). Never lowers the title's value; not with Light mode.
+fn s_water(key: &str) -> Option<f64> {
+    static SIZE: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+    let size = *SIZE.get_or_init(|| {
+        let on = crate::console::current() == crate::console::Console::SeriesS && !crate::light::at_start();
+        if on { parse_water(std::env::var("LARP_S_WATER").ok().as_deref()) } else { None }
+    });
+    let (w, h) = size?;
+    match key {
+        "water_reflection_res_x" => Some(w),
+        "water_reflection_res_y" => Some(h),
+        _ => None,
+    }
+}
+
+/// `WxH` of a water reflection target: both a power of two the title takes (256-2048 by 128-1024).
+fn parse_water(text: Option<&str>) -> Option<(f64, f64)> {
+    let (w, h) = text?.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((256..=2048).contains(&w) && (128..=1024).contains(&h) && w.is_power_of_two() && h.is_power_of_two())
+        .then_some((f64::from(w), f64::from(h)))
+}
+
+/// The low look (`LARP_LOW_LOOK=1`, the launcher's "Low settings, more fps", the player's choice;
+/// suggested to laptop cards of 8.5 GB or less, the RTX 5050 laptop at 28-32 fps with the card 98%
+/// busy, 12-12; Normal, the default, leaves the title's values): eight of the title's own settings
+/// lowered where neither settings.ini nor the environment sets them; never raises the title's
+/// value, and F10 changes each. None of the settings that hung or crashed when changed live
+/// (ambient lighting, hair, particle lighting, the tinted and particle shadows).
+fn low_look(key: &str) -> Option<f64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LOW_LOOK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("settings: the low look (LARP_LOW_LOOK=1): cheaper screen-space, water, fog, soft shadows, motion blur, particles and parallax");
+        }
+        on
+    });
+    if on { low_look_value(key) } else { None }
+}
+
+/// The low look's values, by settings.ini key.
+fn low_look_value(key: &str) -> Option<f64> {
+    match key {
+        "ssro_sample_count" => Some(1.0),
+        "water_reflection_ssr" => Some(0.0),
+        "water_lighting_quality" => Some(1.0),       // medium
+        "volumetrics_raymarch_quality" => Some(0.0), // low
+        "shadow_soft_shadows" => Some(1.0),          // medium
+        "motion_blur" => Some(0.0),
+        "particle_quality" => Some(0.0), // low
+        "pom_quality" => Some(0.0),      // low
+        _ => None,
+    }
+}
+
+/// The Series X look's values, by settings.ini key.
+fn x_look_floor(key: &str) -> Option<f64> {
+    match key {
+        "volumetrics_lighting_quality" => Some(1.0), // medium
+        "volumetrics_raymarch_resolution_unclamped" => Some(1.0),
+        "water_reflection_res_x" => Some(2048.0),
+        "water_reflection_res_y" => Some(1024.0),
+        _ => None,
+    }
+}
+
 fn rt_sun_shadow_floor() -> f64 {
     static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
@@ -1743,6 +1905,40 @@ mod floor_tests {
         assert_eq!(floor_with("rt_directional_shadows", None, 0.0, 0.0), None);
         assert_eq!(floor_with("rt_directional_shadows", Some(0.0), 1.0, 0.0), Some(0.0));
         assert_eq!(floor_with("rt_local_shadows", None, 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn the_series_s_water_size_is_read_whole_or_not_at_all() {
+        use super::parse_water;
+        assert_eq!(parse_water(Some("1024x512")), Some((1024.0, 512.0)));
+        assert_eq!(parse_water(Some(" 2048 X 1024 ")), Some((2048.0, 1024.0)));
+        assert_eq!(parse_water(Some("1000x512")), None);
+        assert_eq!(parse_water(Some("4096x2048")), None);
+        assert_eq!(parse_water(Some("1024")), None);
+        assert_eq!(parse_water(None), None);
+    }
+
+    #[test]
+    fn the_series_x_look_raises_fog_and_water_only() {
+        use super::{low_look_value, x_look_floor};
+        assert_eq!(x_look_floor("water_reflection_res_x"), Some(2048.0));
+        assert_eq!(x_look_floor("water_reflection_res_y"), Some(1024.0));
+        assert_eq!(x_look_floor("volumetrics_lighting_quality"), Some(1.0));
+        assert_eq!(x_look_floor("volumetrics_raymarch_resolution_unclamped"), Some(1.0));
+        assert_eq!(x_look_floor("lod_scale"), None);
+        assert_eq!(x_look_floor("rt_directional_shadows"), None);
+        // The low look names real options, each value one of the option's choices, and none of the
+        // settings that hung or crashed live.
+        for key in ["ssro_sample_count", "water_reflection_ssr", "water_lighting_quality", "volumetrics_raymarch_quality",
+            "shadow_soft_shadows", "motion_blur", "particle_quality", "pom_quality"]
+        {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let v = low_look_value(key).expect(key);
+            assert!(def.choices.iter().any(|c| (c.value - v).abs() < 1e-9), "{key}");
+        }
+        for key in ["ambient_lighting_quality", "hair_quality", "particle_lighting_quality", "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "global_illumination_quality"] {
+            assert_eq!(low_look_value(key), None, "{key}");
+        }
     }
 
     #[test]

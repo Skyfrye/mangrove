@@ -1,0 +1,1596 @@
+{
+ "source": "https://portwatch-vi.xyz/mods/",
+ "taken": "2026-12-13",
+ "mods": [
+  {
+   "id": "vodka-simulation-patch",
+   "name": "VODKA Simulation Patch",
+   "author": "luciadesanta",
+   "category": "fixes",
+   "summary": "This mod speed up the game on low fps.",
+   "licence": "",
+   "page": "https://github.com/luciadesanta/vodka-simulation-patch",
+   "install": {
+    "kind": "zip",
+    "version": "1.0",
+    "files": [
+     {
+      "name": "VodkaSimulationPatch.zip",
+      "url": "https://github.com/luciadesanta/vodka-simulation-patch/releases/download/1.0/VodkaSimulationPatch.zip",
+      "size": 6120,
+      "sha256": "0079d4af8708dcece63015509166e61ef2ee1b6bcd7b6a4a211b83d84d9fac29"
+     }
+    ]
+   }
+  },
+  {
+   "id": "yt-playlist-radio-vodka-edition",
+   "name": "YT Playlist Radio - VODKA Edition",
+   "author": "cizana9804",
+   "category": "fixes",
+   "summary": "VISE-to-ViceHook compatibility shim to run YT Playlist Radio on VODKA Launcher, plus persistent radio outside vehicles, manual engine toggle (P), and volume hotkeys (9/0).",
+   "licence": "MIT",
+   "page": "https://github.com/cizana9804/yt-playlist-radio-vodka",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "ai-npcs",
+   "name": "AI NPCs",
+   "author": "AvixWinner",
+   "category": "fun",
+   "summary": "Talk to any GTA VI street NPC with your microphone and get real-time AI-generated voice replies and dynamic reactions via Google Gemini and ElevenLabs. Requires VISE 0.3.1.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/AvixWinner/ai-npcs",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "gta-6-custom-radio-station",
+   "name": "Custom Radio Station",
+   "author": "kunaiss",
+   "category": "fun",
+   "summary": "",
+   "licence": "",
+   "page": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station",
+   "install": {
+    "kind": "zip",
+    "version": "v1.7.2",
+    "files": [
+     {
+      "name": "GTA6-Custom-Radio.zip",
+      "url": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station/releases/download/v1.7.2/GTA6-Custom-Radio.zip",
+      "size": 17696002,
+      "sha256": "6532082fe9ee9a36d08a1e597cb169fcec3650e04aa26c492ee461697205ab8f"
+     }
+    ]
+   }
+  },
+  {
+   "id": "dispatch-life",
+   "name": "Dispatch Life",
+   "author": "HUKZSH",
+   "category": "fun",
+   "summary": "",
+   "licence": "NOASSERTION",
+   "page": "https://github.com/HUKZSH/Dispatch-Life",
+   "install": {
+    "kind": "zip",
+    "version": "v4.3.0",
+    "files": [
+     {
+      "name": "DispatchLife-4.3.0.zip",
+      "url": "https://github.com/HUKZSH/Dispatch-Life/releases/download/v4.3.0/DispatchLife-4.3.0.zip",
+      "size": 417064,
+      "sha256": "988335867de4b9d4f40b84bfea9b36bff8b78808433449e744ea5fdabe3e55b3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "drivelab",
+   "name": "DriveLab",
+   "author": "eswrg1243124srg",
+   "category": "fun",
+   "summary": "Traction control, slip feel on the impulse triggers, a drag-strip timer with timeslips, a driving HUD and real-car speed tuning for LarpCity.",
+   "licence": "MIT",
+   "page": "https://codefloe.com/eswrg1243124srg/DriveLab",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "flyingcarsgtavi",
+   "name": "FlyingCarsGTAVI",
+   "author": "iMex6K",
+   "category": "fun",
+   "summary": "The San Andreas flying cars cheat for GTA VI. Call CJ and take off.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/iMex6K/FlyingCarsGTAVI",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "FlyingCars-1.1.0.zip",
+      "url": "https://github.com/iMex6K/FlyingCarsGTAVI/releases/download/v1.1.0/FlyingCars-1.1.0.zip",
+      "size": 171075,
+      "sha256": "ba80684e4321fce36447d1eedc117f7ec23ce5ca7b0d1e10660232e2ed00b40d"
+     }
+    ]
+   }
+  },
+  {
+   "id": "lard-s-speedometer",
+   "name": "Lard’s Speedometer",
+   "author": "larbob1",
+   "category": "fun",
+   "summary": "A lightweight, customizable GTA VI speedometer featuring four built-in designs, shareable speedometers and an optional standalone designer.",
+   "licence": "GPLv3",
+   "page": "https://github.com/larbob1/Lards-Speedometer",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "larpfpv",
+   "name": "LarpFPV",
+   "author": "Printathan",
+   "category": "fun",
+   "summary": "",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Printathan/LarpFPV",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "leonida-patrol",
+   "name": "Leonida Patrol",
+   "author": "Zockernext",
+   "category": "fun",
+   "summary": "",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Zockernext/leonida-patrol",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "leonida-undead",
+   "name": "Leonida Undead",
+   "author": "ssyst3mfr",
+   "category": "fun",
+   "summary": "A zombie wave survival mode for GTA VI story mode: hold a zone against endless undead rounds, earn cash, buy weapons, gamble on a 3D mystery box and grab power-ups. English and Fre",
+   "licence": "MIT",
+   "page": "https://github.com/ssyst3mfr/leonida-undead",
+   "install": {
+    "kind": "zip",
+    "version": "v1.3.0",
+    "files": [
+     {
+      "name": "LeonidaUndead-v1.3.0.zip",
+      "url": "https://github.com/ssyst3mfr/leonida-undead/releases/download/v1.3.0/LeonidaUndead-v1.3.0.zip",
+      "size": 47249678,
+      "sha256": "0a16bcb95893c87fa66596ce6c3f8daf5ba305b67e84b5a2acf98efae6a77b31"
+     }
+    ]
+   }
+  },
+  {
+   "id": "lucia-bust-fit",
+   "name": "Lucia-Bust-Fit",
+   "author": "Viannh",
+   "category": "fun",
+   "summary": "Lucia-only Cup A–H bust slider for GTA VI 1.0.2.1 with an in-game menu: live preview, confirm with X (PS/Xbox pad) or Enter (keyboard). Save-safe, no outfit or packs.rpf changes.",
+   "licence": "GPL-3.0-1",
+   "page": "https://github.com/Viannh/Lucia-Bust-Fit",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "mandy-love",
+   "name": "Mandy-love",
+   "author": "Cosatal",
+   "category": "fun",
+   "summary": "Play the whole story as Mandy instead of Lucia. One file, no setup.",
+   "licence": "",
+   "page": "https://github.com/Cosatal/Mandy-love",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "modmee-character-editor",
+   "name": "modmee-character-editor",
+   "author": "Modmee",
+   "category": "fun",
+   "summary": "Reshape your character in game: body, hair, outfits and more.",
+   "licence": "",
+   "page": "https://github.com/Modmee/modmee-character-editor",
+   "install": {
+    "kind": "zip",
+    "version": "v0.31.16",
+    "files": [
+     {
+      "name": "ModmeeCharacterEditor-0.31.16.zip",
+      "url": "https://github.com/Modmee/modmee-character-editor/releases/download/v0.31.16/ModmeeCharacterEditor-0.31.16.zip",
+      "size": 4416691,
+      "sha256": "600a1f5f2d145ef48968a77f415fce0457c72c7599660d3f005d3653778d6c69"
+     }
+    ]
+   }
+  },
+  {
+   "id": "open-all-interiors",
+   "name": "Open All Interiors",
+   "author": "AvixWinner",
+   "category": "fun",
+   "summary": "Unlock doors automatically on approach, remove story restrictions from 733 interiors, use weapons indoors, and teleport to named interiors from a menu. Luau mod for LARP-Winner + V",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/AvixWinner/open-all-interiors",
+   "install": {
+    "kind": "zip",
+    "version": "v1",
+    "files": [
+     {
+      "name": "open-all-interiors-v1.zip",
+      "url": "https://github.com/AvixWinner/open-all-interiors/releases/download/v1/open-all-interiors-v1.zip",
+      "size": 68887,
+      "sha256": "bf6f4ebe4f73bd7a102a0ad9119f931e6eea29174aee8e2a65a65690a1293f0e"
+     }
+    ]
+   }
+  },
+  {
+   "id": "own-radio",
+   "name": "Own-Radio",
+   "author": "Cosatal",
+   "category": "fun",
+   "summary": "Your own music as a real station of the GTA VI car radio: tune to WKTT and your MP3/FLAC folder plays inside the game, and it stops when you switch station, turn the radio off or l",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/Cosatal/Own-Radio",
+   "install": {
+    "kind": "zip",
+    "version": "v1.0.0",
+    "files": [
+     {
+      "name": "own-radio-1.0.0-windows-x64.zip",
+      "url": "https://github.com/Cosatal/Own-Radio/releases/download/v1.0.0/own-radio-1.0.0-windows-x64.zip",
+      "size": 303710,
+      "sha256": "7934b648dc359dd36b12c53e691cdbe6d95c98d9b6b4d0b24302299498bb921a"
+     }
+    ]
+   }
+  },
+  {
+   "id": "protagonist-swap-mod",
+   "name": "protagonist-swap-mod",
+   "author": "Sweet-Victory",
+   "category": "fun",
+   "summary": "Swap Lucia or Jason for any story character, missions and cutscenes included.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Sweet-Victory/protagonist-swap-mod",
+   "why_not": "built into Mangrove (Story characters in Menyoo)"
+  },
+  {
+   "id": "quicksilvervi",
+   "name": "QuicksilverVI",
+   "author": "ApolloVulpez",
+   "category": "fun",
+   "summary": "Quicksilver super-speed powers for Jason and Lucia on VISE: slow the world to 0.05x while moving in real time, with 1000x mass, sky-blue electric trails, touch ragdoll, smash-throu",
+   "licence": "MIT",
+   "page": "https://github.com/ApolloVulpez/QuicksilverVI",
+   "install": {
+    "kind": "zip",
+    "version": "v0.1.0",
+    "files": [
+     {
+      "name": "QuicksilverVI-0.1.0.zip",
+      "url": "https://github.com/ApolloVulpez/QuicksilverVI/releases/download/v0.1.0/QuicksilverVI-0.1.0.zip",
+      "size": 207295,
+      "sha256": "b67c22a5153c517d11f7686c9732348f02b1430a4060b9b47b78db39c48de64f"
+     }
+    ]
+   }
+  },
+  {
+   "id": "scorpion-youtube-phone",
+   "name": "Scorpion YouTube Phone",
+   "author": "therealencryptedstudios",
+   "category": "fun",
+   "summary": "",
+   "licence": "",
+   "page": "https://github.com/therealencryptedstudios/scorpion-youtube-phone",
+   "why_not": "its release has nothing Mangrove can install: see its page"
+  },
+  {
+   "id": "vi-stance",
+   "name": "VI-Stance",
+   "author": "embrayage",
+   "category": "fun",
+   "summary": "",
+   "licence": "MIT",
+   "page": "https://github.com/embrayage/VI-Stance",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "vicehustling",
+   "name": "VICEHUSTLING",
+   "author": "Sylvester404",
+   "category": "fun",
+   "summary": "",
+   "licence": "NOASSERTION",
+   "page": "https://github.com/Sylvester404/VICEHUSTLING",
+   "install": {
+    "kind": "zip",
+    "version": "1.0.12",
+    "files": [
+     {
+      "name": "VICEHUSTLING-1.0.12-VODKA-easy.zip",
+      "url": "https://github.com/Sylvester404/VICEHUSTLING/releases/download/1.0.12/VICEHUSTLING-1.0.12-VODKA-easy.zip",
+      "size": 447244,
+      "sha256": "0f5e675abe2e2bac5012d628c01272622e91397bcbfce4416c85aeabdfdb3bf7"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vicenativeels",
+   "name": "ViceNativeELS",
+   "author": "paulohenriquekavasouza",
+   "category": "fun",
+   "summary": "ELS-style control of the emergency lights and siren for GTA VI, built on the game's own lightbar and siren systems",
+   "licence": "",
+   "page": "https://github.com/paulohenriquekavasouza/vicenativeels",
+   "install": {
+    "kind": "files",
+    "version": "v1.0.0",
+    "files": [
+     {
+      "name": "ViceNativeELS.asi",
+      "url": "https://github.com/paulohenriquekavasouza/vicenativeels/releases/download/v1.0.0/ViceNativeELS.asi",
+      "size": 156160,
+      "sha256": "c373ebbe2e6dabb948420f58cd62323c28aa3271d70e84cad966a6e14004e00d"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vicenet",
+   "name": "ViceNET",
+   "author": "trevaun23",
+   "category": "fun",
+   "summary": "",
+   "licence": "MIT",
+   "page": "https://github.com/trevaun23/ViceNET",
+   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+  },
+  {
+   "id": "vicki-mod",
+   "name": "vicki-mod",
+   "author": "Sweet-Victory",
+   "category": "fun",
+   "summary": "",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Sweet-Victory/vicki-mod",
+   "install": {
+    "kind": "zip",
+    "version": "alpha-5.1",
+    "files": [
+     {
+      "name": "VickiMod-alpha5.1.zip",
+      "url": "https://github.com/Sweet-Victory/vicki-mod/releases/download/alpha-5.1/VickiMod-alpha5.1.zip",
+      "size": 745136,
+      "sha256": "a65ab3caaa8d684821ff0063354d864fc1e49b6b485611b4b0ed0d57589d02ad"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vicky-love",
+   "name": "Vicky-Love",
+   "author": "Cosatal",
+   "category": "fun",
+   "summary": "Play the whole game as Vicky in place of Lucia: in the world, in missions and in cutscenes, wearing Lucia's outfits. One file, no menu.",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/Cosatal/Vicky-Love",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "vise-skate",
+   "name": "vise-skate",
+   "author": "xdyujx",
+   "category": "fun",
+   "summary": "",
+   "licence": "MIT",
+   "page": "https://github.com/xdyujx/vise-skate",
+   "install": {
+    "kind": "zip",
+    "version": "v0.13.0",
+    "files": [
+     {
+      "name": "vise-skate-0.13.0.zip",
+      "url": "https://github.com/xdyujx/vise-skate/releases/download/v0.13.0/vise-skate-0.13.0.zip",
+      "size": 10964320,
+      "sha256": "c385b327e0034123b8750aeb1643377835f68dcdd1797f9f505d75a32115efea"
+     }
+    ]
+   }
+  },
+  {
+   "id": "yt-playlist-radio",
+   "name": "YT Playlist Radio",
+   "author": "dkznnsx",
+   "category": "fun",
+   "summary": "Adds a custom radio station that plays YouTube and YouTube Music playlists in GTA VI Story Mode, with no browser window required.",
+   "licence": "",
+   "page": "https://github.com/dkznnsx/yt-playlist-radio",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "YT-Playlist-Radio-v1.1.0.zip",
+      "url": "https://github.com/dkznnsx/yt-playlist-radio/releases/download/v1.1.0/YT-Playlist-Radio-v1.1.0.zip",
+      "size": 2012676,
+      "sha256": "3ed5ecf595bc9a98400a73bec8e25c200791faf3717f945183cea74bfa497436"
+     }
+    ]
+   }
+  },
+  {
+   "id": "zoelife",
+   "name": "ZoeLife",
+   "author": "kingsupreme89",
+   "category": "fun",
+   "summary": "A story-mode street life mod: run corners selling weed and coke, work the Trap Phone, build a crew, and manage heat, debt and dirty money.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/kingsupreme89/ZoeLife",
+   "install": {
+    "kind": "zip",
+    "version": "build13",
+    "files": [
+     {
+      "name": "ZoeLife-Build13.zip",
+      "url": "https://github.com/kingsupreme89/ZoeLife/releases/download/build13/ZoeLife-Build13.zip",
+      "size": 2788776,
+      "sha256": "7ee7344f3b837808e05e1b5aac6329ed075e53dd1d6a7befa31338ab7e2badad"
+     }
+    ]
+   }
+  },
+  {
+   "id": "gta-vi-controller-icons-mod",
+   "name": "GTA VI Controller Icons Mod",
+   "author": "thyaguster",
+   "category": "graphics",
+   "summary": "Standalone Windows installer and DXGI button-icon replacement for GTA VI (1.0.2.1) on Larp and Darner — Xbox, PlayStation, Nintendo Switch, and Keyboard + Mouse icons.",
+   "licence": "MIT",
+   "page": "https://github.com/thyaguster/gta-vi-controller-icons-mod",
+   "why_not": "built into Mangrove (PC key icons)"
+  },
+  {
+   "id": "hdr-larp",
+   "name": "hdr-larp",
+   "author": "sov87",
+   "category": "graphics",
+   "summary": "ReShade add-on that fixes native HDR on larp and its forks.",
+   "licence": "",
+   "page": "https://github.com/sov87/hdr-larp",
+   "install": {
+    "kind": "zip",
+    "version": "v1.3.0",
+    "files": [
+     {
+      "name": "hdr-larp-v1.3.0.zip",
+      "url": "https://github.com/sov87/hdr-larp/releases/download/v1.3.0/hdr-larp-v1.3.0.zip",
+      "size": 858860,
+      "sha256": "7bfe975522a7532cd8b9dc66292c05aa77692f71d6db322888943b2552956cd2"
+     }
+    ]
+   }
+  },
+  {
+   "id": "leonida-vr",
+   "name": "Leonida VR",
+   "author": "Daniel-191",
+   "category": "graphics",
+   "summary": "The goal is to bring full 3D VR to GTA 6 so you can play it like a native VR game.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Daniel-191/Leonida-VR",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "persistant-bodyguard",
+   "name": "Persistant Bodyguard",
+   "author": "affifuddin-hazam",
+   "category": "hooks",
+   "summary": "Hire up to 7 bodyguards and post guards around the map. They follow, fight for you and come back every time you load.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/affifuddin-hazam/persistent-bodyguard",
+   "install": {
+    "kind": "zip",
+    "version": "v1.0.2",
+    "files": [
+     {
+      "name": "PersistentBodyguard-v1.0.2.zip",
+      "url": "https://github.com/affifuddin-hazam/persistent-bodyguard/releases/download/v1.0.2/PersistentBodyguard-v1.0.2.zip",
+      "size": 973980,
+      "sha256": "48aa023dfa0616c81e50434a3be07076addce3c9ab5c260d0e6c7acd9d9df00f"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vi-larp-ued-vvc-unlocker",
+   "name": "VI Larp UED VVC Unlocker",
+   "author": "Qu34tin",
+   "category": "hooks",
+   "summary": "One-click unlocker for Gimzzy-Larp, CNF Larp, LarpCity, larp-amd and MiniXS/MiniVI — Ultimate Edition + Vintage Vice City Pack, with controller support.",
+   "licence": "MIT",
+   "page": "https://github.com/Qu34tin/VI-Larp-UED-VVC-Unlocker",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "vise",
+   "name": "VISE",
+   "author": "letilav0",
+   "category": "hooks",
+   "summary": "",
+   "licence": "",
+   "page": "https://github.com/letilav0/VISE",
+   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+  },
+  {
+   "id": "xmp",
+   "name": "xmp",
+   "author": "CaullenOmdahl",
+   "category": "hooks",
+   "summary": "",
+   "licence": "MIT",
+   "page": "https://github.com/CaullenOmdahl/xmp",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "americaslauncher",
+   "name": "AmericasLauncher",
+   "author": "isaac-btw",
+   "category": "launchers",
+   "summary": "Sets up, updates and launches PC builds, with live port progress.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/isaac-btw/AmericasLauncher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "audacity-6-launcher",
+   "name": "Audacity 6 Launcher",
+   "author": "Audacity6L",
+   "category": "launchers",
+   "summary": "A lightweight, native C++20 / Direct2D / WinHTTP Windows launcher for Audacity6 (~535 KB single executable, zero Electron bloat, zero embedded secrets, 100% open source).",
+   "licence": "MIT license",
+   "page": "https://github.com/Audacity6L/Audacity-6-Launcher-Built",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "ember-launcher",
+   "name": "Ember Launcher",
+   "author": "HeavyFeetDev",
+   "category": "launchers",
+   "summary": "A launcher for the GTA VI PC builds on PortWatch: it detects your AMD or NVIDIA card and installs, updates and plays the builds that run on it.",
+   "licence": "GPL 3.0",
+   "page": "https://github.com/HeavyFeetDev/ember-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "furrvi-launcher",
+   "name": "FurrVI",
+   "author": "furrVIco",
+   "category": "launchers",
+   "summary": "Launcher that picks a build for your GPU, with mods, saves and co-op",
+   "licence": "",
+   "page": "https://github.com/furrVIco/furrVI-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "gta6repo-launcher",
+   "name": "GTA6Repo Launcher",
+   "author": "PMexx",
+   "category": "launchers",
+   "summary": "Open-source, portable Windows launcher for GTA VI PC builds with 1-click mod management, GPU-matched fork selection, crash diagnostics, and save backups.",
+   "licence": "MIT",
+   "page": "https://github.com/PMexx/GTA6Repo-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "hleb-launcher",
+   "name": "Hleb Launcher",
+   "author": "CeleryMan3",
+   "category": "launchers",
+   "summary": "The launcher that tunes itself. It picks settings for your graphics card, measures your real FPS and adjusts after each session. GTX 10 cards included.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/CeleryMan3/hleb-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "ignition",
+   "name": "Ignition",
+   "author": "zro-zro-zro-zro",
+   "category": "launchers",
+   "summary": "Simple Windows launcher for larp and Darner.",
+   "licence": "MIT",
+   "page": "https://github.com/zro-zro-zro-zro/Ignition",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "kia-launcher",
+   "name": "Kia Launcher",
+   "author": "realBritakee",
+   "category": "launchers",
+   "summary": "A free, open-source launcher for GTA VI PC runtimes (CNF, LarpCity, Darner, ReVIctory): install and update builds from their own releases, manage VISE mods, settings and save profi",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/realBritakee/Kira-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "kozaku-launcher",
+   "name": "Kozaku Launcher",
+   "author": "explitsy-arch",
+   "category": "launchers",
+   "summary": "Launcher + improved VODKA: stutter test, Optimize PC, fast shader compiling, one-click mods, and a fix that cuts stutters on CPUs with SMT off.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/explitsy-arch/kozaku-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "larp-launcher",
+   "name": "LARP Launcher",
+   "author": "ughhlarpers",
+   "category": "launchers",
+   "summary": "Portable Windows launcher for builds and mods. 0.8.12 adds PC setup checks, graphics runtime prompts, and a live console.",
+   "licence": "",
+   "page": "https://github.com/ughhlarpers/larp-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "larp-launcher-project",
+   "name": "Larp Launcher Project",
+   "author": "Bielpixel",
+   "category": "launchers",
+   "summary": "Windows launcher for LarpCity with guided installation, offline shader preparation and campaign save management for AMD and NVIDIA players.",
+   "licence": "",
+   "page": "https://github.com/Bielpixel/larp-launcher-project",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "larxing",
+   "name": "Larxing",
+   "author": "LarxGames",
+   "category": "launchers",
+   "summary": "Grand theft auto VI Port",
+   "licence": "Apache 2.0-",
+   "page": "https://github.com/LarxGames/Larxing",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "las-vegas-launcher",
+   "name": "Las Vegas Launcher",
+   "author": "1ilence",
+   "category": "launchers",
+   "summary": "Windows launcher for VODKA, LarpCity, MiniXS and larp-amd: one-click install and updates, recommended settings for your GPU, mods per emulator, shader preloading, save backups, onl",
+   "licence": "Proprietary — free to use.",
+   "page": "https://github.com/1ilence/lasvegas-launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "launcher-do-rafa",
+   "name": "Launcher do Rafa",
+   "author": "RParagon",
+   "category": "launchers",
+   "summary": "Open-source launcher that keeps your GTA VI PC port up to date (NVIDIA and AMD): pick a port, it downloads the latest official release from the author's repo and you just click PLA",
+   "licence": "MIT",
+   "page": "https://github.com/RParagon/Launcher-do-rafa",
+   "why_not": "Mangrove's own launcher is based on it"
+  },
+  {
+   "id": "launchervi-launchervi",
+   "name": "LauncherVI",
+   "author": "DX-BR",
+   "category": "launchers",
+   "summary": "Windows launcher that installs, updates and starts the larp-based ports (LarpCity, Delusion, DropItLikeItsHot, VODKA, Clancy, Bandaid, LarpCity Neo) from their official GitHub rele",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/DX-BR/LauncherVI",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "leonidanet",
+   "name": "LeonidaNet",
+   "author": "danik546783",
+   "category": "launchers",
+   "summary": "multiplayer launcher",
+   "licence": "MIT",
+   "page": "https://github.com/danik546783/LeonidaNet",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "minixs-launcher",
+   "name": "MiniXS-Launcher",
+   "author": "Androtim",
+   "category": "launchers",
+   "summary": "MiniXS launcher with one-click updates and presets for your GPU.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Androtim/MiniXS-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "nightsecond",
+   "name": "Nightsecond",
+   "author": "N2nd",
+   "category": "launchers",
+   "summary": "Vice City themed launcher that installs and updates the LARP runtime and starts your game.",
+   "licence": "",
+   "page": "https://github.com/N2nd/nightsecond",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "launchervi",
+   "name": "Palmetto Launcher",
+   "author": "Froizz7",
+   "category": "launchers",
+   "summary": "Play and test community builds.",
+   "licence": "GPL-3.0 license",
+   "page": "https://github.com/Froizz7/Palmetto-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "projectmandy",
+   "name": "ProjectMandy",
+   "author": "d8ahazard",
+   "category": "launchers",
+   "summary": "Single-player sandbox powers: telekinesis, force blasts, animal and character switching, vehicle tools and teleportation. Open-source trainer and Windows launcher.",
+   "licence": "GPL-3.0-or-later; third-party components",
+   "page": "https://github.com/d8ahazard/ProjectMandy",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "scarlett-launcher",
+   "name": "Scarlett Launcher",
+   "author": "JAlquezar",
+   "category": "launchers",
+   "summary": "Open-source Windows (.NET 8) launcher for GTA VI PC ports with SHA-256 mod management, INI/HDR editors, PortWatch radar, and an evolving co-op server browser (actively developed ea",
+   "licence": "Apache-2.0",
+   "page": "https://github.com/JAlquezar/ScarlettLauncher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "spectrelaunchervi",
+   "name": "SpectreLauncherVI",
+   "author": "SpectreHertz",
+   "category": "launchers",
+   "summary": "",
+   "licence": "",
+   "page": "https://github.com/SpectreHertz/SpectreLauncherVI",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "tz-vi-launcher",
+   "name": "TZ-VI-Launcher",
+   "author": "Okaf6",
+   "category": "launchers",
+   "summary": "Pick a PortWatch-tested build, install it and launch it from one window.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Okaf6/TZ-VI-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "benflex1-vi-launcher",
+   "name": "VI Launcher",
+   "author": "Benflex1",
+   "category": "launchers",
+   "summary": "A modern, open-source Linux launcher and runtime manager with graphics recommendations, isolated saves, live performance monitoring and optional sandboxing.",
+   "licence": "MPL-2.0",
+   "page": "https://github.com/Benflex1/VI-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "vi-launcher",
+   "name": "VI-AIO",
+   "author": "elaaabozak",
+   "category": "launchers",
+   "summary": "An all-in-one GTA VI PC launcher featuring VI-SP and VI-MP. One click, automatic updates, benchmarking and multiplayer connectivity.",
+   "licence": "GPL-3.0 license",
+   "page": "https://github.com/elaaabozak/VI-AIO",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "viceasl",
+   "name": "ViceASL",
+   "author": "PEVsufferer",
+   "category": "launchers",
+   "summary": "ASL loader",
+   "licence": "GPL v3.0",
+   "page": "https://github.com/PEVsufferer/ViceASI",
+   "why_not": "an ASI loader; Mangrove loads the mods folder itself"
+  },
+  {
+   "id": "vicemods6-app",
+   "name": "vicemods6-app",
+   "author": "figa-0",
+   "category": "launchers",
+   "summary": "Mod manager: browse, install and update mods, with profiles.",
+   "licence": "",
+   "page": "https://github.com/figa-0/vicemods6-app",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "victory-launcher",
+   "name": "VIctory-Launcher",
+   "author": "DismalWraps",
+   "category": "launchers",
+   "summary": "Download, build and launch VIctory forks, and see the fps each one gets.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/DismalWraps/VIctory-Launcher",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "xuma-launcher",
+   "name": "Xuma Launcher",
+   "author": "contatoluisgibelli-star",
+   "category": "launchers",
+   "summary": "Modern Steam style launcher + larp-xuma Engine (NVIDIA & AMD) + In-Game Menu Mod (F4) + Xbox Multi-Account",
+   "licence": "",
+   "page": "https://github.com/contatoluisgibelli-star/GTA6-XUMA",
+   "why_not": "another launcher"
+  },
+  {
+   "id": "grand-theft-menu-gtm",
+   "name": "Grand Theft Menu [GTM]",
+   "author": "APOTHEKKER",
+   "category": "menus",
+   "summary": "its a simple mod menu with a lot of features and every day more are coming",
+   "licence": "",
+   "page": "https://github.com/APOTHEKKER/GrandTheftMenu",
+   "install": {
+    "kind": "zip",
+    "version": "v0.8.0",
+    "files": [
+     {
+      "name": "GTM_v0.8.0_PC-XBOX.zip",
+      "url": "https://github.com/APOTHEKKER/GrandTheftMenu/releases/download/v0.8.0/GTM_v0.8.0_PC-XBOX.zip",
+      "size": 19158692,
+      "sha256": "ceb69dbb7129cc21da080f338922b4d4da518f760864c04dc46c17eab7ae056a"
+     }
+    ]
+   }
+  },
+  {
+   "id": "karma-control",
+   "name": "Karma Control",
+   "author": "fartcannon420",
+   "category": "menus",
+   "summary": "Karma Control lets you see your karma/sanity level and edit it directly from the VISE menu.",
+   "licence": "MIT",
+   "page": "https://github.com/fartcannon420/karma-control",
+   "install": {
+    "kind": "zip",
+    "version": "v1.0.0",
+    "files": [
+     {
+      "name": "KarmaControl-1.0.0.zip",
+      "url": "https://github.com/fartcannon420/karma-control/releases/download/v1.0.0/KarmaControl-1.0.0.zip",
+      "size": 115687,
+      "sha256": "1a64d1c35468dab3816446a8d3221a0aab5356aecd1fd527f61b8efab284e8e0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "kerosene",
+   "name": "Kerosene",
+   "author": "ACDevkit",
+   "category": "menus",
+   "summary": "Story-mode mod menu for VIctory, foxhound, Darner, larp and more.",
+   "licence": "",
+   "page": "https://github.com/ACDevkit/Kerosene",
+   "install": {
+    "kind": "zip",
+    "version": "v0.11.0-alpha",
+    "files": [
+     {
+      "name": "Kerosene-0.11.0-alpha-larp.zip",
+      "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.11.0-alpha/Kerosene-0.11.0-alpha-larp.zip",
+      "size": 5883760,
+      "sha256": "62445e2197a55662655d963144290cd380a122e01d7e3689a072107523ceb257"
+     }
+    ]
+   }
+  },
+  {
+   "id": "larp-trainer",
+   "name": "larp-trainer",
+   "author": "Yoshi-233",
+   "category": "menus",
+   "summary": "Bilingual Windows trainer for LARP story mode. Includes money and collectible tools, teleportation, 56 story actions and menu shortcuts, four keyboard/controller favourites, and op",
+   "licence": "",
+   "page": "https://github.com/Yoshi-233/larp-trainer",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "menyoo-dx12",
+   "name": "menyoo-dx12",
+   "author": "joeplenty",
+   "category": "menus",
+   "summary": "Universal pure-Rust DirectX 12 trainer, overlay & P2P Co-Op mod menu with 807 portrait cards, Apex Customs, Object Spooner, 7 languages, and zero-overhead HUD.",
+   "licence": "MIT (SDK & Scripts) / Freeware",
+   "page": "https://github.com/joeplenty/menyoo-dx12",
+   "why_not": "installed from the Menyoo tab"
+  },
+  {
+   "id": "palmline",
+   "name": "Palmline",
+   "author": "Raxu14",
+   "category": "menus",
+   "summary": "In-game mod menu with 13 tabs: player, weapons, vehicles, people, world, police, teleport, money, story and camera options, with search, favourites, hotkeys, three profiles and 5 l",
+   "licence": "GPL -3.0",
+   "page": "https://github.com/Raxu14/palmline",
+   "install": {
+    "kind": "files",
+    "version": "v0.2.1",
+    "files": [
+     {
+      "name": "palmline.dll",
+      "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline.dll",
+      "size": 322560,
+      "sha256": "fbcd5ce3f17b7bc91a5be55fccdf84324e336f1c7ff827b2b3274103f60361d8"
+     },
+     {
+      "name": "palmline_core.dll",
+      "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline_core.dll",
+      "size": 2780672,
+      "sha256": "8fa6fd198605743bfe98bd1e7b8dfbad4510aee6b7da309d6375317ca914f1f9"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vimenu",
+   "name": "VImenu",
+   "author": "PEVsufferer",
+   "category": "menus",
+   "summary": "All-in-one mod menu",
+   "licence": "GPL v3.0",
+   "page": "https://github.com/PEVsufferer/VImenu",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "VImenu-v1.1.0-win64.zip",
+      "url": "https://github.com/PEVsufferer/VImenu/releases/download/v1.1.0/VImenu-v1.1.0-win64.zip",
+      "size": 595029,
+      "sha256": "56b82edab4f63a9b2bc170055aa02bf35105364151a8d93f576173d801f2abbe"
+     }
+    ]
+   }
+  },
+  {
+   "id": "worldsmith-trainer-vi",
+   "name": "WorldSmith Trainer VI",
+   "author": "WorldSmithVI",
+   "category": "menus",
+   "summary": "One-DLL single-player trainer, press F8: a menu that reads the room, built on the game's own commands. First person, real car ownership, bodyguards that fight, wanted + heat cleari",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://gitlab.com/WorldSmithVI/WorldSmithTrainerVI",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "worldsmith-prone-firing",
+   "name": "worldsmith-prone-firing",
+   "author": "Zyder99",
+   "category": "menus",
+   "summary": "",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Zyder99/worldsmith-prone-firing",
+   "install": {
+    "kind": "zip",
+    "version": "v2026.12.09",
+    "files": [
+     {
+      "name": "worldsmith-prone-firing.zip",
+      "url": "https://github.com/Zyder99/worldsmith-prone-firing/releases/download/v2026.12.09/worldsmith-prone-firing.zip",
+      "size": 1479881,
+      "sha256": "b4fbe56f61cd537b194056c7458bf99bece5c305a5ef47d2fed3f887a98f2b5f"
+     }
+    ]
+   }
+  },
+  {
+   "id": "4-players-co-op",
+   "name": "4 Players Co-op",
+   "author": "vyksav",
+   "category": "multiplayer",
+   "summary": "Play GTA VI Story Mode with up to 4 players through shared-screen co-op, featuring dynamic camera, independent combat, customizable HUD, and configurable team gameplay. Supports lo",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/vyksav/4PlayersCoop",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "4PlayersCoop-v1.1.0-Windows-x64.zip",
+      "url": "https://github.com/vyksav/4PlayersCoop/releases/download/v1.1.0/4PlayersCoop-v1.1.0-Windows-x64.zip",
+      "size": 8591389,
+      "sha256": "d0de64e46e6bf94604fb63b93d0cbfb317afed0f3459c5cfbc023a9eb6982220"
+     }
+    ]
+   }
+  },
+  {
+   "id": "americasm",
+   "name": "AmericasM",
+   "author": "Vonsek",
+   "category": "multiplayer",
+   "summary": "Open-source multiplayer framework for GTA VI, written in Rust. Dedicated servers, synchronized gameplay, proximity voice chat, custom scripting and FiveM resource compatibility.",
+   "licence": "AGPL-3.0-or-later",
+   "page": "https://github.com/Vonsek/AmericasM",
+   "why_not": "its release has nothing Mangrove can install: see its page"
+  },
+  {
+   "id": "brokestar-mp",
+   "name": "Brokestar MP",
+   "author": "napalen0",
+   "category": "multiplayer",
+   "summary": "A multiplayer platform for GTA VI on PC with synchronized players and vehicles, proximity voice chat, community servers, Lua scripting and a dedicated launcher powered by VODKA.",
+   "licence": "GPL-3.0-or-later (Launcher)",
+   "page": "https://github.com/napalen0/brokestar-launcher",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "gottwoapples",
+   "name": "GotTwoApples",
+   "author": "TideOPL",
+   "category": "multiplayer",
+   "summary": "Open-source DX12 trainer menu and free-roam co-op multiplayer mod for LarpCity with radio, traffic, ped, model, movement, wanted, and weapon sync — no player cap.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/TideOPL/GotTwoApples",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "GotTwoApples-1.1.0.zip",
+      "url": "https://github.com/TideOPL/GotTwoApples/releases/download/v1.1.0/GotTwoApples-1.1.0.zip",
+      "size": 22228526,
+      "sha256": "3c94bfc5f2d333d558c9a5db38726368072697e5647c90345cbd5419cb2b2ba4"
+     }
+    ]
+   }
+  },
+  {
+   "id": "grass",
+   "name": "Grass",
+   "author": "grass-mp",
+   "category": "multiplayer",
+   "summary": "Grass is an independent, open-source multiplayer framework for GTA, built in Rust to enable custom dedicated servers, community-created game modes, and large-scale multiplayer expe",
+   "licence": "AGPL -3.0",
+   "page": "https://github.com/grass-mp/grass",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "kerosene-multiplayer",
+   "name": "Kerosene-multiplayer",
+   "author": "Satanas1275",
+   "category": "multiplayer",
+   "summary": "Free-roam co-op on ViceHook: players in a lobby see each other.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Satanas1275/Kerosene-multiplayer",
+   "install": {
+    "kind": "zip",
+    "version": "1.1.0",
+    "files": [
+     {
+      "name": "kerosene-multiplayer-1.1.0.zip",
+      "url": "https://github.com/Satanas1275/Kerosene-multiplayer/releases/download/1.1.0/kerosene-multiplayer-1.1.0.zip",
+      "size": 407549,
+      "sha256": "4bc818c36583aa96376135e693d22220f07336d7f951e1260f77fa61d513f207"
+     }
+    ]
+   }
+  },
+  {
+   "id": "revivedmp",
+   "name": "ReVIvedMP",
+   "author": "ReVIvedMP",
+   "category": "multiplayer",
+   "summary": "GTA 6 Online Platform",
+   "licence": "GPL - 3.0",
+   "page": "https://github.com/ReVIvedMP/ReVIved-MP",
+   "install": {
+    "kind": "zip",
+    "version": "v0.1.23",
+    "files": [
+     {
+      "name": "ReVIved-0.1.23-Multiplayer-Windows.zip",
+      "url": "https://github.com/ReVIvedMP/ReVIved-MP/releases/download/v0.1.23/ReVIved-0.1.23-Multiplayer-Windows.zip",
+      "size": 8482298,
+      "sha256": "d49053f8e7eac317eaea8f56f094cce8887cef136cdc54cbbeb803ef4cb3514c"
+     }
+    ]
+   }
+  },
+  {
+   "id": "scarlett-server",
+   "name": "Scarlett Server",
+   "author": "JAlquezar",
+   "category": "multiplayer",
+   "summary": "1-file portable Windows (.NET 8) server host for GTA VI PC co-op with authoritative anti-tamper economy, 3D bot simulator, remote Web Admin & Master Directory sync.",
+   "licence": "Apache-2.0",
+   "page": "https://github.com/JAlquezar/ScarlettServer",
+   "why_not": "its release has nothing Mangrove can install: see its page"
+  },
+  {
+   "id": "sixm",
+   "name": "SixM",
+   "author": "CodingRule",
+   "category": "multiplayer",
+   "summary": "SixM is an open-source multiplayer and modding framework for GTA VI, inspired by the developer experience of FiveM. It aims to enable custom servers, community-driven game modes, a",
+   "licence": "MIT",
+   "page": "https://github.com/CodingRule/SixM",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "vi-mp-vi-mp",
+   "name": "VI-MP",
+   "author": "elaaabozak",
+   "category": "multiplayer",
+   "summary": "VI-MP - Online Multiplayer",
+   "licence": "GPL-3.0 license",
+   "page": "https://github.com/elaaabozak/VI-MP",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "vi-mp",
+   "name": "VI:MP",
+   "author": "bcortezf",
+   "category": "multiplayer",
+   "summary": "Multiplayer Mod compatible with CFX.re schema (FiveM/SixM)",
+   "licence": "MIT",
+   "page": "https://github.com/bcortezf/VI-MP",
+   "install": {
+    "kind": "zip",
+    "version": "v0.2.8",
+    "files": [
+     {
+      "name": "VI-MP-v0.2.8-windows-x64.zip",
+      "url": "https://github.com/bcortezf/VI-MP/releases/download/v0.2.8/VI-MP-v0.2.8-windows-x64.zip",
+      "size": 5221938,
+      "sha256": "6cda25cd9446c5cd06d0c3a520908361d3e956a0392af890fe2176358e822f74"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vimp",
+   "name": "VIMP",
+   "author": "Geckomacabre",
+   "category": "multiplayer",
+   "summary": "Multiplayer for GTA VI on PC, in the style of FiveM",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/Geckomacabre/vimp",
+   "install": {
+    "kind": "zip",
+    "version": "v2026.12.09-c",
+    "files": [
+     {
+      "name": "pack-larp-d3d12.zip",
+      "url": "https://github.com/Geckomacabre/vimp/releases/download/v2026.12.09-c/pack-larp-d3d12.zip",
+      "size": 4582094,
+      "sha256": "945c1b0d62c0aabe6f9848f3f404753f4983675fcad3947e4fa01cd022eb41b6"
+     }
+    ]
+   }
+  },
+  {
+   "id": "after-hours-save-editor",
+   "name": "After Hours Save Lab",
+   "author": "Luckyyx02",
+   "category": "other",
+   "summary": "Edit money, stats, wardrobe and garage in your saves, exported as a new ZIP",
+   "licence": "",
+   "page": "https://github.com/Luckyyx02/After-Hours-Save-Editor",
+   "install": {
+    "kind": "zip",
+    "version": "release",
+    "files": [
+     {
+      "name": "After-Hours-Save-Lab-release.zip",
+      "url": "https://github.com/Luckyyx02/After-Hours-Save-Editor/releases/download/release/After-Hours-Save-Lab-release.zip",
+      "size": 36936363,
+      "sha256": "5b9bd91293a19b1b24ca4f5fa105f0d170c8d74f2602395e0d447c08bac1a1f5"
+     }
+    ]
+   }
+  },
+  {
+   "id": "fp-drivecam",
+   "name": "fp-drivecam",
+   "author": "reqlay",
+   "category": "other",
+   "summary": "",
+   "licence": "MIT",
+   "page": "https://github.com/reqlay/fp-drivecam",
+   "install": {
+    "kind": "files",
+    "version": "v0.5.2",
+    "files": [
+     {
+      "name": "fp_drivecam.dll",
+      "url": "https://github.com/reqlay/fp-drivecam/releases/download/v0.5.2/fp_drivecam.dll",
+      "size": 300544,
+      "sha256": "50e47cd47e99230c40dcb776ec35d16d6284a5a2ceeb2f84ed2e5e128d74046d"
+     }
+    ]
+   }
+  },
+  {
+   "id": "gamesub-overlay",
+   "name": "GameSub Overlay",
+   "author": "jimokulou2-ops",
+   "category": "other",
+   "summary": "In-game enhanced subtitle features: podcasts, police radio music, NPC subtitle completion,",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/jimokulou2-ops/gamesub-overlay",
+   "install": {
+    "kind": "zip",
+    "version": "v0.2.2",
+    "files": [
+     {
+      "name": "GameSubOverlay-0.2.2-win64.zip",
+      "url": "https://github.com/jimokulou2-ops/gamesub-overlay/releases/download/v0.2.2/GameSubOverlay-0.2.2-win64.zip",
+      "size": 187402677,
+      "sha256": "d6ae9733b1e48112ba6cefed12b33748e722ad22ddacc1d02d1b42de516b5b4b"
+     }
+    ]
+   }
+  },
+  {
+   "id": "gta-6-save-to-anything",
+   "name": "GTA 6 Save to Anything",
+   "author": "Noamb15",
+   "category": "other",
+   "summary": "Move your GTA VI story saves between PS5, Xbox Series X|S (beta) and 15 PC emulators, or from one emulator to another. One free, open-source Windows app. Sending saves to a real Xb",
+   "licence": "MIT",
+   "page": "https://github.com/Noamb15/gta6-ps5-to-victory",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "gta-vi-achievements",
+   "name": "GTA VI Achievements",
+   "author": "Sumo1433",
+   "category": "other",
+   "summary": "Unlock notifications with a sound, an F11 progress list and the game's own 100% checklist for the GTA VI PC ports. Three themes, settings in the game, everything in one DLL.",
+   "licence": "MIT",
+   "page": "https://github.com/Sumo1433/SumoNoir-Achievements",
+   "install": {
+    "kind": "files",
+    "version": "v3.1.1",
+    "files": [
+     {
+      "name": "Achievements.dll",
+      "url": "https://github.com/Sumo1433/SumoNoir-Achievements/releases/download/v3.1.1/Achievements.dll",
+      "size": 2529792,
+      "sha256": "ea5b36c716af125cf62c2328c4dce7a9b8b65ffb90ebd865756828fbf2a51958"
+     }
+    ]
+   }
+  },
+  {
+   "id": "gta-vi-spotify-radio",
+   "name": "GTA VI Spotify Radio",
+   "author": "c4k3ss",
+   "category": "other",
+   "summary": "A Spotify station on the radio wheel that plays your music through the game's own audio.",
+   "licence": "MIT",
+   "page": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
+   "install": {
+    "kind": "files",
+    "version": "v0.3.1",
+    "files": [
+     {
+      "name": "vi_radio.asi",
+      "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.1/vi_radio.asi",
+      "size": 699392,
+      "sha256": "1c8969abb3a1ef08da22320d33a4e056bec09a5c155efa9c75f58e0d8f872732"
+     }
+    ]
+   }
+  },
+  {
+   "id": "imz-map-editor",
+   "name": "IMZ Map Editor",
+   "author": "TheImZguy",
+   "category": "other",
+   "summary": "Place props, vehicles and peds anywhere in the world with a free camera, move them by mouse, keys or controller, and save maps that load on startup.",
+   "licence": "MIT",
+   "page": "https://github.com/TheImZguy/IMZMapEditor",
+   "install": {
+    "kind": "zip",
+    "version": "v1.0.2",
+    "files": [
+     {
+      "name": "IMZMapEditor-v1.0.2.zip",
+      "url": "https://github.com/TheImZguy/IMZMapEditor/releases/download/v1.0.2/IMZMapEditor-v1.0.2.zip",
+      "size": 530461,
+      "sha256": "af7c5bb0e35dcda178db5151721158d3e5fc57b175d43af65a232249b40fffca"
+     }
+    ]
+   }
+  },
+  {
+   "id": "insidefm",
+   "name": "insideFM",
+   "author": "JoJohanse",
+   "category": "other",
+   "summary": "Real-time Chinese/English subtitles over GTA VI: radio lyrics, street conversations and police dispatch, matched from the audio your PC is already playing. Nothing is injected into",
+   "licence": "MIT",
+   "page": "https://github.com/JoJohanse/insideFM-local-zh",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "larp-ffb-mod",
+   "name": "Larp FFB mod",
+   "author": "gorys4121",
+   "category": "other",
+   "summary": "Larp FFB mod, like name suggests brings force feedback to gta 6",
+   "licence": "",
+   "page": "https://github.com/gorys4121/Larp-FFB-mod",
+   "install": {
+    "kind": "zip",
+    "version": "1.0.0",
+    "files": [
+     {
+      "name": "WheelFFB-v1.0.0.zip",
+      "url": "https://github.com/gorys4121/Larp-FFB-mod/releases/download/1.0.0/WheelFFB-v1.0.0.zip",
+      "size": 112117,
+      "sha256": "2ae8b8f77bc10a76c6f568d809a9e973859482c6d59145dddd899df4ceae8855"
+     }
+    ]
+   }
+  },
+  {
+   "id": "larp-turkce",
+   "name": "Larp-Turkce",
+   "author": "OpenTurkishLarp",
+   "category": "other",
+   "summary": "GTA VI'nin Xbox Series sürümünü Windows'ta çalıştıran açık kaynak proje için Türkçe paket / Turkish package for larp",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/OpenTurkishLarp/larp-turkce",
+   "why_not": "another build of the port, not a mod"
+  },
+  {
+   "id": "leonida-interactive-map-overlay",
+   "name": "Leonida Interactive Map Overlay",
+   "author": "SuperReshui",
+   "category": "other",
+   "summary": "In-game GTA VI interactive collectibles & POI map overlay (Native Map projection + Standalone map/minimap) combining MapGenie EN & Gamersky ZH (~8,900 markers), EN/ZH UI, search & ",
+   "licence": "MIT",
+   "page": "https://github.com/SuperReshui/LeonidaInteractiveMap",
+   "install": {
+    "kind": "zip",
+    "version": "v1.0.0",
+    "files": [
+     {
+      "name": "LeonidaInteractiveMap-v1.0.0-NativeOverlay.zip",
+      "url": "https://github.com/SuperReshui/LeonidaInteractiveMap/releases/download/v1.0.0/LeonidaInteractiveMap-v1.0.0-NativeOverlay.zip",
+      "size": 1551354,
+      "sha256": "6245d97a78a45e1443319159987bfe6466c6ea07271b3bb8eb219e20f92d1d2e"
+     }
+    ]
+   }
+  },
+  {
+   "id": "leonidacord",
+   "name": "LeonidaCord",
+   "author": "itzdaimy",
+   "category": "other",
+   "summary": "Discord presence for GTA VI PC",
+   "licence": "MIT",
+   "page": "https://github.com/itzdaimy/LeonidaCord",
+   "why_not": "it has its own installer: get it from its page"
+  },
+  {
+   "id": "lightbar",
+   "name": "lightbar",
+   "author": "keiranross",
+   "category": "other",
+   "summary": "Emergency lights and siren in stages for GTA VI.",
+   "licence": "GPL 3.0",
+   "page": "https://github.com/keiranross/lightbar",
+   "why_not": "its release has nothing Mangrove can install: see its page"
+  },
+  {
+   "id": "local-achievements",
+   "name": "Local Achievements",
+   "author": "Kindeeer",
+   "category": "other",
+   "summary": "Achievements for GTA VI on PC, kept on your PC only: unlock notices in 6 styles, a full list on F7 or the pad's button, settings in the game and 13 languages. No account, no networ",
+   "licence": "GPL-3.0-or-later",
+   "page": "https://github.com/Kindeeer/local-achievements",
+   "install": {
+    "kind": "zip",
+    "version": "v2.0.0",
+    "files": [
+     {
+      "name": "local-achievements-2.0.0.zip",
+      "url": "https://github.com/Kindeeer/local-achievements/releases/download/v2.0.0/local-achievements-2.0.0.zip",
+      "size": 2785367,
+      "sha256": "56db514bfd7a12169dae2b186b8ffdbc205262be3af5aa3da76d97d49d40720a"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mandy-love-total-voice-replacement",
+   "name": "Mandy Love: Total Voice Replacement",
+   "author": "JoJohanse",
+   "category": "other",
+   "summary": "Replaces Lucia's voice with Mandy's in GTA VI (Xbox 1.0.2.1): every line keeps its original words, timing and lip-sync, only the timbre changes. Includes the model swap and a one-c",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/JoJohanse/mandy-total-replace",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "manual-6",
+   "name": "Manual-6",
+   "author": "jackonick",
+   "category": "other",
+   "summary": "Semi-realistic manual gearbox you shift with a controller.",
+   "licence": "",
+   "page": "https://github.com/jackonick/Manual-6",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "meritline",
+   "name": "Meritline",
+   "author": "iamdopamine",
+   "category": "other",
+   "summary": "Console-style achievement pop-ups and tracking on PC, controller-ready.",
+   "licence": "NOASSERTION",
+   "page": "https://github.com/iamdopamine/Meritline",
+   "why_not": "no download on its release page"
+  },
+  {
+   "id": "ringtone6",
+   "name": "Ringtone6",
+   "author": "itzdaimy",
+   "category": "other",
+   "summary": "GTA VI / 6 Ringtone changer",
+   "licence": "MIT",
+   "page": "https://github.com/itzdaimy/Ringtone6",
+   "install": {
+    "kind": "zip",
+    "version": "v0.1.0",
+    "files": [
+     {
+      "name": "Ringtone6-win-x64.zip",
+      "url": "https://github.com/itzdaimy/Ringtone6/releases/download/v0.1.0/Ringtone6-win-x64.zip",
+      "size": 766538,
+      "sha256": "3b955136083ec5ce354f482446edcfdc74e722ff902110f3a2d381810f68b4e9"
+     }
+    ]
+   }
+  },
+  {
+   "id": "simple-camera",
+   "name": "Simple Camera",
+   "author": "crxhvrd",
+   "category": "other",
+   "summary": "Simple Camera is a screenshot/video capture tool - IGCS Depth Of Field & Camera Keyframe Animation Editor",
+   "licence": "MIT",
+   "page": "https://github.com/crxhvrd/simplecameraVI",
+   "install": {
+    "kind": "zip",
+    "version": "v0.5.0",
+    "files": [
+     {
+      "name": "SimpleCamera_0.5.0.zip",
+      "url": "https://github.com/crxhvrd/simplecameraVI/releases/download/v0.5.0/SimpleCamera_0.5.0.zip",
+      "size": 864727,
+      "sha256": "18eaadcbe21b9b7bba0008102ed54c0ed9eb5c6da4ffe8d2b4a00649e5862eeb"
+     }
+    ]
+   }
+  },
+  {
+   "id": "spotify-radio-kerosene",
+   "name": "Spotify Radio",
+   "author": "Yannam-Builds",
+   "category": "other",
+   "summary": "Kerosene addon: your PC's music plays in your car when the radio is off",
+   "licence": "MIT",
+   "page": "https://github.com/Yannam-Builds/spotify-radio-kerosene",
+   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+  },
+  {
+   "id": "vicecam",
+   "name": "ViceCam",
+   "author": "PEVsufferer",
+   "category": "other",
+   "summary": "FreeCam+teleport mod",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/PEVsufferer/ViceCam",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "ViceCam-v1.1.0-win64.zip",
+      "url": "https://github.com/PEVsufferer/ViceCam/releases/download/v1.1.0/ViceCam-v1.1.0-win64.zip",
+      "size": 556765,
+      "sha256": "0e02ff9475f79a728328038aba61d53d49a5e004f0c9b384136485433b63d652"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vicecrash",
+   "name": "ViceCrash",
+   "author": "PEVsufferer",
+   "category": "other",
+   "summary": "Lightweight open-source DirectX 12 crash handler and telemetry logger (.asi) for capturing exception contexts, register states, and fault diagnostics when running GTA VI on PC.",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/PEVsufferer/ViceCrash",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "ViceCrash-v1.1.0-win64.zip",
+      "url": "https://github.com/PEVsufferer/ViceCrash/releases/download/v1.1.0/ViceCrash-v1.1.0-win64.zip",
+      "size": 626213,
+      "sha256": "d1798bd70f23d4de9b989d6bf7df9778d16c10684fc3b2d12a00107c3ae25e80"
+     }
+    ]
+   }
+  },
+  {
+   "id": "vicemon",
+   "name": "ViceMon",
+   "author": "PEVsufferer",
+   "category": "other",
+   "summary": "Ultra-lightweight in-process DX12 performance overlay and FrameView-compatible CSV benchmarker.",
+   "licence": "GPL v3.0",
+   "page": "https://github.com/PEVsufferer/ViceMon",
+   "install": {
+    "kind": "zip",
+    "version": "v1.1.0",
+    "files": [
+     {
+      "name": "ViceMon-v1.1.0-win64.zip",
+      "url": "https://github.com/PEVsufferer/ViceMon/releases/download/v1.1.0/ViceMon-v1.1.0-win64.zip",
+      "size": 496148,
+      "sha256": "bd2802b2c6d72ed215ddce983c8f14717ee838143564267df313eec20ad77525"
+     }
+    ]
+   }
+  },
+  {
+   "id": "victory-mods",
+   "name": "victory-mods",
+   "author": "Villain-GH",
+   "category": "other",
+   "summary": "First person, a reactive driving camera, a speedometer and a clutch.",
+   "licence": "",
+   "page": "https://github.com/Villain-GH/victory-mods",
+   "install": {
+    "kind": "zip",
+    "version": "v0.4.1",
+    "files": [
+     {
+      "name": "victory-mods-v0.4.1.zip",
+      "url": "https://github.com/Villain-GH/victory-mods/releases/download/v0.4.1/victory-mods-v0.4.1.zip",
+      "size": 676086,
+      "sha256": "70e24382cb67d4eaa46eab8e66905544671ed2c02fc2f8b82171f7131a36f22a"
+     }
+    ]
+   }
+  },
+  {
+   "id": "xbox-save-sync",
+   "name": "Xbox Save Sync",
+   "author": "lukemarshburn",
+   "category": "other",
+   "summary": "Plays your Xbox save on PC and sends it back: pulls your Xbox cloud save into any larp / VIctory fork, waits in the tray while you play, and pushes your progress back when the game",
+   "licence": "GPL-3.0",
+   "page": "https://github.com/lukemarshburn/xbox-save-sync",
+   "why_not": "it has its own installer: get it from its page"
+  }
+ ]
+}

@@ -1,0 +1,4166 @@
+# Mangrove: Türkçe. Pairs of lines: the English text, then its translation; "\n" is a line break.
+# Machine-drafted; corrections welcome.
+
+Saves folder
+Kayıt klasörü
+
+Open log
+Günlüğü aç
+
+Game folder
+Oyun klasörü
+
+Package folder
+Paket klasörü
+
+My library
+Kitaplığım
+
+Shortcuts
+Kısayollar
+
+STOP
+DURDUR
+
+CHOOSE A FOLDER
+KLASÖR SEÇ
+
+Controls
+Kontroller
+
+KEYBOARD & MOUSE
+KLAVYE VE FARE
+
+CONTROLLER
+KONTROLCÜ
+
+Save
+Kaydet
+
+Cancel
+İptal
+
+Reset to defaults
+Varsayılanlara dön
+
+Mouse
+Fare
+
+Sensitivity
+Hassasiyet
+
+Invert up and down
+Yukarı ve aşağıyı ters çevir
+
+Invert the mouse wheel
+Fare tekerleğini ters çevir
+
+Driving
+Sürüş
+
+Keyboard driving: move forward and back are gas and brake at the wheel
+Klavyeyle sürüş: ileri ve geri, direksiyonda gaz ve fren olur
+
+The vehicle camera turns back behind the vehicle by itself
+Araç kamerası kendiliğinden aracın arkasına döner
+
+Keys
+Tuşlar
+
+Click a key, then press the new key or mouse button. Right-click puts back larp's default.
+Bir tuşa tıkla, sonra yeni tuşa veya fare düğmesine bas. Sağ tık larp'ın varsayılanını geri getirir.
+
+Mangrove saves these to controls.ini next to options.ini, and larp reads it when the game starts. Older larp builds don't read it. Newer builds also let you edit it in the game under F10 > Controls.
+options.ini'nin yanındaki controls.ini'ye kaydedilir ve oyun başlarken okunur. Eski larp sürümleri onu okumaz; yenileri onu oyunda F10 > Controls altında da düzenler.
+
+PRESS A KEY…
+BİR TUŞA BAS…
+
+NOT SET
+ATANMADI
+
+Input
+Giriş
+
+AUTO
+OTOMATİK
+
+CONTROLLER ONLY
+YALNIZCA KONTROLCÜ
+
+Auto uses whatever you touched last. A controller wins while you use it, and the keyboard and mouse take over once it has been idle for a moment. Keyboard & mouse keeps your keys working with a pad plugged in. Controller ignores the keyboard and mouse.
+Otomatik: kullanılan kontrolcü önceliklidir, bir süre boşta kalınca klavye ve fare devralır. Klavye ve fare, bir gamepad takılıyken de tuşlarını çalışır tutar; Yalnızca kontrolcü klavyeyi ve fareyi yok sayar.
+
+Button prompts
+Düğme simgeleri
+
+KEYBOARD
+KLAVYE
+
+Which buttons the game shows. Auto shows keys without a pad, PlayStation buttons with a DualSense or DualShock 4, and Xbox buttons otherwise.
+Oyunun hangi düğmeleri gösterdiği. Otomatik, gamepad yokken tuşları, DualSense veya DualShock 4 ile PlayStation düğmelerini, diğer durumlarda Xbox düğmelerini gösterir.
+
+Adaptive triggers
+Uyarlanabilir tetikler
+
+Trigger rumble: the game's rumble also in the triggers
+Tetik titreşimi: oyunun titreşimi tetiklerde de
+
+Light bar
+Işık çubuğu
+
+GAME
+OYUN
+
+RED
+KIRMIZI
+
+AMBER
+KEHRİBAR
+
+PINK
+PEMBE
+
+WHITE
+BEYAZ
+
+CUSTOM…
+ÖZEL…
+
+Gamepads
+Gamepad'ler
+
+Xbox pads, plus DualShock 4 and DualSense pads over USB or Bluetooth, work without any setup. Close Steam and DS4Windows before you play, because they hide the pad from larp.
+Xbox gamepad'leri ile USB veya Bluetooth üzerinden DualShock 4 ve DualSense hiçbir ayar gerekmeden çalışır. Oynamadan önce Steam'i ve DS4Windows'u kapat: gamepad'i larp'tan gizlerler.
+
+These are handed to larp when the game starts. Builds without these switches ignore them.
+Bunlar oyun başlarken larp'a iletilir. Bu ayarları olmayan sürümler onları yok sayar.
+
+Couldn't save the controls.
+Kontroller kaydedilemedi.
+
+Move forward / Gas
+İleri / Gaz
+
+Move back / Brake
+Geri / Fren
+
+Move left / Steer left
+Sola / Sola dön
+
+Move right / Steer right
+Sağa / Sağa dön
+
+Sprint (A)
+Koş (A)
+
+Jump (X)
+Zıpla (X)
+
+Melee (X)
+Yakın dövüş (X)
+
+Handbrake
+El freni
+
+Reload (B)
+Şarjör değiştir (B)
+
+Enter / leave vehicle (Y)
+Araca bin / araçtan in (Y)
+
+Interact (D-pad right)
+Etkileşim (yön tuşu sağ)
+
+Weapon wheel (LB)
+Silah çarkı (LB)
+
+Cover (RB)
+Siper (RB)
+
+Crouch (left stick)
+Eğil (sol çubuk)
+
+Look behind (right stick)
+Arkaya bak (sağ çubuk)
+
+Focus / special (both sticks)
+Odak / özel (iki çubuk)
+
+Aim / brake (LT)
+Nişan al / fren (LT)
+
+Shoot / gas (RT)
+Ateş et / gaz (RT)
+
+Camera view (View)
+Kamera görünümü (View)
+
+Pause menu (Menu)
+Duraklatma menüsü (Menu)
+
+Pause
+Duraklat
+
+Map
+Harita
+
+Confirm (A)
+Onayla (A)
+
+Back (B)
+Geri (B)
+
+D-pad up / phone
+Yön tuşu yukarı / telefon
+
+D-pad down
+Yön tuşu aşağı
+
+D-pad left
+Yön tuşu sol
+
+D-pad right
+Yön tuşu sağ
+
+The graphics card stopped responding (DXGI device removed, hung or reset).
+Ekran kartı yanıt vermeyi bıraktı (DXGI aygıtı kaldırıldı, takıldı veya sıfırlandı).
+
+NVIDIA: the driver's shader heap for larp.exe is usually too small. In an administrator PowerShell run bin\larp.exe nv-profile --mb 2048 (1024 on 8 GB cards), if your larp build has it, or set it with NVIDIA Profile Inspector. Turn on Resizable BAR and hardware-accelerated GPU scheduling.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: sürücünün larp.exe için gölgelendirici yığını genelde çok küçüktür. Yönetici PowerShell'de bin\larp.exe nv-profile --mb 2048 çalıştır (8 GB kartlarda 1024), larp sürümünde varsa; yoksa NVIDIA Profile Inspector ile ayarla. Resizable BAR'ı ve donanım hızlandırmalı GPU zamanlamasını aç.\nAMD veya az video belleği: Series S olarak oyna, akış bütçesini 2500 MB yap ve gölgelendirici önbelleğini bir kez temizle.
+
+Access violation: the game or a driver read memory it may not.
+Erişim ihlali: oyun veya bir sürücü okumaması gereken belleği okudu.
+
+Update larp (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new build. On AMD RX 9000 cards this was a driver compiler crash fixed in newer larp builds. Remove mods from mods\ to rule them out.
+larp'ı güncelle (Ayarlar > Güncellemeler > Şimdi denetle), sonra gölgelendirici önbelleğini temizle (Ayarlar > Oyun), böylece yeni sürüm gölgelendiricileri yeniden üretir. AMD RX 9000 kartlarda bu, yeni larp sürümlerinde düzeltilen bir sürücü derleyici çökmesiydi. Elemek için modları mods\ klasöründen çıkar.
+
+The game stopped itself (stack buffer check or an intentional abort, often "WaterTarget: no host copy of the texture").
+Oyun kendini durdurdu (yığın arabellek denetimi veya kasıtlı bir iptal, çoğu zaman "WaterTarget: no host copy of the texture").
+
+Laptops and PCs with built-in graphics: in Windows Settings > System > Display > Graphics, add bin\larp.exe and set it to High performance. Cards with 8 GB or less: play as Series S and set the stream budget to 2000–2500 MB. Let Windows manage the page file size, on an SSD with free space.
+Dahili grafikli dizüstüler ve PC'ler: Windows Ayarları > Sistem > Ekran > Grafik bölümünde bin\larp.exe'yi ekle ve Yüksek performans yap. 8 GB veya daha az belleği olan kartlar: Series S olarak oyna ve akış bütçesini 2000–2500 MB yap. Sayfa dosyası boyutunu Windows yönetsin, boş alanı olan bir SSD'de.
+
+An assertion in the game (a breakpoint).
+Oyunda bir doğrulama hatası (kesme noktası).
+
+Open data\7952987A\crashes.log and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+data\7952987A\crashes.log'u aç ve son çökmede oyunun dll'inden sonraki +0x… sayısını bul; kesin neden için o sayıyı buraya yaz (örneğin +0x3e42541).
+
+Illegal instruction: the processor lacks an instruction larp needs.
+Geçersiz komut: işlemcide larp'ın ihtiyaç duyduğu bir komut yok.
+
+larp needs a processor with AVX2 (Intel Haswell / AMD Zen or newer). Older processors can't run it.
+larp, AVX2'li bir işlemci ister (Intel Haswell / AMD Zen veya daha yeni). Daha eski işlemciler onu çalıştıramaz.
+
+A DLL is missing or failed to start.
+Bir DLL eksik veya başlatılamadı.
+
+bin\ is incomplete: install the FULL larp zip again (Settings > Updates, or drop the zip next to Mangrove.exe). Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+bin\ eksik: FULL larp zip'ini yeniden kur (Ayarlar > Güncellemeler veya zip'i Mangrove.exe'nin yanına koy). En son Microsoft Visual C++ Redistributable (x64) paketini kur, sonra Windows'u yeniden başlat.
+
+Out of memory.
+Bellek yetersiz.
+
+The game reserves far more than your RAM: set the page file to System managed (Win+R, SystemPropertiesPerformance.exe > Advanced > Virtual memory) on an SSD with free space. Close browsers and other heavy programs, and play as Series S.
+Oyun RAM'inden çok daha fazlasını ayırır: sayfa dosyasını Sistem tarafından yönetilen yap (Win+R, SystemPropertiesPerformance.exe > Gelişmiş > Sanal bellek), boş alanı olan bir SSD'de. Tarayıcıları ve diğer ağır programları kapat ve Series S olarak oyna.
+
+Stack overflow or heap corruption inside the game.
+Oyun içinde yığın taşması veya bozuk yığın belleği.
+
+Update larp and clear the shader cache. Remove mods from mods\. If it keeps happening at the same place, copy a bug report (Log tab) and ask in larp's Fluxer server.
+larp'ı güncelle ve gölgelendirici önbelleğini temizle. Modları mods\ klasöründen çıkar. Hep aynı yerde oluyorsa bir hata raporu kopyala (Günlük sekmesi) ve larp'ın Fluxer sunucusunda sor.
+
+An unhandled C++ exception, usually in a graphics driver.
+İşlenmemiş bir C++ istisnası, genelde bir ekran kartı sürücüsünde.
+
+Update your graphics driver to the newest one, then clear the shader cache once.
+Ekran kartı sürücünü en yenisine güncelle, sonra gölgelendirici önbelleğini bir kez temizle.
+
+larp stopped on an internal error (a Rust panic).
+larp dahili bir hatada durdu (bir Rust panic'i).
+
+The Log tab shows a line with "panic" and the reason. Update larp; if it stays, copy a bug report (Log tab) and post it in larp's Fluxer server.
+Günlük sekmesinde "panic" ve nedenini içeren bir satır var. larp'ı güncelle; devam ederse bir hata raporu kopyala (Günlük sekmesi) ve larp'ın Fluxer sunucusuna gönder.
+
+larp printed an error and quit before the game started.
+larp bir hata yazdı ve oyun başlamadan kapandı.
+
+Read the first lines of the Log tab: usually the game folder is wrong (no game_scarlett_master.exe), options.ini has a bad value, or bin\shader-replace is missing (install the FULL zip again).
+Günlük sekmesinin ilk satırlarını oku: genelde oyun klasörü yanlıştır (game_scarlett_master.exe yok), options.ini'de hatalı bir değer vardır ya da bin\shader-replace eksiktir (FULL zip'i yeniden kur).
+
+The game was ended from outside (Force stop, Task Manager, or its console closed).
+Oyun dışarıdan kapatıldı (Zorla durdur, Görev Yöneticisi veya konsolu kapatıldı).
+
+Not a crash. Closing it this way loses the pipelines compiled in that run, so the next start compiles them again: close the game with its own close button or Stop.
+Bu bir çökme değil. Bu şekilde kapatmak o oturumda derlenen pipeline'ları kaybettirir ve sonraki açılış onları yeniden derler: oyunu kendi kapatma düğmesiyle veya Durdur ile kapat.
+
+Direct3D refused a call (invalid call, unsupported, or invalid argument).
+Direct3D bir çağrıyı reddetti (geçersiz çağrı, desteklenmiyor veya geçersiz bağımsız değişken).
+
+Your card may lack DirectX 12 Ultimate features (ray tracing, mesh shaders, shader model 6.6): GTX 10 and 16 series cards aren't supported. Otherwise update the driver and clear the shader cache.
+Kartında DirectX 12 Ultimate özellikleri eksik olabilir (ışın izleme, mesh shader, shader model 6.6): GTX 10 ve 16 serisi kartlar desteklenmez. Değilse sürücüyü güncelle ve gölgelendirici önbelleğini temizle.
+
+Crash a few seconds after the title screen: a game file is missing.
+Başlık ekranından birkaç saniye sonra çökme: bir oyun dosyası eksik.
+
+Your game folder lacks data\ttdb\graphics\ttdb_graphics.ttpf (34,411,776 bytes). Copy it in from a complete copy of the game and check the game folder in Settings.
+Oyun klasöründe data\ttdb\graphics\ttdb_graphics.ttpf (34.411.776 bayt) yok. Oyunun tam bir kopyasından kopyala ve Ayarlar'da oyun klasörünü kontrol et.
+
+Crash at start after changing the resolution.
+Çözünürlüğü değiştirdikten sonra açılışta çökme.
+
+Delete the resolution = … line in data\7952987A\settings.ini. Keep the console's own output size and change the upscaler's scale in the game's F10 menu instead; for ultrawide use an ultrawide mod.
+data\7952987A\settings.ini içindeki resolution = … satırını sil. Konsolun kendi çıktı boyutunu koru ve bunun yerine oyunun F10 menüsünde ölçekleyicinin ölçeğini değiştir; ultra geniş ekran için bir ultrawide modu kullan.
+
+Crash during the boot screens as Series S.
+Series S olarak açılış ekranlarında çökme.
+
+Series S doesn't support native 1080p (upscaler_scale = 1.0). In data\7952987A\settings.ini set upscaler_scale to quality or performance, or play as Series X.
+Series S doğal 1080p desteklemez (upscaler_scale = 1.0). data\7952987A\settings.ini içinde upscaler_scale'i quality veya performance yap ya da Series X olarak oyna.
+
+Crash within a second: the game's packages couldn't be opened.
+Bir saniye içinde çökme: oyunun paketleri açılamadı.
+
+appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe isn't in the same folder as the .rpf files. Put them together and pick that folder in Settings.
+appdata0.rpf eksik, bozuk veya adı değişmiş ya da game_scarlett_master.exe .rpf dosyalarıyla aynı klasörde değil. Onları bir araya koy ve Ayarlar'da o klasörü seç.
+
+Crash during boot or the first minutes of loading: a damaged game file.
+Açılışta veya yüklemenin ilk dakikalarında çökme: bozuk bir oyun dosyası.
+
+An .rpf file was cut short or filled with zeros by an interrupted copy (often story000_restofworld.rpf or levels.rpf). Copy those files again from your original.
+Yarıda kalan bir kopyalama yüzünden bir .rpf dosyası kısalmış veya sıfırlarla dolmuş (çoğu zaman story000_restofworld.rpf veya levels.rpf). Bu dosyaları aslından yeniden kopyala.
+
+Crash about 15 seconds in: no usable audio output.
+Yaklaşık 15 saniyede çökme: kullanılabilir ses çıkışı yok.
+
+Update larp (newer builds keep running without sound). Setting Spatial sound once on your playback device (Windows Settings > System > Sound > your device) fixed it for others.
+larp'ı güncelle (yeni sürümler ses olmadan çalışmaya devam eder). Başkalarında oynatma aygıtında bir kez Uzamsal ses'i ayarlamak işe yaradı (Windows Ayarları > Sistem > Ses > aygıtın).
+
+Freeze for 30 seconds, then a crash: the game's hang watchdog.
+30 saniye donma, ardından çökme: oyunun donma bekçisi.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and cache\ on an SSD.
+Genelde ilk ağır gölgelendirici derlemesi veya yavaş bir disk. Yeniden başlat: derlenenler saklanır, böylece sonraki açılış daha ileri gider. Oyunu ve cache\ klasörünü bir SSD'de tut.
+
+Pipelines compile again every time I start the game
+Pipeline'lar oyunu her açtığımda yeniden derleniyor
+
+Close the game with its own close button, Alt+F4 or Stop here, not Task Manager: larp writes what it compiled when it closes. Always start from the same folder (cache\ lives in it), keep antivirus cleanup away from cache\, and expect one full compile after a graphics driver or a larp update that changes shaders.
+Oyunu Görev Yöneticisi ile değil, kendi kapatma düğmesiyle, Alt+F4 ile veya buradaki Durdur ile kapat: larp derlediklerini kapanırken yazar. Hep aynı klasörden başlat (cache\ onun içindedir), antivirüs temizliğini cache\ klasöründen uzak tut ve gölgelendiricileri değiştiren bir ekran kartı sürücüsü veya larp güncellemesinden sonra bir tam derleme bekle.
+
+I used the .cmd scripts or another launcher before
+Önceden .cmd betiklerini veya başka bir başlatıcıyı kullanıyordum
+
+Put Mangrove.exe in the same folder as bin\ and options.ini. Mangrove reads the same game-dir.txt, options.ini and controls.ini, so nothing needs setting again, and the scripts keep working beside it.
+Mangrove.exe'yi bin\ ve options.ini ile aynı klasöre koy. Mangrove aynı game-dir.txt, options.ini ve controls.ini dosyalarını okur; yani hiçbir şeyi yeniden ayarlaman gerekmez ve betikler yanında çalışmaya devam eder.
+
+Moving to a new larp folder lost my progress or my compiled shaders
+Yeni bir larp klasörüne geçince ilerlemem veya derlenmiş gölgelendiricilerim kayboldu
+
+Copy data\ (saves), cache\ (compiled shaders) and game-dir.txt from the old folder into the new one.
+data\ (kayıtlar), cache\ (derlenmiş gölgelendiriciler) ve game-dir.txt'yi eski klasörden yenisine kopyala.
+
+Saves copied from Darner or VIctory start a new game or crash
+Darner veya VIctory'den kopyalanan kayıtlar yeni oyun başlatıyor ya da çöküyor
+
+Copy only the saves and storage folders into data\7952987A\, never settings.ini or temp\. Delete data\7952987A\settings.ini if you copied it.
+data\7952987A\ içine yalnızca saves ve storage klasörlerini kopyala, asla settings.ini veya temp\ değil. Kopyaladıysan data\7952987A\settings.ini'yi sil.
+
+The controller or keyboard doesn't respond at the title screen
+Başlık ekranında kontrolcü veya klavye tepki vermiyor
+
+Wait until the pipeline counter at the top has finished: input is held until then. Close Steam and DS4Windows; larp reads Xbox, DualShock 4 and DualSense pads itself.
+Üstteki pipeline sayacının bitmesini bekle: o zamana kadar girişler bekletilir. Steam'i ve DS4Windows'u kapat; larp Xbox, DualShock 4 ve DualSense gamepad'lerini kendisi okur.
+
+My key bindings are ignored
+Tuş atamalarım yok sayılıyor
+
+Edit them with Edit controls in Settings: controls.ini must sit next to options.ini, and only newer larp builds read it. The Log tab says whether controls.ini was loaded.
+Onları Ayarlar'daki Kontrolleri düzenle ile değiştir: controls.ini options.ini'nin yanında olmalı ve onu yalnızca yeni larp sürümleri okur. Günlük sekmesi controls.ini'nin yüklenip yüklenmediğini söyler.
+
+The game runs on my laptop's built-in graphics
+Oyun dizüstümün dahili grafiğinde çalışıyor
+
+Windows Settings > System > Display > Graphics: add bin\larp.exe and set it to High performance.
+Windows Ayarları > Sistem > Ekran > Grafik: bin\larp.exe'yi ekle ve Yüksek performans yap.
+
+Stutter every few seconds, or long loads
+Birkaç saniyede bir takılma veya uzun yüklemeler
+
+Keep the game and the larp folder on an SSD, let Windows manage the page file, and close browsers and overlays. The first runs are slow while shaders are translated.
+Oyunu ve larp klasörünü bir SSD'de tut, sayfa dosyasını Windows yönetsin, tarayıcıları ve katmanları kapat. Gölgelendiriciler çevrilirken ilk açılışlar yavaştır.
+
+Windows Defender flags larp.exe
+Windows Defender larp.exe'yi işaretliyor
+
+A false positive: larp is unsigned and patches the game in memory. Its source is public on GitHub if you'd rather build it yourself.
+Yanlış alarm: larp imzasızdır ve oyunu bellekte yamalar. Kendin derlemeyi tercih edersen kaynak kodu GitHub'da herkese açıktır.
+
+My GTX 10 or 16 series card doesn't work
+GTX 10 veya 16 serisi kartım çalışmıyor
+
+The game needs DirectX 12 Ultimate (ray tracing, mesh shaders, shader model 6.6). Those cards don't have it.
+Oyun DirectX 12 Ultimate ister (ışın izleme, mesh shader, shader model 6.6). Bu kartlarda yok.
+
+How do I play full screen?
+Tam ekran nasıl oynarım?
+
+Press Alt+Enter in the game for borderless full screen.
+Kenarlıksız tam ekran için oyunda Alt+Enter'a bas.
+
+I'm stuck in first-person view
+Birinci şahıs görünümünde takıldım
+
+Press F7, or set first_person = off in data\7952987A\settings.ini.
+F7'ye bas veya data\7952987A\settings.ini içinde first_person = off yap.
+
+The Play button says Choose a folder
+Oyna düğmesi Klasör seç diyor
+
+Pick the folder that holds game_scarlett_master.exe, together with its .rpf files.
+game_scarlett_master.exe'yi .rpf dosyalarıyla birlikte içeren klasörü seç.
+
+OK
+Tamam
+
+Crash
+Çökme
+
+Look up a crash code
+Bir çökme kodu ara
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from data\7952987A\crashes.log.
+Oyunun bittiği kodu yaz (Oyna sayfası ve Günlük sekmesi onu "exit …" olarak gösterir) veya data\7952987A\crashes.log'daki +0x… sayısını.
+
+EXIT OR ERROR CODE
+ÇIKIŞ VEYA HATA KODU
+
+LOOK UP
+ARA
+
+Common issues
+Sık karşılaşılan sorunlar
+
+Problems people often run into, especially when they come from other launchers or the .cmd scripts.
+Pek çok kişinin karşılaştığı sorunlar, özellikle başka başlatıcılardan veya .cmd betiklerinden gelirken.
+
+Ask in larp's Fluxer server
+larp'ın Fluxer sunucusunda sor
+
+larp Fluxer server
+larp Fluxer sunucusunda
+
+Mangrove doesn't know this error code, or it's uncommon. Please ask for help in the {0}.
+Hata kodu tanınmadı veya nadir. Lütfen {0} destek ara.
+
+PLAY TIME
+OYUN SÜRESİ
+
+Not played yet
+Henüz oynanmadı
+
+this session {0}
+bu oturum {0}
+
+Playing as Xbox Series {0}
+Xbox Series {0} olarak oynuyor
+
+{0} fps
+{0} fps
+
+In the launcher
+Başlatıcıda
+
+{0} played
+{0} oynandı
+
+No mods yet. When the game starts, larp builds with the mods loader load the .dll and .asi files in mods\.
+Henüz mod yok. Mod yükleyicili larp sürümleri, oyun başlarken mods\ içindeki .dll ve .asi dosyalarını yükler.
+
+larp builds with the mods loader load the ticked mods when the game starts. Unticked mods stay in mods\ but don't load.
+İşaretli modlar oyun başlarken yüklenir (mod yükleyicili larp sürümlerinde). İşaretsizler mods\ içinde kalır ama yüklenmez.
+
+Couldn't change the mod:
+Mod değiştirilemedi:
+
+MODS
+MODLAR
+
+OPEN MODS FOLDER
+MOD KLASÖRÜNÜ AÇ
+
+REFRESH
+YENİLE
+
+Start the game without any mods
+Oyunu hiç mod olmadan başlat
+
+LANGUAGE
+DİL
+
+Mangrove restarts in the new language. The translations are new, so tell me in the Fluxer server if something reads wrong.
+Mangrove yeni dilde yeniden başlar. Çeviriler yeni: yanlış görünen bir yer varsa Fluxer sunucusunda bana söyle.
+
+Mangrove uses the new language the next time it starts.
+Yeni dil, Mangrove bir sonraki açılışında kullanılır.
+
+PLAY PAGE LAYOUT
+OYNA SAYFASI DÜZENİ
+
+CLASSIC
+KLASİK
+
+MINIMAL
+SADE
+
+CENTERED
+ORTALI
+
+Classic puts Play on the left with shortcut tiles beside it. Minimal shows only the left column. Centered puts everything in the middle, over the picture.
+Klasik: Oyna solda, kısayol kutucukları yanında. Sade: yalnızca sol sütun. Ortalı: her şey ortada, resmin üzerinde.
+
+DISCORD
+DISCORD
+
+Show in Discord what you're playing
+Ne oynadığını Discord'da göster
+
+Your Discord profile shows when you're in the launcher or playing, and for how long. Only the Discord app on this PC is told.
+Discord profilin başlatıcıda veya oyunda olduğunu ve ne kadar süredir olduğunu gösterir. Yalnızca bu PC'deki Discord uygulaması bilgilendirilir.
+
+This build doesn't support it, because it has no Discord application ID (discord_app_id in launcher.ini).
+Bu sürümde yok: Discord uygulama kimliği yok (launcher.ini içinde discord_app_id).
+
+LARP SOURCE
+LARP KAYNAĞI
+
+USE
+KULLAN
+
+DEFAULT
+VARSAYILAN
+
+Updates come from {0}, larp's own releases. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Güncellemeler {0} adresinden, larp'ın kendi sürümlerinden gelir. Başka bir larp sürümü (fork) çalıştırmak için GitHub deposunu owner/name olarak yaz ve Kullan'a bas; Şimdi denetle o zaman onun en yeni sürümünü önerir ve seninkinin yerine kurar (kayıtların önce yedeklenir).
+
+Updates come from {0}, not larp's own releases. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Güncellemeler larp'ın kendi sürümlerinden değil, {0} adresinden gelir. Zip'leri, larp'ınkiler gibi bin\larp.exe içermelidir. Varsayılan, {1} adresine döner.
+
+That isn't a GitHub repository. Type it as owner/name, for example gamingwithhomie/larp.
+Bu bir GitHub deposu değil: owner/name olarak yaz, örneğin gamingwithhomie/larp.
+
+Controls saved. The game uses them the next time it starts.
+Kontroller kaydedildi. Oyun bir sonraki başladığında kullanılır.
+
+Controls saved.
+Kontroller kaydedildi.
+
+Play
+Oyna
+
+Settings
+Ayarlar
+
+Log
+Günlük
+
+CONSOLE
+KONSOL
+
+Log: the game's output from the last run
+Günlük: oyunun son çalışmadaki çıktısı
+
+Saves: open the game's data folder
+Kayıtlar: oyunun veri klasörünü aç
+
+Game folder: open it in Explorer
+Oyun klasörü: Gezgin'de aç
+
+Game
+Oyun
+
+GAME FOLDER
+OYUN KLASÖRÜ
+
+BROWSE…
+GÖZAT…
+
+Play the intro video
+Giriş videosunu oynat
+
+CONTROLS
+KONTROLLER
+
+EDIT CONTROLS
+KONTROLLERİ DÜZENLE
+
+Keyboard and mouse keys, mouse sensitivity and controller options (input mode, button prompts, DualSense). The game reads them when it starts.
+Klavye ve fare tuşları, fare hassasiyeti ve kontrolcü seçenekleri (giriş modu, düğme simgeleri, DualSense). Oyun başlarken okunur.
+
+SAVES
+KAYITLAR
+
+BACK UP NOW
+ŞİMDİ YEDEKLE
+
+OPEN BACKUPS
+YEDEKLERİ AÇ
+
+SHADER CACHE
+GÖLGELENDİRİCİ ÖNBELLEĞİ
+
+CLEAR CACHE
+ÖNBELLEĞİ TEMİZLE
+
+Counting…
+Sayılıyor…
+
+Performance
+Performans
+
+FRAME RATE
+KARE HIZI
+
+STREAM BUDGET
+AKIŞ BÜTÇESİ
+
+Game default
+Oyun varsayılanı
+
+Lower it if your card's memory fills up (the VRAM row of the F9 panel). The game's own value is 6236 MB as a Series X and 3977 MB as a Series S. A value at or above that changes nothing.
+Kartının belleği doluyorsa düşür (F9 panelindeki VRAM satırı). Oyununki Series X olarak 6236 MB, Series S olarak 3977 MB'dir; bu değer veya üstü hiçbir şeyi değiştirmez.
+
+Launcher
+Başlatıcı
+
+OPENING ANIMATION
+AÇILIŞ ANİMASYONU
+
+Pick one to play it. Ctrl+1 to Ctrl+7 play them from anywhere.
+Birini seçmek onu oynatır. Ctrl+1 ile Ctrl+7 onları her yerden oynatır.
+
+BACKGROUND PICTURE
+ARKA PLAN RESMİ
+
+CHOOSE PICTURE…
+RESİM SEÇ…
+
+USE THE DEFAULT
+VARSAYILANI KULLAN
+
+VERSION
+SÜRÜM
+
+Show Mangrove's version under the logo
+Mangrove'ın sürümünü logonun altında göster
+
+UPDATES
+GÜNCELLEMELER
+
+Check GitHub for new versions of larp and Mangrove at start
+Açılışta GitHub'da larp ve Mangrove'ın yeni sürümlerini denetle
+
+CHECK NOW
+ŞİMDİ DENETLE
+
+Mangrove checks the release pages of larp and Mangrove on GitHub. It asks you before it installs anything.
+GitHub'da larp ve Mangrove'ın sürüm sayfalarına bakar. Herhangi bir şey kurulmadan önce sana sorulur.
+
+LARP BUILD
+LARP SÜRÜMÜ
+
+About
+Hakkında
+
+BUILD
+SÜRÜM
+
+Mangrove {0}. Mangrove finds new versions of larp and Mangrove on GitHub (see Updates above). It also finds a larp zip you put next to Mangrove.exe, and asks before installing it.
+Mangrove {0}. larp ve Mangrove'ın yeni sürümleri GitHub'da bulunur (yukarıdaki Güncellemeler'e bak). Mangrove.exe'nin yanına konan bir larp zip'i de bulunur ve başlatıcı kurmadan önce sorar.
+
+GRAPHICS
+GRAFİK
+
+No graphics card found.
+Ekran kartı bulunamadı.
+
+FONT
+YAZI TİPİ
+
+DISCLAIMER
+SORUMLULUK REDDİ
+
+Copy bug report
+Hata raporunu kopyala
+
+Open play.log
+play.log'u aç
+
+Saves (data)
+Kayıtlar (data)
+
+default budget
+varsayılan bütçe
+
+{0} MB budget
+{0} MB bütçe
+
+intro
+giriş
+
+Game: {0}
+Oyun: {0}
+
+No game folder yet. Choose the one that holds {0}.
+Henüz oyun klasörü yok: {0} içeren klasörü seç.
+
+The game's folder: the one with {0}
+Oyunun klasörü: {0} olan klasör
+
+Error
+Hata
+
+Pick the folder that holds {0}.
+{0} içeren klasörü seç.
+
+{0} found
+{0} bulundu
+
+No {0} in this folder
+Bu klasörde {0} yok
+
+Showing the one picture in the backgrounds folder.
+backgrounds klasöründeki tek resim gösteriliyor.
+
+A slideshow of the {0} pictures in the backgrounds folder. Mangrove picks a new one at random every 15 seconds. Empty that folder to use the picture below instead.
+backgrounds klasöründeki {0} resimden bir slayt gösterisi: her 15 saniyede rastgele seçilen yeni bir resim. Bunun yerine aşağıdaki resmi kullanmak için o klasörü boşalt.
+
+Showing {0} from the package's folder.
+Paket klasöründen {0} gösteriliyor.
+
+{0} could not be read; showing the default.
+{0} okunamadı; varsayılan gösteriliyor.
+
+Showing the default picture. Pick any picture you like (a wide one, 1920×1080 or larger, looks best). Mangrove copies it into the package's folder as background.jpg or .png.
+Varsayılan gösteriliyor. Herhangi bir resim seç (geniş bir resim, 1920×1080 veya daha büyük, en iyi görünür); paket klasörüne background.jpg veya .png olarak kopyalanır.
+
+Background picture
+Arka plan resmi
+
+Background
+Arka plan
+
+Mangrove can't read that file as a picture. Pick a .jpg, .png or .bmp.
+Bu dosya başlatıcının okuyabildiği bir resim değil. Bir .jpg, .png veya .bmp seç.
+
+bin\larp.exe is missing. Unzip the package again.
+bin\larp.exe eksik. Paketi yeniden aç.
+
+Could not start the game. See the Log tab.
+Oyun başlatılamadı. Günlük sekmesine bak.
+
+Open game folder
+Oyun klasörünü aç
+
+Force the game to stop?
+Oyun zorla durdurulsun mu?
+
+The game is still saving its compiled pipelines. If you stop it now, you lose them and the next start compiles them again.
+Oyun hâlâ derlenmiş pipeline'larını kaydediyor. Şimdi durdurmak onları kaybettirir ve sonraki açılış onları yeniden derler.
+
+Wait
+Bekle
+
+Force stop
+Zorla durdur
+
+Stop the game?
+Oyun durdurulsun mu?
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so larp keeps the pipelines it compiled and the next start is quicker.
+Son kaydından bu yana olan ilerleme kaybolur. Oyun, penceresinin kapatma düğmesi gibi kapatılır; böylece larp derlediği pipeline'ları saklar ve sonraki açılış daha hızlı olur.
+
+Stop game
+Oyunu durdur
+
+Closing the game. larp is saving its compiled pipelines…
+Oyun kapatılıyor: larp derlenmiş pipeline'larını kaydediyor…
+
+The game ended after {0}.
+Oyun {0} sonra bitti.
+
+The game ended.
+Oyun bitti.
+
+The game closed with code {0}. The Crash tab explains what it usually means, and the Log tab has the details.
+Oyun {0} koduyla bitti. Çökme sekmesi bunun genelde ne anlama geldiğini söyler; ayrıntılar Günlük sekmesinde.
+
+Running. The first few runs translate shaders, so loading is slow at first.
+Çalışıyor. İlk açılışlar gölgelendiricileri çevirir, bu yüzden başta yükleme yavaştır.
+
+Not there yet: {0}
+Henüz yok: {0}
+
+The update failed; nothing was changed.
+Güncelleme başarısız oldu; hiçbir şey değiştirilmedi.
+
+Update failed
+Güncelleme başarısız
+
+Updated larp to {0}.
+larp {0} sürümüne güncellendi.
+
+the zip's build
+zip'teki sürüm
+
+Updated
+Güncellendi
+
+Mangrove also updated the launcher. Restart now to use the new version?
+Başlatıcı da güncellendi. Yenisini kullanmak için şimdi yeniden başlatılsın mı?
+
+Later
+Sonra
+
+Restart
+Yeniden başlat
+
+This larp build has no controls.example.ini, so it may not read controls.ini yet. Update larp to get it.
+Bu larp sürümünde controls.example.ini yok, bu yüzden controls.ini'yi henüz okumayabilir. Almak için larp'ı güncelle.
+
+Backing up your saves…
+Kayıtların yedekleniyor…
+
+The backup failed:
+Yedekleme başarısız oldu:
+
+No saves to back up yet.
+Henüz yedeklenecek kayıt yok.
+
+Saves backed up to {0}.
+Kayıtlar {0} konumuna yedeklendi.
+
+Before each larp update, Mangrove zips a copy of data\ (the game's saves and settings) into backups\. It keeps the newest 10.
+Her larp güncellemesinden önce data\ klasörünün (oyunun kayıtları ve ayarları) bir kopyası backups\ içine zip'lenir; en yeni 10 tanesi saklanır.
+
+No backups yet.
+Henüz yedek yok.
+
+Newest: {0}
+En yeni: {0}
+
+The translated shaders and compiled pipelines in cache\: {0}. Clearing it can help after a larp update or with broken graphics. The first loads are slow again while larp rebuilds it.
+cache\ içindeki çevrilmiş gölgelendiriciler ve derlenmiş pipeline'lar: {0}. Temizlemek bir larp güncellemesinden sonra veya bozuk grafiklerde yardımcı olabilir; yeniden oluşturulurken ilk yüklemeler yine yavaştır.
+
+Close the game with its own close button or Stop instead of Task Manager, so it keeps what it compiled for the next start.
+Derlenenlerin sonraki açılışa kalması için oyunu Görev Yöneticisi ile değil, kendi kapatma düğmesiyle veya Durdur ile kapat.
+
+Clear the shader cache?
+Gölgelendirici önbelleği temizlensin mi?
+
+Clear cache
+Önbelleği temizle
+
+Couldn't clear the cache:
+Önbellek temizlenemedi:
+
+The shader cache is cleared.
+Gölgelendirici önbelleği temizlendi.
+
+Bug report copied. Paste it into larp's Fluxer channel or a GitHub issue, and attach logs\play.log for the whole log.
+Hata raporu kopyalandı. larp'ın Fluxer kanalına veya bir GitHub issue'suna yapıştır ve tam günlük için logs\play.log'u ekle.
+
+Couldn't copy:
+Kopyalanamadı:
+
+Made Mangrove on the desktop.
+Masaüstünde Mangrove oluşturuldu.
+
+Couldn't make the shortcut:
+Kısayol oluşturulamadı:
+
+Desktop shortcut
+Masaüstü kısayolu
+
+larp is installed. Put a shortcut to Mangrove on the desktop?
+larp kuruldu. Masaüstüne Mangrove kısayolu konsun mu?
+
+No
+Hayır
+
+Add shortcut
+Kısayol ekle
+
+Ready.
+Hazır.
+
+Checking GitHub…
+GitHub denetleniyor…
+
+Couldn't reach GitHub.
+GitHub'a ulaşılamadı.
+
+Skip this version
+Bu sürümü atla
+
+Not now
+Şimdi değil
+
+Update and restart
+Güncelle ve yeniden başlat
+
+Download and update
+İndir ve güncelle
+
+Downloading {0}…
+{0} indiriliyor…
+
+The download failed; nothing was changed.
+İndirme başarısız oldu; hiçbir şey değiştirilmedi.
+
+Download failed
+İndirme başarısız
+
+The download isn't a larp package, so Mangrove didn't change anything.
+İndirilen dosya bir larp paketi değil; hiçbir şey değiştirilmedi.
+
+The launcher update failed, and nothing changed.
+Başlatıcı güncellemesi başarısız oldu; hiçbir şey değiştirilmedi.
+
+Close the launcher?
+Başlatıcı kapatılsın mı?
+
+The game is still running, and closing the launcher stops it. You lose any progress since your last save.
+Oyun hâlâ çalışıyor ve başlatıcıyı kapatmak onu durdurur. Son kaydından bu yana olan ilerleme kaybolur.
+
+Stop and close
+Durdur ve kapat
+
+Remake desktop shortcut
+Masaüstü kısayolunu yeniden oluştur
+
+Create desktop shortcut
+Masaüstü kısayolu oluştur
+
+\n\nA file in bin\ may be open in another program.
+\n\nbin\ içindeki bir dosya başka bir programda açık olabilir.
+
+Classic
+Klasik
+
+Logo to corner
+Logo köşeye
+
+Scene fade-up
+Sahne belirmesi
+
+Sidebar wipe
+Kenar çubuğu silme
+
+Loading line
+Yükleme çizgisi
+
+Quiet
+Sakin
+
+Logo + scene
+Logo + sahne
+
+Mangrove ran into a problem and has to close. logs\launcher-crash.log says what happened.
+Mangrove bir sorunla karşılaştı ve kapanması gerekiyor. Ne olduğu logs\launcher-crash.log içinde.
+
+PLAY
+OYNA
+
+unknown
+bilinmiyor
+
+Yours: {0}\nIn the zip: {1}
+Seninki: {0}\nZip'teki: {1}
+
+Mangrove keeps your saves, settings, options and game folder, then moves the zip to the Recycle Bin.
+Kayıtların, ayarların, seçeneklerin ve oyun klasörün korunur. Zip ardından Geri Dönüşüm Kutusu'na gider.
+
+Same build
+Aynı sürüm
+
+Install anyway
+Yine de kur
+
+{0} holds the build you already have.
+{0} zaten sahip olduğun sürümü içeriyor.
+
+Older build
+Daha eski sürüm
+
+Install older build
+Eski sürümü kur
+
+{0} holds an older build than yours.
+{0} seninkinden daha eski bir sürüm içeriyor.
+
+Update found
+Güncelleme bulundu
+
+Update
+Güncelle
+
+{0} holds a new build of larp.
+{0} yeni bir larp sürümü içeriyor.
+
+Mangrove couldn't back up your saves, so it didn't start the update.
+Önce kayıtların yedeklenemedi, bu yüzden güncelleme başlatılmadı.
+
+Nothing was changed.
+Hiçbir şey değiştirilmedi.
+
+A file in bin\ may be open in another program.
+bin\ içindeki bir dosya başka bir programda açık olabilir.
+
+AMD (test)
+AMD (test)
+
+Auto picks the build for your graphics card, which is {0}.
+Otomatik, ekran kartın için sürümü seçer: {0}.
+
+Updates use the {0} build instead of the one Auto would pick ({1}).
+Güncellemeler {0} sürümünü kullanır, Otomatik'in seçeceğini değil ({1}).
+
+Updates use the {0} build.
+Güncellemeler {0} sürümünü kullanır.
+
+You have the {0} build installed. Check now offers the other one.
+{0} sürümü kurulu: Şimdi denetle diğerini önerir.
+
+Mangrove {0} is out
+Mangrove {0} çıktı
+
+You have {0}. Mangrove downloads the new launcher from GitHub{1}, replaces this one with it and starts it. Your settings stay as they are.
+Sende {0} var. Yeni başlatıcı GitHub'dan indirilir{1}, bunun yerine konur ve başlatılır. Ayarların korunur.
+
+What's new:
+Yenilikler:
+
+larp {0} is out
+larp {0} çıktı
+
+Yours: {0}\nNew: {1}, released {2}
+Seninki: {0}\nYeni: {1}, yayın tarihi {2}
+
+This is larp's AMD build (chosen in Settings), which larp publishes as a test version.
+Bu, larp'ın AMD sürümü (Ayarlar'da seçildi); larp bunu test olarak yayınlar.
+
+Your PC has an AMD graphics card, so this is larp's AMD build, which larp publishes as a test version.
+PC'nde AMD ekran kartı var, bu yüzden bu larp'ın AMD sürümü; larp bunu test olarak yayınlar.
+
+Mangrove downloads {0}{1} from larp's GitHub releases and installs it. It backs up your saves first and keeps your settings, options and game folder.
+{0}{1} larp'ın GitHub sürümlerinden indirilip kurulur. Önce kayıtların yedeklenir; ayarların, seçeneklerin ve oyun klasörün korunur.
+
+the build of {0}
+{0} tarihli sürüm
+
+DESIGN
+TASARIM
+
+A whole look: its own colors, shapes and font. Mangrove starts again in it. Neon: violet and pink. Terminal: green on black, square corners. Daylight: light and plain.
+Bütün bir görünüm: kendi renkleri, şekilleri ve yazı tipi. Mangrove onunla yeniden başlar. Neon: mor ve pembe. Terminal: siyah üzerine yeşil, köşeli. Daylight: açık ve sade.
+
+Mangrove uses the new design the next time it starts.
+Yeni tasarım, Mangrove bir sonraki açılışında kullanılır.
+
+Now
+Şimdi
+
+LIBRARY
+KÜTÜPHANE
+
+LAST PLAYED
+SON OYNANMA
+
+Continue playing
+Oynamaya devam et
+
+FILES
+DOSYALAR
+
+Status
+Durum
+
+LAST RUN
+SON ÇALIŞTIRMA
+
+Showcase, Dashboard and Library also arrange the window their own way: Showcase has a top bar and a play card, Dashboard frames the picture beside a status column, Library is light, with an icon rail and posters.
+Showcase, Dashboard ve Library pencereyi de kendi düzenlerine göre yerleştirir: Showcase'de üst çubuk ve bir oyun kartı var, Dashboard resmi bir durum sütununun yanında çerçeveler, Library açık renklidir, bir simge çubuğu ve posterlerle.
+
+QUICK ACCESS
+HIZLI ERİŞİM
+
+Saves
+Kayıtlar
+
+Installed
+Yüklü
+
+Ready to play
+Oynamaya hazır
+
+Launch options
+Başlatma seçenekleri
+
+Never
+Hiç
+
+Update available
+Güncelleme var
+
+Your shortcuts
+Kısayolların
+
+The game's output from the last run
+Oyunun son çalıştırmadaki çıktısı
+
+Open it in Explorer
+Gezgin'de aç
+
+Check now
+Şimdi denetle
+
+LAUNCHER
+BAŞLATICI
+
+Yesterday, {0}
+Dün, {0}
+
+Up to date
+Güncel
+
+{0} arranges the window its own way: these layouts are for Mangrove, Neon, Terminal and Daylight.
+{0} pencereyi kendi düzenine göre yerleştirir: bu düzenler Mangrove, Neon, Terminal ve Daylight içindir.
+
+Open the game's data folder
+Oyunun veri klasörünü aç
+
+Updates
+Güncellemeler
+
+No game folder
+Oyun klasörü yok
+
+NEW
+YENİ
+
+Today, {0}
+Bugün, {0}
+
+Playing now
+Oyunda
+
+COLORS
+RENKLER
+
+How the window is laid out, with its own fonts and corners. Classic has the sidebar, the picture and labels in capitals. Showcase has a top bar and a play card. Dashboard frames the picture beside a status column. Library has an icon rail, a banner and posters.
+Pencerenin nasıl yerleştiği, kendi yazı tipleri ve köşeleriyle. Classic: kenar çubuğu ve resim, büyük harfli etiketler. Showcase: üst çubuk ve bir oyun kartı. Dashboard: bir durum sütununun yanında çerçeveli resim. Library: bir simge çubuğu, bir afiş ve posterler.
+
+Any colors work with any design. Mangrove restarts to use them.
+Her renk her tasarıma uyar. Mangrove bunlarla yeniden başlar.
+
+{0} lays out the window its own way. These layouts are for the Classic design.
+{0} pencereyi kendi düzenine göre yerleştirir: bu düzenler Classic tasarımı içindir.
+
+GTA VI: not played yet
+GTA VI: henüz oynanmadı
+
+GTA VI: {0} played
+GTA VI: {0} oynandı
+
+Playing GTA VI
+GTA VI oynuyor
+
+Xbox Series {0}, {1} fps
+Xbox Series {0}, {1} FPS
+
+In the settings
+Ayarlarda
+
+Reading the game's log
+Oyunun günlüğünü okuyor
+
+Looking up a crash
+Bir çökmeyi araştırıyor
+
+Just played for {0}
+Az önce {0} oynadı
+
+Changing the controls
+Kontrolleri değiştiriyor
+
+Installing an update
+Güncelleme yüklüyor
+
+Your Discord profile shows what you're doing (playing, or where you are in the launcher) and your GTA VI play time. Mangrove only talks to the Discord app on this PC.
+Discord profilin ne yaptığını (oynuyor musun, başlatıcıda nerede olduğun) ve GTA VI oynama süreni gösterir. Yalnızca bu PC'deki Discord uygulaması bilgilendirilir.
+
+Graphics
+Grafik
+
+GRAPHICS CARD
+EKRAN KARTI
+
+UPSCALING AND FRAME GENERATION
+ÖLÇEKLEME VE KARE OLUŞTURMA
+
+The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are set in the game: press F10 while it runs. A change there takes effect at once and is kept.
+Ölçekleyici (DLSS veya FSR), modu ve keskinliği, kare oluşturma ve Reflex oyunda ayarlanır: oyun çalışırken F10'a bas. Oradaki bir değişiklik hemen etkili olur ve saklanır.
+
+RESOLUTION
+ÇÖZÜNÜRLÜK
+
+UPSCALER
+ÖLÇEKLEYİCİ
+
+UPSCALER MODE
+ÖLÇEKLEYİCİ MODU
+
+SHARPENING
+KESKİNLİK
+
+FRAME GENERATION
+KARE OLUŞTURMA
+
+NVIDIA REFLEX
+NVIDIA REFLEX
+
+TEXTURE DETAIL
+DOKU AYRINTISI
+
+SUN SHADOWS
+GÜNEŞ GÖLGELERİ
+
+LIGHT SHADOWS
+IŞIK GÖLGELERİ
+
+RAY TRACING
+IŞIN İZLEME
+
+REFLECTIONS
+YANSIMALAR
+
+GLOBAL ILLUMINATION
+GLOBAL AYDINLATMA
+
+LIGHTING
+AYDINLATMA
+
+FOG AND LIGHT SHAFTS
+SİS VE IŞIK HÜZMELERİ
+
+WATER
+SU
+
+PARTICLES
+PARÇACIKLAR
+
+Off
+Kapalı
+
+On
+Açık
+
+Boost
+Boost
+
+Quality
+Kalite
+
+Balanced
+Dengeli
+
+Performance
+Performans
+
+Ultra perf.
+Ultra perf.
+
+Full
+Tam
+
+1 level down
+1 seviye düşük
+
+2 levels down
+2 seviye düşük
+
+Low
+Düşük
+
+Medium
+Orta
+
+High
+Yüksek
+
+Ultra
+Ultra
+
+Default
+Varsayılan
+
+Saved.
+Kaydedildi.
+
+Saved. The game uses it the next time it starts.
+Kaydedildi. Oyun bir sonraki açılışta kullanır.
+
+Mangrove writes these into larp's settings file. larp creates that file the first time the game runs, so start the game once, then set them here.
+Bunlar larp'ın ayar dosyasına yazılır; larp bu dosyayı oyun ilk çalıştığında oluşturur: oyunu bir kez başlat, sonra burada ayarla.
+
+Read when the game starts; the F10 menu in the game changes them too. Default leaves the game's own.
+Oyun başlarken okunur; oyundaki F10 menüsü de bunları değiştirir. Varsayılan oyunun kendi ayarını bırakır.
+
+The game's own quality settings. larp passes them on but hasn't tested what each one changes: some may change little or nothing.
+Oyunun kendi kalite ayarları. larp bunları iletir ama her birinin neyi değiştirdiğini test etmedi: bazıları az ya da hiç değiştirmeyebilir.
+
+GitHub's check limit for your internet address is used up for now. Everyone on the same VPN or network shares it.
+GitHub'ın internet adresinden yapılan denetim sınırı şimdilik doldu (aynı VPN veya ağdaki herkesle paylaşılır).
+
+Try again after {0}.
+{0} sonrasında tekrar dene.
+
+GTA VI: building shaders
+GTA VI: gölgelendiriciler hazırlanıyor
+
+Preset
+Ön ayar
+
+Custom
+Özel
+
+Unlimited
+Sınırsız
+
+The game is made for 30 and 60 fps. Above 60, it may run too fast in places.
+Oyun 30 ve 60 için yapıldı. 60 üstünde bazı yerlerde fazla hızlı çalışabilir.
+
+Saved. Mangrove uses it the next time it starts.
+Kaydedildi. Mangrove bir sonraki açılışta kullanacak.
+
+Restart now
+Şimdi yeniden başlat
+
+Restart GTA VI to see this
+Bunu görmek için GTA VI'yı yeniden başlat
+
+Mangrove has to restart to use this. Your choice is saved, so you can restart later.
+Bunu kullanmak için Mangrove yeniden başlamalı. Kaydedildi, istersen daha sonra da yeniden başlatabilirsin.
+
+GTA VI reads these settings when it starts. Mangrove saved your change, and the game uses it the next time you start it.
+GTA VI bu ayarları açılışta okur. Değişikliğin kaydedildi ve oyunu bir sonraki başlatışında kullanılacak.
+
+Restart Mangrove?
+Mangrove yeniden başlatılsın mı?
+
+{0} cache files are in use, so Mangrove left them. Close whatever is using them and clear again.
+{0} önbellek dosyası kullanımda olduğu için kaldı. Onları kullananı kapat ve yeniden temizle.
+
+Puts Mangrove on the desktop. The Grand Theft Auto VI shortcut, which starts the game right away, is in the ⋯ menu next to Play.
+Mangrove'ı masaüstüne koyar. Oyunu hemen başlatan Grand Theft Auto VI kısayolu, Oyna'nın yanındaki ⋯ menüsündedir.
+
+Mangrove put a Grand Theft Auto VI shortcut on the desktop. It starts the game through Mangrove.
+Grand Theft Auto VI masaüstünde. Oyunu Mangrove üzerinden başlatır.
+
+DESKTOP SHORTCUT
+MASAÜSTÜ KISAYOLU
+
+CREATE LAUNCHER SHORTCUT
+LAUNCHER KISAYOLU OLUŞTUR
+
+Stop GTA VI
+GTA VI'yı durdur
+
+Open Mangrove
+Mangrove'ı aç
+
+Mangrove: GTA VI is running
+Mangrove: GTA VI çalışıyor
+
+installed
+yüklü
+
+The download has nothing that matches {0}.
+İndirilen dosyada {0} ile eşleşen bir şey yok.
+
+Stop the game first. Mods can only change while it isn't running.
+Önce oyunu durdur: modlar yalnızca oyun çalışmıyorken değişir.
+
+Downloading… {0}%
+İndiriliyor… %{0}
+
+Installing…
+Yükleniyor…
+
+Mangrove removes its files and puts back any file it replaced.
+Dosyaları kaldırılır ve değiştirdiği her dosya geri konur.
+
+Mods
+Modlar
+
+by {0}
+yapan: {0}
+
+No mods yet
+Henüz mod yok
+
+Couldn't load the mods
+Modlar yüklenemedi
+
+Couldn't install:
+Yüklenemedi:
+
+BROWSE MODS
+MODLARA GÖZ AT
+
+Downloading…
+İndiriliyor…
+
+Uninstall {0}?
+{0} kaldırılsın mı?
+
+Browsing mods
+Modlara göz atıyor
+
+Mods are added to the list as they are checked. Look again later.
+Modlar kontrol edildikçe listeye eklenir. Daha sonra tekrar bak.
+
+{0} is installed. The game uses it the next time it starts.
+{0} yüklendi. Oyun bir sonraki başlatılışında kullanılacak.
+
+Loading mods…
+Modlar yükleniyor…
+
+Uninstall
+Kaldır
+
+Install
+Yükle
+
+Choose the game folder first, because this mod installs into it.
+Önce oyun klasörünü seç: bu mod oraya yüklenir.
+
+{0} is uninstalled.
+{0} kaldırıldı.
+
+Installed: v{0}. An update is there.
+Yüklü: v{0}. Bir güncelleme var.
+
+Mod page
+Mod sayfası
+
+VISE is installed. Mods load the next time the game starts.
+VISE kurulu. Modlar oyun bir sonraki açılışta yüklenir.
+
+v{0} is out
+v{0} çıktı
+
+Install VISE
+VISE'yi kur
+
+Mods are off. The game starts without VISE and every mod.
+Modlar kapalı: oyun VISE ve hiçbir mod olmadan başlar.
+
+Update VISE
+VISE'yi güncelle
+
+VISE, the mod loader, isn't installed yet, and mods need it.
+Mod yükleyici VISE henüz kurulu değil. Modların ona ihtiyacı var.
+
+Downloading VISE… {0}%
+VISE indiriliyor… {0}%
+
+All mods
+Tüm modlar
+
+F4 or Insert opens its menu in the game.
+F4 veya Insert oyunda menüsünü açar.
+
+All
+Tümü
+
+Mangrove found no VISE release with a Windows bundle.
+Windows paketi olan bir VISE sürümü bulunamadı.
+
+Mods are on. They load the next time the game starts.
+Modlar açık. Oyun bir sonraki açılışta yüklenirler.
+
+No mods yet. Mods show up in the list once they've been checked. Check again later.
+Henüz mod yok. Modlar kontrol edildikçe listeye eklenir. Daha sonra tekrar bak.
+
+Mods on (VISE)
+Modlar açık (VISE)
+
+No mods match.
+Eşleşen mod yok.
+
+An update is there
+Bir güncelleme var
+
+Load order
+Yükleme sırası
+
+Mods higher up load first. A mod that's off stays installed but doesn't load.
+Üstteki modlar önce yüklenir. Kapalı bir mod kurulu kalır ama yüklenmez.
+
+{0} is off. It stays installed but doesn't load.
+{0} kapalı. Kurulu kalır ama yüklenmez.
+
+This mod has no download right now. Try again later.
+Bu modun şu an indirmesi yok. Daha sonra tekrar dene.
+
+Turn off
+Kapat
+
+No mods installed yet. Install one from All, then set its place here.
+Henüz kurulu mod yok. Tümü'nden bir mod kur, sonra sırasını burada belirle.
+
+Installed, turned off
+Kurulu, kapalı
+
+Turn on
+Aç
+
+{0} is on. The game uses it the next time it starts.
+{0} açık. Oyun bir sonraki açılışta kullanılır.
+
+Clear the search to change the order.
+Sırayı değiştirmek için aramayı temizle.
+
+Original:
+Orijinal:
+
+Installed, off while VISE is off
+Kurulu, VISE kapalıyken kapalı
+
+VISE is off, so every mod is off. Turn VISE on to use them.
+VISE kapalı, bu yüzden tüm modlar kapalı. Kullanmak için VISE'yi aç.
+
+Install larp
+larp'ı kur
+
+Download larp
+larp'ı indir
+
+Choose zip…
+ZIP seç…
+
+Close
+Kapat
+
+Mangrove is the launcher only; larp itself comes from its own release.
+Mangrove yalnızca başlatıcıdır; larp kendi sürümünden gelir.
+
+Download it from larp's GitHub releases (the build for your {0} graphics card), or put a larp zip in this folder, next to {1}, and it is installed as soon as it appears. Or choose the zip where it is.
+larp'ı GitHub sürümlerinden indir ({0} ekran kartın için olan derleme) ya da bir larp ZIP'ini bu klasöre, {1} dosyasının yanına koy; görünür görünmez kurulur. Ya da ZIP'i bulunduğu yerden seç.
+
+Waiting for larp.zip…
+larp.zip bekleniyor…
+
+Waiting for {0} to finish copying…
+{0} kopyalanmasının bitmesi bekleniyor…
+
+Install here?
+Buraya kurulsun mu?
+
+larp's files (bin\, scripts\, assets\, data\ and more) will go into this folder, which already has other things in it:
+larp'ın dosyaları (bin\, scripts\, assets\, data\ ve diğerleri) zaten başka şeyler olan bu klasöre gidecek:
+
+A folder of its own keeps them together: move {0} and the zip into an empty folder and start it from there.
+Ayrı bir klasör onları bir arada tutar: {0} dosyasını ve ZIP'i boş bir klasöre taşı ve oradan başlat.
+
+A folder of its own keeps them together.
+Ayrı bir klasör onları bir arada tutar.
+
+Install here
+Buraya kur
+
+larp package
+larp paketi
+
+Couldn't read that zip:
+Bu ZIP okunamadı:
+
+{0} isn't a larp package (it has no bin\larp.exe).
+{0} bir larp paketi değil (bin\larp.exe yok).
+
+{0} only updates an installed larp. Choose the FULL zip.
+{0} yalnızca kurulu bir larp'ı günceller. FULL ZIP'i seç.
+
+Looking up larp's releases on GitHub…
+larp'ın GitHub sürümleri aranıyor…
+
+larp's GitHub page has no Windows {0} build to download.
+larp'ın GitHub sayfasında indirilecek Windows {0} derlemesi yok.
+
+The download failed:
+İndirme başarısız oldu:
+
+The download isn't a larp package.
+İndirilen dosya bir larp paketi değil.
+
+Installing larp{0} from {1} into:
+larp{0}, {1} dosyasından şuraya kuruluyor:
+
+Starting…
+Başlatılıyor…
+
+The install failed; nothing was left behind.
+Kurulum başarısız oldu; geride hiçbir şey kalmadı.
+
+Installed.
+Kuruldu.
+
+Unpacking the update…
+Güncelleme açılıyor…
+
+Replacing files…
+Dosyalar değiştiriliyor…
+
+Putting the old files back…
+Eski dosyalar geri konuyor…
+
+1 mod
+1 mod
+
+{0} mods
+{0} mod
+
+View
+Görünüm
+
+Grid
+Izgara
+
+List
+Liste
+
+Small cards
+Küçük kartlar
+
+Medium cards
+Orta kartlar
+
+Large cards
+Büyük kartlar
+
+Plays in your browser
+Tarayıcında oynatılır
+
+Video
+Video
+
+The mod list isn't online yet. Check again later.
+Mod listesi henüz çevrimiçi değil. Daha sonra tekrar bak.
+
+VISE is updated to v{0}.
+VISE v{0} sürümüne güncellendi.
+
+Mangrove is installing a mod or VISE. Play when it's done.
+Bir mod ya da VISE kuruluyor. Bitince oyna.
+
+NVIDIA: the driver's shader heap is too small. Make it bigger with NVIDIA Profile Inspector (download it with the link below):\n1. Unzip it and start nvidiaProfileInspector.exe.\n2. Top left, click New and name the profile cnf.\n3. Right of the search box, click the sort icon (three lines) and tick all the boxes.\n4. Search the settings for 0x001abc0f and change 0x00000000 to 0x40000000.\n5. Click Apply changes.\n6. In the top bar, click Add application (the green button), browse to the game and choose game_scarlett_master.exe, then OK.\n7. Click Add application again and choose bin\larp.exe in your larp folder, then OK.\n8. Top right, click Apply changes.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: sürücünün gölgelendirici yığını çok küçük. NVIDIA Profile Inspector ile büyüt (aşağıdaki bağlantıdan indir):\n1. Arşivi aç ve nvidiaProfileInspector.exe'yi başlat.\n2. Sol üstte New'e tıkla ve profile cnf adını ver.\n3. Arama kutusunun sağındaki sıralama simgesine (üç çizgi) tıkla ve tüm kutuları işaretle.\n4. Ayarlarda 0x001abc0f'yi ara ve 0x00000000 değerini 0x40000000 yap.\n5. Apply changes'e tıkla.\n6. Üst çubukta Add application'a (yeşil düğme) tıkla, oyuna git, game_scarlett_master.exe'yi seç ve OK'e bas.\n7. Yine Add application'a tıkla, larp klasöründeki bin\larp.exe'yi seç ve OK'e bas.\n8. Sağ üstte Apply changes'e tıkla.\nAMD ya da az video belleği: Series S olarak oyna, akış bütçesini 2500 MB yap ve gölgelendirici önbelleğini bir kez temizle.
+
+Download NVIDIA Profile Inspector
+NVIDIA Profile Inspector'ı indir
+
+This picks which buttons the game shows, and the game checks it when it starts. Auto only shows keys when no controller is connected, so a pad left plugged in, Steam Input, DS4Windows or vJoy all make it show controller buttons. To always see your keys, pick Keyboard here or Keyboard & mouse above.
+Oyunun gösterdiği tuşlar, başlarken seçilir. Otomatik, yalnızca hiçbir kumanda bağlı değilken klavye tuşlarını gösterir; takılı bir kumanda, Steam Input, DS4Windows veya vJoy kumanda tuşlarını göstermesine yol açar: tuşlarını her zaman görmek için Klavye'yi ya da yukarıda Klavye ve fare'yi seç.
+
+Looking at saves
+Kayıtlara bakıyor
+
+Smoother shader loading
+Daha akıcı shader yükleme
+
+{0} mods you use have updates. Open Mods to get them.
+Kullandığın {0} modun güncellemesi var: almak için Modlar'ı aç.
+
+Mod list checked.
+Mod listesi kontrol edildi.
+
+Nothing to back up yet.
+Henüz yedeklenecek bir şey yok.
+
+Back up now
+Şimdi yedekle
+
+A frame waits a moment for a shader that's still compiling instead of skipping it. You get fewer long freezes and a few short hitches instead.
+Bir kare, hâlâ derlenen bir shader'ı atlamak yerine kısa bir süre bekler: daha az uzun donma, onun yerine birkaç kısa takılma.
+
+Backed up to {0}
+{0} konumuna yedeklendi
+
+1 save
+1 kayıt
+
+Refresh
+Yenile
+
+Shaders prepared.
+Shader'lar hazırlandı.
+
+Looking for saves…
+Kayıtlar aranıyor…
+
+Start the game and save once first, because this mod goes next to your saves.
+Önce oyunu başlatıp bir kez kaydet: bu mod kayıtlarının yanına konur.
+
+Preparing shaders ended with code {0}. The Log tab has the details.
+Shader hazırlama {0} koduyla bitti. Ayrıntılar Günlük sekmesinde.
+
+Preparing shaders. larp closes on its own when they're done.
+Shader'lar hazırlanıyor. larp bitince kendiliğinden kapanır.
+
+Saves: your saves, with their pictures
+Kayıtlar: resimleriyle birlikte kayıtların
+
+PREPARE SHADERS
+SHADER'LARI HAZIRLA
+
+{0} saves
+{0} kayıt
+
+A mod you use has an update. Open Mods to get it.
+Kullandığın bir modun güncellemesi var: almak için Modlar'ı aç.
+
+No saves yet. They show here once the game has saved.
+Henüz kayıt yok. Oyun kaydettiğinde burada görünürler.
+
+The larp folder is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. Move the larp folder (with cache and data) to an SSD.
+larp klasörü SSD'de değil, sabit diskte: shader'ları oradan yüklemek çok daha fazla takılır. larp klasörünü (cache ve data ile) bir SSD'ye taşı.
+
+Preparing shaders
+Shader'ları hazırlıyor
+
+Save files
+Kayıt dosyaları
+
+Compiles the shaders the cache already knows before you play, so they don't freeze the game the first time they're needed. larp ends by itself when it's done; do it after a driver or larp update.
+Oynamadan önce önbelleğin zaten bildiği shader'ları derler, böylece ilk gerektiklerinde oyunu dondurmazlar. larp bitince kendiliğinden kapanır; sürücü veya larp güncellemesinden sonra yap.
+
+Open folder
+Klasörü aç
+
+Couldn't back up:
+Yedeklenemedi:
+
+STUTTERING
+TAKILMA
+
+Press the keys…
+Tuşlara bas…
+
+Press it in the game to close the game the same way Stop does. larp then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Oyunda basıldığında oyunu Durdur gibi kapatır, böylece larp derlediği shader'ları saklar ve sonraki açılış daha hızlı olur. Düğmeye tıkla, sonra tuşlara bas; Backspace kapatır. Son kayıttan beri olan ilerleme kaybolur.
+
+QUIT HOTKEY
+ÇIKIŞ KISAYOLU
+
+Note: the larp Mangrove installs ({0}) is a community version of larp made by its own authors. It isn't the original larp, and Mangrove didn't make it.
+Not: Mangrove'ın kurduğu larp ({0}), larp'ın orijinali değil, bir topluluk sürümüdür. Onu Mangrove değil, kendi yazarları yapar.
+
+Updates come from {0}, a community version of larp. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Güncellemeler, larp'ın bir topluluk sürümü olan {0} adresinden gelir. Başka bir larp sürümü (fork) çalıştırmak için GitHub deposunu owner/name olarak yaz ve Kullan'a bas; Şimdi denetle o zaman onun en yeni sürümünü önerir ve seninkinin yerine kurar (kayıtların önce yedeklenir).
+
+Updates come from {0}, not the default. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Güncellemeler varsayılandan değil, {0} adresinden gelir. Zip'leri, larp'ınkiler gibi bin\larp.exe içermelidir. Varsayılan, {1} adresine döner.
+
+Download larp below installs a community version ({0}), not the official build.
+Aşağıdaki "larp'ı indir", resmi sürümü değil, bir topluluk sürümünü ({0}) kurar.
+
+Yes, install
+Evet, kur
+
+Yes, update
+Evet, güncelle
+
+This is not an official build of larp. It is a community version ({0}), made by its own authors.
+Bu, larp'ın resmi bir sürümü değil. Kendi yazarlarının yaptığı bir topluluk sürümü ({0}).
+
+Open the Fluxer server
+Fluxer sunucusunu aç
+
+Are you sure?
+Emin misin?
+
+I recommend getting the official build of larp from larp's Fluxer server: {0}
+larp'ın resmi sürümünü larp'ın Fluxer sunucusundan almanı öneririm: {0}
+
+The download isn't darner.exe, so Mangrove didn't change anything.
+İndirilen dosya darner.exe değil; hiçbir şey değiştirilmedi.
+
+Download Darner?
+Darner indirilsin mi?
+
+Darner is another translation layer, made by its own authors. Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) into the darner folder here.
+Darner, kendi yazarlarının yaptığı başka bir çeviri katmanıdır. Mangrove, darner.exe{0} dosyasını Darner'ın GitHub sürümlerinden ({1}) buradaki darner klasörüne indirir.
+
+Darner keeps its settings, saves and shader cache in its own folder ({0}). It needs an NVIDIA RTX graphics card, 32 GB of RAM and an SSD. Its first start prepares every shader before the game, which takes a while.
+Darner ayarlarını, kayıtlarını ve gölgelendirici önbelleğini kendi klasöründe ({0}) tutar. NVIDIA RTX ekran kartı, 32 GB RAM ve bir SSD gerektirir. İlk açılışı oyundan önce tüm gölgelendiricileri hazırlar, bu biraz sürer.
+
+Download Darner
+Darner'ı indir
+
+For Darner, this is F1's FRAME RATE CAP. If you change one, the other changes with it.
+Darner'da bu, F1'deki FRAME RATE CAP'tir: birindeki değişiklik diğerinde de görünür.
+
+Check GitHub for new versions of Darner and Mangrove at start
+Açılışta GitHub'da Darner ve Mangrove'ın yeni sürümlerini denetle
+
+Mangrove checks the release pages of Darner and Mangrove on GitHub. It asks you before it installs anything.
+GitHub'da Darner ve Mangrove'ın sürüm sayfalarına bakar. Herhangi bir şey kurulmadan önce sana sorulur.
+
+Mangrove {0}. Mangrove finds new versions of Darner and Mangrove on GitHub (see Updates above).
+Mangrove {0}. Darner ve Mangrove'ın yeni sürümleri GitHub'da bulunur (yukarıdaki Güncellemeler'e bak).
+
+Mangrove is installing an update. Play when it's done.
+Bir güncelleme kuruluyor. Bitince oyna.
+
+Darner is starting the game again. Stop it once it's running.
+Darner oyunu yeniden başlatıyor. Çalışmaya başlayınca durdur.
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so Darner keeps the pipelines it compiled and the next start is quicker.
+Son kaydından bu yana olan ilerleme kaybolur. Oyun, penceresinin kapatma düğmesi gibi kapatılır; böylece Darner derlediği pipeline'ları saklar ve sonraki açılış daha hızlı olur.
+
+Closing the game. Darner is saving its compiled pipelines…
+Oyun kapatılıyor: Darner derlenmiş pipeline'larını kaydediyor…
+
+Darner is starting the game again…
+Darner oyunu yeniden başlatıyor…
+
+Running.
+Çalışıyor.
+
+Running. The first start of each Darner version prepares every shader in a separate window before the game opens. That takes a while.
+Çalışıyor. Her Darner sürümünün ilk açılışı, oyundan önce kendi penceresinde tüm gölgelendiricileri hazırlar: bu biraz sürer.
+
+Before each Darner update, Mangrove zips a copy of Darner's data folder (the game's saves and settings) into backups\. It keeps the newest 10.
+Her Darner güncellemesinden önce Darner'ın veri klasörünün (oyunun kayıtları ve ayarları) bir kopyası backups\ içine zip'lenir; en yeni 10 tanesi saklanır.
+
+Darner's translated shaders and compiled pipelines, in {0}: {1}. Clearing them can fix broken graphics. The next start makes them again before the game opens, which takes a while.
+Darner'ın çevrilmiş gölgelendiricileri ve derlenmiş pipeline'ları, {0} içinde: {1}. Temizlemek bozuk grafiklerde yardımcı olabilir; sonraki açılış onları oyundan önce yeniden yapar, bu biraz sürer.
+
+Mangrove deleted Darner's translated shaders and compiled pipelines. Its next start makes them again before the game opens, which takes a while. Mangrove didn't touch your saves or Darner's settings.
+Darner'ın çevrilmiş gölgelendiricileri ve derlenmiş pipeline'ları silinir. Sonraki açılışı onları oyundan önce yeniden yapar, bu biraz sürer. Kayıtlarına ve Darner'ın ayarlarına dokunulmaz.
+
+Clearing the shader cache…
+Gölgelendirici önbelleği temizleniyor…
+
+Bug report copied. Paste it into Darner's Discord server or an issue, and attach the zip that ZIP LOGS (Settings > Game) makes.
+Hata raporu kopyalandı. Darner'ın Discord sunucusuna veya bir issue'ya yapıştır ve GÜNLÜKLERİ ZİPLE (Ayarlar > Oyun) ile oluşan zip'i ekle.
+
+Darner is installed. Put a shortcut to Mangrove on the desktop?
+Darner kuruldu. Masaüstüne Mangrove kısayolu konsun mu?
+
+TRANSLATION LAYER
+ÇEVİRİ KATMANI
+
+Mangrove starts with {0} the next time it opens.
+Mangrove bir sonraki açılışta {0} ile başlar.
+
+The game starts with {0}, from Darner's GitHub releases ({1}). Darner keeps its settings, saves and shader cache in its own folder ({2}) instead of this one. If you pick larp, Mangrove restarts with larp.
+Oyun, Darner'ın GitHub sürümlerinden ({1}) gelen {0} ile başlar. Darner ayarlarını, kayıtlarını ve gölgelendirici önbelleğini bu klasörde değil, kendi klasöründe, {2} içinde tutar. larp'ı seçmek Mangrove'ı larp ile yeniden başlatır.
+
+The game starts with larp. Darner is another translation layer, made by different authors. If you pick it, Mangrove downloads darner.exe from Darner's GitHub releases ({0}) if it isn't here yet, then restarts with it. Your larp stays as it is.
+Oyun larp ile başlar. Darner, kendi yazarlarının yaptığı başka bir çeviri katmanıdır: onu seçmek, burada değilse darner.exe'yi Darner'ın GitHub sürümlerinden ({0}) indirir ve Mangrove onunla yeniden başlar. larp'ın olduğu gibi kalır.
+
+Stop the game first, then pick the translation layer.
+Önce oyunu durdur, sonra çeviri katmanını seç.
+
+Mangrove is installing an update. Pick the translation layer when it's done.
+Bir güncelleme kuruluyor. Bitince çeviri katmanını seç.
+
+Download larp?
+larp indirilsin mi?
+
+larp isn't in this folder yet. Mangrove downloads it from larp's GitHub releases, installs it here and restarts with it. Darner stays as it is.
+larp henüz bu klasörde değil. Mangrove onu larp'ın GitHub sürümlerinden indirir, buraya kurar ve onunla yeniden başlar. Darner olduğu gibi kalır.
+
+Mangrove stays with {0}.
+Mangrove {0} ile kalıyor.
+
+Stop the game first, because Mangrove can't replace darner.exe while it runs.
+Önce oyunu durdur: darner.exe çalışırken değiştirilemez.
+
+Looking up Darner's releases on GitHub…
+Darner'ın GitHub sürümleri aranıyor…
+
+Darner's GitHub page has no darner.exe to download.
+Darner'ın GitHub sayfasında indirilecek bir darner.exe yok.
+
+Darner wasn't installed, and nothing changed.
+Darner kurulmadı; hiçbir şey değiştirilmedi.
+
+Darner wasn't installed
+Darner kurulmadı
+
+darner.exe may be open in another program.
+darner.exe başka bir programda açık olabilir.
+
+Installed {0}.
+{0} kuruldu.
+
+Darner {0} is out
+Darner {0} çıktı
+
+Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) and replaces yours with it. It backs up your saves first and keeps Darner's settings and your game folder. The first start of a new Darner prepares every shader before the game opens, which takes a while.
+darner.exe{0}, Darner'ın GitHub sürümlerinden ({1}) indirilir ve seninkinin yerine konur. Önce kayıtların yedeklenir; Darner'ın ayarları ve oyun klasörün korunur. İlk açılışı oyundan önce tüm gölgelendiricileri hazırlar, bu biraz sürer.
+
+DARNER
+DARNER
+
+OPEN DARNER'S FOLDER
+DARNER KLASÖRÜNÜ AÇ
+
+ZIP LOGS
+GÜNLÜKLERİ ZİPLE
+
+Zipping Darner's logs…
+Darner'ın günlükleri zip'leniyor…
+
+Mangrove zipped Darner's logs. File Explorer shows the zip so you can attach it to a bug report.
+Darner'ın günlükleri zip'lendi: Dosya Gezgini, hata raporuna eklenecek zip'i gösteriyor.
+
+Darner's own settings (resolution, DLSS, frame generation, ray tracing, controls and more) are in its F1 menu in the game. Zip logs packs Darner's newest logs for a bug report.
+Darner'ın kendi ayarları (çözünürlük, DLSS, kare üretimi, ışın izleme, kontroller ve daha fazlası) oyunda F1 menüsündedir. Günlükleri ziple, Darner'ın en yeni günlüklerini bir hata raporu için toplar.
+
+GET DLSS FILES
+DLSS DOSYALARINI AL
+
+Get NVIDIA's DLSS files?
+NVIDIA'nın DLSS dosyaları alınsın mı?
+
+Darner downloads NVIDIA's DLSS and frame generation files (about 70 MB) from NVIDIA's own GitHub page (github.com/NVIDIA-RTX/Streamline). NVIDIA owns and licenses them. They aren't part of Darner or Mangrove.
+Darner, NVIDIA'nın DLSS ve kare üretimi dosyalarını (yaklaşık 70 MB) NVIDIA'nın kendi GitHub sayfasından (github.com/NVIDIA-RTX/Streamline) indirir. Bunlar NVIDIA'nındır, NVIDIA'nın lisansları altındadır ve Darner'ın veya Mangrove'ın parçası değildir.
+
+Download
+İndir
+
+Getting NVIDIA's DLSS files…
+NVIDIA'nın DLSS dosyaları alınıyor…
+
+NVIDIA's DLSS files are in. Turn DLSS on in F1 in the game.
+NVIDIA'nın DLSS dosyaları hazır. Oyunda F1'den DLSS'i aç.
+
+GET FSR FILES
+FSR DOSYALARINI AL
+
+Get AMD's FSR 3 files?
+AMD'nin FSR 3 dosyaları alınsın mı?
+
+Darner downloads AMD's FSR 3 frame generation files (about 85 MB) from AMD's own GitHub page (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). AMD owns and licenses them. They aren't part of Darner or Mangrove.
+Darner, AMD'nin FSR 3 kare üretimi dosyalarını (yaklaşık 85 MB) AMD'nin kendi GitHub sayfasından (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) indirir. Bunlar AMD'nindir, AMD'nin lisansı altındadır ve Darner'ın veya Mangrove'ın parçası değildir.
+
+Getting AMD's FSR 3 files…
+AMD'nin FSR 3 dosyaları alınıyor…
+
+AMD's FSR 3 files are in. Pick FSR 3 frame generation in F1 in the game.
+AMD'nin FSR 3 dosyaları hazır. Oyunda F1'den FSR 3 kare üretimini seç.
+
+When Mangrove starts Darner, Darner doesn't stop to ask about these downloads, so the game runs without them until you get them here. Turning DLSS on in F1 also downloads NVIDIA's files at the next start.
+Mangrove'dan başlatıldığında Darner bu indirmeler için durup sormaz, bu yüzden sen onları burada alana kadar oyun onlarsız çalışır. F1'de DLSS'i açmak da NVIDIA'nın dosyalarını bir sonraki açılışta alır.
+
+Stop the game first, because Darner's files are in use while it runs.
+Önce oyunu durdur: Darner'ın dosyaları oyun çalışırken kullanımda.
+
+Darner couldn't be started. See the Log tab.
+Darner başlatılamadı. Günlük sekmesine bak.
+
+darner.exe {0} ended with code {1}. The Log tab has what it said.
+darner.exe {0}, {1} koduyla bitti. Söylediği Günlük sekmesinde.
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from {0}.
+Oyunun bittiği kodu yaz (Oyna sayfası ve Günlük sekmesi onu "exit …" olarak gösterir) veya {0} içindeki +0x… sayısını.
+
+Problems people often meet with Darner, and what helps.
+Darner ile sık karşılaşılan sorunlar ve neyin işe yaradığı.
+
+Ask in Darner's Discord server
+Darner'ın Discord sunucusunda sor
+
+Darner Discord server
+Darner'ın Discord sunucusunda
+
+Press it in the game to close the game the same way Stop does. Darner then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Oyunda basıldığında oyunu Durdur gibi kapatır, böylece Darner derlediği shader'ları saklar ve sonraki açılış daha hızlı olur. Düğmeye tıkla, sonra tuşlara bas; Backspace kapatır. Son kayıttan beri olan ilerleme kaybolur.
+
+Darner's shader cache is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. In the game, F1 > TOOLS > SHADER CACHE FOLDER moves it to an SSD.
+Darner'ın gölgelendirici önbelleği SSD'de değil, sabit diskte: shader'ları oradan yüklemek çok daha fazla takılır. Oyunda F1 > TOOLS > SHADER CACHE FOLDER onu bir SSD'ye taşır.
+
+Or download Darner, another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Ya da başka bir çeviri katmanı olan Darner'ı GitHub sürümlerinden ({0}) indir. NVIDIA RTX ekran kartı gerektirir.
+
+Update your graphics driver. In F1 in the game: play as Series S, keep RAY TRACING off, and set MEMORY > VIDEO MEMORY LIMIT a little under your card's size. Then clear the shader cache once (Settings > Game).
+Ekran kartı sürücünü güncelle. Oyunda F1'de: Series S olarak oyna, RAY TRACING'i kapalı tut ve MEMORY > VIDEO MEMORY LIMIT'i kartının belleğinin biraz altına ayarla. Sonra gölgelendirici önbelleğini bir kez temizle (Ayarlar > Oyun).
+
+Update Darner (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new version. If it stays, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Darner'ı güncelle (Ayarlar > Güncellemeler > Şimdi denetle), sonra yeni sürüm shader'ları yeniden yapsın diye gölgelendirici önbelleğini temizle (Ayarlar > Oyun). Devam ederse GÜNLÜKLERİ ZİPLE'ye (Ayarlar > Oyun) bas ve zip ile Darner'ın Discord sunucusunda sor.
+
+The game stopped itself (stack buffer check or an intentional abort).
+Oyun kendini durdurdu (yığın tamponu denetimi veya kasıtlı bir iptal).
+
+Laptops and PCs with two graphics cards: pick the fast one in F1 > PICTURE > GPU. Cards with 8 GB or less: play as Series S and set VIDEO MEMORY LIMIT in F1 a little under your card's size. Let Windows manage the page file size, on an SSD with free space.
+İki ekran kartlı dizüstüler ve PC'ler: hızlı olanı F1 > PICTURE > GPU'da seç. 8 GB veya daha az belleği olan kartlar: Series S olarak oyna ve F1'de VIDEO MEMORY LIMIT'i kartının belleğinin biraz altına ayarla. Sayfa dosyası boyutunu Windows yönetsin, boş alanı olan bir SSD'de.
+
+Open crashes.log (where it is, is at the top of this page) and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+crashes.log'u aç (nerede olduğu bu sayfanın üstünde yazıyor) ve son çökmede oyunun dll'inden sonraki +0x… sayısını bul; kesin neden için o sayıyı buraya yaz (örneğin +0x3e42541).
+
+darner.exe may be damaged or held back by antivirus: delete darner\darner.exe next to Mangrove.exe and press Play, and Mangrove downloads it again. Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+darner.exe bozuk olabilir veya antivirüs tarafından engelleniyor olabilir: Mangrove.exe'nin yanındaki darner\darner.exe'yi sil ve Oyna'ya bas, Mangrove onu yeniden indirir. En yeni Microsoft Visual C++ Redistributable (x64) paketini kur, sonra Windows'u yeniden başlat.
+
+Update Darner and clear the shader cache. If it keeps happening at the same place, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Darner'ı güncelle ve gölgelendirici önbelleğini temizle. Hep aynı yerde oluyorsa GÜNLÜKLERİ ZİPLE'ye (Ayarlar > Oyun) bas ve zip ile Darner'ın Discord sunucusunda sor.
+
+Darner stopped on an internal error (a Rust panic).
+Darner dahili bir hatada durdu (bir Rust panic'i).
+
+The Log tab shows a line with "panic" and the reason. Update Darner; if it stays, press ZIP LOGS (Settings > Game) and post the zip in Darner's Discord server.
+Günlük sekmesi "panic" içeren bir satır ve nedenini gösterir. Darner'ı güncelle; devam ederse GÜNLÜKLERİ ZİPLE'ye (Ayarlar > Oyun) bas ve zip'i Darner'ın Discord sunucusunda paylaş.
+
+The game was ended from outside (Force stop or Task Manager).
+Oyun dışarıdan sonlandırıldı (Zorla durdur veya Görev Yöneticisi).
+
+Not a crash. Close the game with its own close button, Alt+F4 or Stop instead, so it can finish writing what it keeps.
+Bu bir çökme değil. Oyunu bunun yerine kendi kapatma düğmesiyle, Alt+F4 ile veya Durdur ile kapat, böylece sakladıklarını yazmayı bitirebilir.
+
+Update your graphics driver and clear the shader cache once (Settings > Game). In F1, turn RAY TRACING off. If it stays, press ZIP LOGS and ask in Darner's Discord server with the zip.
+Ekran kartı sürücünü güncelle ve gölgelendirici önbelleğini bir kez temizle (Ayarlar > Oyun). F1'de RAY TRACING'i kapat. Devam ederse GÜNLÜKLERİ ZİPLE'ye bas ve zip ile Darner'ın Discord sunucusunda sor.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and Darner's shader cache on an SSD (F1 > TOOLS > SHADER CACHE FOLDER moves it).
+Genelde ilk ağır gölgelendirici derlemesi veya yavaş bir disk. Yeniden başlat: derlenenler saklanır, böylece sonraki açılış daha ileri gider. Oyunu ve Darner'ın gölgelendirici önbelleğini bir SSD'de tut (F1 > TOOLS > SHADER CACHE FOLDER onu taşır).
+
+Where are Darner's settings?
+Darner'ın ayarları nerede?
+
+The game is slow
+Oyun yavaş
+
+Stutter in the first minutes of a new Darner version
+Yeni bir Darner sürümünün ilk dakikalarında takılma
+
+Stutters or crashes with an 8 GB card
+8 GB'lık kartla takılmalar veya çökmeler
+
+The picture is broken after an update
+Bir güncellemeden sonra görüntü bozuk
+
+The game is too dark
+Oyun çok karanlık
+
+The game runs on the wrong graphics card
+Oyun yanlış ekran kartında çalışıyor
+
+My larp saves aren't in Darner
+larp kayıtlarım Darner'da yok
+
+Reporting a problem
+Sorun bildirmek
+
+Press F1 in the game: resolution, DLSS, frame generation, ray tracing, controls and more are there. SAVE AND RESTART starts the game again with them, and Mangrove follows it. The console and frame rate cap set in Mangrove are the same ones F1 has.
+Oyunda F1'e bas: çözünürlük, DLSS, kare üretimi, ışın izleme, kontroller ve daha fazlası orada. SAVE AND RESTART oyunu onlarla yeniden başlatır ve Mangrove onu takip eder. Mangrove'da seçilen konsol ve kare hızı sınırı, F1'dekilerle aynıdır.
+
+Press F2 in the game (WHAT LIMITS FPS). If it says the card (GPU): turn RAY TRACING off in F1, then lower RESOLUTION or use DLSS Quality or Performance, then try Series S. If it says the CPU: Series S helps the most.
+Oyunda F2'ye bas (WHAT LIMITS FPS). Kartı (GPU) gösteriyorsa: F1'de RAY TRACING'i kapat, sonra RESOLUTION'ı düşür veya DLSS Quality ya da Performance kullan, sonra Series S'i dene. İşlemciyi (CPU) gösteriyorsa: en çok Series S yardımcı olur.
+
+Darner prepares the shaders at the first start of each new version, and F1 > TOOLS > PRELOAD SHADERS does it again. Keep the game and Darner's shader cache on an SSD.
+Darner her yeni sürümün ilk açılışında gölgelendiricileri hazırlar ve F1 > TOOLS > PRELOAD SHADERS bunu yeniden yapar. Oyunu ve Darner'ın gölgelendirici önbelleğini bir SSD'de tut.
+
+Play as Series S, keep RAY TRACING off, and set F1 > MEMORY > VIDEO MEMORY LIMIT a little under your card's size.
+Series S olarak oyna, RAY TRACING'i kapalı tut ve F1 > MEMORY > VIDEO MEMORY LIMIT'i kartının belleğinin biraz altına ayarla.
+
+Clear the shader cache (Settings > Game, or F1 > TOOLS > CLEAR SHADER CACHE). If it's still broken, use RESET ALL TO PLAY DEFAULTS in F1.
+Gölgelendirici önbelleğini temizle (Ayarlar > Oyun veya F1 > TOOLS > CLEAR SHADER CACHE). Hâlâ bozuksa F1'de RESET ALL TO PLAY DEFAULTS'u kullan.
+
+In F1, raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
+F1'de LIGHT ESTIMATE'i 1'e çıkar veya GRAY SHADOW LIFT kullan.
+
+Pick your fast card in F1 > PICTURE > GPU. The play log's "host device on the card" line says which card Darner chose.
+Hızlı kartını F1 > PICTURE > GPU'da seç. Oyun günlüğündeki "host device on the card" satırı, Darner'ın hangi kartı seçtiğini söyler.
+
+Darner keeps its own data folder. Copy the saves and storage folders from data\7952987A\ in the larp folder into data\7952987A\ in Darner's data folder, never settings.ini or temp\.
+Darner'ın kendi veri klasörü var. saves ve storage klasörlerini larp klasöründeki data\7952987A\ içinden Darner'ın veri klasöründeki data\7952987A\ içine kopyala, asla settings.ini veya temp\ değil.
+
+Press ZIP LOGS (Settings > Game) after the run that went wrong and attach the zip File Explorer shows. Say which graphics card, Windows version and Darner version you used.
+Kötü giden oturumdan sonra GÜNLÜKLERİ ZİPLE'ye (Ayarlar > Oyun) bas ve Dosya Gezgini'nin gösterdiği zip'i ekle. Hangi ekran kartını, Windows sürümünü ve Darner sürümünü kullandığını yaz.
+
+Install larp or Darner
+larp veya Darner'ı kur
+
+This PC has no NVIDIA graphics card, so Darner may not run on it.
+Bu PC'de NVIDIA ekran kartı yok: Darner bunda çalışmayabilir.
+
+Darner's picture settings are in Settings > Graphics, and its F1 menu in the game has all of them. Zip logs packs Darner's newest logs for a bug report.
+Darner'ın görüntü ayarları Ayarlar > Grafik bölümünde, hepsi de oyundaki F1 menüsünde. Günlükleri sıkıştır, hata bildirimi için Darner'ın en yeni günlüklerini paketler.
+
+Not set
+Ayarlanmadı
+
+Ultra performance plays as a Series S at 960×540. It also turns off ray tracing, the water light, the light, reflection and fog estimates, repainted textures and the gray shadow lift, whatever the rows below say. It keeps video memory under 6 GB.
+Ultra performans, Series S olarak 960×540'ta oynatır; ayrıca aşağıdaki satırlar ne derse desin ışın izlemeyi, su ışığını, ışık, yansıma ve sis tahminlerini, yeniden boyanan dokuları ve gri gölge açmayı kapatır. Video belleğini 6 GB'ın altında tutar.
+
+A preset sets the console, resolution, DLSS, ray tracing, light and texture rows all at once, from Ultra performance (most frames) to Max (best picture). If you change one of those rows yourself, the preset becomes Custom.
+Ön ayar; konsolu, çözünürlüğü, DLSS'i, ışın izlemeyi, ışığı ve dokuları birlikte ayarlar: Ultra performanstan (en çok kare) Maksimuma (en iyi görüntü) kadar. Bu satırlardan birini elle değiştirmek onu Özel yapar.
+
+Darner's settings file couldn't be written.
+Darner'ın ayar dosyası yazılamadı.
+
+These are Darner's own settings, the same ones as in its F1 menu in the game. When you change one here, Mangrove saves it to Darner's settings file right away, and the game uses it the next time it starts. Anything you save in F1 shows up here.
+Darner'ın kendi ayarları, oyundaki F1 menüsündekilerle aynı: burada değiştirilince hemen Darner'ın ayar dosyasına kaydedilir ve oyun bir sonraki açılışta bunları kullanır. F1'in kaydettikleri de burada görünür.
+
+PICTURE
+GÖRÜNTÜ
+
+AUTO-DETECT FOR THIS PC
+BU PC İÇİN ALGILA
+
+Auto-detect Darner's settings?
+Darner'ın ayarları otomatik algılansın mı?
+
+Darner looks at this PC (graphics card, video memory, memory and monitor) and picks a preset and settings for it. They replace all the picture settings you set yourself.
+Darner bu PC'ye bakar (ekran kartı, video belleği, bellek, monitör) ve ona uygun bir ön ayar ile ayarlar seçer. Bunlar, sizin kendi ayarlarınız dahil, görüntü ayarlarının yerini alır.
+
+Auto-detect
+Algıla
+
+Darner is picking settings for this PC…
+Darner bu PC için ayarları seçiyor…
+
+Darner picked settings for this PC. The Log tab says what changed and why.
+Darner bu PC için ayarları seçti. Neyin neden değiştiği Günlük sekmesinde yazıyor.
+
+Frame generation adds frames between the game's own. The picture gets smoother, with a little more delay. 3× and higher need an RTX 50 card. FSR 3 needs DLSS on.
+Kare oluşturma, oyunun kareleri arasına kare ekler: daha akıcı, biraz daha fazla gecikmeyle. 3× ve üstü için RTX 50 kart gerekir. FSR 3 için DLSS açık olmalıdır.
+
+SCREEN EFFECTS
+EKRAN EFEKTLERİ
+
+Turning an effect off makes Darner translate the game's shaders again, once.
+Bir efekti kapatmak oyunun gölgelendiricilerini bir kez yeniden çevirir.
+
+MEMORY
+BELLEK
+
+DISPLAY
+EKRAN
+
+HDR needs HDR turned on in Windows first.
+HDR için önce Windows'ta HDR'yi açın.
+
+These are Darner's own controls. You change the mouse and keyboard keys in its F1 menu in the game (Controls > Key bindings).
+Darner'ın kendi kontrolleri. Fare ve klavye tuşları oyundaki F1 menüsünden değiştirilir (Kontroller > Tuş atamaları).
+
+PRESET
+ÖN AYAR
+
+ASPECT RATIO
+EN BOY ORANI
+
+PICTURE SIZE
+GÖRÜNTÜ BOYUTU
+
+DLSS MODEL
+DLSS MODELİ
+
+SHARPENER
+KESKİNLEŞTİRİCİ
+
+FRAME GEN TYPE
+KARE OLUŞTURMA TÜRÜ
+
+PAUSED IN VIDEOS
+VİDEOLARDA DURAKLAT
+
+LIGHT ESTIMATE
+IŞIK TAHMİNİ
+
+REFLECTION ESTIMATE
+YANSIMA TAHMİNİ
+
+FOG CAP
+SİS SINIRI
+
+GRAY SHADOW LIFT
+GRİ GÖLGE AÇMA
+
+EXPOSURE
+POZLAMA
+
+NEUTRAL PROBE LIGHT
+NÖTR SONDA IŞIĞI
+
+WATER LIGHT
+SU IŞIĞI
+
+REPAINTED TEXTURES
+YENİDEN BOYANAN DOKULAR
+
+FACE RELOCATION AND HEAT HAZE
+YÜZ KONUMLAMA VE SICAK HAVA DALGASI
+
+VIGNETTE
+VİNYET
+
+AIM AND SPEED VIGNETTE
+NİŞAN VE HIZ VİNYETİ
+
+DARK SCREEN EDGES
+KOYU EKRAN KENARLARI
+
+SCREEN OVERLAY
+EKRAN KATMANI
+
+LENS FLARE
+MERCEK PARLAMASI
+
+DEPTH OF FIELD
+ALAN DERİNLİĞİ
+
+TEXTURE QUALITY
+DOKU KALİTESİ
+
+VIDEO MEMORY LIMIT
+VİDEO BELLEĞİ SINIRI
+
+FULLSCREEN
+TAM EKRAN
+
+FPS AT THE TOP
+ÜSTTE FPS
+
+STATS PANEL (F3)
+İSTATİSTİK PANELİ (F3)
+
+WHAT LIMITS FPS (F2)
+FPS'İ NE SINIRLIYOR (F2)
+
+FPS AND STATS CORNER
+FPS VE İSTATİSTİK KÖŞESİ
+
+INPUT
+GİRİŞ
+
+MOUSE AND KEYBOARD
+FARE VE KLAVYE
+
+MOUSE CAPTURE
+FAREYİ YAKALA
+
+VEHICLE AUTO-CENTER
+ARAÇTA OTOMATİK ORTALAMA
+
+MAP KEY SPEED
+HARİTADA TUŞ HIZI
+
+ENGLISH KEYBOARD
+İNGİLİZCE KLAVYE
+
+Ultra performance
+Ultra performans
+
+Very high
+Çok yüksek
+
+Max
+Maksimum
+
+1920×1080 to 2560×1440
+1920×1080'den 2560×1440'a
+
+1280×720 (the game's)
+1280×720 (oyununki)
+
+640×360 (arms flicker)
+640×360 (kollar titrer)
+
+1920×1080 (the game's)
+1920×1080 (oyununki)
+
+DLAA (native)
+DLAA (yerel)
+
+Auto
+Otomatik
+
+Software
+Yazılım
+
+Hardware
+Donanım
+
+2.0 (max)
+2,0 (azami)
+
+None
+Yok
+
+Every frame
+Her kare
+
+Every 4 frames
+Her 4 karede
+
+Left out
+Atlandı
+
+Run (slower)
+Çalıştır (daha yavaş)
+
+Half
+Yarım
+
+Top left
+Sol üst
+
+Top right
+Sağ üst
+
+Bottom left
+Sol alt
+
+Bottom right
+Sağ alt
+
+Keyboard
+Klavye
+
+Controller
+Oyun kumandası
+
+Series S has no DLAA: Quality is used.
+Series S'te DLAA yok: Kalite kullanılır.
+
+RENDER DISTANCE
+GÖRÜŞ MESAFESİ
+
+GRASS DISTANCE
+ÇİM MESAFESİ
+
+RAY-TRACED MOVING SHADOWS
+IŞIN İZLEMELİ HAREKETLİ GÖLGELER
+
+RAY-TRACED DISTANT LIGHTS
+IŞIN İZLEMELİ UZAK IŞIKLAR
+
+LONG SHADOWS
+UZUN GÖLGELER
+
+PARTICLE SHADOWS
+PARÇACIK GÖLGELERİ
+
+WATER REFLECTIONS
+SU YANSIMALARI
+
+Render distance: how far away things keep their detail, as a part of the game's own distance. Lower is faster; the presets leave it as it is.
+Görüş mesafesi: nesnelerin ne kadar uzakta ayrıntılarını koruduğu, oyunun kendi mesafesinin bir payı olarak. Düşük daha hızlıdır; ön ayarlar onu olduğu gibi bırakır.
+
+Effects you can switch off. The game itself has no Off for sun shadows, ray tracing and reflections above: Low is the least it does.
+Kapatabileceğin efektler. Oyunun kendisinde yukarıdaki güneş gölgeleri, ışın izleme ve yansımalar için Kapalı yok: Düşük en azıdır.
+
+Mouse camera
+Fare kamerası
+
+DIRECT
+DOĞRUDAN
+
+AS A STICK
+ÇUBUK GİBİ
+
+Direct moves the camera exactly as far as the mouse moves, with no smoothing or dead zone. Pick it if the mouse feels jittery or slow to start. As a stick treats the mouse like a controller's right stick, the way older larp builds did.
+Doğrudan, kamerayı fare ne kadar hareket ederse tam o kadar çevirir; yumuşatma ve ölü bölge yoktur: fare titriyor ya da geç tepki veriyorsa bunu seç. Çubuk gibi, eski larp sürümlerindeki gibi fareyi bir kumandanın sağ çubuğu yapar.
+
+Also VISE's own mouse and keyboard (vise-mnk)
+VISE'ın kendi fare ve klavyesi de (vise-mnk)
+
+VISE, the mod loader, has its own mouse and keyboard that acts as a second controller. Together with larp's, it makes the camera jitter, flips the prompts between keys and pad buttons, and counts presses twice. That's why Mangrove keeps it off. Only turn it on if larp's mouse and keyboard don't work for you.
+Mod yükleyici VISE'ın ikinci bir kumanda gibi davranan kendi fare ve klavyesi var. larp'ınkiyle birlikte kamera titrer, ipuçları tuşlarla kumanda düğmeleri arasında gidip gelir ve basışlar iki kez gider; bu yüzden Mangrove onu kapalı tutar. Yalnızca larp'ın fare ve klavyesi sende çalışmıyorsa aç.
+
+Auto-detect larp's settings?
+larp ayarları otomatik algılansın mı?
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks a preset, the upscaler, render distance and resolution for it. They replace the settings you set, your own included.
+Mangrove bu bilgisayara bakar (ekran kartı, video belleği, ekran) ve bir ön ayar, yükseltici, görüş mesafesi ve çözünürlük seçer. Bunlar mevcut ayarların, seninkiler dahil, yerini alır.
+
+Picked settings for this PC. The Log tab says what and why.
+Bu bilgisayar için ayarlar seçildi. Günlük sekmesi neyi ve nedenini söyler.
+
+OFF / LOWEST
+KAPALI / EN DÜŞÜK
+
+LOWEST
+EN DÜŞÜK
+
+Some of the save's data files are missing.
+Kaydın bazı veri dosyaları eksik.
+
+Restore…
+Geri yükle…
+
+Import…
+İçe aktar…
+
+Close the game first, because it may write the save while it runs.
+Önce oyunu kapat: çalışırken kaydı yazabilir.
+
+Restore saves from a backup
+Kayıtları bir yedekten geri yükle
+
+Zip files
+Zip dosyaları
+
+That zip doesn't hold a backup of saves. Use Import for an exported save.
+Bu zip bir kayıt yedeği içermiyor. Dışa aktarılmış bir kayıt İçe aktar ile eklenir.
+
+Restore saves
+Kayıtları geri yükle
+
+Put back the {0} saves from {1}? Each one replaces the save with the same name, and saves made since then stay. Mangrove backs up every save first.
+{1} içindeki {0} kayıt geri konulsun mu? Her biri aynı adlı kaydın yerini alır; sonradan yapılanlar kalır. Önce tüm kayıtlar yedeklenir.
+
+Restore
+Geri yükle
+
+Restored {0} saves.
+{0} kayıt geri yüklendi.
+
+Couldn't restore the saves:
+Kayıtlar geri yüklenemedi:
+
+Save once in the game first, so Mangrove knows where its saves go.
+Önce oyunda bir kez kaydet: o zaman Mangrove kayıtların nereye gittiğini bilir.
+
+The game keeps saves in more than one place, so Mangrove can't tell where to put it. Use Open folder to copy it in.
+Oyun kayıtları birden fazla yerde tutuyor, bu yüzden Mangrove nereye koyacağını bilemiyor. Klasörü aç ile kopyala.
+
+Import a save
+Bir kayıt içe aktar
+
+That zip holds no save.
+Bu zip bir kayıt içermiyor.
+
+Replace saves?
+Kayıtlar değiştirilsin mi?
+
+{0} of the saves in the zip replace saves you have: {1}. Mangrove backs up every save first.
+Zip içindeki kayıtlardan {0} tanesi sendeki bir kaydın yerini alıyor: {1}. Önce tüm kayıtlar yedeklenir.
+
+Replace
+Değiştir
+
+Imported 1 save.
+1 kayıt içe aktarıldı.
+
+Imported {0} saves.
+{0} kayıt içe aktarıldı.
+
+Couldn't import:
+İçe aktarılamadı:
+
+Name in the save list
+Kayıt listesindeki ad
+
+Saved
+Kaydedildi
+
+Size
+Boyut
+
+Save slot
+Kayıt yuvası
+
+Play from this save
+Bu kayıttan oyna
+
+Export…
+Dışa aktar…
+
+Delete…
+Sil…
+
+Play from this save makes it the newest save larp tells the game about, then starts the game. If the game doesn't start on it, load it from the game's menu. The name is the one larp keeps for the save, and the game may show a different one. Mangrove can't change what's inside a save (money, progress), because that's the game's own format.
+Bu kayıttan oyna, onu larp'ın oyuna bildirdiği en yeni kayıt yapar ve oyunu başlatır: oradan başlamazsa oyunun menüsünden yükle. Ad, larp'ın kayıt için tuttuğu addır; oyun kendi adını gösterebilir. Kaydın içindekiler (para, ilerleme) oyunun kendi biçimindedir ve burada değiştirilemez.
+
+Give the save a name.
+Kayda bir ad ver.
+
+Couldn't change the save:
+Kayıt değiştirilemedi:
+
+Export the save
+Kaydı dışa aktar
+
+Exported to {0}
+{0} konumuna aktarıldı
+
+Couldn't export the save:
+Kayıt dışa aktarılamadı:
+
+Delete the save?
+Kayıt silinsin mi?
+
+"{0}" goes to the Recycle Bin. Mangrove backs up every save first, so you can get it back.
+"{0}" Geri Dönüşüm Kutusu'na gider ve önce tüm kayıtlar yedeklenir, yani geri alabilirsin.
+
+Delete
+Sil
+
+Couldn't delete the save:
+Kayıt silinemedi:
+
+GAME'S RENDER SCALE
+OYUNUN İŞLEME ÖLÇEĞİ
+
+TEMPORAL ANTI-ALIASING
+ZAMANSAL KENAR YUMUŞATMA
+
+EXPOSURE (EV)
+POZLAMA (EV)
+
+GAMMA
+GAMA
+
+SYNC INTERVAL
+EŞİTLEME ARALIĞI
+
+FRAME GENERATOR
+KARE ÜRETİCİ
+
+SMALL OBJECT CULL SIZE
+KÜÇÜK NESNE ELEME BOYUTU
+
+IMPOSTER QUALITY
+İMPOSTOR KALİTESİ
+
+VEHICLE DETAIL BIAS
+ARAÇ AYRINTI SAPMASI
+
+HIGH-DETAIL VEHICLES
+YÜKSEK AYRINTILI ARAÇLAR
+
+GRAPHICS QUALITY PRESET
+GRAFİK KALİTE ÖN AYARI
+
+SUBSURFACE SCATTERING
+YÜZEY ALTI SAÇILMA
+
+TESSELLATION
+MOZAİKLEME
+
+LIGHT THROUGH THIN SURFACES
+İNCE YÜZEYLERDEN GEÇEN IŞIK
+
+DECAL QUALITY
+ÇIKARTMA KALİTESİ
+
+DEEP SURFACE QUALITY
+DERİN YÜZEY KALİTESİ
+
+FUR DISPLAY QUALITY
+KÜRK KALİTESİ
+
+HAIR SIMULATION QUALITY
+SAÇ SİMÜLASYONU KALİTESİ
+
+HAIR MEMORY BUDGET
+SAÇ BELLEK BÜTÇESİ
+
+PARALLAX OCCLUSION QUALITY
+PARALAKS KAPATMA KALİTESİ
+
+TREE QUALITY
+AĞAÇ KALİTESİ
+
+TREE TESSELLATION
+AĞAÇ MOZAİKLEME
+
+DAMAGE MODELS
+HASAR MODELLERİ
+
+TIME-OF-DAY QUALITY
+GÜNÜN SAATİ KALİTESİ
+
+LENS FLARE RESOLUTION SHIFT
+MERCEK PARLAMASI ÇÖZÜNÜRLÜK KAYMASI
+
+SCREEN-SPACE SAMPLES
+EKRAN ALANI ÖRNEKLERİ
+
+SHARPENING STRENGTH (ADV.)
+KESKİNLEŞTİRME GÜCÜ (GLŞ.)
+
+MAP MULTISAMPLING
+HARİTA ÇOKLU ÖRNEKLEME
+
+VARIABLE-RATE SHADING
+DEĞİŞKEN ORANLI GÖLGELENDİRME
+
+DESIRED FRAME RATE
+İSTENEN KARE HIZI
+
+SUN SCREEN-SPACE SHADOWS
+EKRAN ALANI GÜNEŞ GÖLGELERİ
+
+SOFT SHADOWS
+YUMUŞAK GÖLGELER
+
+GRASS SHADOWS
+ÇİM GÖLGELERİ
+
+SEE-THROUGH SHADOW QUALITY
+SAYDAM GÖLGE KALİTESİ
+
+TINTED SEE-THROUGH SHADOWS
+RENKLİ SAYDAM GÖLGELER
+
+HEIGHT-MAP SHADOW QUALITY
+YÜKSEKLİK HARİTASI GÖLGE KALİTESİ
+
+RAY-TRACED SUN SHADOWS
+IŞIN İZLEMELİ GÜNEŞ GÖLGELERİ
+
+RAY-TRACED LOCAL SHADOWS
+IŞIN İZLEMELİ YEREL GÖLGELER
+
+MIRROR QUALITY
+AYNA KALİTESİ
+
+WATER REFLECTION WIDTH
+SU YANSIMASI GENİŞLİĞİ
+
+WATER REFLECTION HEIGHT
+SU YANSIMASI YÜKSEKLİĞİ
+
+WATER LIGHTING QUALITY
+SU AYDINLATMA KALİTESİ
+
+WATER SIMULATION QUALITY
+SU SİMÜLASYONU KALİTESİ
+
+WATER WAVE SIMULATION
+DALGA SİMÜLASYONU
+
+WATER TESSELLATION
+SU MOZAİKLEME
+
+VOLUMETRIC LIGHTING QUALITY
+HACİMSEL AYDINLATMA KALİTESİ
+
+VOLUMETRIC FULL RESOLUTION
+TAM ÇÖZÜNÜRLÜKTE HACİMSEL
+
+MOTION BLUR
+HAREKET BULANIKLIĞI
+
+MOTION BLUR LIMIT
+BULANIKLIK SINIRI
+
+MOTION BLUR SCALE
+BULANIKLIK ÖLÇEĞİ
+
+TEXTURE STREAMING QUALITY
+DOKU AKIŞ KALİTESİ
+
+TEXTURE LEVEL BIAS
+DOKU SEVİYESİ SAPMASI
+
+DECORATION TEXTURE SHIFT
+SÜSLEME DOKU KAYMASI
+
+PEOPLE TEXTURE LIMIT
+İNSAN DOKU SINIRI
+
+PEOPLE PROPS TEXTURE LIMIT
+İNSAN AKSESUAR DOKU SINIRI
+
+VEHICLE TEXTURE LIMIT
+ARAÇ DOKU SINIRI
+
+WEAPON TEXTURE LIMIT
+SİLAH DOKU SINIRI
+
+TEXTURE DISTANCE, ALL
+DOKU MESAFESİ, TÜMÜ
+
+TEXTURE DISTANCE, HIGH MAT.
+DOKU MESAFESİ, YÜKSEK MAL.
+
+TEXTURE DISTANCE, MEDIUM MAT.
+DOKU MESAFESİ, ORTA MAL.
+
+TEXTURE DISTANCE, LOW MAT.
+DOKU MESAFESİ, DÜŞÜK MAL.
+
+TEXTURE DISTANCE, BUILDINGS
+DOKU MESAFESİ, BİNALAR
+
+TEXTURE DISTANCE, OBJECTS
+DOKU MESAFESİ, NESNELER
+
+TEXTURE DISTANCE, HD MODELS
+DOKU MESAFESİ, HD MODELLER
+
+TEXTURE DISTANCE, LONE HD
+DOKU MESAFESİ, TEKİL HD
+
+TEXTURE DISTANCE, DISTANT
+DOKU MESAFESİ, UZAK
+
+TEXTURE DISTANCE, FAR 1
+DOKU MESAFESİ, UZAK 1
+
+TEXTURE DISTANCE, FAR 2
+DOKU MESAFESİ, UZAK 2
+
+TEXTURE DISTANCE, FAR 3
+DOKU MESAFESİ, UZAK 3
+
+TEXTURE DISTANCE, FAR 4
+DOKU MESAFESİ, UZAK 4
+
+TEXTURE UPGRADES A FRAME
+KARE BAŞINA DOKU YÜKSELTME
+
+CPU-VISIBLE VIDEO MEMORY
+CPU'NUN GÖREBİLDİĞİ VİDEO BELLEĞİ
+
+ASYNCHRONOUS COMPUTE
+EŞZAMANSIZ HESAPLAMA
+
+TRANSFER QUEUES
+AKTARIM KUYRUKLARI
+
+HUD PLACEMENT
+HUD KONUMU
+
+HUD SCALE
+HUD ÖLÇEĞİ
+
+FIRST-PERSON VIEW
+BİRİNCİ ŞAHIS GÖRÜNÜMÜ
+
+QUALITY
+KALİTE
+
+SHADOWS AND RAY TRACING
+GÖLGELER VE IŞIN İZLEME
+
+WATER AND FOG
+SU VE SİS
+
+TEXTURES
+DOKULAR
+
+Options larp knows work. Default leaves the game's own.
+larp'ın çalıştığını bildiği seçenekler. Varsayılan oyunun kendisininkini bırakır.
+
+Frame generation adds frames between the game's own: smoother, with a little more delay.
+Kare üretimi oyunun kareleri arasına kare ekler: daha akıcı, biraz daha fazla gecikmeyle.
+
+The game itself has no Off for sun shadows, light shadows and ray tracing: Low is the least it does. Lowest sets every one of them to Low and switches the others off.
+Oyunun kendisinde güneş gölgeleri, ışık gölgeleri ve ışın izleme için Kapalı yok: Düşük en azıdır. En düşük hepsini Düşük yapar ve diğerlerini kapatır.
+
+The game has no Off for reflections and mirrors either: Low is the least. Water reflections can be switched off.
+Oyunda yansımalar ve aynalar için de Kapalı yok: Düşük en azıdır. Su yansımaları kapatılabilir.
+
+Motion blur is the game's own.
+Hareket bulanıklığı oyunun kendisine aittir.
+
+Texture detail lowers what larp asks the card for; the rest are the game's own texture settings.
+Doku ayrıntısı larp'ın karttan istediğini azaltır; gerisi oyunun kendi doku ayarlarıdır.
+
+Native
+Yerel
+
+Ultra quality
+Ultra kalite
+
+Centered
+Ortada
+
+Screen edges
+Ekran kenarları
+
+The game reads these when it starts. While it runs, they're locked here, so change them in its F10 menu, which saves them as well. Default keeps the game's own value.
+Oyun başlarken okunur. Oyun çalışırken burada kilitlidir: oyunun F10 menüsünden değiştirin, o da kaydeder. Varsayılan oyunun kendi değerini bırakır.
+
+A preset sets texture detail and the game's quality levels, which are among the untested settings below.
+Bir hazır ayar doku ayrıntısını ve oyunun kalite seviyelerini ayarlar; bunlar aşağıdaki test edilmemiş ayarlar arasındadır.
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks the resolution, the upscaler and its mode, Reflex, texture detail and a preset for it. They replace all the settings you set yourself.
+Mangrove bu bilgisayara (ekran kartı, video belleği, ekran) bakar ve çözünürlüğü, yükselticiyi ve modunu, Reflex'i, doku ayrıntısını ve bir hazır ayarı seçer. Bunlar kendi ayarlarınız dahil ayarlarınızın yerine geçer.
+
+UNTESTED GAME SETTINGS
+TEST EDİLMEMİŞ OYUN AYARLARI
+
+larp puts these into the game's own settings when it starts, but larp's authors haven't confirmed that the game uses them. Many may change nothing, including render distance and shadows. For more frames, lower the resolution, the upscaler mode or texture detail above.
+larp bunları oyun başlarken oyunun kendi ayarlarına koyar, ancak larp'ın yazarları oyunun bunları kullandığını doğrulamadı: çoğu hiçbir şeyi değiştirmeyebilir, görüş mesafesi ve gölgeler dahil. Daha fazla kare için yukarıdan çözünürlüğü, yükseltici modunu veya doku ayrıntısını düşürün.
+
+How far away things keep their detail, as a part of the game's own distance.
+Nesnelerin ne kadar uzakta ayrıntılarını koruduğu, oyunun kendi mesafesinin bir oranı olarak.
+
+The game's own quality levels.
+Oyunun kendi kalite seviyeleri.
+
+Texture detail lowers what larp asks the card for: less video memory, softer textures.
+Doku ayrıntısı, larp'ın karttan istediğini azaltır: daha az video belleği, daha yumuşak dokular.
+
+The game's own texture settings.
+Oyunun kendi doku ayarları.
+
+not on this PC
+bu bilgisayarda yok
+
+Let Windows decide
+Windows karar versin
+
+Power saving
+Güç tasarrufu
+
+High performance
+Yüksek performans
+
+Windows' graphics setting: 
+Windows grafik ayarı: 
+
+Game runs on
+Oyunun kullandığı
+
+Windows' own graphics setting for the game (Settings > System > Display > Graphics).
+Windows'un oyun için kendi grafik ayarı (Ayarlar > Sistem > Ekran > Grafik).
+
+larp asks Windows for the high performance card itself, so it may use that one whatever you pick here.
+larp yüksek performanslı kartı Windows'tan kendisi ister, bu yüzden burada ne seçilirse seçilsin onu kullanabilir.
+
+This PC has one graphics card, so the game runs on it.
+Bu bilgisayarda tek ekran kartı var, oyun onu kullanır.
+
+WHAT LARP CAN USE HERE
+LARP'IN BURADA KULLANABİLECEKLERİ
+
+Judged for {0}.
+{0} için değerlendirildi.
+
+SOUND
+SES
+
+Windows default
+Windows varsayılanı
+
+{0} (not connected)
+{0} (bağlı değil)
+
+Saved output
+Kayıtlı çıkış
+
+Sound output
+Ses çıkışı
+
+The output GTA VI plays sound on, as the Windows volume mixer sets it. Mangrove sets it every time the game starts, as soon as the game plays a sound.
+GTA VI'ın sesinin çaldığı çıkış, Windows ses karıştırıcısının yaptığı gibi ayarlanır. Mangrove bunu oyun her başladığında, oyun ses çıkarır çıkarmaz ayarlar.
+
+DLSS upscaling
+DLSS ölçekleme
+
+FSR upscaling
+FSR ölçekleme
+
+DittoSR upscaling
+DittoSR ölçekleme
+
+DLSS frame generation
+DLSS kare üretimi
+
+FSR frame generation
+FSR kare üretimi
+
+MVFG frame generation
+MVFG kare üretimi
+
+DittoSR frame generation
+DittoSR kare üretimi
+
+yes
+evet
+
+needs an NVIDIA RTX card
+NVIDIA RTX kart gerekir
+
+needs an NVIDIA RTX 40 or 50 card
+NVIDIA RTX 40 veya 50 gerekir
+
+nvngx_dlss.dll isn't in bin\dlss
+nvngx_dlss.dll bin\dlss içinde yok
+
+nvngx_dlssg.dll isn't in bin\dlss
+nvngx_dlssg.dll bin\dlss içinde yok
+
+FSR's files aren't in bin\fsr
+FSR dosyaları bin\fsr içinde yok
+
+DittoSR's files aren't in bin\dittosr
+DittoSR dosyaları bin\dittosr içinde yok
+
+yes, 2x to 6x
+evet, 2x ile 6x arası
+
+yes, 2x (3x to 6x with larp's MFG unlocker)
+evet, 2x (larp'ın MFG kilit açıcısıyla 3x ile 6x arası)
+
+yes: larp's own, any card
+evet: larp'ın kendisi, her kart
+
+PC
+PC
+
+LARP'S DEFAULT
+LARP VARSAYILANI
+
+CUSTOM
+ÖZEL
+
+PC: Space jumps, Shift runs, Ctrl crouches, R reloads, F and E interact, as in PC games, for the game's own Default control scheme. larp's default puts Shift on jump and Space on reload unless the game's control scheme is set to Classic: pick it only then. Changing a key makes it Custom.
+PC: Boşluk zıplar, Shift koşar, Ctrl çömelir, R şarjör değiştirir, F ve E etkileşir, PC oyunlarındaki gibi, oyunun Varsayılan kontrol şeması için. larp varsayılanı, oyunun kontrol şeması Klasik değilse zıplamayı Shift'e, şarjörü Boşluk'a koyar: onu yalnızca o zaman seçin. Bir tuşu değiştirmek onu Özel yapar.
+
+Click a key, then press the new key or mouse button. Right-click a key to put the PC layout's key back.
+Bir tuşa tıklayın, sonra yeni tuşa veya fare düğmesine basın. Sağ tık PC düzeninin tuşunu geri koyar.
+
+Stopped before the shaders were done.
+Gölgelendiriciler bitmeden durduruldu.
+
+Compiled {0} new shaders. {1} were already compiled.
+{0} yeni gölgelendirici derlendi; {1} zaten derlenmişti.
+
+Nothing new to compile. All {0} shaders were already compiled.
+Derlenecek yeni bir şey yok: {0} gölgelendiricinin hepsi zaten derlenmişti.
+
+The shaders are compiled already
+Gölgelendiriciler zaten derlendi
+
+The last start found all {0} of the game's shaders in the cache for this larp and this graphics driver, so there's nothing to compile. Each start loads them from the cache. larp compiles them again after a larp or driver update, or after you clear the cache.
+Son başlatma, oyunun {0} gölgelendiricisinin hepsini bu larp ve bu ekran kartı sürücüsü için önbellekte buldu, yani derlenecek bir şey yok: her başlatma onları önbellekten yükler. larp veya sürücü güncellemesinden ya da önbellek temizlendikten sonra yeniden derlenirler.
+
+Run it anyway
+Yine de çalıştır
+
+This compiles every shader the game makes while it loads, without playing, then closes. It only has work to do after a larp or graphics driver update, or after you clear the cache. Otherwise every start loads them all from the cache, and this one does as well.
+Oyunun yüklenirken oluşturduğu her gölgelendiriciyi oynamadan derler, sonra kapanır. Yalnızca larp veya ekran kartı sürücüsü güncellemesinden ya da önbellek temizlendikten sonra yapılacak iş vardır: aksi halde her başlatma hepsini önbellekten yükler, bu da öyle.
+
+Jump / climb (A)
+Zıpla / tırman (A)
+
+Sprint (left stick click)
+Koş (sol çubuğa bas)
+
+Crouch (B)
+Çömel (B)
+
+Reload / melee (X)
+Şarjör / yakın dövüş (X)
+
+Reload / melee, more keys (X)
+Şarjör / yakın dövüş, ek tuşlar (X)
+
+Interact / enter vehicle (Y)
+Etkileşim / araca bin (Y)
+
+Handbrake at the wheel (A)
+Direksiyondayken el freni (A)
+
+Weapon wheel / loadout (LB)
+Silah çarkı / teçhizat (LB)
+
+Look behind (right stick click)
+Arkaya bak (sağ çubuğa bas)
+
+Aim (LT), besides the right mouse button
+Nişan al (LT), sağ fare düğmesine ek olarak
+
+Shoot (RT), besides the left mouse button
+Ateş et (RT), sol fare düğmesine ek olarak
+
+Map (View)
+Harita (Görünüm)
+
+Pause menu, another key
+Duraklatma menüsü, başka bir tuş
+
+Pause menu, a third key
+Duraklatma menüsü, üçüncü bir tuş
+
+Confirm in menus (A)
+Menülerde onayla (A)
+
+Back in menus (B)
+Menülerde geri (B)
+
+Phone (D-pad up)
+Telefon (yön tuşu yukarı)
+
+D-pad right, another key
+Yön tuşu sağ, başka bir tuş
+
+Ready on this PC
+Bu PC'de hazır
+
+Mangrove's pick
+Mangrove'ın seçimi
+
+{0} on this PC. larp uses DLSS if the card supports it, and FSR otherwise.
+Bu PC'de {0}: larp, kart destekliyorsa DLSS, yoksa FSR kullanır.
+
+The game's own
+Oyunun kendi
+
+The game's own upscaler, from two thirds of the screen's size.
+Oyunun kendi ölçekleyicisi, ekran boyutunun üçte ikisinden.
+
+AI upscaling, the sharpest picture. NVIDIA RTX cards.
+Yapay zekâ ile ölçekleme, en keskin görüntü. NVIDIA RTX kartlar.
+
+FSR 4 on the AMD cards that have it, else FSR 3.1. Runs on any card.
+Destekleyen AMD kartlarda FSR 4, diğerlerinde FSR 3.1. Her kartta çalışır.
+
+Add-on
+Eklenti
+
+An upscaler of its own, in bin\dittosr, set up by its dittosr.ini.
+bin\dittosr içinde ayrı bir ölçekleyici, ayarları dittosr.ini dosyasında.
+
+Up to 6x on RTX 50 cards, 2x on RTX 40.
+RTX 50 kartlarda 6x'e kadar, RTX 40'ta 2x.
+
+2x, on any card.
+2x, her kartta.
+
+larp's own
+larp'ın kendi
+
+Up to 6x, on any card.
+6x'e kadar, her kartta.
+
+2x, with frame_gen=1 in its dittosr.ini.
+2x, dittosr.ini içinde frame_gen=1 ile.
+
+WHAT THE GAME USES
+OYUNUN KULLANDIKLARI
+
+Read when the game starts. Default is what larp picks by itself, shown in brackets.
+Oyun başlarken okunur. Varsayılan, larp'ın kendi seçtiğidir ve parantez içinde gösterilir.
+
+larp's default
+larp varsayılanı
+
+Not on this PC: {0}.
+Bu PC'de yok: {0}.
+
+Off: the game's own upscaler
+Kapalı: oyunun kendi ölçekleyicisi
+
+Renders at {0} and fills {1}.
+{0} çözünürlükte işler ve {1} alanını doldurur.
+
+Renders at {0} % of the game's resolution each way, then fills the screen.
+Her yönde oyun çözünürlüğünün %{0} kadarında işler, sonra ekranı doldurur.
+
+{0}, but it needs an upscaler, so it's off while the upscaler is off.
+{0}, ama bir ölçekleyici gerekir: ölçekleyici kapalıyken kapalıdır.
+
+{0} by {1}
+{1} ile {0}
+
+FSR and DittoSR make 2x at most.
+FSR ve DittoSR en fazla 2x yapar.
+
+NVIDIA cards only, so it does nothing on this card.
+Yalnızca NVIDIA kartlar: bu kartta bir şey yapmaz.
+
+Default ({0})
+Varsayılan ({0})
+
+The size of the game's window and picture. Read once, when the game starts.
+Oyunun penceresinin ve görüntüsünün boyutu. Oyun başlarken bir kez okunur.
+
+How small the game renders before the upscaler fills the screen: lower modes give more frames and a softer picture. Native renders at full size and only smooths edges.
+Ölçekleyici ekranı doldurmadan önce oyunun ne kadar küçük işlediği: düşük modlar daha çok kare ve daha yumuşak görüntü verir. Yerel tam boyutta işler ve yalnızca kenarları yumuşatır.
+
+Sharpens the upscaled picture: FSR's own sharpening under FSR, NVIDIA Image Scaling under DLSS. DittoSR sharpens by its own dittosr.ini.
+Ölçeklenen görüntüyü keskinleştirir: FSR'de FSR'nin kendi keskinleştirmesi, DLSS'de NVIDIA Image Scaling. DittoSR kendi dittosr.ini dosyasına göre keskinleştirir.
+
+The game's own render size, as a part of the screen. Only used while no larp upscaler runs.
+Oyunun kendi işleme boyutu, ekranın bir parçası olarak. Yalnızca larp ölçekleyicisi çalışmıyorken kullanılır.
+
+The game's own anti-aliasing: 0 is off. Leave it at Default with an upscaler, which smooths edges itself.
+Oyunun kendi kenar yumuşatması: 0 kapalıdır. Ölçekleyiciyle Varsayılan'da bırakın, kenarları kendisi yumuşatır.
+
+Makes the finished picture brighter or darker, in steps of light (EV). Changes at once.
+Son görüntüyü ışık adımlarıyla (EV) aydınlatır ya da karartır. Hemen değişir.
+
+The picture's gamma. The game's own is 15, which is gamma 2.4.
+Görüntünün gaması. Oyunun kendi değeri 15'tir, yani gama 2,4.
+
+How many screen refreshes each frame waits for: 2 on a 60 Hz screen is 30 frames a second. It only limits the frame rate while the game has no frame rate cap.
+Her karenin kaç ekran yenilemesi beklediği: 60 Hz ekranda 2, saniyede 30 karedir. Kare hızını yalnızca oyunun sınırı yokken kısıtlar.
+
+How many pictures are on screen for each frame the game makes: 2x doubles them. Needs an upscaler. FSR and DittoSR make 2x at most.
+Oyunun yaptığı her kare için ekranda kaç görüntü olduğu: 2x ikiye katlar. Ölçekleyici gerekir. FSR ve DittoSR en fazla 2x yapar.
+
+The graphics driver starts each frame as late as it can, so what you press shows sooner. Boost also keeps the card at its highest clock. NVIDIA cards only.
+Ekran kartı sürücüsü her kareyi olabildiğince geç başlatır, böylece bastığınız şey daha erken görünür. Boost ayrıca kartı en yüksek saat hızında tutar. Yalnızca NVIDIA kartlar.
+
+The longest a blur can get. The game's own is 16.
+Bulanıklığın olabileceği en uzun hal. Oyununki 16'dır.
+
+How strong the blur is. The game's own is 1.
+Bulanıklığın gücü. Oyununki 1'dir.
+
+Asks for textures one or two levels coarser than the game wants, at every distance. Each level down saves about three quarters of the nearest textures' video memory: for a card whose memory fills.
+Dokuları her mesafede oyunun istediğinden bir ya da iki seviye kaba ister. Her seviye en yakın dokuların görüntü belleğinin yaklaşık dörtte üçünü kazandırır: belleği dolan kartlar için.
+
+For NVIDIA cards with Resizable BAR where Windows lacks GPU upload heaps: RTX 20, or RTX 30 to 50 on Windows 10 or Windows 11 before 24H2. Read when the game starts.
+Windows'ta GPU upload heap yokken Resizable BAR'lı NVIDIA kartlar için: RTX 20 ya da Windows 10 veya 24H2 öncesi Windows 11'de RTX 30-50. Oyun başlarken okunur.
+
+Experimental: where the radar sits on an ultrawide screen.
+Deneysel: radarın ultra geniş ekrandaki yeri.
+
+Experimental: the radar's size, from its bottom left corner.
+Deneysel: radarın boyutu, sol alt köşesinden.
+
+The view from the character's eyes, on foot and driving. F7 switches it in the game. Game build 1.0.2.1 only.
+Karakterin gözünden görünüm, yayayken ve araç kullanırken. Oyunda F7 ile değişir. Yalnızca oyun sürümü 1.0.2.1.
+
+larp found nothing in the game that reads this.
+larp oyunda bunu okuyan bir şey bulamadı.
+
+The flat stand-ins the game draws in place of far away objects.
+Oyunun uzaktaki nesnelerin yerine çizdiği düz yedekler.
+
+Light passing under skin and similar surfaces.
+Derinin ve benzeri yüzeylerin altından geçen ışık.
+
+Light through leaves, cloth and other thin surfaces.
+Yapraklardan, kumaştan ve diğer ince yüzeylerden geçen ışık.
+
+Snow, mud and sand that give way underfoot and under wheels.
+Ayak ve tekerlek altında çöken kar, çamur ve kum.
+
+Depth drawn onto flat surfaces such as bricks and cobbles.
+Tuğla ve parke taşı gibi düz yüzeylere çizilen derinlik.
+
+Objects smaller than this aren't drawn: higher draws fewer.
+Bundan küçük nesneler çizilmez: yüksek değer daha azını çizer.
+
+How many vehicles can be in high detail at once.
+Aynı anda kaç aracın yüksek ayrıntıda olabileceği.
+
+Each step halves the lens flares' resolution.
+Her adım lens parlamalarının çözünürlüğünü yarıya indirir.
+
+Each step halves the resolution of decoration textures.
+Her adım süs dokularının çözünürlüğünü yarıya indirir.
+
+Below 0 textures are sharper, above 0 blurrier.
+0'ın altında dokular daha keskin, üstünde daha bulanık.
+
+How many textures the game may sharpen in one frame, at most.
+Oyunun bir karede en fazla kaç dokuyu keskinleştirebileceği.
+
+Samples for screen-space reflections and shading: more is smoother and slower.
+Ekran alanı yansımaları ve gölgelendirme için örnekler: fazlası daha pürüzsüz ve daha yavaş.
+
+Lets the game run some of its work on the card's compute queue, beside the drawing.
+Oyunun işinin bir kısmını çizimin yanında kartın hesaplama kuyruğunda yapmasına izin verir.
+
+Lets the game copy data on the card's own copy queues.
+Oyunun verileri kartın kendi kopyalama kuyruklarında kopyalamasına izin verir.
+
+The detail of the scene the game traces its rays through.
+Oyunun ışınlarını izlediği sahnenin ayrıntısı.
+
+Shades parts of the picture in less detail where it hardly shows: on saves work.
+Görüntünün pek görünmeyen kısımlarını daha az ayrıntıyla gölgelendirir: açık olması iş kazandırır.
+
+Dents and damage on vehicles and objects.
+Araçlarda ve nesnelerde ezikler ve hasar.
+
+Fog and light shafts at full resolution.
+Sis ve ışık huzmeleri tam çözünürlükte.
+
+Smooth edges on the map.
+Haritada yumuşak kenarlar.
+
+larp's own folder
+larp'ın kendi klasörü
+
+Transfer saves…
+Kayıtları aktar…
+
+Looking for saves from other launchers…
+Diğer başlatıcıların kayıtları aranıyor…
+
+Transfer saves
+Kayıtları aktar
+
+Saves from another launcher:\n{0}\n\nTransfer copies them here and leaves the originals where they are. If your other launcher keeps them somewhere else, pick its folder.
+Başka bir başlatıcının kayıtları:\n{0}\n\nAktar onları buraya kopyalar; oldukları yerde de kalırlar. Diğer başlatıcın onları başka yerde tutuyorsa klasörünü seç.
+
+Pick a folder…
+Klasör seç…
+
+Transfer
+Aktar
+
+Mangrove found no saves from other launchers in the usual places. Pick the other launcher's folder, or the folder its saves are in.
+Olağan yerlerde başka başlatıcıların kaydı bulunamadı. Diğer başlatıcının klasörünü ya da kayıtlarının olduğu klasörü seç.
+
+The other launcher's folder, or the folder its saves are in
+Diğer başlatıcının klasörü ya da kayıtlarının olduğu klasör
+
+Those are the saves this launcher already has.
+Bunlar bu başlatıcıda zaten olan kayıtlar.
+
+No saves in that folder.
+O klasörde kayıt yok.
+
+You already have {0} of these saves here: {1}. Replace them with the other launcher's copies? Mangrove backs up every save first.
+Bu kayıtlardan {0} tanesi zaten burada: {1}. Diğer başlatıcının kopyalarıyla değiştirilsin mi? Önce tüm kayıtlar yedeklenir.
+
+Keep mine
+Benimkileri tut
+
+Transferred 1 save.
+1 kayıt aktarıldı.
+
+Transferred {0} saves.
+{0} kayıt aktarıldı.
+
+Mangrove couldn't copy {0}. The Log tab says why.
+{0} kopyalanamadı: nedeni Log sekmesinde.
+
+Model {0}
+Model {0}
+
+DLSS model
+DLSS modeli
+
+The AI model DLSS uses to draw the picture. J and K are from DLSS 4. L and M are the newer DLSS 4.5 models. M is made for Performance and L for Ultra Performance. larp picks M by default.
+DLSS'in görüntüyü çizdiği yapay zekâ modeli. J ve K, DLSS 4'ün; L ve M, DLSS 4.5'in daha yeni modelleri: M Performans, L Ultra Performans için. larp kendiliğinden M'yi ister.
+
+FSR auto exposure
+FSR otomatik pozlama
+
+FSR can work out the picture's brightness itself when the game asks it to. Off leaves that to the game. This is experimental, so try Off if the brightness looks wrong with FSR.
+FSR, oyun isterse görüntünün parlaklığını kendisi ayarlayabilir. Kapalı bunu oyuna bırakır. Deneysel: FSR'de parlaklık yanlış görünürse Kapalı'yı dene.
+
+{0} (a larp fork)
+{0} (bir larp çatalı)
+
+larp fork found
+larp çatalı bulundu
+
+Install the fork
+Çatalı yükle
+
+{0} holds a fork of larp, which is a build someone else made from larp with their own changes.
+{0} bir larp çatalı içeriyor: başka birinin larp'tan kendi değişiklikleriyle yaptığı bir sürüm.
+
+Mangrove starts the fork with its own options (options.ini and bin\extra-env.txt). Your saves and settings stay in Mangrove's data folder. If the fork kept saves somewhere else, bring them over with Saves > Transfer saves. Mangrove doesn't offer larp updates while a fork is installed, but Check now in Settings still finds them.
+Mangrove çatalı kendi seçenekleriyle de başlatır (options.ini, bin\extra-env.txt). Kayıtların ve ayarların Mangrove'ın data klasöründe kalır; çatalın başka bir yerde tuttuğu kayıtları Kayıtlar > Kayıtları aktar ile getirebilirsin. Bir çatal yüklüyken larp güncellemeleri önerilmez: Ayarlar'daki Şimdi denetle yine de bulur.
+
+The game asked to be started again. Starting it…
+Oyun yeniden başlatılmak istedi. Başlatılıyor…
+
+larp (CNF)
+larp (CNF)
+
+Custom…
+Özel…
+
+Choose what to install
+Ne yükleneceğini seç
+
+larp (CNF) below installs a community version ({0}), not the official build.
+Aşağıdaki larp (CNF) resmi sürümü değil, bir topluluk sürümünü ({0}) yükler.
+
+Mangrove is the launcher only. Choose what it starts the game with:
+Mangrove yalnızca başlatıcıdır. Oyunu neyle başlatacağını seç:
+
+larp (CNF): downloaded from its GitHub releases ({0}), the build for your {1} graphics card.
+larp (CNF): GitHub sürümlerinden ({0}) indirilir, {1} ekran kartın için olan sürüm.
+
+Darner: another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Darner: başka bir çeviri katmanı, GitHub sürümlerinden ({0}). NVIDIA RTX ekran kartı gerekir.
+
+Custom: a fork of larp, from its GitHub repository or a zip.
+Özel: bir larp çatalı, GitHub deposundan ya da bir zip'ten.
+
+If you put a larp zip in this folder, next to {0}, Mangrove installs it as soon as it appears.
+Bu klasöre, {0} dosyasının yanına konan bir larp zip'i görünür görünmez yüklenir.
+
+Looking up the releases of {0} on GitHub…
+{0} için GitHub'daki sürümler aranıyor…
+
+{0} has no release with a zip to download. Download the fork's zip yourself and choose it with "Is your fork not on GitHub?".
+{0} için indirilecek zip'li bir sürüm yok. Çatalın zip'ini kendin indir ve "Çatalın GitHub'da değil mi?" ile seç.
+
+Install a larp fork
+Bir larp çatalı yükle
+
+Type the fork's GitHub repository as owner/name, or paste its link. Mangrove downloads the zip from its newest release and installs it. Updates for it also come from there.
+larp çatalının GitHub deposunu owner/name olarak yaz ya da bağlantısını yapıştır. Mangrove en yeni sürümünün zip'ini indirip yükler; güncellemeleri de oradan gelir.
+
+Is your fork not on GitHub?
+Çatalın GitHub'da değil mi?
+
+Type the fork's repository first.
+Önce çatalın deposunu yaz.
+
+Install a fork from a zip
+Bir zip'ten çatal yükle
+
+Choose the fork's zip. Mangrove looks for bin\larp.exe in it and puts every file where it keeps larp's own. A zip put next to {0} is installed as soon as it appears, too.
+Çatalın zip'ini seç. Mangrove içinde bin\larp.exe arar ve her dosyayı larp'ınkileri tuttuğu yere koyar. {0} dosyasının yanına konan bir zip de görünür görünmez yüklenir.
+
+FORKS MANGROVE SUPPORTS
+MANGROVE'IN DESTEKLEDİĞİ ÇATALLAR
+
+GimzzyLarp (GimzzyLarpV4.0.4.zip and later): started with its own options in options.ini, bin\extra-env.txt, its keyboard bindings, its MFG Unlocker set-up and F10 > Restart now.
+GimzzyLarp (GimzzyLarpV4.0.4.zip ve sonrası): options.ini'deki kendi seçenekleri, bin\extra-env.txt, kendi tuş atamaları, MFG Unlocker ayarı ve F10 > Restart now ile başlatılır.
+
+Any other fork packaged like larp, with bin\larp.exe in its zip: installed and started the way larp is.
+larp gibi paketlenmiş, zip'inde bin\larp.exe olan başka her çatal: larp gibi yüklenir ve başlatılır.
+
+The fork's zip
+Çatalın zip'i
+
+none
+yok
+
+FORK ON GITHUB
+GITHUB'DAKİ ÇATAL
+
+Is your fork not on GitHub? Choose a zip
+Çatalın GitHub'da değil mi? Bir zip seç
+
+Updates come from {0}. Its zips must hold bin\larp.exe like larp's. Picking larp goes back to {1}.
+Güncellemeler {0} deposundan gelir. Zip'lerinde larp'ınkiler gibi bin\larp.exe olmalı. larp seçilince {1} deposuna dönülür.
+
+{0} is installed from a zip. A newer one installs the same way: choose it below, or put it next to {1}.
+{0} bir zip'ten yüklendi. Daha yenisi de aynı şekilde yüklenir: aşağıdan seç ya da {1} dosyasının yanına koy.
+
+Type the GitHub repository of a larp fork as owner/name, or paste its link, then press Use. Mangrove finds its newest release and offers to install it in place of yours. It backs up your saves first.
+Bir larp çatalının GitHub deposunu owner/name olarak yaz ya da bağlantısını yapıştır ve Kullan'a bas. Mangrove en yeni sürümünü arar ve seninkinin yerine yüklemeyi önerir; kayıtların önce yedeklenir.
+
+Updates come from larp again. Check now in Settings offers its newest release.
+Güncellemeler yeniden larp'tan gelir. Ayarlar'daki Şimdi denetle en yeni sürümünü önerir.
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the zip where it is.
+Kayıtların, ayarların, seçeneklerin ve oyun klasörün korunur, zip de öyle.
+
+Install a fork from a zip or folder
+Bir zip ya da klasörden çatal kur
+
+Choose the fork's zip, or the folder you unzipped it into. If you put a zip next to {0}, Mangrove also installs it as soon as it appears.
+Çatalın zip'ini ya da açıldığı klasörü seç. {0} yanına konan bir zip de belirir belirmez kurulur.
+
+HOW MANGROVE READS A FORK
+MANGROVE BİR ÇATALI NASIL OKUR
+
+Mangrove looks for larp.exe anywhere inside it, in a bin\ folder or loose with its files around it. It puts each file where it keeps larp's own files.
+larp.exe içinde her yerde aranır: bir bin\ klasöründe ya da dosyalarıyla yan yana. Her dosya, Mangrove'ın larp'ın kendi dosyalarını tuttuğu yere gider.
+
+Mangrove takes the version from its BUILD.txt. If a fork has no BUILD.txt, or one that isn't larp's, Mangrove names it after the zip, the folder or its notes.
+Sürümü BUILD.txt dosyasından gelir. BUILD.txt'si larp'ınki olmayan ya da hiç olmayan bir çatal, zip'in ya da klasörün adından veya notlarından adlandırılır.
+
+Mangrove reads its launch script (bin\launch.ps1) but never runs it. Instead, Mangrove passes larp the same switches from options.ini and from bin\extra-env.txt.
+Başlatma betiği (bin\launch.ps1) okunur, asla çalıştırılmaz: options.ini'den larp'a vereceği anahtarları Mangrove geçirir, bin\extra-env.txt'dekileri de.
+
+Choose folder…
+Klasör seç…
+
+The folder the fork is in (the one with larp.exe or its bin\ folder)
+Çatalın bulunduğu klasör (larp.exe'nin ya da bin\ klasörünün olduğu)
+
+Choose a folder
+Bir klasör seç
+
+Yours: {0}\nIn the folder: {1}
+Seninki: {0}\nKlasörde: {1}
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the folder where it is.
+Kayıtların, ayarların, seçeneklerin ve oyun klasörün korunur, klasör de.
+
+Updates come from {0}, whatever the layout of its zips. If you pick larp, updates come from {1} again.
+Güncellemeler, zip'lerinin düzeni ne olursa olsun {0} kaynağından gelir. larp'ı seçmek {1} kaynağına döner.
+
+Mangrove installed {0} from a zip or folder. Install a newer one the same way, by choosing it below or by putting its zip next to {1}.
+{0} bir zip ya da klasörden kuruldu. Daha yenisi de aynı şekilde kurulur: aşağıda seç ya da zip'ini {1} yanına koy.
+
+The larp builds below are community versions. None of them is the official build.
+Aşağıdaki larp derlemeleri topluluk sürümleridir, resmi derleme değil.
+
+larp: a build of larp from its GitHub releases, the one for your {0} graphics card. Pick which: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) or dilih ({4}).
+larp: GitHub sürümlerinden bir larp derlemesi, {0} ekran kartın için olanı. Hangisi olduğunu seç: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) ya da dilih ({4}).
+
+Custom: a fork of larp, from its GitHub repository, a zip or a folder.
+Özel: larp'ın bir çatalı, GitHub deposundan, bir zip'ten ya da bir klasörden.
+
+Mangrove found a larp installation next to it:
+Mangrove'ın yanında bir larp kurulumu bulundu:
+
+Do you want to use it? Mangrove copies its files into its own folder, along with its saves and settings (data\) if it has any. The original folder stays as it is.
+Kullanmak ister misin? Dosyaları Mangrove'ın klasörüne kopyalanır, varsa kayıtları ve ayarları (data\) da; klasörün kendisi olduğu gibi kalır.
+
+Do you want to use it? Mangrove installs it into its own folder and leaves the zip as it is.
+Kullanmak ister misin? Mangrove'ın klasörüne kurulur; zip olduğu gibi kalır.
+
+larp found
+larp bulundu
+
+No, see other options
+Hayır, diğer seçenekleri göster
+
+Use it
+Kullan
+
+Install the fork?
+Çatal kurulsun mu?
+
+That folder holds too many files to be a larp. Choose the folder the fork is in.
+Bu klasörde bir larp olamayacak kadar çok dosya var. Çatalın bulunduğu klasörü seç.
+
+Couldn't read that folder:
+Bu klasör okunamadı:
+
+There's no larp.exe in {0}, so it holds no larp.
+{0} larp içermiyor: içinde larp.exe yok.
+
+larp.exe: {0}
+larp.exe: {0}
+
+It has no bin\ folder, so Mangrove puts the files around larp.exe into bin\.
+bin\ klasörü yok: larp.exe'nin yanındaki dosyalar bin\ içine gider.
+
+and
+ve
+
+the zip's name
+zip'in adı
+
+the folder's name
+klasörün adı
+
+Build: {0}, a larp fork, from its BUILD.txt.
+Derleme: {0}, bir larp çatalı, BUILD.txt dosyasına göre.
+
+Build: {0}. It has no BUILD.txt, so Mangrove names it after {1}.
+Derleme: {0}. BUILD.txt'si yok, bu yüzden Mangrove onu şuna göre adlandırır: {1}.
+
+Build: {0}. Its BUILD.txt isn't larp's, so it's a fork. Mangrove names it after {1}.
+Derleme: {0}. BUILD.txt'si larp'ınki değil, yani bir çatal; Mangrove onu şuna göre adlandırır: {1}.
+
+Build: {0}, from its BUILD.txt.
+Derleme: {0}, BUILD.txt dosyasına göre.
+
+It doesn't bring {0}, so Mangrove keeps your larp's.
+{0} getirmiyor: senin larp'ınınkiler korunur.
+
+It doesn't bring {0}, which larp needs to start. Run its configure.cmd (in scripts\) once after installing.
+larp'ın başlamak için ihtiyaç duyduğu {0} yok: kurduktan sonra bir kez configure.cmd'sini (scripts\ içinde) çalıştır.
+
+Launch script (bin\launch.ps1): its switches are passed too, as options.ini sets them: {0}.
+Başlatma betiği (bin\launch.ps1): anahtarları da options.ini'nin ayarladığı gibi geçirilir: {0}.
+
+Launch script (bin\launch.ps1): it sets nothing Mangrove doesn't set itself.
+Başlatma betiği (bin\launch.ps1): Mangrove'ın kendisinin ayarlamadığı hiçbir şeyi ayarlamaz.
+
+bin\extra-env.txt: Mangrove also passes its LARP_ lines.
+bin\extra-env.txt: LARP_ satırları da geçirilir.
+
+That folder is Mangrove's own, or holds it. Choose the folder the fork is in.
+Bu klasör Mangrove'ın kendisi ya da onu içeriyor. Çatalın bulunduğu klasörü seç.
+
+That folder is inside the larp Mangrove runs, and the install replaces it. Copy it somewhere else first.
+Bu klasör Mangrove'ın çalıştırdığı ve kurulumun değiştireceği larp'ın içinde. Önce başka bir yere kopyala.
+
+Copying its saves and settings…
+Kayıtları ve ayarları kopyalanıyor…
+
+Its saves couldn't be copied:
+Kayıtları kopyalanamadı:
+
+Mod browser
+Mod tarayıcısı
+
+Mangrove is setting up ReShade. Play when it's done.
+ReShade kuruluyor. Bitince oyna.
+
+INSTALL RESHADE
+RESHADE'İ KUR
+
+TURN OFF
+KAPAT
+
+TURN ON
+AÇ
+
+OPEN ITS FOLDER
+KLASÖRÜNÜ AÇ
+
+UNINSTALL
+KALDIR
+
+REINSTALL
+YENİDEN KUR
+
+UPDATE TO {0}
+{0} SÜRÜMÜNE GÜNCELLE
+
+LOOK
+GÖRÜNÜM
+
+Sharper
+Daha keskin
+
+Vivid
+Canlı
+
+Cinematic
+Sinematik
+
+My own
+Benimki
+
+No effects: ReShade is there, but the picture is the game's own.
+Efekt yok: ReShade orada, ama görüntü oyunun kendi görüntüsü.
+
+Contrast Adaptive Sharpening: crisper edges and textures, most of all with an upscaler.
+Contrast Adaptive Sharpening: daha keskin kenarlar ve dokular, en çok bir ölçekleyiciyle.
+
+Richer colours (Vibrance), a little more contrast (Curves) and light sharpening.
+Daha zengin renkler (Vibrance), biraz daha kontrast (Curves) ve hafif keskinleştirme.
+
+Filmic colours (Tonemap and Curves), a soft vignette and fine film grain.
+Film gibi renkler (Tonemap ve Curves), yumuşak bir vinyet ve ince film greni.
+
+ReShade's own preset (ReShadePreset.ini): the effects you switch on in its menu in the game.
+ReShade'in kendi ön ayarı (ReShadePreset.ini): oyunda menüsünden açtığın efektler.
+
+IN THE GAME
+OYUNDA
+
+Set in the game
+Oyunda ayarlandı
+
+Open ReShade's menu
+ReShade menüsünü aç
+
+No key
+Tuş yok
+
+Effects on or off
+Efektler açık ya da kapalı
+
+Screenshot
+Ekran görüntüsü
+
+Show the frame rate in a corner (ReShade's own counter)
+Kare hızını bir köşede göster (ReShade'in kendi sayacı)
+
+Performance mode (the effects run faster, but you can't change them in the game)
+Performans modu: efektler daha hızlı çalışır, ama oyunda değiştirilemez
+
+ReShade's menu in the game sets every effect and its values, and saves your changes into the look you're using. You control it with the mouse and keyboard, and the controller keeps controlling the game.
+ReShade'in oyundaki menüsü her efekti ve değerlerini ayarlar; orada değiştirdiğin şey kullanılan görünüme kaydedilir. Fare ve klavyeyle kullanılır: kontrolcü oyunda kalır.
+
+SCREENSHOTS
+EKRAN GÖRÜNTÜLERİ
+
+OPEN FOLDER
+KLASÖRÜ AÇ
+
+CHANGE…
+DEĞİŞTİR…
+
+EFFECT PACKAGES
+EFEKT PAKETLERİ
+
+The packages ReShade's own setup offers. Mangrove downloads each one from its GitHub repository. The looks above use SweetFX's effects. If you untick a package, Mangrove removes it.
+ReShade'in kendi kurulumunun sunduğu paketler, her biri kendi GitHub deposundan indirilir. Yukarıdaki görünümler SweetFX'in efektlerini kullanır. İşaretini kaldırdığın paket yeniden çıkarılır.
+
+ABOUT RESHADE
+RESHADE HAKKINDA
+
+ReShade is made by crosire and isn't part of Mangrove or {0}. Mangrove downloads it from reshade.me and puts it next to {1} as dxgi.dll. It only ever runs inside the game. If the game doesn't start or its picture looks wrong with ReShade, turn it off here.
+ReShade'i crosire yapar; Mangrove'ın ya da {0}'ın parçası değildir. Mangrove onu reshade.me'den indirir ve {1}'nin yanına dxgi.dll olarak koyar; oyun dışında asla çalıştırılmaz. Oyun ReShade ile açılmazsa ya da görüntü bozulursa, buradan kapat.
+
+{0} already has a dxgi.dll from another tool. Mangrove leaves it alone, so ReShade can't go next to it.
+{0} içinde ReShade olmayan bir dxgi.dll zaten var (başka bir aracın). Mangrove ona dokunmaz, bu yüzden ReShade yanına giremez.
+
+ReShade isn't installed. It draws effects over the game's picture to make it sharper, more colorful or more like a film. Mangrove downloads it from reshade.me and sets it up for {0}. Press Home in the game to open its menu.
+ReShade kurulu değil. Oyunun görüntüsünün üstüne efektler çizer: daha keskin, daha renkli ya da daha film gibi. Mangrove onu reshade.me'den indirir ve {0} için ayarlar: Home oyunda menüsünü açar.
+
+ReShade {0} is installed and on. Press Home, or the key below, in the game to open its menu.
+ReShade {0} kurulu ve açık. Home ya da aşağıdaki tuş oyunda menüsünü açar.
+
+ReShade {0} is installed but off, so the game starts without it.
+ReShade {0} kurulu ama kapalı: oyun onsuz başlar.
+
+ReShade {0} is out.
+ReShade {0} çıktı.
+
+ReShade saves screenshots (PNG) into {0}
+ReShade ekran görüntülerini (PNG) şuraya kaydeder: {0}
+
+Stop the game first, because ReShade reads its settings when the game starts.
+Önce oyunu durdur: ReShade ayarlarını oyun başlarken okur.
+
+Saved. ReShade uses it the next time the game starts.
+Kaydedildi. ReShade bunu oyun bir sonraki başladığında kullanır.
+
+Where ReShade saves its screenshots
+ReShade'in ekran görüntülerini kaydettiği yer
+
+Couldn't set up ReShade:
+ReShade kurulamadı:
+
+Downloading {0}… {1}%
+{0} indiriliyor… %{1}
+
+reshade.me didn't say which ReShade version is the newest.
+reshade.me en yeni ReShade'in hangisi olduğunu söylemedi.
+
+ReShade is installed with the Sharper look. Press Home in the game to open its menu.
+ReShade, Daha keskin görünümüyle kuruldu. Home oyunda menüsünü açar.
+
+ReShade is installed. The game uses it the next time it starts.
+ReShade kuruldu. Oyun bir sonraki başladığında kullanılır.
+
+ReShade is on. The game uses it the next time it starts.
+ReShade açık. Oyun bir sonraki başladığında kullanılır.
+
+ReShade is off: the game starts without it.
+ReShade kapalı: oyun onsuz başlar.
+
+Uninstall ReShade?
+ReShade kaldırılsın mı?
+
+Mangrove moves ReShade, its settings, effects and looks out of {0} to the Recycle Bin. The game starts without it.
+ReShade, ayarları, efektleri ve görünümleri {0} içinden alınıp Geri Dönüşüm Kutusu'na gider. Oyun onsuz başlar.
+
+ReShade is uninstalled.
+ReShade kaldırıldı.
+
+The {0} look is set. The game uses it the next time it starts.
+{0} görünümü ayarlandı. Oyun bir sonraki başladığında kullanılır.
+
+Mangrove installed {0}. Its effects show in ReShade's menu the next time the game starts.
+{0} kuruldu. Efektleri oyun bir sonraki başladığında ReShade menüsünde olur.
+
+{0} is taken out.
+{0} çıkarıldı.
+
+The look is now None, because the other looks need its effects.
+Görünüm artık Yok: diğerlerinin onun efektlerine ihtiyacı var.
+
+{0} already has a dxgi.dll that isn't ReShade. Remove it first.
+{0} içinde ReShade olmayan bir dxgi.dll zaten var. Önce onu çıkar.
+
+The download from reshade.me isn't ReShade.
+reshade.me'den inen dosya ReShade değil.
+
+{0} has no effects in it.
+{0} içinde efekt yok.
+
+Keep your mods?
+Modların kalsın mı?
+
+Installing this larp replaces bin\, where these are kept: {0}.
+Bu larp'ı kurmak, şunların durduğu bin\ klasörünü değiştirir: {0}.
+
+Update with mods. They move into the new build as they are.
+Modlarla güncelle: yeni sürüme oldukları gibi geçerler.
+
+Update without mods. Mangrove uninstalls every mod, and VISE and ReShade stay with the old bin\. You can install them again from Mods whenever you like.
+Modsuz güncelle: her mod kaldırılır, VISE ve ReShade eski bin\ ile gider. İstediğin zaman Modlar'dan yeniden kur.
+
+Mods made for one larp build usually work on the next. If the game crashes after the update, update without them.
+Bir larp sürümü için yapılan modlar genelde sonrakinde de çalışır. Oyun güncellemeden sonra çökerse, onlarsız güncelle.
+
+Update without mods
+Modsuz güncelle
+
+Update with mods
+Modlarla güncelle
+
+Not updated; nothing was changed.
+Güncellenmedi; hiçbir şey değişmedi.
+
+Mods are off. The game starts without VISE, ReShade and every mod.
+Modlar kapalı: oyun VISE, ReShade ve hiçbir mod olmadan başlar.
+
+ReShade {0} is off because the other mods are off (Mods on (VISE) is unticked). It comes back when you turn them on.
+ReShade {0} diğer modlarla birlikte kapalı ("Modlar açık (VISE)" işaretli değil). Onlarla birlikte geri gelir.
+
+No mods yet. When the game starts, Darner loads the .dll files in its mods folder (%LOCALAPPDATA%\darner\mods).
+Henüz mod yok. Darner, oyun başlarken mod klasöründeki (%LOCALAPPDATA%\darner\mods) .dll dosyalarını yükler.
+
+Darner loads the ticked mods when it starts the game. Unticked mods stay in its mods folder but don't load.
+İşaretli modlar Darner oyunu başlattığında yüklenir. İşaretsiz olanlar mod klasöründe kalır ama yüklenmez.
+
+OPEN EFFECTS FOLDER
+EFEKT KLASÖRÜNÜ AÇ
+
+Put your own effects (.fx files, with their .fxh files) in this folder. ReShade's menu lists them the next time the game starts.
+Kendi efektlerin (.fx dosyaları, .fxh dosyalarıyla birlikte) bu klasöre gider: ReShade menüsü onları oyun bir sonraki başladığında listeler.
+
+This mod needs {0}, and it isn't there.
+Bu mod {0} dosyasına ihtiyaç duyuyor, ama dosya yok.
+
+HIDE CURSOR HOTKEY
+İMLECİ GİZLEME KISAYOLU
+
+Press it in the game to hide the mouse pointer, and press it again to show it. The pointer comes back on its own when you switch to another window or the game closes. Click the button, then press the keys. Backspace turns it off.
+Oyunda basıldığında fare imlecini gizler, tekrar basıldığında gösterir. Başka bir pencereye geçtiğinde veya oyun kapandığında imleç kendiliğinden geri gelir. Düğmeye tıkla, sonra tuşlara bas; Backspace kapatır.
+
+A folder of its own keeps them together. New folder makes one here, Choose folder lets you pick or make one somewhere else, and then {0} moves there.
+Ayrı bir klasör onları bir arada tutar. Yeni klasör burada bir tane oluşturur, Klasör seç başka bir yerde birini seçmeni ya da oluşturmanı sağlar ve {0} oraya taşınır.
+
+New folder
+Yeni klasör
+
+Choose or make the folder larp goes into.
+larp'ın gideceği klasörü seç ya da oluştur.
+
+Mangrove couldn't be moved there:
+Mangrove oraya taşınamadı:
+
+Mangrove brought your settings and saves over from {0}.
+Ayarların ve kayıtların {0} konumundan aktarıldı.
+
+MODERN
+MODERN
+
+PC is larp's own Classic PC layout and matches the game's Default control scheme. Space jumps, Shift runs, Ctrl crouches, B is melee, and F and E interact. larp adds the keys of newer builds to it automatically. Modern is larp's older layout, which puts jump on Shift. Only pick it if the game's control scheme is set to Classic. If you change a key, the layout becomes Custom.
+PC, larp'ın kendi Classic PC düzenidir, oyunun Varsayılan kontrol şeması için: Boşluk zıplar, Shift koşar, Ctrl çömelir, B yakın dövüştür, F ve E etkileşimdir ve larp yeni sürümlerin tuşlarını kendisi ekler. Modern, larp'ın Shift'i zıplamaya koyan eski düzenidir: yalnızca oyunun kontrol şeması Klasik ise seç. Bir tuşu değiştirmek onu Özel yapar.
+
+SDL3.dll is in larp's bin folder. While it's there, larp reads controllers through SDL, and the adaptive triggers and light bar don't get anything from the game.
+SDL3.dll, larp'ın bin klasöründe. Orada olduğu sürece larp kontrolcüleri SDL üzerinden okur ve uyarlanabilir tetikler ile ışık çubuğu oyundan hiçbir şey almaz.
+
+Turn SDL3.dll off
+SDL3.dll'i kapat
+
+Mangrove renamed SDL3.dll to SDL3.dll.off. The adaptive triggers and light bar will work the next time you start the game.
+SDL3.dll kapalı (adı SDL3.dll.off oldu): uyarlanabilir tetikler ve ışık çubuğu bir sonraki başlatmadan itibaren çalışır.
+
+Couldn't rename SDL3.dll:
+SDL3.dll yeniden adlandırılamadı:
+
+Haptics over USB (the game's vibration through the DualSense's own motors)
+USB üzerinden dokunsal geri bildirim: oyunun titreşimi DualSense'in kendi motorlarıyla
+
+Trigger strength
+Tetik gücü
+
+STRONG
+GÜÇLÜ
+
+MEDIUM
+ORTA
+
+WEAK
+ZAYIF
+
+Mangrove only passes a setting to larp if you changed it from the default. A setting passed this way overrides larp's own F10 > Controls. If you leave everything at the defaults, F10 decides. Builds that don't have these settings ignore them.
+Oyun başlarken larp'a yalnızca varsayılandan değiştirdiğin şeyler verilir ve o zaman larp'ın kendi F10 > Controls ayarından önce gelir. Varsayılanda bırakılırsa F10 karar verir. Bu anahtarları olmayan sürümler onları yok sayar.
+
+Changelog
+Değişiklikler
+
+Changelog: what changed in each version
+Değişiklikler: her sürümde neler değişti
+
+What changed in each version
+Her sürümde neler değişti
+
+MANGROVE
+MANGROVE
+
+Reading the changelog
+Değişiklikleri okuyor
+
+Open on GitHub
+GitHub'da aç
+
+Loading the changelog from GitHub…
+Değişiklikler GitHub'dan yükleniyor…
+
+Couldn't load the changelog from GitHub:
+Değişiklikler GitHub'dan yüklenemedi:
+
+GitHub lists no releases of Mangrove yet.
+GitHub'da henüz Mangrove sürümü yok.
+
+The version you have
+Senin sürümün
+
+Mission
+Görev
+
+Progress
+İlerleme
+
+Type
+Tür
+
+Autosave
+Otomatik kayıt
+
+Manual save
+Elle kayıt
+
+Manual
+Elle
+
+{0} added the mission names, progress and pictures.
+Görev adlarını, ilerlemeyi ve resimleri {0} ekledi.
+
+GAME WINDOW TITLE
+OYUN PENCERESİ BAŞLIĞI
+
+Show the frame rate in the game window's title
+Kare hızını oyun penceresinin başlığında göster
+
+larp and its forks write the frame rate, the time per frame and the draw calls after the game window's title, for example "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Mangrove takes that part out unless you turn this on.
+larp ve forkları kare hızını, kare süresini ve çizim çağrılarını oyun penceresinin başlığının arkasına yazar, örneğin "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Bunu açmazsan Mangrove o kısmı kaldırır.
+
+Open controls.ini
+controls.ini'yi aç
+
+Put back dilih's keys
+dilih'in tuşlarını geri getir
+
+larp-dilih's keys only do what their names say with the game's Classic control scheme. In the game, open Settings > Controls and set Control scheme to Classic. With the Default scheme, Shift jumps, Space hits and V crouches.
+larp-dilih'in tuşları yalnızca oyunun Klasik kontrol şemasıyla adlarının söylediğini yapar. Oyunda Ayarlar > Kontroller'i aç ve kontrol şemasını Klasik yap. Varsayılan şemada Shift zıplatır, Boşluk vurur ve V çömeltir.
+
+Click a key, then press the new key or mouse button. Right-click a key to clear it. Mangrove saves them to dilih's controls.ini, by situation, and dilih reads it when the game starts.
+Bir tuşa tıkla, sonra yeni tuşa veya fare düğmesine bas. Bir tuşu temizlemek için sağ tıkla. Mangrove bunları durumlara göre dilih'in controls.ini dosyasına kaydeder ve dilih oyun başlarken okur.
+
+Getting dilih's keys from GitHub…
+dilih'in tuşları GitHub'dan alınıyor…
+
+Couldn't get dilih's keys from GitHub ({0}). Until then dilih plays with its built-in keys.
+dilih'in tuşları GitHub'dan alınamadı ({0}). O zamana kadar dilih yerleşik tuşlarıyla oynar.
+
+Your keys are in {0} now. Getting dilih's keys from GitHub…
+Tuşların artık {0} içinde. dilih'in tuşları GitHub'dan alınıyor…
+
+Everywhere
+Her yerde
+
+On foot
+Yaya
+
+Aiming (right mouse held)
+Nişan alırken (sağ tık basılı)
+
+Flying
+Uçuş
+
+Cycling
+Bisiklet
+
+Swimming
+Yüzme
+
+Parachute
+Paraşüt
+
+Phone
+Telefon
+
+Weapon wheel (Tab held)
+Silah çarkı (Tab basılı)
+
+Minigame (U switches it)
+Mini oyun (U değiştirir)
+
+Menus and the map
+Menüler ve harita
+
+MOUSE LOCK
+FARE KİLİDİ
+
+Keep the mouse inside the game window
+Fareyi oyun penceresinin içinde tut
+
+When you click into the game, the mouse pointer stays inside its window and can't slip onto another screen. Alt+Tab or the Windows key lets it go.
+Oyuna tıkladığında fare imleci oyunun penceresinde kalır ve başka bir ekrana kaymaz. Alt+Tab veya Windows tuşu onu serbest bırakır.
+
+Another program already uses {0}. Choose other keys for it in Settings.
+{0} tuşlarını başka bir program zaten kullanıyor. Ayarlar'dan bunun için başka tuşlar seç.
+
+Mangrove couldn't download {0}. {1}
+Mangrove {0} dosyasını indiremedi. {1}
+
+ACCOUNTS
+HESAPLAR
+
+MANAGE ACCOUNTS
+HESAPLARI YÖNET
+
+You play as {0}. Each account has its own saves and game settings.
+{0} olarak oynuyorsun. Her hesabın kendi kayıtları ve oyun ayarları var.
+
+Accounts
+Hesaplar
+
+Each account has its own saves and game settings. The game starts with the account you use here.
+Her hesabın kendi kayıtları ve oyun ayarları var. Oyun burada kullandığın hesapla başlar.
+
+Add account
+Hesap ekle
+
+Done
+Tamam
+
+Edit
+Düzenle
+
+Use
+Kullan
+
+Player
+Oyuncu
+
+Account
+Hesap
+
+Stop the game first, then switch accounts.
+Önce oyunu durdur, sonra hesap değiştir.
+
+Stop the game first, then delete the account you play with.
+Önce oyunu durdur, sonra oynadığın hesabı sil.
+
+Delete account
+Hesabı sil
+
+Delete {0}? Mangrove moves its saves and game settings into the backups folder, so you can still get them back.
+{0} silinsin mi? Mangrove kayıtlarını ve oyun ayarlarını yedek klasörüne taşır, böylece onları geri alabilirsin.
+
+Edit account
+Hesabı düzenle
+
+The name and picture show in Mangrove. A new account starts with no saves.
+Ad ve resim Mangrove'da görünür. Yeni bir hesap kayıtsız başlar.
+
+NAME
+AD
+
+Choose a picture…
+Resim seç…
+
+Remove the picture
+Resmi kaldır
+
+The account's picture
+Hesabın resmi
+
+Pictures
+Resimler
+
+Mangrove can't read that picture. Choose a PNG, JPG, BMP or GIF file.
+Mangrove bu resmi okuyamıyor. Bir PNG, JPG, BMP veya GIF dosyası seç.
+
+Type a name for the account first.
+Önce hesap için bir ad yaz.
+
+Another account already has that name.
+Başka bir hesap zaten bu ada sahip.
+
+Manage accounts…
+Hesapları yönet…
+
+Switch version
+Sürümü değiştir
+
+Normal
+Normal
+
+Normal is the released version. The other versions come straight from the mod's branches on GitHub. They have the newest changes before they come out, and they can have bugs.
+Normal, yayınlanmış sürümdür. Diğer sürümler doğrudan modun GitHub'daki dallarından gelir. Çıkmadan önceki en yeni değişiklikleri içerirler ve hataları olabilir.
+
+{0} is now on {1}. The game uses it the next time it starts.
+{0} artık {1} sürümünde. Oyun bir sonraki başlatmada bunu kullanır.
+
+Installed: {0}. An update is there.
+Yüklü: {0}. Bir güncelleme var.
+
+Switch to {0}
+{0} sürümüne geç
+
+Which version?
+Hangi sürüm?
+
+Switch versions?
+Sürüm değiştirilsin mi?
+
+Choose which version of {0} to install.
+{0} için hangi sürümün yükleneceğini seç.
+
+Mangrove puts the other version of {0} in place of this one, in the same place in the load order.
+Mangrove, {0} modunun diğer sürümünü bunun yerine, yükleme sırasında aynı yere koyar.
+
+CHOOSE VERSION
+SÜRÜM SEÇ
+
+larp stays on {0}, so Mangrove doesn't offer its updates. Choose the newest version here to get them again.
+larp {0} sürümünde kalıyor, bu yüzden Mangrove güncellemelerini önermiyor. Onları yeniden almak için burada en yeni sürümü seç.
+
+Install any release of {0}, older ones included. Mangrove backs up your saves first.
+{0} için eskiler dahil herhangi bir sürümü yükle. Mangrove önce kayıtlarını yedekler.
+
+Stop the game first, then choose the version.
+Önce oyunu kapat, sonra sürümü seç.
+
+Mangrove is installing an update. Choose the version when it's done.
+Mangrove bir güncelleme yüklüyor. Bitince sürümü seç.
+
+Looking up the releases of {0}…
+{0} sürümleri aranıyor…
+
+{0} has no Windows {1} build to download.
+{0} için indirilecek bir Windows {1} sürümü yok.
+
+Couldn't list the versions.
+Mangrove sürümleri listeleyemedi.
+
+newest
+en yeni
+
+test
+test
+
+larp is already on {0}.
+larp zaten {0} sürümünde.
+
+Install {0}?
+{0} yüklensin mi?
+
+Mangrove downloads {0}{1} from {2} and installs it in place of your larp. It backs up your saves first and keeps your settings, options and game folder.
+Mangrove {0}{1} dosyasını {2} üzerinden indirir ve larp'ının yerine yükler. Önce kayıtlarını yedekler ve ayarlarını, seçeneklerini ve oyun klasörünü korur.
+
+This isn't the newest version, so Mangrove stops offering larp's updates. Choose the newest version here to get them again.
+Bu en yeni sürüm değil, bu yüzden Mangrove larp güncellemelerini önermeyi bırakır. Onları yeniden almak için burada en yeni sürümü seç.
+
+This is a test version, and it can have bugs.
+Bu bir test sürümü ve hataları olabilir.
+
+larp stays on {0}, as you chose in Settings.
+larp, ayarlarda seçtiğin gibi {0} sürümünde kalıyor.
+
+LARP VERSION
+LARP SÜRÜMÜ
+
+{0} and ReShade both need bin\dxgi.dll, so only one of them can be installed. Uninstall ReShade on the ReShade page first.
+{0} ve ReShade ikisi de bin\dxgi.dll dosyasına ihtiyaç duyar, bu yüzden yalnızca biri yüklü olabilir. Önce ReShade sayfasında ReShade'i kaldır.
+
+{0} uses bin\dxgi.dll, the file ReShade needs, so ReShade can't go next to it. Uninstall {0} on the Mods page to use ReShade.
+{0}, ReShade'in ihtiyaç duyduğu bin\dxgi.dll dosyasını kullanır, bu yüzden ReShade yanına gelemez. ReShade'i kullanmak için Modlar sayfasında {0} modunu kaldır.
+
+ReShade can't go in
+ReShade yüklenemiyor
+
+Uninstall ReShade first
+Önce ReShade'i kaldır
+
+Widescreen
+Geniş ekran
+
+Screen size
+Ekran boyutu
+
+Field of view
+Görüş alanı
+
+HUD width
+HUD genişliği
+
+Auto (from Resolution)
+Otomatik (çözünürlükten)
+
+From the CNF Ultrawide mod. It stretches the picture to 21:9 or 32:9 for an ultrawide monitor. Off starts the game at 16:9 and keeps the mod installed.
+CNF Ultrawide modundan. Görüntüyü ultra geniş monitör için 21:9 veya 32:9'a genişletir. Kapalı, oyunu 16:9'da başlatır ve modu yüklü tutar.
+
+Auto widens Resolution, so 2560 × 1440 becomes 3440 × 1440 at 21:9. Pick your monitor's own size if it isn't one of those.
+Otomatik çözünürlüğü genişletir, yani 21:9'da 2560 × 1440, 3440 × 1440 olur. Monitörünün boyutu bunlardan biri değilse onu seç.
+
+Below 1 moves the camera closer, above 1 moves it further away. At 32:9, try 0.85 or 0.9.
+1'in altı kamerayı yaklaştırır, 1'in üstü uzaklaştırır. 32:9'da 0,85 veya 0,9'u dene.
+
+How far the minimap, money and hints spread out. Menus and the map stay 16:9 in the middle.
+Mini harita, para ve ipuçlarının ne kadar yayıldığı. Menüler ve harita ortada 16:9 kalır.
+
+All save files
+Tüm kayıtlar
+
+No save files match.
+Eşleşen kayıt yok.
+
+No save files yet. Check again later.
+Henüz kayıt yok. Daha sonra tekrar bak.
+
+Save list checked.
+Kayıt listesi kontrol edildi.
+
+Add to my saves
+Kayıtlarıma ekle
+
+Remove
+Kaldır
+
+Remove {0}?
+{0} kaldırılsın mı?
+
+Mangrove takes its saves out and puts back the saves of yours that it replaced.
+Mangrove kendi kayıtlarını çıkarır ve değiştirdiği kayıtlarını geri koyar.
+
+{0} is removed, and your own saves are back.
+{0} kaldırıldı, kendi kayıtların geri geldi.
+
+Replace {0}?
+{0} değiştirilsin mi?
+
+{0} and {1} use the same save slots, so only one of them can be in your saves. Mangrove takes out {1} first and puts your own saves back.
+{0} ve {1} aynı kayıt yuvalarını kullanır, bu yüzden kayıtlarında yalnızca biri olabilir. Mangrove önce {1} kaydını çıkarır ve kendi kayıtlarını geri koyar.
+
+{0} is in your saves. Load it from the game's menu.
+{0} artık kayıtlarında. Oyunun menüsünden yükle.
+
+Add a save
+Kayıt ekle
+
+Each save goes into the game's save slots it uses. Mangrove backs up every save first, and Remove puts your own saves back.
+Her kayıt, kullandığı oyun kayıt yuvalarına gider. Mangrove önce tüm kayıtları yedekler, Kaldır ise kendi kayıtlarını geri koyar.
+
+Add…
+Ekle…
+
+Esc keeps the old key.
+Esc eski tuşu korur.
+
+larp-dilih reads this box when the game starts. Its README says what goes in it.
+larp-dilih oyun başlarken bu kutuyu okur. Ne yazılacağını README dosyası anlatır.
+
+Open larp-dilih's README
+larp-dilih README dosyasını aç
+
+The disk has {0} free, and the backup needs about {1}.
+Diskte {0} boş alan var, yedek için yaklaşık {1} gerekiyor.

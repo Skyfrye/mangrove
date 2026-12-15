@@ -380,6 +380,76 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_SEARCH
 }
 
+/// A write to address 0: how the title kills itself on purpose. Its
+/// watchdog (`hooks::HEARTBEAT`) writes there 30 s after the frame loop
+/// stops (`+0x23cf683`).
+fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == 1
+        && record.ExceptionInformation[1] == 0
+}
+
+/// Whether every thread's stack follows the record of an unhandled crash
+/// in the crash log ([`report`] with `to_file`): once a run, at its end.
+/// At the title's own kill (`kill`: [`writes_zero`]) they name what the
+/// frame loop was stuck in, and `LARP_STACKS_AT_KILL=0` leaves them out;
+/// at any other crash `LARP_STACKS_AT_CRASH=0` does. (The first switch is
+/// from the upstream fork's d46c566, where it was off by default and the
+/// stacks were printed at the first-chance exception, before any record:
+/// here they are taken after the record is in the log, on a thread of
+/// their own that is waited for 5 s at most ([`stacks_to_log`]), so a
+/// fault or a wait while the threads are read costs the stacks and not the
+/// record or the end of the process.)
+fn stacks_after(kill: bool) -> bool {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let switch = if kill { "LARP_STACKS_AT_KILL" } else { "LARP_STACKS_AT_CRASH" };
+    std::env::var_os(switch).is_none_or(|v| v != "0") && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The id of the thread that reads the threads' stacks after a record
+/// ([`stacks_to_log`]; 0: none): a fault of that thread's own, in that
+/// reading, is not written to the crash log as a crash of the run's (the
+/// launcher reads the log's last record as the cause). Another thread's
+/// crash meanwhile is written as before.
+static TAKING_STACKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long the crashing thread waits for [`stacks_to_log`]'s thread.
+const STACKS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Every thread's stack into the crash log, as an entry of its own after a
+/// crash's record (`kill`: the title's own kill, [`writes_zero`]). Read on
+/// a thread of its own, and waited for [`STACKS_WAIT`] at most: the reading
+/// suspends each thread in turn and unwinds it while it is suspended
+/// (`stacks.rs`), and a thread suspended inside a change of the loader's or
+/// the unwinder's tables holds a lock the unwinding waits for. On the
+/// crashing thread that wait would have no end and the process would not
+/// end either; this way the entry says the stacks were not read and the
+/// crash goes on as it did before there were stacks.
+fn stacks_to_log(kill: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("larp-crash-stacks".to_owned()).spawn(move || {
+        // SAFETY: a plain query.
+        TAKING_STACKS.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+        let mut stacks =
+            String::from(if kill { "every thread at the kill above:\n" } else { "every thread at the crash above:\n" });
+        crate::stacks::stacks_lines(|l| {
+            eprintln!("{l}");
+            stacks.push_str(&l);
+            stacks.push('\n');
+        });
+        TAKING_STACKS.store(0, Relaxed);
+        append_to_log(&stacks);
+        let _ = done.send(());
+    });
+    if spawned.is_err() || wait.recv_timeout(STACKS_WAIT).is_err() {
+        let said = "every thread at the crash above: not read (no thread for it, or the reading did not end within 5 s)\n";
+        eprint!("{said}");
+        append_to_log(said);
+    }
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
 /// to end the process, and appends it to the crash log.
 ///
@@ -486,6 +556,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // Said right under the address, where it is read first, and before the frames: a fault
+    // while unwinding must not lose it. (Ported from larpcity/larp #5348, 4daa5d78.)
+    if to_file && let Some(lines) = known_end_lines(at) {
+        for l in lines {
+            line(l);
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -540,12 +617,132 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             }
         }
     }
+    // An access violation nobody handled: the faulting instruction (which register it read
+    // through, without a disassembler) and the memory the registers point at. A field that was
+    // written over is told from a wild pointer by the words beside it, which also show how
+    // wide the write was. After the frames: a fault here loses none of them. Logging only.
+    // (Ported from larpcity/larp #3345, a0507454, gamingwithhomie.)
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        if readable(at, 1) {
+            // SAFETY: the instruction's page is readable, checked above.
+            line(format!("  code {}", unsafe { instruction_bytes(at) }));
+        }
+        let registers = [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ];
+        let mut shown: Vec<usize> = Vec::new();
+        for (name, value) in registers {
+            let value = value as usize;
+            // (Registers that hold the same pointer, or one a few fields on, are shown once.)
+            if shown.iter().any(|s| value.abs_diff(*s) < WORDS_BEFORE * 8) {
+                continue;
+            }
+            if let Some(words) = words_near(value) {
+                shown.push(value);
+                line(format!("  {name} -> {words}"));
+            }
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        // (A fault of the thread that reads the stacks below, in that
+        // reading: printed, not a record.)
+        // SAFETY: a plain query.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if TAKING_STACKS.load(std::sync::atomic::Ordering::Relaxed) == me {
+            return;
+        }
         append_to_log(&text);
+        // Every thread's stack as an entry of its own after the record: the
+        // record is in the log before the threads are read, so a fault or
+        // a wait while they are costs the stacks alone. The play log is
+        // replaced at the next start, and the record of the title's own
+        // kill held only the watchdog thread's frames (three testers'
+        // kills, 12-11 to 12-13, none with a play log); a tester's two
+        // crashes in the title's code with three mods loaded (12-14) had
+        // the faulting thread's frames and nothing of what the mods'
+        // threads were doing.
+        let kill = writes_zero(record);
+        if stacks_after(kill) {
+            stacks_to_log(kill);
+        }
     }
+}
+
+/// Words listed below and in all around a register's value ([`words_near`]).
+const WORDS_BEFORE: usize = 4;
+const WORDS_NEAR: usize = 16;
+
+/// Whether `len` bytes at `address` are committed memory that reads do not fault on (no guard
+/// page, some access), by the address space's bookkeeping: nothing at `address` is read.
+fn readable(address: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the address space's bookkeeping, not `at` itself.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+            || info.Protect & 0xff == 0
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// The [`WORDS_NEAR`] 8-byte words around `address`, from [`WORDS_BEFORE`] words below it (the
+/// address taken down to a word), as hex after the address of the first: for a register of a
+/// crash report. None for a value that is no pointer to data (a small number, memory that is
+/// not there or not readable, an image's pages: code and constants say nothing here).
+fn words_near(address: usize) -> Option<String> {
+    let start = (address & !7).checked_sub(WORDS_BEFORE * 8)?;
+    if start < 0x1_0000 || !readable(start, WORDS_NEAR * 8) || module_of(address).is_some() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(WORDS_NEAR);
+    for i in 0..WORDS_NEAR {
+        // SAFETY: the words are readable memory, checked above.
+        let word = unsafe { ((start + i * 8) as *const u64).read_volatile() };
+        words.push(format!("{word:x}"));
+    }
+    Some(format!("{start:#x}: {}", words.join(" ")))
+}
+
+/// For an end of the title whose cause is known (`hooks::known_end`), the report's lines that
+/// say it, for the user who reads the address and would otherwise have to look it up.
+fn known_end_lines(at: usize) -> Option<[String; 2]> {
+    let (image, rva) = module_and_offset(at)?;
+    let end = crate::hooks::known_end(&image, rva)?;
+    Some([format!("  known cause: {}", end.cause), format!("  what helps: {} (title+{rva:#x})", end.what_helps)])
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -728,6 +925,11 @@ pub fn locate(address: usize) -> String {
 }
 
 fn module_of(address: usize) -> Option<String> {
+    module_and_offset(address).map(|(name, rva)| format!("{name}+{rva:#x}"))
+}
+
+/// The file name of the module `address` is in, and the address's offset in it.
+fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -745,7 +947,7 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), address - module as usize))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -787,5 +989,34 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
+        let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
+        let at = words.as_ptr() as usize + 8 * 8;
+        // From four words below, sixteen words; an address inside a word is taken down to it.
+        let want: Vec<String> = words[4..20].iter().map(|w| format!("{w:x}")).collect();
+        let want = format!("{:#x}: {}", at - 32, want.join(" "));
+        assert_eq!(words_near(at).as_deref(), Some(want.as_str()));
+        assert_eq!(words_near(at + 3).as_deref(), Some(want.as_str()));
+        // Not pointers to data: small numbers, the top of the address space, code.
+        for number in [0usize, 4, 0x5f, 0x17ed, usize::MAX - 3, usize::MAX] {
+            assert_eq!(words_near(number), None, "{number:#x}");
+        }
+        assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn readable_is_false_for_memory_that_is_not_there() {
+        let word = 5u64;
+        assert!(readable(std::ptr::from_ref(&word) as usize, 8));
+        assert!(!readable(0, 1));
+        assert!(!readable(usize::MAX - 7, 16));
     }
 }

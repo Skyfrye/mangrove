@@ -102,6 +102,13 @@ fn processors() -> Vec<(u8, u8, u8)> {
         }
         at += info.Size as usize;
     }
+    // Only those the process may run on (`crate::cpus`, `LARP_CPU_EMULATE`):
+    // a thread's mask outside them is refused. (All of them unless the
+    // process was bound.)
+    let allowed = crate::cpus::process_mask();
+    if allowed != 0 {
+        all.retain(|p| u32::from(p.2) < u64::BITS && allowed & 1 << p.2 != 0);
+    }
     all
 }
 

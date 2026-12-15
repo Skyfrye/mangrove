@@ -1,0 +1,4166 @@
+# Mangrove: Polski. Pairs of lines: the English text, then its translation; "\n" is a line break.
+# Machine-drafted; corrections welcome.
+
+Saves folder
+Folder zapisów
+
+Open log
+Otwórz log
+
+Game folder
+Folder gry
+
+Package folder
+Folder pakietu
+
+My library
+Moja biblioteka
+
+Shortcuts
+Skróty
+
+STOP
+STOP
+
+CHOOSE A FOLDER
+WYBIERZ FOLDER
+
+Controls
+Sterowanie
+
+KEYBOARD & MOUSE
+KLAWIATURA I MYSZ
+
+CONTROLLER
+KONTROLER
+
+Save
+Zapisz
+
+Cancel
+Anuluj
+
+Reset to defaults
+Przywróć domyślne
+
+Mouse
+Mysz
+
+Sensitivity
+Czułość
+
+Invert up and down
+Odwróć górę i dół
+
+Invert the mouse wheel
+Odwróć kółko myszy
+
+Driving
+Jazda
+
+Keyboard driving: move forward and back are gas and brake at the wheel
+Jazda klawiaturą: do przodu i do tyłu to gaz i hamulec za kierownicą
+
+The vehicle camera turns back behind the vehicle by itself
+Kamera pojazdu sama wraca za pojazd
+
+Keys
+Klawisze
+
+Click a key, then press the new key or mouse button. Right-click puts back larp's default.
+Kliknij klawisz, a potem naciśnij nowy klawisz lub przycisk myszy. Prawy przycisk przywraca ustawienie larp.
+
+Mangrove saves these to controls.ini next to options.ini, and larp reads it when the game starts. Older larp builds don't read it. Newer builds also let you edit it in the game under F10 > Controls.
+Zapisywane w controls.ini obok options.ini i czytane przy starcie gry. Starsze buildy larp go nie czytają; nowsze edytują go też w grze w F10 > Controls.
+
+PRESS A KEY…
+NACIŚNIJ KLAWISZ…
+
+NOT SET
+BRAK
+
+Input
+Wejście
+
+AUTO
+AUTO
+
+CONTROLLER ONLY
+TYLKO KONTROLER
+
+Auto uses whatever you touched last. A controller wins while you use it, and the keyboard and mouse take over once it has been idle for a moment. Keyboard & mouse keeps your keys working with a pad plugged in. Controller ignores the keyboard and mouse.
+Auto: wygrywa używany kontroler, a klawiatura i mysz przejmują sterowanie, gdy chwilę leży bezczynnie. Klawiatura i mysz zachowuje działanie klawiszy przy podłączonym padzie; Tylko kontroler ignoruje klawiaturę i mysz.
+
+Button prompts
+Ikony przycisków
+
+KEYBOARD
+KLAWIATURA
+
+Which buttons the game shows. Auto shows keys without a pad, PlayStation buttons with a DualSense or DualShock 4, and Xbox buttons otherwise.
+Które przyciski pokazuje gra. Auto pokazuje klawisze bez pada, przyciski PlayStation z DualSense lub DualShock 4, a w innym przypadku przyciski Xbox.
+
+Adaptive triggers
+Adaptacyjne spusty
+
+Trigger rumble: the game's rumble also in the triggers
+Wibracje spustów: wibracje gry także w spustach
+
+Light bar
+Pasek świetlny
+
+GAME
+GRA
+
+RED
+CZERWONY
+
+AMBER
+BURSZTYNOWY
+
+PINK
+RÓŻOWY
+
+WHITE
+BIAŁY
+
+CUSTOM…
+WŁASNY…
+
+Gamepads
+Pady
+
+Xbox pads, plus DualShock 4 and DualSense pads over USB or Bluetooth, work without any setup. Close Steam and DS4Windows before you play, because they hide the pad from larp.
+Pady Xbox oraz DualShock 4 i DualSense przez USB lub Bluetooth działają bez konfiguracji. Zamknij Steam i DS4Windows przed grą: ukrywają pada przed larp.
+
+These are handed to larp when the game starts. Builds without these switches ignore them.
+Są przekazywane do larp przy starcie gry. Buildy bez tych opcji je ignorują.
+
+Couldn't save the controls.
+Nie udało się zapisać sterowania.
+
+Move forward / Gas
+Do przodu / Gaz
+
+Move back / Brake
+Do tyłu / Hamulec
+
+Move left / Steer left
+W lewo / Skręt w lewo
+
+Move right / Steer right
+W prawo / Skręt w prawo
+
+Sprint (A)
+Sprint (A)
+
+Jump (X)
+Skok (X)
+
+Melee (X)
+Walka wręcz (X)
+
+Handbrake
+Hamulec ręczny
+
+Reload (B)
+Przeładuj (B)
+
+Enter / leave vehicle (Y)
+Wsiądź / wysiądź z pojazdu (Y)
+
+Interact (D-pad right)
+Interakcja (krzyżak w prawo)
+
+Weapon wheel (LB)
+Koło broni (LB)
+
+Cover (RB)
+Osłona (RB)
+
+Crouch (left stick)
+Kucnij (lewa gałka)
+
+Look behind (right stick)
+Spójrz za siebie (prawa gałka)
+
+Focus / special (both sticks)
+Skupienie / specjalne (obie gałki)
+
+Aim / brake (LT)
+Celowanie / hamulec (LT)
+
+Shoot / gas (RT)
+Strzał / gaz (RT)
+
+Camera view (View)
+Widok kamery (View)
+
+Pause menu (Menu)
+Menu pauzy (Menu)
+
+Pause
+Pauza
+
+Map
+Mapa
+
+Confirm (A)
+Zatwierdź (A)
+
+Back (B)
+Wstecz (B)
+
+D-pad up / phone
+Krzyżak w górę / telefon
+
+D-pad down
+Krzyżak w dół
+
+D-pad left
+Krzyżak w lewo
+
+D-pad right
+Krzyżak w prawo
+
+The graphics card stopped responding (DXGI device removed, hung or reset).
+Karta graficzna przestała odpowiadać (urządzenie DXGI usunięte, zawieszone lub zresetowane).
+
+NVIDIA: the driver's shader heap for larp.exe is usually too small. In an administrator PowerShell run bin\larp.exe nv-profile --mb 2048 (1024 on 8 GB cards), if your larp build has it, or set it with NVIDIA Profile Inspector. Turn on Resizable BAR and hardware-accelerated GPU scheduling.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: sterta shaderów sterownika dla larp.exe jest zwykle za mała. W PowerShellu administratora uruchom bin\larp.exe nv-profile --mb 2048 (1024 na kartach 8 GB), jeśli twój build larp to ma, albo ustaw to w NVIDIA Profile Inspector. Włącz Resizable BAR i sprzętowo przyspieszone planowanie GPU.\nAMD lub mało pamięci wideo: graj jako Series S, ustaw budżet strumieniowania na 2500 MB i raz wyczyść pamięć podręczną shaderów.
+
+Access violation: the game or a driver read memory it may not.
+Naruszenie dostępu: gra lub sterownik odczytały pamięć, do której nie mają prawa.
+
+Update larp (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new build. On AMD RX 9000 cards this was a driver compiler crash fixed in newer larp builds. Remove mods from mods\ to rule them out.
+Zaktualizuj larp (Ustawienia > Aktualizacje > Sprawdź teraz), a potem wyczyść pamięć podręczną shaderów (Ustawienia > Gra), żeby nowy build stworzył shadery od nowa. Na kartach AMD RX 9000 był to błąd kompilatora sterownika, naprawiony w nowszych buildach larp. Usuń mody z mods\, żeby je wykluczyć.
+
+The game stopped itself (stack buffer check or an intentional abort, often "WaterTarget: no host copy of the texture").
+Gra sama się zatrzymała (kontrola bufora stosu lub celowe przerwanie, często „WaterTarget: no host copy of the texture”).
+
+Laptops and PCs with built-in graphics: in Windows Settings > System > Display > Graphics, add bin\larp.exe and set it to High performance. Cards with 8 GB or less: play as Series S and set the stream budget to 2000–2500 MB. Let Windows manage the page file size, on an SSD with free space.
+Laptopy i PC z grafiką zintegrowaną: w Ustawieniach Windows > System > Ekran > Grafika dodaj bin\larp.exe i ustaw Wysoka wydajność. Karty z 8 GB lub mniej: graj jako Series S i ustaw budżet strumieniowania na 2000–2500 MB. Pozwól Windows zarządzać rozmiarem pliku stronicowania, na SSD z wolnym miejscem.
+
+An assertion in the game (a breakpoint).
+Asercja w grze (punkt przerwania).
+
+Open data\7952987A\crashes.log and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+Otwórz data\7952987A\crashes.log i znajdź liczbę +0x… po dll gry przy ostatniej awarii; wpisz ją tutaj (na przykład +0x3e42541), żeby poznać dokładną przyczynę.
+
+Illegal instruction: the processor lacks an instruction larp needs.
+Niedozwolona instrukcja: procesorowi brakuje instrukcji, której potrzebuje larp.
+
+larp needs a processor with AVX2 (Intel Haswell / AMD Zen or newer). Older processors can't run it.
+larp wymaga procesora z AVX2 (Intel Haswell / AMD Zen lub nowszy). Starsze procesory nie mogą go uruchomić.
+
+A DLL is missing or failed to start.
+Brakuje biblioteki DLL lub nie udało się jej uruchomić.
+
+bin\ is incomplete: install the FULL larp zip again (Settings > Updates, or drop the zip next to Mangrove.exe). Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+bin\ jest niekompletny: zainstaluj ponownie zip FULL larp (Ustawienia > Aktualizacje albo połóż zip obok Mangrove.exe). Zainstaluj najnowszy Microsoft Visual C++ Redistributable (x64), a potem uruchom Windows ponownie.
+
+Out of memory.
+Brak pamięci.
+
+The game reserves far more than your RAM: set the page file to System managed (Win+R, SystemPropertiesPerformance.exe > Advanced > Virtual memory) on an SSD with free space. Close browsers and other heavy programs, and play as Series S.
+Gra rezerwuje znacznie więcej niż masz RAM: ustaw plik stronicowania na Zarządzany przez system (Win+R, SystemPropertiesPerformance.exe > Zaawansowane > Pamięć wirtualna) na SSD z wolnym miejscem. Zamknij przeglądarki i inne ciężkie programy i graj jako Series S.
+
+Stack overflow or heap corruption inside the game.
+Przepełnienie stosu lub uszkodzona sterta w grze.
+
+Update larp and clear the shader cache. Remove mods from mods\. If it keeps happening at the same place, copy a bug report (Log tab) and ask in larp's Fluxer server.
+Zaktualizuj larp i wyczyść pamięć podręczną shaderów. Usuń mody z mods\. Jeśli dzieje się to ciągle w tym samym miejscu, skopiuj raport błędu (karta Log) i zapytaj na serwerze Fluxer larp.
+
+An unhandled C++ exception, usually in a graphics driver.
+Nieobsłużony wyjątek C++, zwykle w sterowniku graficznym.
+
+Update your graphics driver to the newest one, then clear the shader cache once.
+Zaktualizuj sterownik graficzny do najnowszego, a potem raz wyczyść pamięć podręczną shaderów.
+
+larp stopped on an internal error (a Rust panic).
+larp zatrzymał się na błędzie wewnętrznym (panic w Rust).
+
+The Log tab shows a line with "panic" and the reason. Update larp; if it stays, copy a bug report (Log tab) and post it in larp's Fluxer server.
+Karta Log pokazuje linię z „panic” i przyczyną. Zaktualizuj larp; jeśli to nie pomoże, skopiuj raport błędu (karta Log) i wrzuć go na serwer Fluxer larp.
+
+larp printed an error and quit before the game started.
+larp wypisał błąd i zakończył się przed startem gry.
+
+Read the first lines of the Log tab: usually the game folder is wrong (no game_scarlett_master.exe), options.ini has a bad value, or bin\shader-replace is missing (install the FULL zip again).
+Przeczytaj pierwsze linie karty Log: zwykle folder gry jest zły (brak game_scarlett_master.exe), options.ini ma złą wartość albo brakuje bin\shader-replace (zainstaluj ponownie zip FULL).
+
+The game was ended from outside (Force stop, Task Manager, or its console closed).
+Gra została zakończona z zewnątrz (Wymuś zatrzymanie, Menedżer zadań lub zamknięcie jej konsoli).
+
+Not a crash. Closing it this way loses the pipelines compiled in that run, so the next start compiles them again: close the game with its own close button or Stop.
+To nie awaria. Zamknięcie w ten sposób traci potoki skompilowane w tej sesji, a następny start kompiluje je znowu: zamykaj grę jej własnym przyciskiem zamykania albo przyciskiem Stop.
+
+Direct3D refused a call (invalid call, unsupported, or invalid argument).
+Direct3D odrzucił wywołanie (nieprawidłowe wywołanie, nieobsługiwane lub nieprawidłowy argument).
+
+Your card may lack DirectX 12 Ultimate features (ray tracing, mesh shaders, shader model 6.6): GTX 10 and 16 series cards aren't supported. Otherwise update the driver and clear the shader cache.
+Twojej karcie może brakować funkcji DirectX 12 Ultimate (ray tracing, mesh shadery, shader model 6.6): karty GTX serii 10 i 16 nie są obsługiwane. W przeciwnym razie zaktualizuj sterownik i wyczyść pamięć podręczną shaderów.
+
+Crash a few seconds after the title screen: a game file is missing.
+Awaria kilka sekund po ekranie tytułowym: brakuje pliku gry.
+
+Your game folder lacks data\ttdb\graphics\ttdb_graphics.ttpf (34,411,776 bytes). Copy it in from a complete copy of the game and check the game folder in Settings.
+W folderze gry brakuje data\ttdb\graphics\ttdb_graphics.ttpf (34 411 776 bajtów). Skopiuj go z kompletnej kopii gry i sprawdź folder gry w Ustawieniach.
+
+Crash at start after changing the resolution.
+Awaria przy starcie po zmianie rozdzielczości.
+
+Delete the resolution = … line in data\7952987A\settings.ini. Keep the console's own output size and change the upscaler's scale in the game's F10 menu instead; for ultrawide use an ultrawide mod.
+Usuń linię resolution = … w data\7952987A\settings.ini. Zostaw rozmiar wyjściowy konsoli i zmień skalę upscalera w menu F10 gry; do ultrawide użyj moda ultrawide.
+
+Crash during the boot screens as Series S.
+Awaria podczas ekranów startowych jako Series S.
+
+Series S doesn't support native 1080p (upscaler_scale = 1.0). In data\7952987A\settings.ini set upscaler_scale to quality or performance, or play as Series X.
+Series S nie obsługuje natywnego 1080p (upscaler_scale = 1.0). W data\7952987A\settings.ini ustaw upscaler_scale na quality lub performance albo graj jako Series X.
+
+Crash within a second: the game's packages couldn't be opened.
+Awaria w ciągu sekundy: nie udało się otworzyć pakietów gry.
+
+appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe isn't in the same folder as the .rpf files. Put them together and pick that folder in Settings.
+Brakuje appdata0.rpf, jest uszkodzony lub ma zmienioną nazwę, albo game_scarlett_master.exe nie leży w tym samym folderze co pliki .rpf. Połóż je razem i wybierz ten folder w Ustawieniach.
+
+Crash during boot or the first minutes of loading: a damaged game file.
+Awaria przy uruchamianiu lub w pierwszych minutach ładowania: uszkodzony plik gry.
+
+An .rpf file was cut short or filled with zeros by an interrupted copy (often story000_restofworld.rpf or levels.rpf). Copy those files again from your original.
+Plik .rpf został obcięty lub wypełniony zerami przez przerwane kopiowanie (często story000_restofworld.rpf lub levels.rpf). Skopiuj te pliki ponownie z oryginału.
+
+Crash about 15 seconds in: no usable audio output.
+Awaria po około 15 sekundach: brak działającego wyjścia audio.
+
+Update larp (newer builds keep running without sound). Setting Spatial sound once on your playback device (Windows Settings > System > Sound > your device) fixed it for others.
+Zaktualizuj larp (nowsze buildy działają dalej bez dźwięku). Innym pomogło jednorazowe włączenie dźwięku przestrzennego na urządzeniu odtwarzania (Ustawienia Windows > System > Dźwięk > twoje urządzenie).
+
+Freeze for 30 seconds, then a crash: the game's hang watchdog.
+Zamrożenie na 30 sekund, potem awaria: strażnik zawieszeń gry.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and cache\ on an SSD.
+Zwykle pierwsza ciężka kompilacja shaderów albo wolny dysk. Uruchom ponownie: to, co skompilowano, zostaje, więc następny start zajdzie dalej. Trzymaj grę i cache\ na SSD.
+
+Pipelines compile again every time I start the game
+Potoki kompilują się od nowa przy każdym uruchomieniu gry
+
+Close the game with its own close button, Alt+F4 or Stop here, not Task Manager: larp writes what it compiled when it closes. Always start from the same folder (cache\ lives in it), keep antivirus cleanup away from cache\, and expect one full compile after a graphics driver or a larp update that changes shaders.
+Zamykaj grę jej przyciskiem zamykania, Alt+F4 albo przyciskiem Stop tutaj, nie Menedżerem zadań: larp zapisuje to, co skompilował, przy zamknięciu. Uruchamiaj zawsze z tego samego folderu (cache\ jest w nim), trzymaj czyszczenie antywirusa z dala od cache\ i spodziewaj się pełnej kompilacji po aktualizacji sterownika graficznego lub larp, która zmienia shadery.
+
+I used the .cmd scripts or another launcher before
+Wcześniej używałem skryptów .cmd lub innego launchera
+
+Put Mangrove.exe in the same folder as bin\ and options.ini. Mangrove reads the same game-dir.txt, options.ini and controls.ini, so nothing needs setting again, and the scripts keep working beside it.
+Umieść Mangrove.exe w tym samym folderze co bin\ i options.ini. Mangrove czyta te same game-dir.txt, options.ini i controls.ini, więc nic nie trzeba ustawiać ponownie, a skrypty dalej działają obok.
+
+Moving to a new larp folder lost my progress or my compiled shaders
+Po przeniesieniu do nowego folderu larp straciłem postęp lub skompilowane shadery
+
+Copy data\ (saves), cache\ (compiled shaders) and game-dir.txt from the old folder into the new one.
+Skopiuj data\ (zapisy), cache\ (skompilowane shadery) i game-dir.txt ze starego folderu do nowego.
+
+Saves copied from Darner or VIctory start a new game or crash
+Zapisy skopiowane z Darner lub VIctory zaczynają nową grę lub się wysypują
+
+Copy only the saves and storage folders into data\7952987A\, never settings.ini or temp\. Delete data\7952987A\settings.ini if you copied it.
+Kopiuj do data\7952987A\ tylko foldery saves i storage, nigdy settings.ini ani temp\. Usuń data\7952987A\settings.ini, jeśli go skopiowałeś.
+
+The controller or keyboard doesn't respond at the title screen
+Kontroler lub klawiatura nie reagują na ekranie tytułowym
+
+Wait until the pipeline counter at the top has finished: input is held until then. Close Steam and DS4Windows; larp reads Xbox, DualShock 4 and DualSense pads itself.
+Poczekaj, aż licznik potoków u góry się skończy: do tego czasu wejście jest wstrzymane. Zamknij Steam i DS4Windows; larp sam czyta pady Xbox, DualShock 4 i DualSense.
+
+My key bindings are ignored
+Moje przypisania klawiszy są ignorowane
+
+Edit them with Edit controls in Settings: controls.ini must sit next to options.ini, and only newer larp builds read it. The Log tab says whether controls.ini was loaded.
+Edytuj je przez Edytuj sterowanie w Ustawieniach: controls.ini musi leżeć obok options.ini i czytają go tylko nowsze buildy larp. Karta Log mówi, czy controls.ini został wczytany.
+
+The game runs on my laptop's built-in graphics
+Gra działa na zintegrowanej grafice mojego laptopa
+
+Windows Settings > System > Display > Graphics: add bin\larp.exe and set it to High performance.
+Ustawienia Windows > System > Ekran > Grafika: dodaj bin\larp.exe i ustaw Wysoka wydajność.
+
+Stutter every few seconds, or long loads
+Przycięcia co kilka sekund albo długie ładowanie
+
+Keep the game and the larp folder on an SSD, let Windows manage the page file, and close browsers and overlays. The first runs are slow while shaders are translated.
+Trzymaj grę i folder larp na SSD, pozwól Windows zarządzać plikiem stronicowania i zamknij przeglądarki oraz nakładki. Pierwsze uruchomienia są wolne, dopóki shadery są tłumaczone.
+
+Windows Defender flags larp.exe
+Windows Defender zgłasza larp.exe
+
+A false positive: larp is unsigned and patches the game in memory. Its source is public on GitHub if you'd rather build it yourself.
+Fałszywy alarm: larp nie jest podpisany i łata grę w pamięci. Jego kod źródłowy jest publiczny na GitHubie, jeśli wolisz zbudować go sam.
+
+My GTX 10 or 16 series card doesn't work
+Moja karta GTX serii 10 lub 16 nie działa
+
+The game needs DirectX 12 Ultimate (ray tracing, mesh shaders, shader model 6.6). Those cards don't have it.
+Gra wymaga DirectX 12 Ultimate (ray tracing, mesh shadery, shader model 6.6). Te karty tego nie mają.
+
+How do I play full screen?
+Jak grać na pełnym ekranie?
+
+Press Alt+Enter in the game for borderless full screen.
+Naciśnij Alt+Enter w grze, aby włączyć pełny ekran bez ramek.
+
+I'm stuck in first-person view
+Utknąłem w widoku pierwszoosobowym
+
+Press F7, or set first_person = off in data\7952987A\settings.ini.
+Naciśnij F7 albo ustaw first_person = off w data\7952987A\settings.ini.
+
+The Play button says Choose a folder
+Przycisk Graj pokazuje Wybierz folder
+
+Pick the folder that holds game_scarlett_master.exe, together with its .rpf files.
+Wybierz folder, w którym jest game_scarlett_master.exe razem z plikami .rpf.
+
+OK
+OK
+
+Crash
+Awaria
+
+Look up a crash code
+Sprawdź kod awarii
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from data\7952987A\crashes.log.
+Wpisz kod, z jakim zakończyła się gra (strona Graj i karta Log pokazują go jako „exit …”), albo liczbę +0x… z data\7952987A\crashes.log.
+
+EXIT OR ERROR CODE
+KOD WYJŚCIA LUB BŁĘDU
+
+LOOK UP
+SPRAWDŹ
+
+Common issues
+Częste problemy
+
+Problems people often run into, especially when they come from other launchers or the .cmd scripts.
+Problemy, na które trafia wiele osób, zwłaszcza po przejściu z innych launcherów lub skryptów .cmd.
+
+Ask in larp's Fluxer server
+Zapytaj na serwerze Fluxer larp
+
+larp Fluxer server
+serwerze Fluxer larp
+
+Mangrove doesn't know this error code, or it's uncommon. Please ask for help in the {0}.
+Kod błędu nierozpoznany lub rzadki. Poszukaj pomocy na {0}.
+
+PLAY TIME
+CZAS GRY
+
+Not played yet
+Jeszcze nie grano
+
+this session {0}
+ta sesja {0}
+
+Playing as Xbox Series {0}
+Gra jako Xbox Series {0}
+
+{0} fps
+{0} fps
+
+In the launcher
+W launcherze
+
+{0} played
+{0} gry
+
+No mods yet. When the game starts, larp builds with the mods loader load the .dll and .asi files in mods\.
+Brak modów. Buildy larp z loaderem modów wczytują pliki .dll i .asi z mods\ przy starcie gry.
+
+larp builds with the mods loader load the ticked mods when the game starts. Unticked mods stay in mods\ but don't load.
+Zaznaczone mody są wczytywane przy starcie gry (przez buildy larp z loaderem modów). Niezaznaczone zostają w mods\, ale nie są wczytywane.
+
+Couldn't change the mod:
+Nie udało się zmienić moda:
+
+MODS
+MODY
+
+OPEN MODS FOLDER
+OTWÓRZ FOLDER MODÓW
+
+REFRESH
+ODŚWIEŻ
+
+Start the game without any mods
+Uruchom grę bez modów
+
+LANGUAGE
+JĘZYK
+
+Mangrove restarts in the new language. The translations are new, so tell me in the Fluxer server if something reads wrong.
+Mangrove uruchomi się ponownie w nowym języku. Tłumaczenia są nowe: daj znać na serwerze Fluxer, gdzie coś brzmi źle.
+
+Mangrove uses the new language the next time it starts.
+Nowy język zostanie użyty przy następnym uruchomieniu Mangrove.
+
+PLAY PAGE LAYOUT
+UKŁAD STRONY GRAJ
+
+CLASSIC
+KLASYCZNY
+
+MINIMAL
+MINIMALNY
+
+CENTERED
+WYŚRODKOWANY
+
+Classic puts Play on the left with shortcut tiles beside it. Minimal shows only the left column. Centered puts everything in the middle, over the picture.
+Klasyczny: Graj po lewej, kafelki skrótów obok. Minimalny: tylko lewa kolumna. Wyśrodkowany: wszystko na środku, na obrazie.
+
+DISCORD
+DISCORD
+
+Show in Discord what you're playing
+Pokazuj na Discordzie, w co grasz
+
+Your Discord profile shows when you're in the launcher or playing, and for how long. Only the Discord app on this PC is told.
+Twój profil Discord pokazuje, kiedy jesteś w launcherze lub w grze i jak długo. Informowana jest tylko aplikacja Discord na tym PC.
+
+This build doesn't support it, because it has no Discord application ID (discord_app_id in launcher.ini).
+Niedostępne w tym buildzie: brak ID aplikacji Discord (discord_app_id w launcher.ini).
+
+LARP SOURCE
+ŹRÓDŁO LARP
+
+USE
+UŻYJ
+
+DEFAULT
+DOMYŚLNE
+
+Updates come from {0}, larp's own releases. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Aktualizacje pochodzą z {0}, oficjalnych wydań larp. Aby używać innego buildu larp (forka), wpisz jego repozytorium GitHub jako owner/name i naciśnij Użyj; Sprawdź teraz zaproponuje wtedy jego najnowsze wydanie, instalowane zamiast twojego (najpierw robiona jest kopia zapisów).
+
+Updates come from {0}, not larp's own releases. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Aktualizacje pochodzą z {0}, nie z oficjalnych wydań larp. Jego zipy muszą zawierać bin\larp.exe jak te od larp. Domyślne wraca do {1}.
+
+That isn't a GitHub repository. Type it as owner/name, for example gamingwithhomie/larp.
+To nie jest repozytorium GitHub: wpisz je jako owner/name, na przykład gamingwithhomie/larp.
+
+Controls saved. The game uses them the next time it starts.
+Sterowanie zapisane. Zostanie użyte przy następnym starcie gry.
+
+Controls saved.
+Sterowanie zapisane.
+
+Play
+Graj
+
+Settings
+Ustawienia
+
+Log
+Log
+
+CONSOLE
+KONSOLA
+
+Log: the game's output from the last run
+Log: wyjście gry z ostatniego uruchomienia
+
+Saves: open the game's data folder
+Zapisy: otwórz folder danych gry
+
+Game folder: open it in Explorer
+Folder gry: otwórz w Eksploratorze
+
+Game
+Gra
+
+GAME FOLDER
+FOLDER GRY
+
+BROWSE…
+PRZEGLĄDAJ…
+
+Play the intro video
+Odtwarzaj film wprowadzający
+
+CONTROLS
+STEROWANIE
+
+EDIT CONTROLS
+EDYTUJ STEROWANIE
+
+Keyboard and mouse keys, mouse sensitivity and controller options (input mode, button prompts, DualSense). The game reads them when it starts.
+Klawisze klawiatury i myszy, czułość myszy i opcje kontrolera (tryb wejścia, ikony przycisków, DualSense). Czytane przy starcie gry.
+
+SAVES
+ZAPISY
+
+BACK UP NOW
+ZRÓB KOPIĘ TERAZ
+
+OPEN BACKUPS
+OTWÓRZ KOPIE
+
+SHADER CACHE
+PAMIĘĆ PODRĘCZNA SHADERÓW
+
+CLEAR CACHE
+WYCZYŚĆ
+
+Counting…
+Liczenie…
+
+Performance
+Wydajność
+
+FRAME RATE
+LICZBA KLATEK
+
+STREAM BUDGET
+BUDŻET STRUMIENIOWANIA
+
+Game default
+Domyślny gry
+
+Lower it if your card's memory fills up (the VRAM row of the F9 panel). The game's own value is 6236 MB as a Series X and 3977 MB as a Series S. A value at or above that changes nothing.
+Obniż go, jeśli pamięć karty się zapełnia (wiersz VRAM w panelu F9). Wartość gry to 6236 MB jako Series X i 3977 MB jako Series S; wartość równa lub wyższa nic nie zmienia.
+
+Launcher
+Launcher
+
+OPENING ANIMATION
+ANIMACJA OTWARCIA
+
+Pick one to play it. Ctrl+1 to Ctrl+7 play them from anywhere.
+Wybranie jej odtwarza ją. Ctrl+1 do Ctrl+7 odtwarzają je z dowolnego miejsca.
+
+BACKGROUND PICTURE
+OBRAZ TŁA
+
+CHOOSE PICTURE…
+WYBIERZ OBRAZ…
+
+USE THE DEFAULT
+UŻYJ DOMYŚLNEGO
+
+VERSION
+WERSJA
+
+Show Mangrove's version under the logo
+Pokazuj wersję Mangrove pod logo
+
+UPDATES
+AKTUALIZACJE
+
+Check GitHub for new versions of larp and Mangrove at start
+Sprawdzaj na GitHubie nowe wersje larp i Mangrove przy starcie
+
+CHECK NOW
+SPRAWDŹ TERAZ
+
+Mangrove checks the release pages of larp and Mangrove on GitHub. It asks you before it installs anything.
+Sprawdza strony wydań larp i Mangrove na GitHubie. Przed każdą instalacją zostaniesz zapytany.
+
+LARP BUILD
+BUILD LARP
+
+About
+O programie
+
+BUILD
+BUILD
+
+Mangrove {0}. Mangrove finds new versions of larp and Mangrove on GitHub (see Updates above). It also finds a larp zip you put next to Mangrove.exe, and asks before installing it.
+Mangrove {0}. Nowe wersje larp i Mangrove są wyszukiwane na GitHubie (zob. Aktualizacje wyżej). Zip larp położony obok Mangrove.exe też jest wykrywany, a launcher pyta przed instalacją.
+
+GRAPHICS
+GRAFIKA
+
+No graphics card found.
+Nie znaleziono karty graficznej.
+
+FONT
+CZCIONKA
+
+DISCLAIMER
+ZASTRZEŻENIE
+
+Copy bug report
+Kopiuj raport błędu
+
+Open play.log
+Otwórz play.log
+
+Saves (data)
+Zapisy (data)
+
+default budget
+domyślny budżet
+
+{0} MB budget
+budżet {0} MB
+
+intro
+intro
+
+Game: {0}
+Gra: {0}
+
+No game folder yet. Choose the one that holds {0}.
+Nie wybrano jeszcze folderu gry: wybierz ten, w którym jest {0}.
+
+The game's folder: the one with {0}
+Folder gry: ten z {0}
+
+Error
+Błąd
+
+Pick the folder that holds {0}.
+Wybierz folder, w którym jest {0}.
+
+{0} found
+Znaleziono {0}
+
+No {0} in this folder
+Brak {0} w tym folderze
+
+Showing the one picture in the backgrounds folder.
+Pokazywany jest jedyny obraz z folderu backgrounds.
+
+A slideshow of the {0} pictures in the backgrounds folder. Mangrove picks a new one at random every 15 seconds. Empty that folder to use the picture below instead.
+Pokaz slajdów {0} obrazów z folderu backgrounds: nowy, losowy, co 15 sekund. Opróżnij ten folder, aby użyć obrazu poniżej.
+
+Showing {0} from the package's folder.
+Pokazywany jest {0} z folderu pakietu.
+
+{0} could not be read; showing the default.
+Nie udało się odczytać {0}; pokazywany jest domyślny.
+
+Showing the default picture. Pick any picture you like (a wide one, 1920×1080 or larger, looks best). Mangrove copies it into the package's folder as background.jpg or .png.
+Pokazywany jest domyślny. Wybierz dowolny obraz (najlepiej szeroki, 1920×1080 lub większy); zostanie skopiowany do folderu pakietu jako background.jpg lub .png.
+
+Background picture
+Obraz tła
+
+Background
+Tło
+
+Mangrove can't read that file as a picture. Pick a .jpg, .png or .bmp.
+Ten plik nie jest obrazem, który launcher potrafi odczytać. Wybierz .jpg, .png lub .bmp.
+
+bin\larp.exe is missing. Unzip the package again.
+Brak bin\larp.exe. Rozpakuj pakiet ponownie.
+
+Could not start the game. See the Log tab.
+Nie udało się uruchomić gry. Zobacz kartę Log.
+
+Open game folder
+Otwórz folder gry
+
+Force the game to stop?
+Wymusić zatrzymanie gry?
+
+The game is still saving its compiled pipelines. If you stop it now, you lose them and the next start compiles them again.
+Gra wciąż zapisuje skompilowane potoki. Zatrzymanie jej teraz je traci, a następny start skompiluje je znowu.
+
+Wait
+Czekaj
+
+Force stop
+Wymuś zatrzymanie
+
+Stop the game?
+Zatrzymać grę?
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so larp keeps the pipelines it compiled and the next start is quicker.
+Postęp od ostatniego zapisu zostanie utracony. Gra jest zamykana tak jak przyciskiem zamykania okna, więc larp zachowuje skompilowane potoki i następny start jest szybszy.
+
+Stop game
+Zatrzymaj grę
+
+Closing the game. larp is saving its compiled pipelines…
+Zamykanie gry: larp zapisuje skompilowane potoki…
+
+The game ended after {0}.
+Gra zakończyła się po {0}.
+
+The game ended.
+Gra zakończyła się.
+
+The game closed with code {0}. The Crash tab explains what it usually means, and the Log tab has the details.
+Gra zakończyła się kodem {0}. Karta Awaria mówi, co on zwykle oznacza; karta Log ma szczegóły.
+
+Running. The first few runs translate shaders, so loading is slow at first.
+Działa. Pierwsze uruchomienia tłumaczą shadery, więc na początku ładowanie jest wolne.
+
+Not there yet: {0}
+Jeszcze go nie ma: {0}
+
+The update failed; nothing was changed.
+Aktualizacja nie powiodła się; nic nie zmieniono.
+
+Update failed
+Aktualizacja nieudana
+
+Updated larp to {0}.
+Zaktualizowano larp do {0}.
+
+the zip's build
+buildu z zipa
+
+Updated
+Zaktualizowano
+
+Mangrove also updated the launcher. Restart now to use the new version?
+Launcher też został zaktualizowany. Uruchomić go ponownie, aby użyć nowego?
+
+Later
+Później
+
+Restart
+Uruchom ponownie
+
+This larp build has no controls.example.ini, so it may not read controls.ini yet. Update larp to get it.
+Ten build larp nie ma controls.example.ini, więc może jeszcze nie czytać controls.ini. Zaktualizuj larp, aby go dostać.
+
+Backing up your saves…
+Tworzenie kopii zapisów…
+
+The backup failed:
+Kopia nie powiodła się:
+
+No saves to back up yet.
+Brak zapisów do skopiowania.
+
+Saves backed up to {0}.
+Zapisy skopiowane do {0}.
+
+Before each larp update, Mangrove zips a copy of data\ (the game's saves and settings) into backups\. It keeps the newest 10.
+Przed każdą aktualizacją larp kopia data\ (zapisy i ustawienia gry) jest pakowana do backups\; zachowywanych jest 10 najnowszych.
+
+No backups yet.
+Brak kopii.
+
+Newest: {0}
+Najnowsza: {0}
+
+The translated shaders and compiled pipelines in cache\: {0}. Clearing it can help after a larp update or with broken graphics. The first loads are slow again while larp rebuilds it.
+Przetłumaczone shadery i skompilowane potoki w cache\: {0}. Wyczyszczenie może pomóc po aktualizacji larp lub przy zepsutej grafice; pierwsze ładowania znów są wolne, dopóki jest odbudowywana.
+
+Close the game with its own close button or Stop instead of Task Manager, so it keeps what it compiled for the next start.
+Zamykaj grę jej przyciskiem zamykania albo przyciskiem Stop, nie Menedżerem zadań, aby to, co skompilowała, zostało na następny start.
+
+Clear the shader cache?
+Wyczyścić pamięć podręczną shaderów?
+
+Clear cache
+Wyczyść
+
+Couldn't clear the cache:
+Nie udało się wyczyścić pamięci podręcznej:
+
+The shader cache is cleared.
+Pamięć podręczna shaderów wyczyszczona.
+
+Bug report copied. Paste it into larp's Fluxer channel or a GitHub issue, and attach logs\play.log for the whole log.
+Raport błędu skopiowany. Wklej go na kanał larp na Fluxerze lub w issue na GitHubie i dołącz logs\play.log z pełnym logiem.
+
+Couldn't copy:
+Nie udało się skopiować:
+
+Made Mangrove on the desktop.
+Utworzono Mangrove na pulpicie.
+
+Couldn't make the shortcut:
+Nie udało się utworzyć skrótu:
+
+Desktop shortcut
+Skrót na pulpicie
+
+larp is installed. Put a shortcut to Mangrove on the desktop?
+larp jest zainstalowany. Dodać skrót do Mangrove na pulpicie?
+
+No
+Nie
+
+Add shortcut
+Dodaj skrót
+
+Ready.
+Gotowe.
+
+Checking GitHub…
+Sprawdzanie GitHuba…
+
+Couldn't reach GitHub.
+Nie udało się połączyć z GitHubem.
+
+Skip this version
+Pomiń tę wersję
+
+Not now
+Nie teraz
+
+Update and restart
+Zaktualizuj i uruchom ponownie
+
+Download and update
+Pobierz i zaktualizuj
+
+Downloading {0}…
+Pobieranie {0}…
+
+The download failed; nothing was changed.
+Pobieranie nie powiodło się; nic nie zmieniono.
+
+Download failed
+Pobieranie nieudane
+
+The download isn't a larp package, so Mangrove didn't change anything.
+Pobrany plik nie jest pakietem larp; nic nie zmieniono.
+
+The launcher update failed, and nothing changed.
+Aktualizacja launchera nie powiodła się; nic nie zmieniono.
+
+Close the launcher?
+Zamknąć launcher?
+
+The game is still running, and closing the launcher stops it. You lose any progress since your last save.
+Gra wciąż działa, a zamknięcie launchera ją zatrzyma. Postęp od ostatniego zapisu zostanie utracony.
+
+Stop and close
+Zatrzymaj i zamknij
+
+Remake desktop shortcut
+Utwórz ponownie skrót na pulpicie
+
+Create desktop shortcut
+Utwórz skrót na pulpicie
+
+\n\nA file in bin\ may be open in another program.
+\n\nPlik w bin\ może być otwarty w innym programie.
+
+Classic
+Klasyczna
+
+Logo to corner
+Logo do rogu
+
+Scene fade-up
+Pojawienie się sceny
+
+Sidebar wipe
+Boczne przesunięcie
+
+Loading line
+Linia ładowania
+
+Quiet
+Cicha
+
+Logo + scene
+Logo + scena
+
+Mangrove ran into a problem and has to close. logs\launcher-crash.log says what happened.
+Mangrove napotkał problem i musi się zamknąć. Co się stało, jest w logs\launcher-crash.log.
+
+PLAY
+GRAJ
+
+unknown
+nieznana
+
+Yours: {0}\nIn the zip: {1}
+Twoja: {0}\nW zipie: {1}
+
+Mangrove keeps your saves, settings, options and game folder, then moves the zip to the Recycle Bin.
+Zapisy, ustawienia, opcje i folder gry zostają. Zip trafia potem do Kosza.
+
+Same build
+Ten sam build
+
+Install anyway
+Zainstaluj mimo to
+
+{0} holds the build you already have.
+{0} zawiera build, który już masz.
+
+Older build
+Starszy build
+
+Install older build
+Zainstaluj starszy build
+
+{0} holds an older build than yours.
+{0} zawiera starszy build niż twój.
+
+Update found
+Znaleziono aktualizację
+
+Update
+Aktualizuj
+
+{0} holds a new build of larp.
+{0} zawiera nowy build larp.
+
+Mangrove couldn't back up your saves, so it didn't start the update.
+Nie udało się najpierw skopiować zapisów, więc aktualizacja się nie rozpoczęła.
+
+Nothing was changed.
+Nic nie zmieniono.
+
+A file in bin\ may be open in another program.
+Plik w bin\ może być otwarty w innym programie.
+
+AMD (test)
+AMD (test)
+
+Auto picks the build for your graphics card, which is {0}.
+Auto wybiera build dla twojej karty graficznej: {0}.
+
+Updates use the {0} build instead of the one Auto would pick ({1}).
+Aktualizacje używają buildu {0}, a nie tego, który wybrałby Auto ({1}).
+
+Updates use the {0} build.
+Aktualizacje używają buildu {0}.
+
+You have the {0} build installed. Check now offers the other one.
+Masz zainstalowany build {0}: Sprawdź teraz proponuje ten drugi.
+
+Mangrove {0} is out
+Wyszedł Mangrove {0}
+
+You have {0}. Mangrove downloads the new launcher from GitHub{1}, replaces this one with it and starts it. Your settings stay as they are.
+Masz {0}. Nowy launcher jest pobierany z GitHuba{1}, zastępuje ten i się uruchamia. Twoje ustawienia zostają.
+
+What's new:
+Co nowego:
+
+larp {0} is out
+Wyszedł larp {0}
+
+Yours: {0}\nNew: {1}, released {2}
+Twoja: {0}\nNowa: {1}, wydana {2}
+
+This is larp's AMD build (chosen in Settings), which larp publishes as a test version.
+To build AMD larp (wybrany w Ustawieniach), który larp wydaje jako testowy.
+
+Your PC has an AMD graphics card, so this is larp's AMD build, which larp publishes as a test version.
+Twój PC ma kartę graficzną AMD, więc to build AMD larp, który larp wydaje jako testowy.
+
+Mangrove downloads {0}{1} from larp's GitHub releases and installs it. It backs up your saves first and keeps your settings, options and game folder.
+{0}{1} jest pobierany z wydań larp na GitHubie i instalowany. Najpierw robiona jest kopia zapisów; ustawienia, opcje i folder gry zostają.
+
+the build of {0}
+build z {0}
+
+DESIGN
+WYGLĄD
+
+A whole look: its own colors, shapes and font. Mangrove starts again in it. Neon: violet and pink. Terminal: green on black, square corners. Daylight: light and plain.
+Cały wygląd: własne kolory, kształty i czcionka. Mangrove uruchomi się w nim ponownie. Neon: fiolet i róż. Terminal: zieleń na czerni, kwadratowe rogi. Daylight: jasny i prosty.
+
+Mangrove uses the new design the next time it starts.
+Nowy wygląd zostanie użyty przy następnym uruchomieniu Mangrove.
+
+Now
+Teraz
+
+LIBRARY
+BIBLIOTEKA
+
+LAST PLAYED
+OSTATNIO GRANE
+
+Continue playing
+Graj dalej
+
+FILES
+PLIKI
+
+Status
+Stan
+
+LAST RUN
+OSTATNIE URUCHOMIENIE
+
+Showcase, Dashboard and Library also arrange the window their own way: Showcase has a top bar and a play card, Dashboard frames the picture beside a status column, Library is light, with an icon rail and posters.
+Showcase, Dashboard i Library także układają okno po swojemu: Showcase ma górny pasek i kartę gry, Dashboard oprawia obraz obok kolumny stanu, Library jest jasny, z paskiem ikon i plakatami.
+
+QUICK ACCESS
+SZYBKI DOSTĘP
+
+Saves
+Zapisy
+
+Installed
+Zainstalowana
+
+Ready to play
+Gotowe do gry
+
+Launch options
+Opcje uruchamiania
+
+Never
+Nigdy
+
+Update available
+Dostępna aktualizacja
+
+Your shortcuts
+Twoje skróty
+
+The game's output from the last run
+Wyjście gry z ostatniego uruchomienia
+
+Open it in Explorer
+Otwórz w Eksploratorze
+
+Check now
+Sprawdź teraz
+
+LAUNCHER
+LAUNCHER
+
+Yesterday, {0}
+Wczoraj, {0}
+
+Up to date
+Aktualne
+
+{0} arranges the window its own way: these layouts are for Mangrove, Neon, Terminal and Daylight.
+{0} układa okno po swojemu: te układy są dla Mangrove, Neon, Terminal i Daylight.
+
+Open the game's data folder
+Otwórz folder danych gry
+
+Updates
+Aktualizacje
+
+No game folder
+Brak folderu gry
+
+NEW
+NOWE
+
+Today, {0}
+Dziś, {0}
+
+Playing now
+Trwa gra
+
+COLORS
+KOLORY
+
+How the window is laid out, with its own fonts and corners. Classic has the sidebar, the picture and labels in capitals. Showcase has a top bar and a play card. Dashboard frames the picture beside a status column. Library has an icon rail, a banner and posters.
+Jak ułożone jest okno, z własnymi czcionkami i narożnikami. Classic: pasek boczny i obraz, etykiety wielkimi literami. Showcase: górny pasek i karta gry. Dashboard: obraz w ramce obok kolumny stanu. Library: pasek ikon, baner i plakaty.
+
+Any colors work with any design. Mangrove restarts to use them.
+Każde kolory pasują do każdego designu. Mangrove uruchomi się z nimi ponownie.
+
+{0} lays out the window its own way. These layouts are for the Classic design.
+{0} układa okno po swojemu: te układy są dla designu Classic.
+
+GTA VI: not played yet
+GTA VI: jeszcze nie grano
+
+GTA VI: {0} played
+GTA VI: {0} gry
+
+Playing GTA VI
+Gra w GTA VI
+
+Xbox Series {0}, {1} fps
+Xbox Series {0}, {1} FPS
+
+In the settings
+W ustawieniach
+
+Reading the game's log
+Czyta log gry
+
+Looking up a crash
+Sprawdza awarię
+
+Just played for {0}
+Właśnie grał(a) {0}
+
+Changing the controls
+Zmienia sterowanie
+
+Installing an update
+Instaluje aktualizację
+
+Your Discord profile shows what you're doing (playing, or where you are in the launcher) and your GTA VI play time. Mangrove only talks to the Discord app on this PC.
+Twój profil Discord pokazuje, co robisz (grasz albo gdzie jesteś w launcherze) i twój czas gry w GTA VI. Wie o tym tylko aplikacja Discord na tym PC.
+
+Graphics
+Grafika
+
+GRAPHICS CARD
+KARTA GRAFICZNA
+
+UPSCALING AND FRAME GENERATION
+SKALOWANIE I GENEROWANIE KLATEK
+
+The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are set in the game: press F10 while it runs. A change there takes effect at once and is kept.
+Upscaler (DLSS lub FSR), jego tryb i wyostrzanie, generowanie klatek i Reflex ustawia się w grze: naciśnij F10, gdy działa. Zmiana działa od razu i zostaje zapisana.
+
+RESOLUTION
+ROZDZIELCZOŚĆ
+
+UPSCALER
+UPSCALER
+
+UPSCALER MODE
+TRYB UPSCALERA
+
+SHARPENING
+WYOSTRZANIE
+
+FRAME GENERATION
+GENEROWANIE KLATEK
+
+NVIDIA REFLEX
+NVIDIA REFLEX
+
+TEXTURE DETAIL
+SZCZEGÓŁY TEKSTUR
+
+SUN SHADOWS
+CIENIE SŁOŃCA
+
+LIGHT SHADOWS
+CIENIE ŚWIATEŁ
+
+RAY TRACING
+RAY TRACING
+
+REFLECTIONS
+ODBICIA
+
+GLOBAL ILLUMINATION
+OŚWIETLENIE GLOBALNE
+
+LIGHTING
+OŚWIETLENIE
+
+FOG AND LIGHT SHAFTS
+MGŁA I SNOPY ŚWIATŁA
+
+WATER
+WODA
+
+PARTICLES
+CZĄSTECZKI
+
+Off
+Wył.
+
+On
+Wł.
+
+Boost
+Boost
+
+Quality
+Jakość
+
+Balanced
+Zrównoważony
+
+Performance
+Wydajność
+
+Ultra perf.
+Ultra wyd.
+
+Full
+Pełne
+
+1 level down
+1 poziom niżej
+
+2 levels down
+2 poziomy niżej
+
+Low
+Niskie
+
+Medium
+Średnie
+
+High
+Wysokie
+
+Ultra
+Ultra
+
+Default
+Domyślne
+
+Saved.
+Zapisano.
+
+Saved. The game uses it the next time it starts.
+Zapisano. Gra użyje tego przy następnym uruchomieniu.
+
+Mangrove writes these into larp's settings file. larp creates that file the first time the game runs, so start the game once, then set them here.
+Trafiają do pliku ustawień larp, który larp tworzy przy pierwszym uruchomieniu gry: uruchom grę raz, a potem ustaw je tutaj.
+
+Read when the game starts; the F10 menu in the game changes them too. Default leaves the game's own.
+Odczytywane przy starcie gry; menu F10 w grze też je zmienia. Domyślne zostawia ustawienie gry.
+
+The game's own quality settings. larp passes them on but hasn't tested what each one changes: some may change little or nothing.
+Własne ustawienia jakości gry. larp je przekazuje, ale nie sprawdził, co zmienia każde: niektóre mogą zmieniać niewiele lub nic.
+
+GitHub's check limit for your internet address is used up for now. Everyone on the same VPN or network shares it.
+Limit GitHuba na sprawdzenia z twojego adresu internetowego jest na razie wyczerpany (dzielą go wszyscy w tej samej sieci VPN lub sieci).
+
+Try again after {0}.
+Spróbuj ponownie po {0}.
+
+GTA VI: building shaders
+GTA VI: budowanie shaderów
+
+Preset
+Ustawienie wstępne
+
+Custom
+Własne
+
+Unlimited
+Bez limitu
+
+The game is made for 30 and 60 fps. Above 60, it may run too fast in places.
+Gra jest zrobiona pod 30 i 60. Powyżej 60 miejscami może działać za szybko.
+
+Saved. Mangrove uses it the next time it starts.
+Zapisano. Mangrove użyje tego przy następnym uruchomieniu.
+
+Restart now
+Uruchom ponownie teraz
+
+Restart GTA VI to see this
+Uruchom ponownie GTA VI, aby to zobaczyć
+
+Mangrove has to restart to use this. Your choice is saved, so you can restart later.
+Mangrove musi się uruchomić ponownie, aby tego użyć. Jest zapisane, więc możesz też zrobić to później.
+
+GTA VI reads these settings when it starts. Mangrove saved your change, and the game uses it the next time you start it.
+GTA VI wczytuje te ustawienia przy starcie. Zmiana jest zapisana i zadziała przy następnym uruchomieniu gry.
+
+Restart Mangrove?
+Uruchomić Mangrove ponownie?
+
+{0} cache files are in use, so Mangrove left them. Close whatever is using them and clear again.
+{0} plików pamięci podręcznej jest w użyciu i zostało. Zamknij to, co ich używa, i wyczyść ponownie.
+
+Puts Mangrove on the desktop. The Grand Theft Auto VI shortcut, which starts the game right away, is in the ⋯ menu next to Play.
+Umieszcza Mangrove na pulpicie. Skrót Grand Theft Auto VI, który od razu uruchamia grę, jest w menu ⋯ obok Graj.
+
+Mangrove put a Grand Theft Auto VI shortcut on the desktop. It starts the game through Mangrove.
+Grand Theft Auto VI jest na pulpicie. Uruchamia grę przez Mangrove.
+
+DESKTOP SHORTCUT
+SKRÓT NA PULPICIE
+
+CREATE LAUNCHER SHORTCUT
+UTWÓRZ SKRÓT LAUNCHERA
+
+Stop GTA VI
+Zatrzymaj GTA VI
+
+Open Mangrove
+Otwórz Mangrove
+
+Mangrove: GTA VI is running
+Mangrove: GTA VI działa
+
+installed
+zainstalowany
+
+The download has nothing that matches {0}.
+W pobranym pliku nie ma nic pasującego do {0}.
+
+Stop the game first. Mods can only change while it isn't running.
+Najpierw zatrzymaj grę: mody zmieniają się tylko, gdy nie działa.
+
+Downloading… {0}%
+Pobieranie… {0}%
+
+Installing…
+Instalowanie…
+
+Mangrove removes its files and puts back any file it replaced.
+Jego pliki zostaną usunięte, a każdy zastąpiony plik wróci na miejsce.
+
+Mods
+Mody
+
+by {0}
+autor: {0}
+
+No mods yet
+Jeszcze nie ma modów
+
+Couldn't load the mods
+Nie udało się wczytać modów
+
+Couldn't install:
+Nie udało się zainstalować:
+
+BROWSE MODS
+PRZEGLĄDAJ MODY
+
+Downloading…
+Pobieranie…
+
+Uninstall {0}?
+Odinstalować {0}?
+
+Browsing mods
+Przegląda mody
+
+Mods are added to the list as they are checked. Look again later.
+Mody trafiają na listę po sprawdzeniu. Zajrzyj później.
+
+{0} is installed. The game uses it the next time it starts.
+{0} jest zainstalowany. Zadziała przy następnym uruchomieniu gry.
+
+Loading mods…
+Wczytywanie modów…
+
+Uninstall
+Odinstaluj
+
+Install
+Zainstaluj
+
+Choose the game folder first, because this mod installs into it.
+Najpierw wybierz folder gry: ten mod instaluje się w nim.
+
+{0} is uninstalled.
+{0} jest odinstalowany.
+
+Installed: v{0}. An update is there.
+Zainstalowano: v{0}. Jest aktualizacja.
+
+Mod page
+Strona moda
+
+VISE is installed. Mods load the next time the game starts.
+VISE jest zainstalowany. Mody wczytają się przy następnym uruchomieniu gry.
+
+v{0} is out
+Wyszła v{0}
+
+Install VISE
+Zainstaluj VISE
+
+Mods are off. The game starts without VISE and every mod.
+Mody wyłączone: gra uruchamia się bez VISE i bez żadnego moda.
+
+Update VISE
+Zaktualizuj VISE
+
+VISE, the mod loader, isn't installed yet, and mods need it.
+VISE, loader modów, nie jest jeszcze zainstalowany. Mody go potrzebują.
+
+Downloading VISE… {0}%
+Pobieranie VISE… {0}%
+
+All mods
+Wszystkie mody
+
+F4 or Insert opens its menu in the game.
+F4 lub Insert otwiera jego menu w grze.
+
+All
+Wszystkie
+
+Mangrove found no VISE release with a Windows bundle.
+Nie znaleziono wersji VISE z paczką dla Windows.
+
+Mods are on. They load the next time the game starts.
+Mody włączone. Wczytają się przy następnym uruchomieniu gry.
+
+No mods yet. Mods show up in the list once they've been checked. Check again later.
+Na razie brak modów. Trafiają na listę po sprawdzeniu. Zajrzyj później.
+
+Mods on (VISE)
+Mody włączone (VISE)
+
+No mods match.
+Brak pasujących modów.
+
+An update is there
+Jest aktualizacja
+
+Load order
+Kolejność ładowania
+
+Mods higher up load first. A mod that's off stays installed but doesn't load.
+Mody wyżej ładują się pierwsze. Wyłączony mod zostaje zainstalowany, ale się nie ładuje.
+
+{0} is off. It stays installed but doesn't load.
+{0} jest wyłączony. Zostaje zainstalowany, ale się nie ładuje.
+
+This mod has no download right now. Try again later.
+Ten mod nie ma teraz pliku do pobrania. Spróbuj później.
+
+Turn off
+Wyłącz
+
+No mods installed yet. Install one from All, then set its place here.
+Nie zainstalowano jeszcze żadnych modów. Zainstaluj jeden w zakładce Wszystkie i ustaw tu jego miejsce.
+
+Installed, turned off
+Zainstalowany, wyłączony
+
+Turn on
+Włącz
+
+{0} is on. The game uses it the next time it starts.
+{0} jest włączony. Zostanie użyty przy następnym uruchomieniu gry.
+
+Clear the search to change the order.
+Wyczyść wyszukiwanie, aby zmienić kolejność.
+
+Original:
+Oryginał:
+
+Installed, off while VISE is off
+Zainstalowany, wyłączony, dopóki VISE jest wyłączony
+
+VISE is off, so every mod is off. Turn VISE on to use them.
+VISE jest wyłączony, więc wszystkie mody też. Włącz VISE, aby z nich korzystać.
+
+Install larp
+Zainstaluj larp
+
+Download larp
+Pobierz larp
+
+Choose zip…
+Wybierz ZIP…
+
+Close
+Zamknij
+
+Mangrove is the launcher only; larp itself comes from its own release.
+Mangrove to tylko launcher; sam larp pochodzi z własnego wydania.
+
+Download it from larp's GitHub releases (the build for your {0} graphics card), or put a larp zip in this folder, next to {1}, and it is installed as soon as it appears. Or choose the zip where it is.
+Pobierz go z wydań larp na GitHubie (wersję dla twojej karty graficznej {0}) albo umieść ZIP larp w tym folderze, obok {1}, a zostanie zainstalowany, gdy tylko się pojawi. Albo wybierz ZIP tam, gdzie jest.
+
+Waiting for larp.zip…
+Czekam na larp.zip…
+
+Waiting for {0} to finish copying…
+Czekam, aż {0} skończy się kopiować…
+
+Install here?
+Zainstalować tutaj?
+
+larp's files (bin\, scripts\, assets\, data\ and more) will go into this folder, which already has other things in it:
+Pliki larp (bin\, scripts\, assets\, data\ i inne) trafią do tego folderu, w którym są już inne rzeczy:
+
+A folder of its own keeps them together: move {0} and the zip into an empty folder and start it from there.
+Osobny folder trzyma je razem: przenieś {0} i ZIP do pustego folderu i uruchom go stamtąd.
+
+A folder of its own keeps them together.
+Osobny folder trzyma je razem.
+
+Install here
+Zainstaluj tutaj
+
+larp package
+Pakiet larp
+
+Couldn't read that zip:
+Nie udało się odczytać tego ZIP:
+
+{0} isn't a larp package (it has no bin\larp.exe).
+{0} nie jest pakietem larp (nie ma bin\larp.exe).
+
+{0} only updates an installed larp. Choose the FULL zip.
+{0} tylko aktualizuje zainstalowany larp. Wybierz ZIP FULL.
+
+Looking up larp's releases on GitHub…
+Szukam wydań larp na GitHubie…
+
+larp's GitHub page has no Windows {0} build to download.
+Strona larp na GitHubie nie ma wersji Windows dla {0} do pobrania.
+
+The download failed:
+Pobieranie nie powiodło się:
+
+The download isn't a larp package.
+Pobrany plik nie jest pakietem larp.
+
+Installing larp{0} from {1} into:
+Instaluję larp{0} z {1} do:
+
+Starting…
+Uruchamianie…
+
+The install failed; nothing was left behind.
+Instalacja nie powiodła się; nic nie zostało.
+
+Installed.
+Zainstalowano.
+
+Unpacking the update…
+Rozpakowuję aktualizację…
+
+Replacing files…
+Podmieniam pliki…
+
+Putting the old files back…
+Przywracam stare pliki…
+
+1 mod
+1 mod
+
+{0} mods
+Modów: {0}
+
+View
+Widok
+
+Grid
+Siatka
+
+List
+Lista
+
+Small cards
+Małe karty
+
+Medium cards
+Średnie karty
+
+Large cards
+Duże karty
+
+Plays in your browser
+Odtwarza się w przeglądarce
+
+Video
+Wideo
+
+The mod list isn't online yet. Check again later.
+Lista modów nie jest jeszcze dostępna online. Zajrzyj później.
+
+VISE is updated to v{0}.
+VISE zaktualizowano do v{0}.
+
+Mangrove is installing a mod or VISE. Play when it's done.
+Trwa instalacja moda lub VISE. Graj, gdy się skończy.
+
+NVIDIA: the driver's shader heap is too small. Make it bigger with NVIDIA Profile Inspector (download it with the link below):\n1. Unzip it and start nvidiaProfileInspector.exe.\n2. Top left, click New and name the profile cnf.\n3. Right of the search box, click the sort icon (three lines) and tick all the boxes.\n4. Search the settings for 0x001abc0f and change 0x00000000 to 0x40000000.\n5. Click Apply changes.\n6. In the top bar, click Add application (the green button), browse to the game and choose game_scarlett_master.exe, then OK.\n7. Click Add application again and choose bin\larp.exe in your larp folder, then OK.\n8. Top right, click Apply changes.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: sterta shaderów sterownika jest za mała. Powiększ ją w NVIDIA Profile Inspector (pobierz go z linku poniżej):\n1. Rozpakuj go i uruchom nvidiaProfileInspector.exe.\n2. W lewym górnym rogu kliknij New i nazwij profil cnf.\n3. Na prawo od pola wyszukiwania kliknij ikonę sortowania (trzy kreski) i zaznacz wszystkie pola.\n4. Wyszukaj w ustawieniach 0x001abc0f i zmień 0x00000000 na 0x40000000.\n5. Kliknij Apply changes.\n6. Na górnym pasku kliknij Add application (zielony przycisk), przejdź do gry, wybierz game_scarlett_master.exe i kliknij OK.\n7. Kliknij ponownie Add application, wybierz bin\larp.exe w folderze larp i kliknij OK.\n8. W prawym górnym rogu kliknij Apply changes.\nAMD lub mało pamięci wideo: graj jako Series S, ustaw budżet strumieniowania na 2500 MB i raz wyczyść pamięć podręczną shaderów.
+
+Download NVIDIA Profile Inspector
+Pobierz NVIDIA Profile Inspector
+
+This picks which buttons the game shows, and the game checks it when it starts. Auto only shows keys when no controller is connected, so a pad left plugged in, Steam Input, DS4Windows or vJoy all make it show controller buttons. To always see your keys, pick Keyboard here or Keyboard & mouse above.
+Które przyciski pokazuje gra, wybierane przy starcie. Auto pokazuje klawisze tylko wtedy, gdy nie jest podłączony żaden kontroler, więc podłączony pad, Steam Input, DS4Windows lub vJoy sprawiają, że pokazuje przyciski kontrolera: wybierz Klawiatura albo Klawiatura i mysz powyżej, aby zawsze widzieć swoje klawisze.
+
+Looking at saves
+Przegląda zapisy
+
+Smoother shader loading
+Płynniejsze wczytywanie shaderów
+
+{0} mods you use have updates. Open Mods to get them.
+{0} używanych przez ciebie modów ma aktualizacje: otwórz Mody, aby je pobrać.
+
+Mod list checked.
+Lista modów sprawdzona.
+
+Nothing to back up yet.
+Na razie nie ma czego kopiować.
+
+Back up now
+Utwórz kopię teraz
+
+A frame waits a moment for a shader that's still compiling instead of skipping it. You get fewer long freezes and a few short hitches instead.
+Klatka czeka chwilę na shader, który wciąż się kompiluje, zamiast go pominąć: mniej długich zawieszeń, za to kilka krótkich przycięć.
+
+Backed up to {0}
+Kopia zapisana w {0}
+
+1 save
+1 zapis
+
+Refresh
+Odśwież
+
+Shaders prepared.
+Shadery przygotowane.
+
+Looking for saves…
+Szukam zapisów…
+
+Start the game and save once first, because this mod goes next to your saves.
+Najpierw uruchom grę i zapisz raz: ten mod trafia obok twoich zapisów.
+
+Preparing shaders ended with code {0}. The Log tab has the details.
+Przygotowanie shaderów zakończyło się kodem {0}. Szczegóły są w karcie Log.
+
+Preparing shaders. larp closes on its own when they're done.
+Przygotowuję shadery. larp sam się zamknie, gdy skończy.
+
+Saves: your saves, with their pictures
+Zapisy: twoje zapisy gry, z ich obrazkami
+
+PREPARE SHADERS
+PRZYGOTUJ SHADERY
+
+{0} saves
+Zapisy: {0}
+
+A mod you use has an update. Open Mods to get it.
+Mod, którego używasz, ma aktualizację: otwórz Mody, aby ją pobrać.
+
+No saves yet. They show here once the game has saved.
+Nie ma jeszcze zapisów. Pojawią się tu, gdy gra zapisze.
+
+The larp folder is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. Move the larp folder (with cache and data) to an SSD.
+Folder larp jest na dysku twardym, nie na SSD: wczytywanie z niego shaderów zacina się znacznie bardziej. Przenieś folder larp (z cache i data) na SSD.
+
+Preparing shaders
+Przygotowuje shadery
+
+Save files
+Zapisy gry
+
+Compiles the shaders the cache already knows before you play, so they don't freeze the game the first time they're needed. larp ends by itself when it's done; do it after a driver or larp update.
+Kompiluje shadery, które pamięć podręczna już zna, zanim zagrasz, żeby nie zamrażały gry, gdy będą potrzebne po raz pierwszy. larp sam się zamknie, gdy skończy; zrób to po aktualizacji sterownika lub larp.
+
+Open folder
+Otwórz folder
+
+Couldn't back up:
+Nie udało się utworzyć kopii:
+
+STUTTERING
+PRZYCINANIE
+
+Press the keys…
+Naciśnij klawisze…
+
+Press it in the game to close the game the same way Stop does. larp then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Naciśnięty w grze zamyka grę tak jak Zatrzymaj, więc larp zachowuje skompilowane shadery, a następne uruchomienie jest szybsze. Kliknij przycisk, potem naciśnij klawisze; Backspace go wyłącza. Postęp od ostatniego zapisu przepada.
+
+QUIT HOTKEY
+SKRÓT DO WYJŚCIA
+
+Note: the larp Mangrove installs ({0}) is a community version of larp made by its own authors. It isn't the original larp, and Mangrove didn't make it.
+Uwaga: larp instalowany przez Mangrove ({0}) to wersja społeczności larp, nie oryginał. Tworzą go jego własni autorzy, nie Mangrove.
+
+Updates come from {0}, a community version of larp. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Aktualizacje pochodzą z {0}, wersji społeczności larp. Aby używać innego buildu larp (forka), wpisz jego repozytorium GitHub jako owner/name i naciśnij Użyj; Sprawdź teraz zaproponuje wtedy jego najnowsze wydanie, instalowane zamiast twojego (najpierw robiona jest kopia zapisów).
+
+Updates come from {0}, not the default. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Aktualizacje pochodzą z {0}, nie z domyślnego źródła. Jego zipy muszą zawierać bin\larp.exe jak te od larp. Domyślne wraca do {1}.
+
+Download larp below installs a community version ({0}), not the official build.
+„Pobierz larp" poniżej instaluje wersję społeczności ({0}), nie oficjalny build.
+
+Yes, install
+Tak, zainstaluj
+
+Yes, update
+Tak, zaktualizuj
+
+This is not an official build of larp. It is a community version ({0}), made by its own authors.
+To nie jest oficjalny build larp. To wersja społeczności ({0}), tworzona przez jej własnych autorów.
+
+Open the Fluxer server
+Otwórz serwer Fluxer
+
+Are you sure?
+Na pewno?
+
+I recommend getting the official build of larp from larp's Fluxer server: {0}
+Polecam pobrać oficjalny build larp z serwera larp na Fluxerze: {0}
+
+The download isn't darner.exe, so Mangrove didn't change anything.
+Pobrany plik to nie darner.exe; nic nie zmieniono.
+
+Download Darner?
+Pobrać Darner?
+
+Darner is another translation layer, made by its own authors. Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) into the darner folder here.
+Darner to inna warstwa tłumaczenia, robiona przez własnych autorów. Mangrove pobiera darner.exe{0} z wydań Darner na GitHubie ({1}) do folderu darner tutaj.
+
+Darner keeps its settings, saves and shader cache in its own folder ({0}). It needs an NVIDIA RTX graphics card, 32 GB of RAM and an SSD. Its first start prepares every shader before the game, which takes a while.
+Darner trzyma swoje ustawienia, zapisy i pamięć podręczną shaderów we własnym folderze ({0}). Potrzebuje karty graficznej NVIDIA RTX, 32 GB RAM i SSD. Pierwsze uruchomienie przygotowuje wszystkie shadery przed grą, co trochę trwa.
+
+Download Darner
+Pobierz Darner
+
+For Darner, this is F1's FRAME RATE CAP. If you change one, the other changes with it.
+W Darner to jest FRAME RATE CAP z F1: zmiana w jednym widać w drugim.
+
+Check GitHub for new versions of Darner and Mangrove at start
+Sprawdzaj na GitHubie nowe wersje Darner i Mangrove przy starcie
+
+Mangrove checks the release pages of Darner and Mangrove on GitHub. It asks you before it installs anything.
+Sprawdza strony wydań Darner i Mangrove na GitHubie. Przed każdą instalacją zostaniesz zapytany.
+
+Mangrove {0}. Mangrove finds new versions of Darner and Mangrove on GitHub (see Updates above).
+Mangrove {0}. Nowe wersje Darner i Mangrove są wyszukiwane na GitHubie (zobacz Aktualizacje powyżej).
+
+Mangrove is installing an update. Play when it's done.
+Trwa instalacja aktualizacji. Graj, gdy się skończy.
+
+Darner is starting the game again. Stop it once it's running.
+Darner uruchamia grę ponownie. Zatrzymaj ją, gdy już działa.
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so Darner keeps the pipelines it compiled and the next start is quicker.
+Postęp od ostatniego zapisu zostanie utracony. Gra jest zamykana tak jak przyciskiem zamykania okna, więc Darner zachowuje skompilowane potoki i następny start jest szybszy.
+
+Closing the game. Darner is saving its compiled pipelines…
+Zamykanie gry: Darner zapisuje skompilowane potoki…
+
+Darner is starting the game again…
+Darner uruchamia grę ponownie…
+
+Running.
+Działa.
+
+Running. The first start of each Darner version prepares every shader in a separate window before the game opens. That takes a while.
+Działa. Pierwsze uruchomienie każdej wersji Darner przygotowuje wszystkie shadery przed grą, we własnym oknie: to trochę trwa.
+
+Before each Darner update, Mangrove zips a copy of Darner's data folder (the game's saves and settings) into backups\. It keeps the newest 10.
+Przed każdą aktualizacją Darner kopia folderu danych Darner (zapisy i ustawienia gry) jest pakowana do backups\; zachowywanych jest 10 najnowszych.
+
+Darner's translated shaders and compiled pipelines, in {0}: {1}. Clearing them can fix broken graphics. The next start makes them again before the game opens, which takes a while.
+Przetłumaczone shadery i skompilowane potoki Darner, w {0}: {1}. Wyczyszczenie może pomóc przy zepsutej grafice; następne uruchomienie tworzy je od nowa przed grą, co trochę trwa.
+
+Mangrove deleted Darner's translated shaders and compiled pipelines. Its next start makes them again before the game opens, which takes a while. Mangrove didn't touch your saves or Darner's settings.
+Przetłumaczone shadery i skompilowane potoki Darner zostaną usunięte. Następne uruchomienie tworzy je od nowa przed grą, co trochę trwa. Twoje zapisy i ustawienia Darner nie są ruszane.
+
+Clearing the shader cache…
+Czyszczenie pamięci podręcznej shaderów…
+
+Bug report copied. Paste it into Darner's Discord server or an issue, and attach the zip that ZIP LOGS (Settings > Game) makes.
+Raport błędu skopiowany. Wklej go na serwerze Discord Darner lub w issue i dołącz zip, który tworzy SPAKUJ LOGI (Ustawienia > Gra).
+
+Darner is installed. Put a shortcut to Mangrove on the desktop?
+Darner jest zainstalowany. Dodać skrót do Mangrove na pulpicie?
+
+TRANSLATION LAYER
+WARSTWA TŁUMACZENIA
+
+Mangrove starts with {0} the next time it opens.
+Mangrove uruchomi się z {0} przy następnym otwarciu.
+
+The game starts with {0}, from Darner's GitHub releases ({1}). Darner keeps its settings, saves and shader cache in its own folder ({2}) instead of this one. If you pick larp, Mangrove restarts with larp.
+Gra uruchamia się z {0}, z wydań Darner na GitHubie ({1}). Darner trzyma swoje ustawienia, zapisy i pamięć podręczną shaderów we własnym folderze, {2}, nie w tym. Wybranie larp uruchamia Mangrove ponownie z larp.
+
+The game starts with larp. Darner is another translation layer, made by different authors. If you pick it, Mangrove downloads darner.exe from Darner's GitHub releases ({0}) if it isn't here yet, then restarts with it. Your larp stays as it is.
+Gra uruchamia się z larp. Darner to inna warstwa tłumaczenia, robiona przez własnych autorów: wybranie jej pobiera darner.exe z wydań Darner na GitHubie ({0}), jeśli jeszcze go tu nie ma, a Mangrove uruchamia się ponownie z nią. Twój larp zostaje bez zmian.
+
+Stop the game first, then pick the translation layer.
+Najpierw zatrzymaj grę, potem wybierz warstwę tłumaczenia.
+
+Mangrove is installing an update. Pick the translation layer when it's done.
+Trwa instalacja aktualizacji. Wybierz warstwę tłumaczenia, gdy się skończy.
+
+Download larp?
+Pobrać larp?
+
+larp isn't in this folder yet. Mangrove downloads it from larp's GitHub releases, installs it here and restarts with it. Darner stays as it is.
+larp nie ma jeszcze w tym folderze. Mangrove pobiera go z wydań larp na GitHubie, instaluje tutaj i uruchamia się ponownie z nim. Darner zostaje bez zmian.
+
+Mangrove stays with {0}.
+Mangrove zostaje przy {0}.
+
+Stop the game first, because Mangrove can't replace darner.exe while it runs.
+Najpierw zatrzymaj grę: darner.exe nie może zostać podmieniony, gdy działa.
+
+Looking up Darner's releases on GitHub…
+Szukam wydań Darner na GitHubie…
+
+Darner's GitHub page has no darner.exe to download.
+Strona Darner na GitHubie nie ma darner.exe do pobrania.
+
+Darner wasn't installed, and nothing changed.
+Darner nie został zainstalowany; nic nie zmieniono.
+
+Darner wasn't installed
+Darner nie został zainstalowany
+
+darner.exe may be open in another program.
+darner.exe może być otwarty w innym programie.
+
+Installed {0}.
+Zainstalowano {0}.
+
+Darner {0} is out
+Wyszedł Darner {0}
+
+Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) and replaces yours with it. It backs up your saves first and keeps Darner's settings and your game folder. The first start of a new Darner prepares every shader before the game opens, which takes a while.
+darner.exe{0} jest pobierany z wydań Darner na GitHubie ({1}) i zastępuje twój. Najpierw kopiowane są twoje zapisy; ustawienia Darner i folder gry zostają. Pierwsze uruchomienie przygotowuje wszystkie shadery przed grą, co trochę trwa.
+
+DARNER
+DARNER
+
+OPEN DARNER'S FOLDER
+OTWÓRZ FOLDER DARNER
+
+ZIP LOGS
+SPAKUJ LOGI
+
+Zipping Darner's logs…
+Pakowanie logów Darner…
+
+Mangrove zipped Darner's logs. File Explorer shows the zip so you can attach it to a bug report.
+Logi Darner są spakowane: Eksplorator plików pokazuje zip do dołączenia do raportu błędu.
+
+Darner's own settings (resolution, DLSS, frame generation, ray tracing, controls and more) are in its F1 menu in the game. Zip logs packs Darner's newest logs for a bug report.
+Własne ustawienia Darner (rozdzielczość, DLSS, generowanie klatek, ray tracing, sterowanie i więcej) są w jego menu F1 w grze. Spakuj logi zbiera najnowsze logi Darner do raportu błędu.
+
+GET DLSS FILES
+POBIERZ PLIKI DLSS
+
+Get NVIDIA's DLSS files?
+Pobrać pliki DLSS od NVIDIA?
+
+Darner downloads NVIDIA's DLSS and frame generation files (about 70 MB) from NVIDIA's own GitHub page (github.com/NVIDIA-RTX/Streamline). NVIDIA owns and licenses them. They aren't part of Darner or Mangrove.
+Darner pobiera pliki DLSS i generowania klatek od NVIDIA (około 70 MB) z własnej strony NVIDIA na GitHubie (github.com/NVIDIA-RTX/Streamline). Należą do NVIDIA, są na licencjach NVIDIA i nie są częścią Darner ani Mangrove.
+
+Download
+Pobierz
+
+Getting NVIDIA's DLSS files…
+Pobieranie plików DLSS od NVIDIA…
+
+NVIDIA's DLSS files are in. Turn DLSS on in F1 in the game.
+Pliki DLSS od NVIDIA są na miejscu. Włącz DLSS w F1 w grze.
+
+GET FSR FILES
+POBIERZ PLIKI FSR
+
+Get AMD's FSR 3 files?
+Pobrać pliki FSR 3 od AMD?
+
+Darner downloads AMD's FSR 3 frame generation files (about 85 MB) from AMD's own GitHub page (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). AMD owns and licenses them. They aren't part of Darner or Mangrove.
+Darner pobiera pliki generowania klatek FSR 3 od AMD (około 85 MB) z własnej strony AMD na GitHubie (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). Należą do AMD, są na licencji AMD i nie są częścią Darner ani Mangrove.
+
+Getting AMD's FSR 3 files…
+Pobieranie plików FSR 3 od AMD…
+
+AMD's FSR 3 files are in. Pick FSR 3 frame generation in F1 in the game.
+Pliki FSR 3 od AMD są na miejscu. Wybierz generowanie klatek FSR 3 w F1 w grze.
+
+When Mangrove starts Darner, Darner doesn't stop to ask about these downloads, so the game runs without them until you get them here. Turning DLSS on in F1 also downloads NVIDIA's files at the next start.
+Uruchomiony z Mangrove, Darner nie zatrzymuje się, by pytać o te pobrania, więc gra działa bez nich, dopóki nie pobierzesz ich tutaj. Włączenie DLSS w F1 też pobiera pliki NVIDIA przy następnym uruchomieniu.
+
+Stop the game first, because Darner's files are in use while it runs.
+Najpierw zatrzymaj grę: pliki Darner są w użyciu, gdy działa.
+
+Darner couldn't be started. See the Log tab.
+Nie udało się uruchomić Darner. Zobacz kartę Log.
+
+darner.exe {0} ended with code {1}. The Log tab has what it said.
+darner.exe {0} zakończył się kodem {1}. Karta Log ma to, co wypisał.
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from {0}.
+Wpisz kod, z jakim zakończyła się gra (strona Graj i karta Log pokazują go jako „exit …”), albo liczbę +0x… z {0}.
+
+Problems people often meet with Darner, and what helps.
+Częste problemy z Darner i co pomaga.
+
+Ask in Darner's Discord server
+Zapytaj na serwerze Discord Darner
+
+Darner Discord server
+serwerze Discord Darner
+
+Press it in the game to close the game the same way Stop does. Darner then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Naciśnięty w grze zamyka grę tak jak Zatrzymaj, więc Darner zachowuje skompilowane shadery, a następne uruchomienie jest szybsze. Kliknij przycisk, potem naciśnij klawisze; Backspace go wyłącza. Postęp od ostatniego zapisu przepada.
+
+Darner's shader cache is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. In the game, F1 > TOOLS > SHADER CACHE FOLDER moves it to an SSD.
+Pamięć podręczna shaderów Darner jest na dysku twardym, nie na SSD: wczytywanie z niej shaderów zacina się znacznie bardziej. W grze F1 > TOOLS > SHADER CACHE FOLDER przenosi ją na SSD.
+
+Or download Darner, another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Albo pobierz Darner, inną warstwę tłumaczenia, z jego wydań na GitHubie ({0}). Potrzebuje karty graficznej NVIDIA RTX.
+
+Update your graphics driver. In F1 in the game: play as Series S, keep RAY TRACING off, and set MEMORY > VIDEO MEMORY LIMIT a little under your card's size. Then clear the shader cache once (Settings > Game).
+Zaktualizuj sterownik graficzny. W F1 w grze: graj jako Series S, zostaw RAY TRACING wyłączone i ustaw MEMORY > VIDEO MEMORY LIMIT trochę poniżej pamięci twojej karty. Potem raz wyczyść pamięć podręczną shaderów (Ustawienia > Gra).
+
+Update Darner (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new version. If it stays, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Zaktualizuj Darner (Ustawienia > Aktualizacje > Sprawdź teraz), a potem wyczyść pamięć podręczną shaderów (Ustawienia > Gra), żeby nowa wersja zrobiła shadery od nowa. Jeśli zostaje, naciśnij SPAKUJ LOGI (Ustawienia > Gra) i zapytaj z tym zipem na serwerze Discord Darner.
+
+The game stopped itself (stack buffer check or an intentional abort).
+Gra sama się zatrzymała (kontrola bufora stosu lub zamierzone przerwanie).
+
+Laptops and PCs with two graphics cards: pick the fast one in F1 > PICTURE > GPU. Cards with 8 GB or less: play as Series S and set VIDEO MEMORY LIMIT in F1 a little under your card's size. Let Windows manage the page file size, on an SSD with free space.
+Laptopy i PC z dwiema kartami graficznymi: wybierz szybką w F1 > PICTURE > GPU. Karty z 8 GB lub mniej: graj jako Series S i ustaw VIDEO MEMORY LIMIT w F1 trochę poniżej pamięci twojej karty. Pozwól Windows zarządzać rozmiarem pliku stronicowania, na SSD z wolnym miejscem.
+
+Open crashes.log (where it is, is at the top of this page) and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+Otwórz crashes.log (gdzie leży, jest napisane na górze tej strony) i znajdź liczbę +0x… po dll gry przy ostatniej awarii; wpisz ją tutaj (na przykład +0x3e42541), żeby poznać dokładną przyczynę.
+
+darner.exe may be damaged or held back by antivirus: delete darner\darner.exe next to Mangrove.exe and press Play, and Mangrove downloads it again. Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+darner.exe może być uszkodzony albo blokowany przez antywirusa: usuń darner\darner.exe obok Mangrove.exe i naciśnij Graj, a Mangrove pobierze go ponownie. Zainstaluj najnowszy Microsoft Visual C++ Redistributable (x64), potem uruchom Windows ponownie.
+
+Update Darner and clear the shader cache. If it keeps happening at the same place, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Zaktualizuj Darner i wyczyść pamięć podręczną shaderów. Jeśli dzieje się to ciągle w tym samym miejscu, naciśnij SPAKUJ LOGI (Ustawienia > Gra) i zapytaj z tym zipem na serwerze Discord Darner.
+
+Darner stopped on an internal error (a Rust panic).
+Darner zatrzymał się na błędzie wewnętrznym (panic w Rust).
+
+The Log tab shows a line with "panic" and the reason. Update Darner; if it stays, press ZIP LOGS (Settings > Game) and post the zip in Darner's Discord server.
+Karta Log pokazuje wiersz z „panic” i powód. Zaktualizuj Darner; jeśli zostaje, naciśnij SPAKUJ LOGI (Ustawienia > Gra) i wrzuć zip na serwer Discord Darner.
+
+The game was ended from outside (Force stop or Task Manager).
+Gra została zakończona z zewnątrz (wymuszone zatrzymanie lub Menedżer zadań).
+
+Not a crash. Close the game with its own close button, Alt+F4 or Stop instead, so it can finish writing what it keeps.
+To nie awaria. Zamykaj grę jej własnym przyciskiem zamykania, Alt+F4 albo przyciskiem Stop, żeby mogła dokończyć zapisywanie tego, co zachowuje.
+
+Update your graphics driver and clear the shader cache once (Settings > Game). In F1, turn RAY TRACING off. If it stays, press ZIP LOGS and ask in Darner's Discord server with the zip.
+Zaktualizuj sterownik graficzny i raz wyczyść pamięć podręczną shaderów (Ustawienia > Gra). W F1 wyłącz RAY TRACING. Jeśli zostaje, naciśnij SPAKUJ LOGI i zapytaj z tym zipem na serwerze Discord Darner.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and Darner's shader cache on an SSD (F1 > TOOLS > SHADER CACHE FOLDER moves it).
+Zwykle pierwsza ciężka kompilacja shaderów albo wolny dysk. Uruchom ponownie: to, co skompilowano, zostaje, więc następny start zajdzie dalej. Trzymaj grę i pamięć podręczną shaderów Darner na SSD (F1 > TOOLS > SHADER CACHE FOLDER ją przenosi).
+
+Where are Darner's settings?
+Gdzie są ustawienia Darner?
+
+The game is slow
+Gra działa wolno
+
+Stutter in the first minutes of a new Darner version
+Zacięcia w pierwszych minutach nowej wersji Darner
+
+Stutters or crashes with an 8 GB card
+Zacięcia lub awarie z kartą 8 GB
+
+The picture is broken after an update
+Obraz jest zepsuty po aktualizacji
+
+The game is too dark
+Gra jest za ciemna
+
+The game runs on the wrong graphics card
+Gra działa na złej karcie graficznej
+
+My larp saves aren't in Darner
+Moich zapisów z larp nie ma w Darner
+
+Reporting a problem
+Zgłaszanie problemu
+
+Press F1 in the game: resolution, DLSS, frame generation, ray tracing, controls and more are there. SAVE AND RESTART starts the game again with them, and Mangrove follows it. The console and frame rate cap set in Mangrove are the same ones F1 has.
+Naciśnij F1 w grze: rozdzielczość, DLSS, generowanie klatek, ray tracing, sterowanie i więcej są tam. SAVE AND RESTART uruchamia grę ponownie z nimi, a Mangrove za nią podąża. Konsola i limit klatek wybrane w Mangrove są te same co w F1.
+
+Press F2 in the game (WHAT LIMITS FPS). If it says the card (GPU): turn RAY TRACING off in F1, then lower RESOLUTION or use DLSS Quality or Performance, then try Series S. If it says the CPU: Series S helps the most.
+Naciśnij F2 w grze (WHAT LIMITS FPS). Jeśli wskazuje kartę (GPU): wyłącz RAY TRACING w F1, potem obniż RESOLUTION albo użyj DLSS Quality lub Performance, potem spróbuj Series S. Jeśli wskazuje procesor (CPU): najbardziej pomaga Series S.
+
+Darner prepares the shaders at the first start of each new version, and F1 > TOOLS > PRELOAD SHADERS does it again. Keep the game and Darner's shader cache on an SSD.
+Darner przygotowuje shadery przy pierwszym uruchomieniu każdej nowej wersji, a F1 > TOOLS > PRELOAD SHADERS robi to ponownie. Trzymaj grę i pamięć podręczną shaderów Darner na SSD.
+
+Play as Series S, keep RAY TRACING off, and set F1 > MEMORY > VIDEO MEMORY LIMIT a little under your card's size.
+Graj jako Series S, zostaw RAY TRACING wyłączone i ustaw F1 > MEMORY > VIDEO MEMORY LIMIT trochę poniżej pamięci twojej karty.
+
+Clear the shader cache (Settings > Game, or F1 > TOOLS > CLEAR SHADER CACHE). If it's still broken, use RESET ALL TO PLAY DEFAULTS in F1.
+Wyczyść pamięć podręczną shaderów (Ustawienia > Gra albo F1 > TOOLS > CLEAR SHADER CACHE). Jeśli nadal jest zepsuty, użyj RESET ALL TO PLAY DEFAULTS w F1.
+
+In F1, raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
+W F1 podnieś LIGHT ESTIMATE do 1 albo użyj GRAY SHADOW LIFT.
+
+Pick your fast card in F1 > PICTURE > GPU. The play log's "host device on the card" line says which card Darner chose.
+Wybierz swoją szybką kartę w F1 > PICTURE > GPU. Wiersz „host device on the card” w logu gry mówi, którą kartę wybrał Darner.
+
+Darner keeps its own data folder. Copy the saves and storage folders from data\7952987A\ in the larp folder into data\7952987A\ in Darner's data folder, never settings.ini or temp\.
+Darner ma własny folder danych. Skopiuj foldery saves i storage z data\7952987A\ w folderze larp do data\7952987A\ w folderze danych Darner, nigdy settings.ini ani temp\.
+
+Press ZIP LOGS (Settings > Game) after the run that went wrong and attach the zip File Explorer shows. Say which graphics card, Windows version and Darner version you used.
+Po nieudanej sesji naciśnij SPAKUJ LOGI (Ustawienia > Gra) i dołącz zip, który pokazuje Eksplorator plików. Napisz, jakiej karty graficznej, wersji Windows i wersji Darner używasz.
+
+Install larp or Darner
+Zainstaluj larp lub Darner
+
+This PC has no NVIDIA graphics card, so Darner may not run on it.
+Ten PC nie ma karty graficznej NVIDIA: Darner może na nim nie działać.
+
+Darner's picture settings are in Settings > Graphics, and its F1 menu in the game has all of them. Zip logs packs Darner's newest logs for a bug report.
+Ustawienia obrazu Darnera są w Ustawienia > Grafika, a wszystkie w jego menu F1 w grze. Spakuj logi pakuje najnowsze logi Darnera do zgłoszenia błędu.
+
+Not set
+Nie ustawiono
+
+Ultra performance plays as a Series S at 960×540. It also turns off ray tracing, the water light, the light, reflection and fog estimates, repainted textures and the gray shadow lift, whatever the rows below say. It keeps video memory under 6 GB.
+Ultra wydajność gra jako Series S w 960×540 i wyłącza też ray tracing, światło wody, szacowanie światła, odbić i mgły, przemalowane tekstury oraz szare rozjaśnienie cieni, bez względu na wiersze poniżej. Utrzymuje pamięć wideo poniżej 6 GB.
+
+A preset sets the console, resolution, DLSS, ray tracing, light and texture rows all at once, from Ultra performance (most frames) to Max (best picture). If you change one of those rows yourself, the preset becomes Custom.
+Ustawienie wstępne ustawia naraz konsolę, rozdzielczość, DLSS, ray tracing, światło i tekstury, od Ultra wydajność (najwięcej klatek) do Maksimum (najlepszy obraz). Zmiana któregoś z tych wierszy ręcznie zmienia je na Własne.
+
+Darner's settings file couldn't be written.
+Nie udało się zapisać pliku ustawień Darnera.
+
+These are Darner's own settings, the same ones as in its F1 menu in the game. When you change one here, Mangrove saves it to Darner's settings file right away, and the game uses it the next time it starts. Anything you save in F1 shows up here.
+Własne ustawienia Darnera, te same co w jego menu F1 w grze: zmienione tutaj, od razu zapisują się w pliku ustawień Darnera i działają przy następnym uruchomieniu gry. To, co zapisze F1, też się tu pokazuje.
+
+PICTURE
+OBRAZ
+
+AUTO-DETECT FOR THIS PC
+WYKRYJ DLA TEGO PC
+
+Auto-detect Darner's settings?
+Wykryć automatycznie ustawienia Darnera?
+
+Darner looks at this PC (graphics card, video memory, memory and monitor) and picks a preset and settings for it. They replace all the picture settings you set yourself.
+Darner sprawdza ten komputer (kartę graficzną, pamięć wideo, pamięć, monitor) i dobiera ustawienie wstępne oraz ustawienia. Zastępują one ustawienia obrazu, także twoje własne.
+
+Auto-detect
+Wykryj
+
+Darner is picking settings for this PC…
+Darner dobiera ustawienia dla tego PC…
+
+Darner picked settings for this PC. The Log tab says what changed and why.
+Darner dobrał ustawienia dla tego PC. Karta Log pokazuje, co się zmieniło i dlaczego.
+
+Frame generation adds frames between the game's own. The picture gets smoother, with a little more delay. 3× and higher need an RTX 50 card. FSR 3 needs DLSS on.
+Generowanie klatek dodaje klatki między klatkami gry: płynniej, z nieco większym opóźnieniem. 3× i więcej wymagają karty RTX 50. FSR 3 wymaga włączonego DLSS.
+
+SCREEN EFFECTS
+EFEKTY EKRANU
+
+Turning an effect off makes Darner translate the game's shaders again, once.
+Wyłączenie efektu raz jeszcze tłumaczy shadery gry.
+
+MEMORY
+PAMIĘĆ
+
+DISPLAY
+WYŚWIETLANIE
+
+HDR needs HDR turned on in Windows first.
+HDR wymaga najpierw włączenia HDR w Windows.
+
+These are Darner's own controls. You change the mouse and keyboard keys in its F1 menu in the game (Controls > Key bindings).
+Własne sterowanie Darnera. Klawisze myszy i klawiatury zmienia się w jego menu F1 w grze (Sterowanie > Przypisanie klawiszy).
+
+PRESET
+USTAWIENIE WSTĘPNE
+
+ASPECT RATIO
+PROPORCJE OBRAZU
+
+PICTURE SIZE
+ROZMIAR OBRAZU
+
+DLSS MODEL
+MODEL DLSS
+
+SHARPENER
+FILTR WYOSTRZANIA
+
+FRAME GEN TYPE
+RODZAJ GENEROWANIA
+
+PAUSED IN VIDEOS
+WSTRZYMANE W FILMACH
+
+LIGHT ESTIMATE
+SZACOWANIE ŚWIATŁA
+
+REFLECTION ESTIMATE
+SZACOWANIE ODBIĆ
+
+FOG CAP
+LIMIT MGŁY
+
+GRAY SHADOW LIFT
+SZARE ROZJAŚNIENIE CIENI
+
+EXPOSURE
+EKSPOZYCJA
+
+NEUTRAL PROBE LIGHT
+NEUTRALNE ŚWIATŁO SOND
+
+WATER LIGHT
+ŚWIATŁO WODY
+
+REPAINTED TEXTURES
+PRZEMALOWANE TEKSTURY
+
+FACE RELOCATION AND HEAT HAZE
+PRZESUNIĘCIE TWARZY I MIGOTANIE OD UPAŁU
+
+VIGNETTE
+WINIETA
+
+AIM AND SPEED VIGNETTE
+WINIETA PRZY CELOWANIU I PRĘDKOŚCI
+
+DARK SCREEN EDGES
+CIEMNE KRAWĘDZIE EKRANU
+
+SCREEN OVERLAY
+NAKŁADKA EKRANU
+
+LENS FLARE
+ODBLASKI OBIEKTYWU
+
+DEPTH OF FIELD
+GŁĘBIA OSTROŚCI
+
+TEXTURE QUALITY
+JAKOŚĆ TEKSTUR
+
+VIDEO MEMORY LIMIT
+LIMIT PAMIĘCI WIDEO
+
+FULLSCREEN
+PEŁNY EKRAN
+
+FPS AT THE TOP
+FPS NA GÓRZE
+
+STATS PANEL (F3)
+PANEL STATYSTYK (F3)
+
+WHAT LIMITS FPS (F2)
+CO OGRANICZA FPS (F2)
+
+FPS AND STATS CORNER
+RÓG FPS I STATYSTYK
+
+INPUT
+WEJŚCIE
+
+MOUSE AND KEYBOARD
+MYSZ I KLAWIATURA
+
+MOUSE CAPTURE
+PRZECHWYTYWANIE MYSZY
+
+VEHICLE AUTO-CENTER
+AUTOCENTROWANIE W POJAZDACH
+
+MAP KEY SPEED
+SZYBKOŚĆ KLAWISZY NA MAPIE
+
+ENGLISH KEYBOARD
+ANGIELSKA KLAWIATURA
+
+Ultra performance
+Ultra wydajność
+
+Very high
+Bardzo wysokie
+
+Max
+Maksimum
+
+1920×1080 to 2560×1440
+1920×1080 do 2560×1440
+
+1280×720 (the game's)
+1280×720 (gry)
+
+640×360 (arms flicker)
+640×360 (ręce migają)
+
+1920×1080 (the game's)
+1920×1080 (gry)
+
+DLAA (native)
+DLAA (natywnie)
+
+Auto
+Auto
+
+Software
+Programowo
+
+Hardware
+Sprzętowo
+
+2.0 (max)
+2,0 (maks.)
+
+None
+Brak
+
+Every frame
+Co klatkę
+
+Every 4 frames
+Co 4 klatki
+
+Left out
+Pominięte
+
+Run (slower)
+Uruchom (wolniej)
+
+Half
+Połowa
+
+Top left
+Lewy górny
+
+Top right
+Prawy górny
+
+Bottom left
+Lewy dolny
+
+Bottom right
+Prawy dolny
+
+Keyboard
+Klawiatura
+
+Controller
+Kontroler
+
+Series S has no DLAA: Quality is used.
+Series S nie ma DLAA: używana jest Jakość.
+
+RENDER DISTANCE
+ZASIĘG RYSOWANIA
+
+GRASS DISTANCE
+ZASIĘG TRAWY
+
+RAY-TRACED MOVING SHADOWS
+RUCHOME CIENIE RAY TRACING
+
+RAY-TRACED DISTANT LIGHTS
+ODLEGŁE ŚWIATŁA RAY TRACING
+
+LONG SHADOWS
+DŁUGIE CIENIE
+
+PARTICLE SHADOWS
+CIENIE CZĄSTECZEK
+
+WATER REFLECTIONS
+ODBICIA WODY
+
+Render distance: how far away things keep their detail, as a part of the game's own distance. Lower is faster; the presets leave it as it is.
+Zasięg rysowania: jak daleko obiekty zachowują szczegóły, jako część zasięgu samej gry. Mniej jest szybciej; ustawienia wstępne go nie zmieniają.
+
+Effects you can switch off. The game itself has no Off for sun shadows, ray tracing and reflections above: Low is the least it does.
+Efekty, które można wyłączyć. Sama gra nie ma opcji Wył. dla cieni słońca, ray tracingu i odbić powyżej: Niskie to minimum.
+
+Mouse camera
+Kamera myszą
+
+DIRECT
+BEZPOŚREDNIO
+
+AS A STICK
+JAK GAŁKA
+
+Direct moves the camera exactly as far as the mouse moves, with no smoothing or dead zone. Pick it if the mouse feels jittery or slow to start. As a stick treats the mouse like a controller's right stick, the way older larp builds did.
+Bezpośrednio obraca kamerę dokładnie o tyle, o ile ruszy się mysz, bez wygładzania i martwej strefy: wybierz, gdy mysz się rwie lub rusza z opóźnieniem. Jak gałka robi z myszy prawą gałkę kontrolera, jak starsze wersje larp.
+
+Also VISE's own mouse and keyboard (vise-mnk)
+Także własna mysz i klawiatura VISE (vise-mnk)
+
+VISE, the mod loader, has its own mouse and keyboard that acts as a second controller. Together with larp's, it makes the camera jitter, flips the prompts between keys and pad buttons, and counts presses twice. That's why Mangrove keeps it off. Only turn it on if larp's mouse and keyboard don't work for you.
+VISE, program ładujący mody, ma własną obsługę myszy i klawiatury, która działa jak drugi kontroler. Razem z tą z larp kamera się rwie, podpowiedzi przeskakują między klawiszami a przyciskami pada, a naciśnięcia wchodzą podwójnie, więc Mangrove ją wyłącza. Włącz ją tylko, jeśli mysz i klawiatura z larp u ciebie nie działają.
+
+Auto-detect larp's settings?
+Wykryć automatycznie ustawienia larp?
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks a preset, the upscaler, render distance and resolution for it. They replace the settings you set, your own included.
+Mangrove sprawdza ten komputer (karta graficzna, pamięć wideo, ekran) i dobiera ustawienie wstępne, upscaler, zasięg rysowania i rozdzielczość. Zastępują one obecne ustawienia, także twoje.
+
+Picked settings for this PC. The Log tab says what and why.
+Wybrano ustawienia dla tego komputera. Karta Log mówi, jakie i dlaczego.
+
+OFF / LOWEST
+WYŁ. / NAJNIŻSZE
+
+LOWEST
+NAJNIŻSZE
+
+Some of the save's data files are missing.
+Brakuje niektórych plików danych zapisu.
+
+Restore…
+Przywróć…
+
+Import…
+Importuj…
+
+Close the game first, because it may write the save while it runs.
+Najpierw zamknij grę: może zapisywać stan, gdy działa.
+
+Restore saves from a backup
+Przywróć zapisy z kopii zapasowej
+
+Zip files
+Pliki zip
+
+That zip doesn't hold a backup of saves. Use Import for an exported save.
+Ten zip nie zawiera kopii zapisów. Wyeksportowany zapis dodaje się przez Importuj.
+
+Restore saves
+Przywróć zapisy
+
+Put back the {0} saves from {1}? Each one replaces the save with the same name, and saves made since then stay. Mangrove backs up every save first.
+Przywrócić {0} zapisy z {1}? Każdy zastępuje zapis o tej samej nazwie; nowsze zostają. Najpierw tworzona jest kopia wszystkich.
+
+Restore
+Przywróć
+
+Restored {0} saves.
+Przywrócono zapisy: {0}.
+
+Couldn't restore the saves:
+Nie udało się przywrócić zapisów:
+
+Save once in the game first, so Mangrove knows where its saves go.
+Najpierw zapisz raz w grze: wtedy Mangrove wie, gdzie trafiają zapisy.
+
+The game keeps saves in more than one place, so Mangrove can't tell where to put it. Use Open folder to copy it in.
+Gra trzyma zapisy w kilku miejscach, więc Mangrove nie wie, gdzie go umieścić. Skopiuj go przez Otwórz folder.
+
+Import a save
+Importuj zapis
+
+That zip holds no save.
+Ten zip nie zawiera zapisu.
+
+Replace saves?
+Zastąpić zapisy?
+
+{0} of the saves in the zip replace saves you have: {1}. Mangrove backs up every save first.
+{0} z zapisów w zipie zastępuje twój zapis: {1}. Najpierw tworzona jest kopia wszystkich.
+
+Replace
+Zastąp
+
+Imported 1 save.
+Zaimportowano 1 zapis.
+
+Imported {0} saves.
+Zaimportowano zapisy: {0}.
+
+Couldn't import:
+Nie udało się zaimportować:
+
+Name in the save list
+Nazwa na liście zapisów
+
+Saved
+Zapisano
+
+Size
+Rozmiar
+
+Save slot
+Slot zapisu
+
+Play from this save
+Graj od tego zapisu
+
+Export…
+Eksportuj…
+
+Delete…
+Usuń…
+
+Play from this save makes it the newest save larp tells the game about, then starts the game. If the game doesn't start on it, load it from the game's menu. The name is the one larp keeps for the save, and the game may show a different one. Mangrove can't change what's inside a save (money, progress), because that's the game's own format.
+Graj od tego zapisu czyni go najnowszym, o którym larp informuje grę, a potem uruchamia grę: wczytaj go z menu gry, jeśli nie zacznie od niego. Nazwa to ta, którą larp trzyma dla zapisu; gra może pokazać własną. Zawartość zapisu (pieniądze, postęp) to własny format gry i nie da się jej tu zmienić.
+
+Give the save a name.
+Nadaj zapisowi nazwę.
+
+Couldn't change the save:
+Nie udało się zmienić zapisu:
+
+Export the save
+Eksportuj zapis
+
+Exported to {0}
+Wyeksportowano do {0}
+
+Couldn't export the save:
+Nie udało się wyeksportować zapisu:
+
+Delete the save?
+Usunąć zapis?
+
+"{0}" goes to the Recycle Bin. Mangrove backs up every save first, so you can get it back.
+„{0}” trafi do Kosza, a najpierw tworzona jest kopia wszystkich zapisów, więc można go odzyskać.
+
+Delete
+Usuń
+
+Couldn't delete the save:
+Nie udało się usunąć zapisu:
+
+GAME'S RENDER SCALE
+SKALA RENDEROWANIA GRY
+
+TEMPORAL ANTI-ALIASING
+CZASOWY ANTYALIASING
+
+EXPOSURE (EV)
+EKSPOZYCJA (EV)
+
+GAMMA
+GAMMA
+
+SYNC INTERVAL
+INTERWAŁ SYNCHRONIZACJI
+
+FRAME GENERATOR
+GENERATOR KLATEK
+
+SMALL OBJECT CULL SIZE
+ROZMIAR POMIJANIA MAŁYCH OBIEKTÓW
+
+IMPOSTER QUALITY
+JAKOŚĆ IMPOSTORÓW
+
+VEHICLE DETAIL BIAS
+PRZESUNIĘCIE SZCZEGÓŁÓW POJAZDÓW
+
+HIGH-DETAIL VEHICLES
+POJAZDY W WYSOKIM DETALU
+
+GRAPHICS QUALITY PRESET
+USTAWIENIE JAKOŚCI GRAFIKI
+
+SUBSURFACE SCATTERING
+ROZPRASZANIE PODPOWIERZCHNIOWE
+
+TESSELLATION
+TESELACJA
+
+LIGHT THROUGH THIN SURFACES
+ŚWIATŁO PRZEZ CIENKIE POWIERZCHNIE
+
+DECAL QUALITY
+JAKOŚĆ NAKLEJEK
+
+DEEP SURFACE QUALITY
+JAKOŚĆ GŁĘBOKICH POWIERZCHNI
+
+FUR DISPLAY QUALITY
+JAKOŚĆ SIERŚCI
+
+HAIR SIMULATION QUALITY
+JAKOŚĆ SYMULACJI WŁOSÓW
+
+HAIR MEMORY BUDGET
+BUDŻET PAMIĘCI WŁOSÓW
+
+PARALLAX OCCLUSION QUALITY
+JAKOŚĆ PARALLAX OCCLUSION
+
+TREE QUALITY
+JAKOŚĆ DRZEW
+
+TREE TESSELLATION
+TESELACJA DRZEW
+
+DAMAGE MODELS
+MODELE USZKODZEŃ
+
+TIME-OF-DAY QUALITY
+JAKOŚĆ PORY DNIA
+
+LENS FLARE RESOLUTION SHIFT
+PRZESUNIĘCIE ROZDZIELCZOŚCI FLAR
+
+SCREEN-SPACE SAMPLES
+PRÓBKI W PRZESTRZENI EKRANU
+
+SHARPENING STRENGTH (ADV.)
+SIŁA WYOSTRZANIA (ZAAW.)
+
+MAP MULTISAMPLING
+MULTISAMPLING MAPY
+
+VARIABLE-RATE SHADING
+CIENIOWANIE O ZMIENNEJ GĘSTOŚCI
+
+DESIRED FRAME RATE
+DOCELOWA LICZBA KLATEK
+
+SUN SCREEN-SPACE SHADOWS
+CIENIE SŁOŃCA W PRZESTRZENI EKRANU
+
+SOFT SHADOWS
+MIĘKKIE CIENIE
+
+GRASS SHADOWS
+CIENIE TRAWY
+
+SEE-THROUGH SHADOW QUALITY
+JAKOŚĆ CIENI PRZEZROCZYSTYCH
+
+TINTED SEE-THROUGH SHADOWS
+BARWIONE CIENIE PRZEZROCZYSTE
+
+HEIGHT-MAP SHADOW QUALITY
+JAKOŚĆ CIENI MAPY WYSOKOŚCI
+
+RAY-TRACED SUN SHADOWS
+CIENIE SŁOŃCA RAY TRACING
+
+RAY-TRACED LOCAL SHADOWS
+LOKALNE CIENIE RAY TRACING
+
+MIRROR QUALITY
+JAKOŚĆ LUSTER
+
+WATER REFLECTION WIDTH
+SZEROKOŚĆ ODBICIA WODY
+
+WATER REFLECTION HEIGHT
+WYSOKOŚĆ ODBICIA WODY
+
+WATER LIGHTING QUALITY
+JAKOŚĆ OŚWIETLENIA WODY
+
+WATER SIMULATION QUALITY
+JAKOŚĆ SYMULACJI WODY
+
+WATER WAVE SIMULATION
+SYMULACJA FAL
+
+WATER TESSELLATION
+TESELACJA WODY
+
+VOLUMETRIC LIGHTING QUALITY
+JAKOŚĆ OŚWIETLENIA WOLUMETRYCZNEGO
+
+VOLUMETRIC FULL RESOLUTION
+WOLUMETRIA W PEŁNEJ ROZDZIELCZOŚCI
+
+MOTION BLUR
+ROZMYCIE RUCHU
+
+MOTION BLUR LIMIT
+LIMIT ROZMYCIA RUCHU
+
+MOTION BLUR SCALE
+SKALA ROZMYCIA RUCHU
+
+TEXTURE STREAMING QUALITY
+JAKOŚĆ STREAMINGU TEKSTUR
+
+TEXTURE LEVEL BIAS
+PRZESUNIĘCIE POZIOMU TEKSTUR
+
+DECORATION TEXTURE SHIFT
+PRZESUNIĘCIE TEKSTUR DEKORACJI
+
+PEOPLE TEXTURE LIMIT
+LIMIT TEKSTUR LUDZI
+
+PEOPLE PROPS TEXTURE LIMIT
+LIMIT TEKSTUR AKCESORIÓW LUDZI
+
+VEHICLE TEXTURE LIMIT
+LIMIT TEKSTUR POJAZDÓW
+
+WEAPON TEXTURE LIMIT
+LIMIT TEKSTUR BRONI
+
+TEXTURE DISTANCE, ALL
+ZASIĘG TEKSTUR, WSZYSTKIE
+
+TEXTURE DISTANCE, HIGH MAT.
+ZASIĘG TEKSTUR, MAT. WYSOKIE
+
+TEXTURE DISTANCE, MEDIUM MAT.
+ZASIĘG TEKSTUR, MAT. ŚREDNIE
+
+TEXTURE DISTANCE, LOW MAT.
+ZASIĘG TEKSTUR, MAT. NISKIE
+
+TEXTURE DISTANCE, BUILDINGS
+ZASIĘG TEKSTUR, BUDYNKI
+
+TEXTURE DISTANCE, OBJECTS
+ZASIĘG TEKSTUR, OBIEKTY
+
+TEXTURE DISTANCE, HD MODELS
+ZASIĘG TEKSTUR, MODELE HD
+
+TEXTURE DISTANCE, LONE HD
+ZASIĘG TEKSTUR, POJEDYNCZE HD
+
+TEXTURE DISTANCE, DISTANT
+ZASIĘG TEKSTUR, ODLEGŁE
+
+TEXTURE DISTANCE, FAR 1
+ZASIĘG TEKSTUR, DALEKO 1
+
+TEXTURE DISTANCE, FAR 2
+ZASIĘG TEKSTUR, DALEKO 2
+
+TEXTURE DISTANCE, FAR 3
+ZASIĘG TEKSTUR, DALEKO 3
+
+TEXTURE DISTANCE, FAR 4
+ZASIĘG TEKSTUR, DALEKO 4
+
+TEXTURE UPGRADES A FRAME
+ULEPSZENIA TEKSTUR NA KLATKĘ
+
+CPU-VISIBLE VIDEO MEMORY
+PAMIĘĆ WIDEO WIDOCZNA DLA CPU
+
+ASYNCHRONOUS COMPUTE
+OBLICZENIA ASYNCHRONICZNE
+
+TRANSFER QUEUES
+KOLEJKI TRANSFERU
+
+HUD PLACEMENT
+POŁOŻENIE HUD
+
+HUD SCALE
+SKALA HUD
+
+FIRST-PERSON VIEW
+WIDOK Z PIERWSZEJ OSOBY
+
+QUALITY
+JAKOŚĆ
+
+SHADOWS AND RAY TRACING
+CIENIE I RAY TRACING
+
+WATER AND FOG
+WODA I MGŁA
+
+TEXTURES
+TEKSTURY
+
+Options larp knows work. Default leaves the game's own.
+Opcje, o których larp wie, że działają. Domyślne zostawia ustawienia gry.
+
+Frame generation adds frames between the game's own: smoother, with a little more delay.
+Generowanie klatek dodaje klatki między klatkami gry: płynniej, z nieco większym opóźnieniem.
+
+The game itself has no Off for sun shadows, light shadows and ray tracing: Low is the least it does. Lowest sets every one of them to Low and switches the others off.
+Sama gra nie ma Wył. dla cieni słońca, świateł i ray tracingu: Niskie to minimum. Najniższe ustawia je wszystkie na Niskie i wyłącza pozostałe.
+
+The game has no Off for reflections and mirrors either: Low is the least. Water reflections can be switched off.
+Gra nie ma też Wył. dla odbić i luster: Niskie to minimum. Odbicia wody można wyłączyć.
+
+Motion blur is the game's own.
+Rozmycie ruchu pochodzi z gry.
+
+Texture detail lowers what larp asks the card for; the rest are the game's own texture settings.
+Szczegóły tekstur zmniejszają to, czego larp żąda od karty; reszta to ustawienia tekstur gry.
+
+Native
+Natywna
+
+Ultra quality
+Ultra jakość
+
+Centered
+Wyśrodkowany
+
+Screen edges
+Krawędzie ekranu
+
+The game reads these when it starts. While it runs, they're locked here, so change them in its F10 menu, which saves them as well. Default keeps the game's own value.
+Odczytywane przy starcie gry. Gdy gra działa, są tu zablokowane: zmieniaj je w jej menu F10, które też je zapisuje. Domyślne zostawia ustawienia gry.
+
+A preset sets texture detail and the game's quality levels, which are among the untested settings below.
+Ustawienie wstępne ustawia szczegółowość tekstur i poziomy jakości gry, które należą do nieprzetestowanych ustawień poniżej.
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks the resolution, the upscaler and its mode, Reflex, texture detail and a preset for it. They replace all the settings you set yourself.
+Mangrove sprawdza ten komputer (kartę graficzną, pamięć wideo, ekran) i dobiera rozdzielczość, upscaler i jego tryb, Reflex, szczegółowość tekstur oraz ustawienie wstępne. Zastępują one twoje ustawienia, także własne.
+
+UNTESTED GAME SETTINGS
+NIEPRZETESTOWANE USTAWIENIA GRY
+
+larp puts these into the game's own settings when it starts, but larp's authors haven't confirmed that the game uses them. Many may change nothing, including render distance and shadows. For more frames, lower the resolution, the upscaler mode or texture detail above.
+larp wpisuje je przy starcie do ustawień gry, ale jego autorzy nie potwierdzili, że gra z nich korzysta: wiele może nic nie zmieniać, w tym zasięg rysowania i cienie. Aby mieć więcej klatek, obniż wyżej rozdzielczość, tryb upscalera lub szczegółowość tekstur.
+
+How far away things keep their detail, as a part of the game's own distance.
+Jak daleko obiekty zachowują szczegóły, jako część odległości samej gry.
+
+The game's own quality levels.
+Poziomy jakości samej gry.
+
+Texture detail lowers what larp asks the card for: less video memory, softer textures.
+Szczegółowość tekstur zmniejsza to, o co larp prosi kartę: mniej pamięci wideo, łagodniejsze tekstury.
+
+The game's own texture settings.
+Ustawienia tekstur samej gry.
+
+not on this PC
+niedostępne na tym PC
+
+Let Windows decide
+Niech Windows zdecyduje
+
+Power saving
+Oszczędzanie energii
+
+High performance
+Wysoka wydajność
+
+Windows' graphics setting: 
+Ustawienie grafiki Windows: 
+
+Game runs on
+Gra działa na
+
+Windows' own graphics setting for the game (Settings > System > Display > Graphics).
+Własne ustawienie grafiki Windows dla gry (Ustawienia > System > Ekran > Grafika).
+
+larp asks Windows for the high performance card itself, so it may use that one whatever you pick here.
+larp sam prosi Windows o kartę o wysokiej wydajności, więc może jej używać niezależnie od wyboru tutaj.
+
+This PC has one graphics card, so the game runs on it.
+Ten PC ma jedną kartę graficzną, więc gra działa na niej.
+
+WHAT LARP CAN USE HERE
+CO LARP MOŻE TU UŻYĆ
+
+Judged for {0}.
+Oceniono dla {0}.
+
+SOUND
+DŹWIĘK
+
+Windows default
+Domyślne Windows
+
+{0} (not connected)
+{0} (niepodłączone)
+
+Saved output
+Zapisane wyjście
+
+Sound output
+Wyjście dźwięku
+
+The output GTA VI plays sound on, as the Windows volume mixer sets it. Mangrove sets it every time the game starts, as soon as the game plays a sound.
+Wyjście, na którym gra GTA VI, ustawiane tak jak robi to mikser głośności Windows. Mangrove ustawia je przy każdym starcie gry, gdy tylko gra wyda dźwięk.
+
+DLSS upscaling
+Skalowanie DLSS
+
+FSR upscaling
+Skalowanie FSR
+
+DittoSR upscaling
+Skalowanie DittoSR
+
+DLSS frame generation
+Generowanie klatek DLSS
+
+FSR frame generation
+Generowanie klatek FSR
+
+MVFG frame generation
+Generowanie klatek MVFG
+
+DittoSR frame generation
+Generowanie klatek DittoSR
+
+yes
+tak
+
+needs an NVIDIA RTX card
+wymaga karty NVIDIA RTX
+
+needs an NVIDIA RTX 40 or 50 card
+wymaga NVIDIA RTX 40 lub 50
+
+nvngx_dlss.dll isn't in bin\dlss
+brak nvngx_dlss.dll w bin\dlss
+
+nvngx_dlssg.dll isn't in bin\dlss
+brak nvngx_dlssg.dll w bin\dlss
+
+FSR's files aren't in bin\fsr
+Brak plików FSR w bin\fsr
+
+DittoSR's files aren't in bin\dittosr
+Brak plików DittoSR w bin\dittosr
+
+yes, 2x to 6x
+tak, od 2x do 6x
+
+yes, 2x (3x to 6x with larp's MFG unlocker)
+tak, 2x (od 3x do 6x z odblokowaniem MFG larpa)
+
+yes: larp's own, any card
+tak: własne larpa, każda karta
+
+PC
+PC
+
+LARP'S DEFAULT
+DOMYŚLNE LARPA
+
+CUSTOM
+WŁASNE
+
+PC: Space jumps, Shift runs, Ctrl crouches, R reloads, F and E interact, as in PC games, for the game's own Default control scheme. larp's default puts Shift on jump and Space on reload unless the game's control scheme is set to Classic: pick it only then. Changing a key makes it Custom.
+PC: Spacja skacze, Shift biegnie, Ctrl kuca, R przeładowuje, F i E wchodzą w interakcję, jak w grach na PC, dla domyślnego schematu sterowania gry. Domyślne larpa dają skok na Shift i przeładowanie na Spację, chyba że schemat sterowania w grze to Klasyczny: tylko wtedy je wybierz. Zmiana klawisza robi z tego Własne.
+
+Click a key, then press the new key or mouse button. Right-click a key to put the PC layout's key back.
+Kliknij klawisz, a potem naciśnij nowy klawisz lub przycisk myszy. Prawy przycisk przywraca klawisz układu PC.
+
+Stopped before the shaders were done.
+Zatrzymano przed ukończeniem shaderów.
+
+Compiled {0} new shaders. {1} were already compiled.
+Skompilowano {0} nowych shaderów; {1} było już skompilowanych.
+
+Nothing new to compile. All {0} shaders were already compiled.
+Nic nowego do kompilacji: wszystkie {0} shadery były już skompilowane.
+
+The shaders are compiled already
+Shadery są już skompilowane
+
+The last start found all {0} of the game's shaders in the cache for this larp and this graphics driver, so there's nothing to compile. Each start loads them from the cache. larp compiles them again after a larp or driver update, or after you clear the cache.
+Ostatnie uruchomienie znalazło wszystkie {0} shadery gry w pamięci podręcznej, dla tego larpa i tego sterownika grafiki, więc nie ma czego kompilować: każde uruchomienie wczytuje je z pamięci podręcznej. Są kompilowane ponownie po aktualizacji larpa lub sterownika albo po wyczyszczeniu pamięci podręcznej.
+
+Run it anyway
+Uruchom mimo to
+
+This compiles every shader the game makes while it loads, without playing, then closes. It only has work to do after a larp or graphics driver update, or after you clear the cache. Otherwise every start loads them all from the cache, and this one does as well.
+Kompiluje każdy shader, który gra tworzy podczas wczytywania, bez grania, i kończy. Jest co robić tylko po aktualizacji larpa lub sterownika grafiki albo po wyczyszczeniu pamięci podręcznej: inaczej każde uruchomienie wczytuje je wszystkie z pamięci podręcznej, i to też.
+
+Jump / climb (A)
+Skok / wspinaczka (A)
+
+Sprint (left stick click)
+Sprint (wciśnięcie lewej gałki)
+
+Crouch (B)
+Kucanie (B)
+
+Reload / melee (X)
+Przeładuj / walka wręcz (X)
+
+Reload / melee, more keys (X)
+Przeładuj / walka wręcz, więcej klawiszy (X)
+
+Interact / enter vehicle (Y)
+Interakcja / wsiądź do pojazdu (Y)
+
+Handbrake at the wheel (A)
+Hamulec ręczny za kierownicą (A)
+
+Weapon wheel / loadout (LB)
+Koło broni / wyposażenie (LB)
+
+Look behind (right stick click)
+Patrz do tyłu (wciśnięcie prawej gałki)
+
+Aim (LT), besides the right mouse button
+Celowanie (LT), oprócz prawego przycisku myszy
+
+Shoot (RT), besides the left mouse button
+Strzał (RT), oprócz lewego przycisku myszy
+
+Map (View)
+Mapa (Widok)
+
+Pause menu, another key
+Menu pauzy, inny klawisz
+
+Pause menu, a third key
+Menu pauzy, trzeci klawisz
+
+Confirm in menus (A)
+Zatwierdź w menu (A)
+
+Back in menus (B)
+Wstecz w menu (B)
+
+Phone (D-pad up)
+Telefon (krzyżak w górę)
+
+D-pad right, another key
+Krzyżak w prawo, inny klawisz
+
+Ready on this PC
+Działa na tym PC
+
+Mangrove's pick
+Wybór Mangrovea
+
+{0} on this PC. larp uses DLSS if the card supports it, and FSR otherwise.
+{0} na tym PC: larp bierze DLSS, jeśli karta go ma, inaczej FSR.
+
+The game's own
+Własny gry
+
+The game's own upscaler, from two thirds of the screen's size.
+Własny upscaler gry, z dwóch trzecich rozmiaru ekranu.
+
+AI upscaling, the sharpest picture. NVIDIA RTX cards.
+Skalowanie AI, najostrzejszy obraz. Karty NVIDIA RTX.
+
+FSR 4 on the AMD cards that have it, else FSR 3.1. Runs on any card.
+FSR 4 na kartach AMD, które go mają, inaczej FSR 3.1. Działa na każdej karcie.
+
+Add-on
+Dodatek
+
+An upscaler of its own, in bin\dittosr, set up by its dittosr.ini.
+Osobny upscaler w bin\dittosr, ustawiany w jego dittosr.ini.
+
+Up to 6x on RTX 50 cards, 2x on RTX 40.
+Do 6x na kartach RTX 50, 2x na RTX 40.
+
+2x, on any card.
+2x, na każdej karcie.
+
+larp's own
+Własny larpa
+
+Up to 6x, on any card.
+Do 6x, na każdej karcie.
+
+2x, with frame_gen=1 in its dittosr.ini.
+2x, z frame_gen=1 w jego dittosr.ini.
+
+WHAT THE GAME USES
+CZEGO UŻYWA GRA
+
+Read when the game starts. Default is what larp picks by itself, shown in brackets.
+Odczytywane przy starcie gry. Domyślne to to, co larp wybiera sam, w nawiasach.
+
+larp's default
+domyślne larpa
+
+Not on this PC: {0}.
+Nie na tym PC: {0}.
+
+Off: the game's own upscaler
+Wyłączone: upscaler gry
+
+Renders at {0} and fills {1}.
+Renderuje w {0} i wypełnia {1}.
+
+Renders at {0} % of the game's resolution each way, then fills the screen.
+Renderuje w {0} % rozdzielczości gry w każdym kierunku, potem wypełnia ekran.
+
+{0}, but it needs an upscaler, so it's off while the upscaler is off.
+{0}, ale wymaga upscalera: wyłączone, dopóki upscaler jest wyłączony.
+
+{0} by {1}
+{0} przez {1}
+
+FSR and DittoSR make 2x at most.
+FSR i DittoSR dają najwyżej 2x.
+
+NVIDIA cards only, so it does nothing on this card.
+Tylko karty NVIDIA: na tej karcie nic nie robi.
+
+Default ({0})
+Domyślne ({0})
+
+The size of the game's window and picture. Read once, when the game starts.
+Rozmiar okna i obrazu gry. Odczytywany raz, przy starcie gry.
+
+How small the game renders before the upscaler fills the screen: lower modes give more frames and a softer picture. Native renders at full size and only smooths edges.
+Jak mały obraz renderuje gra, zanim upscaler wypełni ekran: niższe tryby dają więcej klatek i miększy obraz. Natywny renderuje w pełnym rozmiarze i tylko wygładza krawędzie.
+
+Sharpens the upscaled picture: FSR's own sharpening under FSR, NVIDIA Image Scaling under DLSS. DittoSR sharpens by its own dittosr.ini.
+Wyostrza przeskalowany obraz: własne wyostrzanie FSR przy FSR, NVIDIA Image Scaling przy DLSS. DittoSR wyostrza według własnego dittosr.ini.
+
+The game's own render size, as a part of the screen. Only used while no larp upscaler runs.
+Własny rozmiar renderowania gry, jako część ekranu. Używany tylko bez upscalera larpa.
+
+The game's own anti-aliasing: 0 is off. Leave it at Default with an upscaler, which smooths edges itself.
+Wygładzanie krawędzi gry: 0 to wyłączone. Z upscalerem zostaw Domyślne, on sam wygładza krawędzie.
+
+Makes the finished picture brighter or darker, in steps of light (EV). Changes at once.
+Rozjaśnia lub przyciemnia gotowy obraz, w krokach światła (EV). Działa od razu.
+
+The picture's gamma. The game's own is 15, which is gamma 2.4.
+Gamma obrazu. Wartość gry to 15, czyli gamma 2,4.
+
+How many screen refreshes each frame waits for: 2 on a 60 Hz screen is 30 frames a second. It only limits the frame rate while the game has no frame rate cap.
+Na ile odświeżeń ekranu czeka każda klatka: 2 na ekranie 60 Hz to 30 klatek na sekundę. Ogranicza klatki tylko, gdy gra nie ma limitu.
+
+How many pictures are on screen for each frame the game makes: 2x doubles them. Needs an upscaler. FSR and DittoSR make 2x at most.
+Ile obrazów jest na ekranie na każdą klatkę gry: 2x podwaja. Wymaga upscalera. FSR i DittoSR dają najwyżej 2x.
+
+The graphics driver starts each frame as late as it can, so what you press shows sooner. Boost also keeps the card at its highest clock. NVIDIA cards only.
+Sterownik grafiki zaczyna każdą klatkę jak najpóźniej, więc to, co wciskasz, widać szybciej. Boost trzyma też kartę na najwyższym taktowaniu. Tylko karty NVIDIA.
+
+The longest a blur can get. The game's own is 16.
+Najdłuższe możliwe rozmycie. Wartość gry to 16.
+
+How strong the blur is. The game's own is 1.
+Siła rozmycia. Wartość gry to 1.
+
+Asks for textures one or two levels coarser than the game wants, at every distance. Each level down saves about three quarters of the nearest textures' video memory: for a card whose memory fills.
+Prosi o tekstury o jeden lub dwa poziomy grubsze, niż chce gra, na każdej odległości. Każdy poziom oszczędza około trzech czwartych pamięci wideo najbliższych tekstur: dla kart, którym kończy się pamięć.
+
+For NVIDIA cards with Resizable BAR where Windows lacks GPU upload heaps: RTX 20, or RTX 30 to 50 on Windows 10 or Windows 11 before 24H2. Read when the game starts.
+Dla kart NVIDIA z Resizable BAR, gdy Windows nie ma GPU upload heaps: RTX 20 albo RTX 30–50 na Windows 10 lub Windows 11 sprzed 24H2. Odczytywane przy starcie gry.
+
+Experimental: where the radar sits on an ultrawide screen.
+Eksperymentalne: gdzie jest radar na ekranie ultrapanoramicznym.
+
+Experimental: the radar's size, from its bottom left corner.
+Eksperymentalne: rozmiar radaru, od jego lewego dolnego rogu.
+
+The view from the character's eyes, on foot and driving. F7 switches it in the game. Game build 1.0.2.1 only.
+Widok oczami postaci, pieszo i za kierownicą. F7 przełącza go w grze. Tylko wersja gry 1.0.2.1.
+
+larp found nothing in the game that reads this.
+larp nie znalazł w grze niczego, co to odczytuje.
+
+The flat stand-ins the game draws in place of far away objects.
+Płaskie zastępniki, które gra rysuje zamiast odległych obiektów.
+
+Light passing under skin and similar surfaces.
+Światło przechodzące pod skórę i podobne powierzchnie.
+
+Light through leaves, cloth and other thin surfaces.
+Światło przez liście, tkaninę i inne cienkie powierzchnie.
+
+Snow, mud and sand that give way underfoot and under wheels.
+Śnieg, błoto i piasek, które uginają się pod stopami i kołami.
+
+Depth drawn onto flat surfaces such as bricks and cobbles.
+Głębia rysowana na płaskich powierzchniach, jak cegły i bruk.
+
+Objects smaller than this aren't drawn: higher draws fewer.
+Mniejsze obiekty nie są rysowane: wyżej rysuje mniej.
+
+How many vehicles can be in high detail at once.
+Ile pojazdów może być naraz w wysokim detalu.
+
+Each step halves the lens flares' resolution.
+Każdy krok zmniejsza o połowę rozdzielczość flar.
+
+Each step halves the resolution of decoration textures.
+Każdy krok zmniejsza o połowę rozdzielczość tekstur dekoracji.
+
+Below 0 textures are sharper, above 0 blurrier.
+Poniżej 0 tekstury są ostrzejsze, powyżej bardziej rozmyte.
+
+How many textures the game may sharpen in one frame, at most.
+Ile tekstur gra może najwyżej wyostrzyć w jednej klatce.
+
+Samples for screen-space reflections and shading: more is smoother and slower.
+Próbki odbić i cieniowania w przestrzeni ekranu: więcej to gładziej i wolniej.
+
+Lets the game run some of its work on the card's compute queue, beside the drawing.
+Pozwala grze wykonywać część pracy w kolejce obliczeń karty, obok rysowania.
+
+Lets the game copy data on the card's own copy queues.
+Pozwala grze kopiować dane w kolejkach kopiowania karty.
+
+The detail of the scene the game traces its rays through.
+Szczegółowość sceny, przez którą gra śledzi promienie.
+
+Shades parts of the picture in less detail where it hardly shows: on saves work.
+Cieniuje części obrazu z mniejszym detalem tam, gdzie to mało widać: włączone oszczędza pracę.
+
+Dents and damage on vehicles and objects.
+Wgniecenia i uszkodzenia pojazdów i obiektów.
+
+Fog and light shafts at full resolution.
+Mgła i smugi światła w pełnej rozdzielczości.
+
+Smooth edges on the map.
+Gładkie krawędzie na mapie.
+
+larp's own folder
+Folder larpa
+
+Transfer saves…
+Przenieś zapisy…
+
+Looking for saves from other launchers…
+Szukam zapisów z innych launcherów…
+
+Transfer saves
+Przenieś zapisy
+
+Saves from another launcher:\n{0}\n\nTransfer copies them here and leaves the originals where they are. If your other launcher keeps them somewhere else, pick its folder.
+Zapisy z innego launchera:\n{0}\n\nPrzeniesienie kopiuje je tutaj; zostają też tam, gdzie są. Jeśli inny launcher trzyma je gdzie indziej, wybierz jego folder.
+
+Pick a folder…
+Wybierz folder…
+
+Transfer
+Przenieś
+
+Mangrove found no saves from other launchers in the usual places. Pick the other launcher's folder, or the folder its saves are in.
+W zwykłych miejscach nie znaleziono zapisów innych launcherów. Wybierz folder innego launchera albo folder z jego zapisami.
+
+The other launcher's folder, or the folder its saves are in
+Folder innego launchera albo folder z jego zapisami
+
+Those are the saves this launcher already has.
+To zapisy, które ten launcher już ma.
+
+No saves in that folder.
+W tym folderze nie ma zapisów.
+
+You already have {0} of these saves here: {1}. Replace them with the other launcher's copies? Mangrove backs up every save first.
+Masz już tu {0} z tych zapisów: {1}. Zastąpić je kopiami z innego launchera? Najpierw powstaje kopia zapasowa wszystkich.
+
+Keep mine
+Zostaw moje
+
+Transferred 1 save.
+Przeniesiono 1 zapis.
+
+Transferred {0} saves.
+Przeniesiono zapisy: {0}.
+
+Mangrove couldn't copy {0}. The Log tab says why.
+Nie skopiowano: {0}. Karta Log mówi dlaczego.
+
+Model {0}
+Model {0}
+
+DLSS model
+Model DLSS
+
+The AI model DLSS uses to draw the picture. J and K are from DLSS 4. L and M are the newer DLSS 4.5 models. M is made for Performance and L for Ultra Performance. larp picks M by default.
+Model AI, którym DLSS rysuje obraz. J i K to modele DLSS 4; L i M to nowsze z DLSS 4.5, M do trybu Wydajność, L do Ultra wydajność. larp sam wybiera M.
+
+FSR auto exposure
+Automatyczna ekspozycja FSR
+
+FSR can work out the picture's brightness itself when the game asks it to. Off leaves that to the game. This is experimental, so try Off if the brightness looks wrong with FSR.
+FSR może sam ustalać jasność obrazu, gdy gra o to prosi. Wyłączone zostawia to grze. Eksperymentalne: spróbuj Wyłączone, jeśli jasność z FSR wygląda źle.
+
+{0} (a larp fork)
+{0} (fork larpa)
+
+larp fork found
+Znaleziono fork larpa
+
+Install the fork
+Zainstaluj fork
+
+{0} holds a fork of larp, which is a build someone else made from larp with their own changes.
+{0} zawiera fork larpa: kompilację, którą ktoś inny zrobił z larpa, z własnymi zmianami.
+
+Mangrove starts the fork with its own options (options.ini and bin\extra-env.txt). Your saves and settings stay in Mangrove's data folder. If the fork kept saves somewhere else, bring them over with Saves > Transfer saves. Mangrove doesn't offer larp updates while a fork is installed, but Check now in Settings still finds them.
+Mangrove uruchamia fork także z jego własnymi opcjami (options.ini, bin\extra-env.txt). Twoje zapisy i ustawienia zostają w folderze data Mangrove; zapisy, które fork trzymał gdzie indziej, przeniesiesz przez Zapisy > Przenieś zapisy. Dopóki zainstalowany jest fork, aktualizacje larpa nie są proponowane: Sprawdź teraz w Ustawieniach nadal je znajduje.
+
+The game asked to be started again. Starting it…
+Gra poprosiła o ponowne uruchomienie. Uruchamianie…
+
+larp (CNF)
+larp (CNF)
+
+Custom…
+Własny…
+
+Choose what to install
+Wybierz, co zainstalować
+
+larp (CNF) below installs a community version ({0}), not the official build.
+larp (CNF) poniżej instaluje wersję społeczności ({0}), nie oficjalną kompilację.
+
+Mangrove is the launcher only. Choose what it starts the game with:
+Mangrove to tylko launcher. Wybierz, czym uruchamia grę:
+
+larp (CNF): downloaded from its GitHub releases ({0}), the build for your {1} graphics card.
+larp (CNF): pobierany z jego wydań na GitHubie ({0}), kompilacja dla twojej karty graficznej {1}.
+
+Darner: another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Darner: inna warstwa tłumacząca, z jej wydań na GitHubie ({0}). Wymaga karty graficznej NVIDIA RTX.
+
+Custom: a fork of larp, from its GitHub repository or a zip.
+Własny: fork larpa, z jego repozytorium na GitHubie albo z pliku zip.
+
+If you put a larp zip in this folder, next to {0}, Mangrove installs it as soon as it appears.
+Zip larpa włożony do tego folderu, obok {0}, instaluje się, gdy tylko się pojawi.
+
+Looking up the releases of {0} on GitHub…
+Szukam wydań {0} na GitHubie…
+
+{0} has no release with a zip to download. Download the fork's zip yourself and choose it with "Is your fork not on GitHub?".
+{0} nie ma wydania z plikiem zip do pobrania. Pobierz zip forka samodzielnie i wybierz go przez „Twojego forka nie ma na GitHubie?”.
+
+Install a larp fork
+Zainstaluj fork larpa
+
+Type the fork's GitHub repository as owner/name, or paste its link. Mangrove downloads the zip from its newest release and installs it. Updates for it also come from there.
+Wpisz repozytorium GitHub forka larpa jako owner/name albo wklej jego link. Mangrove pobiera zip jego najnowszego wydania i go instaluje; jego aktualizacje też przychodzą stamtąd.
+
+Is your fork not on GitHub?
+Twojego forka nie ma na GitHubie?
+
+Type the fork's repository first.
+Najpierw wpisz repozytorium forka.
+
+Install a fork from a zip
+Zainstaluj fork z pliku zip
+
+Choose the fork's zip. Mangrove looks for bin\larp.exe in it and puts every file where it keeps larp's own. A zip put next to {0} is installed as soon as it appears, too.
+Wybierz zip forka. Mangrove szuka w nim bin\larp.exe i kładzie każdy plik tam, gdzie trzyma pliki larpa. Zip włożony obok {0} też instaluje się, gdy tylko się pojawi.
+
+FORKS MANGROVE SUPPORTS
+FORKI OBSŁUGIWANE PRZEZ MANGROVE
+
+GimzzyLarp (GimzzyLarpV4.0.4.zip and later): started with its own options in options.ini, bin\extra-env.txt, its keyboard bindings, its MFG Unlocker set-up and F10 > Restart now.
+GimzzyLarp (GimzzyLarpV4.0.4.zip i nowsze): uruchamiany z własnymi opcjami w options.ini, bin\extra-env.txt, własnym układem klawiszy, ustawieniem MFG Unlocker i F10 > Restart now.
+
+Any other fork packaged like larp, with bin\larp.exe in its zip: installed and started the way larp is.
+Każdy inny fork spakowany jak larp, z bin\larp.exe w swoim zipie: instalowany i uruchamiany tak jak larp.
+
+The fork's zip
+Zip forka
+
+none
+brak
+
+FORK ON GITHUB
+FORK NA GITHUBIE
+
+Is your fork not on GitHub? Choose a zip
+Twojego forka nie ma na GitHubie? Wybierz plik zip
+
+Updates come from {0}. Its zips must hold bin\larp.exe like larp's. Picking larp goes back to {1}.
+Aktualizacje przychodzą z {0}. Jego pliki zip muszą zawierać bin\larp.exe jak te larpa. Wybranie larp wraca do {1}.
+
+{0} is installed from a zip. A newer one installs the same way: choose it below, or put it next to {1}.
+{0} jest zainstalowany z pliku zip. Nowszy instaluje się tak samo: wybierz go poniżej albo włóż obok {1}.
+
+Type the GitHub repository of a larp fork as owner/name, or paste its link, then press Use. Mangrove finds its newest release and offers to install it in place of yours. It backs up your saves first.
+Wpisz repozytorium GitHub forka larpa jako owner/name albo wklej jego link i naciśnij Użyj. Mangrove szuka jego najnowszego wydania i proponuje zainstalować je zamiast twojego; najpierw robi kopię twoich zapisów.
+
+Updates come from larp again. Check now in Settings offers its newest release.
+Aktualizacje znów przychodzą z larpa. Sprawdź teraz w Ustawieniach proponuje jego najnowsze wydanie.
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the zip where it is.
+Twoje zapisy, ustawienia, opcje i folder gry zostają, plik zip też.
+
+Install a fork from a zip or folder
+Zainstaluj fork z pliku zip lub folderu
+
+Choose the fork's zip, or the folder you unzipped it into. If you put a zip next to {0}, Mangrove also installs it as soon as it appears.
+Wybierz plik zip forka albo folder, do którego go rozpakowano. Plik zip położony obok {0} też zostanie zainstalowany, gdy tylko się pojawi.
+
+HOW MANGROVE READS A FORK
+JAK MANGROVE ODCZYTUJE FORK
+
+Mangrove looks for larp.exe anywhere inside it, in a bin\ folder or loose with its files around it. It puts each file where it keeps larp's own files.
+larp.exe jest szukany wszędzie w środku: w folderze bin\ albo razem z plikami wokół niego. Każdy plik trafia tam, gdzie Mangrove trzyma pliki larpa.
+
+Mangrove takes the version from its BUILD.txt. If a fork has no BUILD.txt, or one that isn't larp's, Mangrove names it after the zip, the folder or its notes.
+Jego wersja pochodzi z jego BUILD.txt. Fork, którego BUILD.txt nie jest larpa albo który go nie ma, dostaje nazwę od nazwy pliku zip lub folderu albo od swoich notatek.
+
+Mangrove reads its launch script (bin\launch.ps1) but never runs it. Instead, Mangrove passes larp the same switches from options.ini and from bin\extra-env.txt.
+Jego skrypt startowy (bin\launch.ps1) jest czytany, nigdy uruchamiany: przełączniki, które dałby larpowi z options.ini, przekazuje Mangrove, tak samo te z bin\extra-env.txt.
+
+Choose folder…
+Wybierz folder…
+
+The folder the fork is in (the one with larp.exe or its bin\ folder)
+Folder, w którym jest fork (ten z larp.exe albo jego folderem bin\)
+
+Choose a folder
+Wybierz folder
+
+Yours: {0}\nIn the folder: {1}
+Twój: {0}\nW folderze: {1}
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the folder where it is.
+Twoje zapisy, ustawienia, opcje i folder gry zostają, folder również.
+
+Updates come from {0}, whatever the layout of its zips. If you pick larp, updates come from {1} again.
+Aktualizacje przychodzą z {0}, bez względu na układ jego plików zip. Wybranie larp wraca do {1}.
+
+Mangrove installed {0} from a zip or folder. Install a newer one the same way, by choosing it below or by putting its zip next to {1}.
+{0} jest zainstalowany z pliku zip lub folderu. Nowszy instaluje się tak samo: wybierz go poniżej albo połóż jego zip obok {1}.
+
+The larp builds below are community versions. None of them is the official build.
+Poniższe buildy larpa to wersje społeczności, nie oficjalny build.
+
+larp: a build of larp from its GitHub releases, the one for your {0} graphics card. Pick which: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) or dilih ({4}).
+larp: build larpa z jego wydań na GitHubie, ten dla twojej karty graficznej {0}. Wybierz który: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) lub dilih ({4}).
+
+Custom: a fork of larp, from its GitHub repository, a zip or a folder.
+Własny: fork larpa, z jego repozytorium na GitHubie, pliku zip lub folderu.
+
+Mangrove found a larp installation next to it:
+Obok Mangrove znaleziono instalację larpa:
+
+Do you want to use it? Mangrove copies its files into its own folder, along with its saves and settings (data\) if it has any. The original folder stays as it is.
+Chcesz jej użyć? Jej pliki zostaną skopiowane do folderu Mangrove, jej zapisy i ustawienia (data\) też, jeśli je ma; sam folder zostaje bez zmian.
+
+Do you want to use it? Mangrove installs it into its own folder and leaves the zip as it is.
+Chcesz jej użyć? Zostanie zainstalowana w folderze Mangrove; plik zip zostaje bez zmian.
+
+larp found
+Znaleziono larp
+
+No, see other options
+Nie, pokaż inne opcje
+
+Use it
+Użyj jej
+
+Install the fork?
+Zainstalować fork?
+
+That folder holds too many files to be a larp. Choose the folder the fork is in.
+Ten folder ma za dużo plików, by być larpem. Wybierz folder, w którym jest fork.
+
+Couldn't read that folder:
+Nie udało się odczytać tego folderu:
+
+There's no larp.exe in {0}, so it holds no larp.
+{0} nie zawiera larpa: nie ma w nim larp.exe.
+
+larp.exe: {0}
+larp.exe: {0}
+
+It has no bin\ folder, so Mangrove puts the files around larp.exe into bin\.
+Nie ma folderu bin\: pliki wokół larp.exe trafiają do bin\.
+
+and
+i
+
+the zip's name
+nazwy pliku zip
+
+the folder's name
+nazwy folderu
+
+Build: {0}, a larp fork, from its BUILD.txt.
+Build: {0}, fork larpa, według jego BUILD.txt.
+
+Build: {0}. It has no BUILD.txt, so Mangrove names it after {1}.
+Build: {0}. Nie ma BUILD.txt, więc Mangrove nazywa go na podstawie {1}.
+
+Build: {0}. Its BUILD.txt isn't larp's, so it's a fork. Mangrove names it after {1}.
+Build: {0}. Jego BUILD.txt nie jest larpa, więc to fork; Mangrove nazywa go na podstawie {1}.
+
+Build: {0}, from its BUILD.txt.
+Build: {0}, według jego BUILD.txt.
+
+It doesn't bring {0}, so Mangrove keeps your larp's.
+Nie zawiera {0}: zostają te z twojego larpa.
+
+It doesn't bring {0}, which larp needs to start. Run its configure.cmd (in scripts\) once after installing.
+Nie zawiera {0}, których larp potrzebuje do startu: po instalacji uruchom raz jego configure.cmd (w scripts\).
+
+Launch script (bin\launch.ps1): its switches are passed too, as options.ini sets them: {0}.
+Skrypt startowy (bin\launch.ps1): jego przełączniki też są przekazywane, tak jak ustawia je options.ini: {0}.
+
+Launch script (bin\launch.ps1): it sets nothing Mangrove doesn't set itself.
+Skrypt startowy (bin\launch.ps1): nie ustawia niczego, czego Mangrove nie ustawia sam.
+
+bin\extra-env.txt: Mangrove also passes its LARP_ lines.
+bin\extra-env.txt: jego linie LARP_ też są przekazywane.
+
+That folder is Mangrove's own, or holds it. Choose the folder the fork is in.
+To folder samego Mangrove albo go zawiera. Wybierz folder, w którym jest fork.
+
+That folder is inside the larp Mangrove runs, and the install replaces it. Copy it somewhere else first.
+Ten folder jest wewnątrz larpa uruchamianego przez Mangrove, którego instalacja zastępuje. Najpierw skopiuj go gdzie indziej.
+
+Copying its saves and settings…
+Kopiowanie zapisów i ustawień…
+
+Its saves couldn't be copied:
+Nie udało się skopiować zapisów:
+
+Mod browser
+Przeglądarka modów
+
+Mangrove is setting up ReShade. Play when it's done.
+ReShade jest właśnie konfigurowany. Graj, gdy skończy.
+
+INSTALL RESHADE
+ZAINSTALUJ RESHADE
+
+TURN OFF
+WYŁĄCZ
+
+TURN ON
+WŁĄCZ
+
+OPEN ITS FOLDER
+OTWÓRZ JEGO FOLDER
+
+UNINSTALL
+ODINSTALUJ
+
+REINSTALL
+ZAINSTALUJ PONOWNIE
+
+UPDATE TO {0}
+AKTUALIZUJ DO {0}
+
+LOOK
+WYGLĄD
+
+Sharper
+Ostrzej
+
+Vivid
+Żywo
+
+Cinematic
+Filmowo
+
+My own
+Mój własny
+
+No effects: ReShade is there, but the picture is the game's own.
+Bez efektów: ReShade jest, ale obraz jest taki jak w grze.
+
+Contrast Adaptive Sharpening: crisper edges and textures, most of all with an upscaler.
+Contrast Adaptive Sharpening: ostrzejsze krawędzie i tekstury, zwłaszcza z upscalerem.
+
+Richer colours (Vibrance), a little more contrast (Curves) and light sharpening.
+Bogatsze kolory (Vibrance), trochę więcej kontrastu (Curves) i lekkie wyostrzenie.
+
+Filmic colours (Tonemap and Curves), a soft vignette and fine film grain.
+Filmowe kolory (Tonemap i Curves), miękka winieta i drobne ziarno.
+
+ReShade's own preset (ReShadePreset.ini): the effects you switch on in its menu in the game.
+Własny preset ReShade (ReShadePreset.ini): efekty, które włączasz w jego menu w grze.
+
+IN THE GAME
+W GRZE
+
+Set in the game
+Ustawiony w grze
+
+Open ReShade's menu
+Otwórz menu ReShade
+
+No key
+Bez klawisza
+
+Effects on or off
+Efekty wł. lub wył.
+
+Screenshot
+Zrzut ekranu
+
+Show the frame rate in a corner (ReShade's own counter)
+Pokazuj liczbę klatek w rogu (licznik ReShade)
+
+Performance mode (the effects run faster, but you can't change them in the game)
+Tryb wydajności: efekty działają szybciej, ale nie da się ich zmieniać w grze
+
+ReShade's menu in the game sets every effect and its values, and saves your changes into the look you're using. You control it with the mouse and keyboard, and the controller keeps controlling the game.
+Menu ReShade w grze ustawia każdy efekt i jego wartości; to, co tam zmienisz, zapisuje się w używanym wyglądzie. Obsługuje się je myszą i klawiaturą: kontroler zostaje dla gry.
+
+SCREENSHOTS
+ZRZUTY EKRANU
+
+OPEN FOLDER
+OTWÓRZ FOLDER
+
+CHANGE…
+ZMIEŃ…
+
+EFFECT PACKAGES
+PAKIETY EFEKTÓW
+
+The packages ReShade's own setup offers. Mangrove downloads each one from its GitHub repository. The looks above use SweetFX's effects. If you untick a package, Mangrove removes it.
+Pakiety, które oferuje instalator ReShade, każdy pobierany z jego repozytorium na GitHubie. Wyglądy powyżej używają efektów SweetFX. Pakiet, który odznaczysz, zostaje usunięty.
+
+ABOUT RESHADE
+O RESHADE
+
+ReShade is made by crosire and isn't part of Mangrove or {0}. Mangrove downloads it from reshade.me and puts it next to {1} as dxgi.dll. It only ever runs inside the game. If the game doesn't start or its picture looks wrong with ReShade, turn it off here.
+ReShade tworzy crosire i nie jest częścią Mangrove ani {0}a. Mangrove pobiera go z reshade.me i kładzie obok {1} jako dxgi.dll; nigdy nie jest uruchamiany poza grą. Jeśli gra z ReShade się nie uruchamia albo obraz się psuje, wyłącz go tutaj.
+
+{0} already has a dxgi.dll from another tool. Mangrove leaves it alone, so ReShade can't go next to it.
+{0} ma już dxgi.dll, który nie jest ReShade (innego narzędzia). Mangrove go nie rusza, więc ReShade nie może tam trafić.
+
+ReShade isn't installed. It draws effects over the game's picture to make it sharper, more colorful or more like a film. Mangrove downloads it from reshade.me and sets it up for {0}. Press Home in the game to open its menu.
+ReShade nie jest zainstalowany. Nakłada efekty na obraz gry: ostrzejszy, bardziej kolorowy albo bardziej filmowy. Mangrove pobiera go z reshade.me i ustawia dla {0}a: Home otwiera jego menu w grze.
+
+ReShade {0} is installed and on. Press Home, or the key below, in the game to open its menu.
+ReShade {0} jest zainstalowany i włączony. Home albo klawisz poniżej otwiera jego menu w grze.
+
+ReShade {0} is installed but off, so the game starts without it.
+ReShade {0} jest zainstalowany, ale wyłączony: gra startuje bez niego.
+
+ReShade {0} is out.
+Wyszedł ReShade {0}.
+
+ReShade saves screenshots (PNG) into {0}
+ReShade zapisuje zrzuty ekranu (PNG) w {0}
+
+Stop the game first, because ReShade reads its settings when the game starts.
+Najpierw zatrzymaj grę: ReShade czyta swoje ustawienia przy starcie gry.
+
+Saved. ReShade uses it the next time the game starts.
+Zapisano. ReShade użyje tego przy następnym starcie gry.
+
+Where ReShade saves its screenshots
+Gdzie ReShade zapisuje zrzuty ekranu
+
+Couldn't set up ReShade:
+Nie udało się skonfigurować ReShade:
+
+Downloading {0}… {1}%
+Pobieranie {0}… {1}%
+
+reshade.me didn't say which ReShade version is the newest.
+reshade.me nie podał, który ReShade jest najnowszy.
+
+ReShade is installed with the Sharper look. Press Home in the game to open its menu.
+ReShade jest zainstalowany z wyglądem Ostrzej. Home otwiera jego menu w grze.
+
+ReShade is installed. The game uses it the next time it starts.
+ReShade jest zainstalowany. Zadziała przy następnym starcie gry.
+
+ReShade is on. The game uses it the next time it starts.
+ReShade jest włączony. Zadziała przy następnym starcie gry.
+
+ReShade is off: the game starts without it.
+ReShade jest wyłączony: gra startuje bez niego.
+
+Uninstall ReShade?
+Odinstalować ReShade?
+
+Mangrove moves ReShade, its settings, effects and looks out of {0} to the Recycle Bin. The game starts without it.
+ReShade, jego ustawienia, efekty i wyglądy zostają zabrane z {0} i trafiają do Kosza. Gra startuje bez niego.
+
+ReShade is uninstalled.
+ReShade jest odinstalowany.
+
+The {0} look is set. The game uses it the next time it starts.
+Wygląd {0} jest ustawiony. Zadziała przy następnym starcie gry.
+
+Mangrove installed {0}. Its effects show in ReShade's menu the next time the game starts.
+{0} jest zainstalowany. Jego efekty będą w menu ReShade przy następnym starcie gry.
+
+{0} is taken out.
+{0} został usunięty.
+
+The look is now None, because the other looks need its effects.
+Wygląd to teraz Brak: pozostałe potrzebują jego efektów.
+
+{0} already has a dxgi.dll that isn't ReShade. Remove it first.
+{0} ma już dxgi.dll, który nie jest ReShade. Najpierw go usuń.
+
+The download from reshade.me isn't ReShade.
+Plik pobrany z reshade.me nie jest ReShade.
+
+{0} has no effects in it.
+{0} nie zawiera efektów.
+
+Keep your mods?
+Zachować mody?
+
+Installing this larp replaces bin\, where these are kept: {0}.
+Instalacja tego larpa zastępuje bin\, gdzie są: {0}.
+
+Update with mods. They move into the new build as they are.
+Aktualizuj z modami: trafiają do nowego builda takie, jakie są.
+
+Update without mods. Mangrove uninstalls every mod, and VISE and ReShade stay with the old bin\. You can install them again from Mods whenever you like.
+Aktualizuj bez modów: każdy mod zostaje odinstalowany, a VISE i ReShade znikają razem ze starym bin\. Zainstaluj je ponownie w Modach, kiedy chcesz.
+
+Mods made for one larp build usually work on the next. If the game crashes after the update, update without them.
+Mody zrobione dla jednego builda larpa zwykle działają na następnym. Jeśli gra po aktualizacji się wysypuje, zaktualizuj bez nich.
+
+Update without mods
+Aktualizuj bez modów
+
+Update with mods
+Aktualizuj z modami
+
+Not updated; nothing was changed.
+Nie zaktualizowano; nic nie zmieniono.
+
+Mods are off. The game starts without VISE, ReShade and every mod.
+Mody są wyłączone: gra uruchamia się bez VISE, ReShade i wszystkich modów.
+
+ReShade {0} is off because the other mods are off (Mods on (VISE) is unticked). It comes back when you turn them on.
+ReShade {0} jest wyłączony razem z innymi modami („Mody włączone (VISE)” nie jest zaznaczone). Wróci razem z nimi.
+
+No mods yet. When the game starts, Darner loads the .dll files in its mods folder (%LOCALAPPDATA%\darner\mods).
+Brak modów. Darner wczytuje pliki .dll ze swojego folderu modów (%LOCALAPPDATA%\darner\mods) przy starcie gry.
+
+Darner loads the ticked mods when it starts the game. Unticked mods stay in its mods folder but don't load.
+Zaznaczone mody są wczytywane, gdy Darner uruchamia grę. Niezaznaczone zostają w jego folderze modów, ale nie są wczytywane.
+
+OPEN EFFECTS FOLDER
+OTWÓRZ FOLDER EFEKTÓW
+
+Put your own effects (.fx files, with their .fxh files) in this folder. ReShade's menu lists them the next time the game starts.
+Własne efekty (pliki .fx razem z ich .fxh) wrzuć do tego folderu: menu ReShade pokaże je przy następnym uruchomieniu gry.
+
+This mod needs {0}, and it isn't there.
+Ten mod potrzebuje {0}, a tego pliku nie ma.
+
+HIDE CURSOR HOTKEY
+SKRÓT DO UKRYWANIA KURSORA
+
+Press it in the game to hide the mouse pointer, and press it again to show it. The pointer comes back on its own when you switch to another window or the game closes. Click the button, then press the keys. Backspace turns it off.
+Wciśnięty w grze ukrywa kursor myszy, a wciśnięty ponownie znów go pokazuje. Kursor wraca sam, gdy przełączysz się do innego okna lub gra się zamknie. Kliknij przycisk, a potem naciśnij klawisze; Backspace go wyłącza.
+
+A folder of its own keeps them together. New folder makes one here, Choose folder lets you pick or make one somewhere else, and then {0} moves there.
+Osobny folder trzyma je razem. Nowy folder tworzy go tutaj, Wybierz folder pozwala wybrać lub utworzyć folder gdzie indziej, a {0} zostanie tam przeniesiony.
+
+New folder
+Nowy folder
+
+Choose or make the folder larp goes into.
+Wybierz lub utwórz folder na larp.
+
+Mangrove couldn't be moved there:
+Nie udało się przenieść tam Mangrove:
+
+Mangrove brought your settings and saves over from {0}.
+Twoje ustawienia i zapisy zostały przeniesione z {0}.
+
+MODERN
+NOWOCZESNY
+
+PC is larp's own Classic PC layout and matches the game's Default control scheme. Space jumps, Shift runs, Ctrl crouches, B is melee, and F and E interact. larp adds the keys of newer builds to it automatically. Modern is larp's older layout, which puts jump on Shift. Only pick it if the game's control scheme is set to Classic. If you change a key, the layout becomes Custom.
+PC to własny układ Classic PC larpa, dla Domyślnego schematu sterowania w grze: Spacja to skok, Shift bieg, Ctrl kucanie, B walka wręcz, F i E interakcja, a larp sam dodaje do niego klawisze nowszych wersji. Nowoczesny to starszy układ larpa, który daje Shift na skok: wybierz go tylko, gdy schemat sterowania w grze jest ustawiony na Klasyczny. Zmiana klawisza robi z niego Własny.
+
+SDL3.dll is in larp's bin folder. While it's there, larp reads controllers through SDL, and the adaptive triggers and light bar don't get anything from the game.
+SDL3.dll jest w folderze bin larpa. Dopóki tam jest, larp czyta kontrolery przez SDL, a adaptacyjne spusty i pasek świetlny nie dostają nic z gry.
+
+Turn SDL3.dll off
+Wyłącz SDL3.dll
+
+Mangrove renamed SDL3.dll to SDL3.dll.off. The adaptive triggers and light bar will work the next time you start the game.
+SDL3.dll jest wyłączony (zmieniono nazwę na SDL3.dll.off): adaptacyjne spusty i pasek świetlny działają od następnego uruchomienia.
+
+Couldn't rename SDL3.dll:
+Nie udało się zmienić nazwy SDL3.dll:
+
+Haptics over USB (the game's vibration through the DualSense's own motors)
+Haptyka przez USB: wibracje gry przez własne silniczki DualSense
+
+Trigger strength
+Siła spustów
+
+STRONG
+MOCNA
+
+MEDIUM
+ŚREDNIA
+
+WEAK
+SŁABA
+
+Mangrove only passes a setting to larp if you changed it from the default. A setting passed this way overrides larp's own F10 > Controls. If you leave everything at the defaults, F10 decides. Builds that don't have these settings ignore them.
+Tylko to, co zmienisz względem domyślnych, trafia do larpa przy starcie gry, i wtedy ma pierwszeństwo przed F10 > Controls w larpie. Przy domyślnych decyduje F10. Wersje bez tych przełączników je pomijają.
+
+Changelog
+Lista zmian
+
+Changelog: what changed in each version
+Lista zmian: co zmieniło się w każdej wersji
+
+What changed in each version
+Co zmieniło się w każdej wersji
+
+MANGROVE
+MANGROVE
+
+Reading the changelog
+Czyta listę zmian
+
+Open on GitHub
+Otwórz na GitHubie
+
+Loading the changelog from GitHub…
+Wczytywanie listy zmian z GitHuba…
+
+Couldn't load the changelog from GitHub:
+Nie udało się wczytać listy zmian z GitHuba:
+
+GitHub lists no releases of Mangrove yet.
+GitHub nie ma jeszcze żadnych wersji Mangrove.
+
+The version you have
+Twoja wersja
+
+Mission
+Misja
+
+Progress
+Postęp
+
+Type
+Rodzaj
+
+Autosave
+Autozapis
+
+Manual save
+Zapis ręczny
+
+Manual
+Ręczny
+
+{0} added the mission names, progress and pictures.
+Nazwy misji, postęp i obrazy dostarcza {0}.
+
+GAME WINDOW TITLE
+TYTUŁ OKNA GRY
+
+Show the frame rate in the game window's title
+Pokazuj liczbę klatek w tytule okna gry
+
+larp and its forks write the frame rate, the time per frame and the draw calls after the game window's title, for example "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Mangrove takes that part out unless you turn this on.
+larp i jego forki dopisują liczbę klatek, czas klatki i wywołania rysowania za tytułem okna gry, na przykład "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Mangrove usuwa tę część, chyba że to włączysz.
+
+Open controls.ini
+Otwórz controls.ini
+
+Put back dilih's keys
+Przywróć klawisze dilih
+
+larp-dilih's keys only do what their names say with the game's Classic control scheme. In the game, open Settings > Controls and set Control scheme to Classic. With the Default scheme, Shift jumps, Space hits and V crouches.
+Klawisze larp-dilih robią to, co mówią ich nazwy, tylko z klasycznym schematem sterowania gry. W grze otwórz Ustawienia > Sterowanie i ustaw schemat sterowania na Klasyczny. Przy schemacie Domyślnym Shift skacze, Spacja uderza, a V kuca.
+
+Click a key, then press the new key or mouse button. Right-click a key to clear it. Mangrove saves them to dilih's controls.ini, by situation, and dilih reads it when the game starts.
+Kliknij klawisz, potem naciśnij nowy klawisz lub przycisk myszy. Kliknij klawisz prawym przyciskiem, aby go usunąć. Mangrove zapisuje je w controls.ini dilih, według sytuacji, a dilih czyta go przy starcie gry.
+
+Getting dilih's keys from GitHub…
+Pobieram klawisze dilih z GitHuba…
+
+Couldn't get dilih's keys from GitHub ({0}). Until then dilih plays with its built-in keys.
+Nie udało się pobrać klawiszy dilih z GitHuba ({0}). Do tego czasu dilih używa wbudowanych klawiszy.
+
+Your keys are in {0} now. Getting dilih's keys from GitHub…
+Twoje klawisze są teraz w {0}. Pobieram klawisze dilih z GitHuba…
+
+Everywhere
+Wszędzie
+
+On foot
+Pieszo
+
+Aiming (right mouse held)
+Celowanie (prawy przycisk wciśnięty)
+
+Flying
+Latanie
+
+Cycling
+Rower
+
+Swimming
+Pływanie
+
+Parachute
+Spadochron
+
+Phone
+Telefon
+
+Weapon wheel (Tab held)
+Koło broni (Tab wciśnięty)
+
+Minigame (U switches it)
+Minigra (U przełącza)
+
+Menus and the map
+Menu i mapa
+
+MOUSE LOCK
+BLOKADA MYSZY
+
+Keep the mouse inside the game window
+Trzymaj mysz w oknie gry
+
+When you click into the game, the mouse pointer stays inside its window and can't slip onto another screen. Alt+Tab or the Windows key lets it go.
+Gdy klikniesz w grę, wskaźnik myszy zostaje w jej oknie i nie ucieka na inny ekran. Alt+Tab albo klawisz Windows go uwalnia.
+
+Another program already uses {0}. Choose other keys for it in Settings.
+Inny program już używa {0}. Wybierz inne klawisze w Ustawieniach.
+
+Mangrove couldn't download {0}. {1}
+Mangrove nie mógł pobrać {0}. {1}
+
+ACCOUNTS
+KONTA
+
+MANAGE ACCOUNTS
+ZARZĄDZAJ KONTAMI
+
+You play as {0}. Each account has its own saves and game settings.
+Grasz jako {0}. Każde konto ma własne zapisy i ustawienia gry.
+
+Accounts
+Konta
+
+Each account has its own saves and game settings. The game starts with the account you use here.
+Każde konto ma własne zapisy i ustawienia gry. Gra uruchamia się z kontem, którego tu używasz.
+
+Add account
+Dodaj konto
+
+Done
+Gotowe
+
+Edit
+Edytuj
+
+Use
+Użyj
+
+Player
+Gracz
+
+Account
+Konto
+
+Stop the game first, then switch accounts.
+Najpierw zatrzymaj grę, potem zmień konto.
+
+Stop the game first, then delete the account you play with.
+Najpierw zatrzymaj grę, potem usuń konto, na którym grasz.
+
+Delete account
+Usuń konto
+
+Delete {0}? Mangrove moves its saves and game settings into the backups folder, so you can still get them back.
+Usunąć {0}? Mangrove przenosi jego zapisy i ustawienia gry do folderu kopii zapasowych, więc możesz je odzyskać.
+
+Edit account
+Edytuj konto
+
+The name and picture show in Mangrove. A new account starts with no saves.
+Nazwa i obraz pojawiają się w Mangrove. Nowe konto zaczyna bez zapisów.
+
+NAME
+NAZWA
+
+Choose a picture…
+Wybierz obraz…
+
+Remove the picture
+Usuń obraz
+
+The account's picture
+Obraz konta
+
+Pictures
+Obrazy
+
+Mangrove can't read that picture. Choose a PNG, JPG, BMP or GIF file.
+Mangrove nie może odczytać tego obrazu. Wybierz plik PNG, JPG, BMP lub GIF.
+
+Type a name for the account first.
+Najpierw wpisz nazwę konta.
+
+Another account already has that name.
+Inne konto ma już tę nazwę.
+
+Manage accounts…
+Zarządzaj kontami…
+
+Switch version
+Zmień wersję
+
+Normal
+Normalna
+
+Normal is the released version. The other versions come straight from the mod's branches on GitHub. They have the newest changes before they come out, and they can have bugs.
+Normalna to wydana wersja. Inne wersje pochodzą prosto z gałęzi moda na GitHubie. Mają najnowsze zmiany, zanim zostaną wydane, i mogą mieć błędy.
+
+{0} is now on {1}. The game uses it the next time it starts.
+{0} jest teraz w wersji {1}. Gra użyje jej przy następnym uruchomieniu.
+
+Installed: {0}. An update is there.
+Zainstalowano: {0}. Jest aktualizacja.
+
+Switch to {0}
+Przełącz na {0}
+
+Which version?
+Która wersja?
+
+Switch versions?
+Zmienić wersję?
+
+Choose which version of {0} to install.
+Wybierz, którą wersję {0} zainstalować.
+
+Mangrove puts the other version of {0} in place of this one, in the same place in the load order.
+Mangrove wstawia inną wersję {0} w miejsce tej, w tym samym miejscu kolejności ładowania.
+
+CHOOSE VERSION
+WYBIERZ WERSJĘ
+
+larp stays on {0}, so Mangrove doesn't offer its updates. Choose the newest version here to get them again.
+larp zostaje na {0}, więc Mangrove nie proponuje jego aktualizacji. Wybierz tutaj najnowszą wersję, aby znów je dostawać.
+
+Install any release of {0}, older ones included. Mangrove backs up your saves first.
+Zainstaluj dowolne wydanie {0}, także starsze. Mangrove najpierw robi kopię twoich zapisów.
+
+Stop the game first, then choose the version.
+Najpierw zamknij grę, potem wybierz wersję.
+
+Mangrove is installing an update. Choose the version when it's done.
+Mangrove instaluje aktualizację. Wybierz wersję, gdy skończy.
+
+Looking up the releases of {0}…
+Szukam wydań {0}…
+
+{0} has no Windows {1} build to download.
+{0} nie ma wersji Windows {1} do pobrania.
+
+Couldn't list the versions.
+Mangrove nie mógł wyświetlić wersji.
+
+newest
+najnowsza
+
+test
+testowa
+
+larp is already on {0}.
+larp jest już na {0}.
+
+Install {0}?
+Zainstalować {0}?
+
+Mangrove downloads {0}{1} from {2} and installs it in place of your larp. It backs up your saves first and keeps your settings, options and game folder.
+Mangrove pobiera {0}{1} z {2} i instaluje go w miejsce twojego larp. Najpierw robi kopię twoich zapisów i zachowuje twoje ustawienia, opcje i folder gry.
+
+This isn't the newest version, so Mangrove stops offering larp's updates. Choose the newest version here to get them again.
+To nie jest najnowsza wersja, więc Mangrove przestaje proponować aktualizacje larp. Wybierz tutaj najnowszą wersję, aby znów je dostawać.
+
+This is a test version, and it can have bugs.
+To wersja testowa i może mieć błędy.
+
+larp stays on {0}, as you chose in Settings.
+larp zostaje na {0}, tak jak wybrano w ustawieniach.
+
+LARP VERSION
+WERSJA LARP
+
+{0} and ReShade both need bin\dxgi.dll, so only one of them can be installed. Uninstall ReShade on the ReShade page first.
+{0} i ReShade potrzebują pliku bin\dxgi.dll, więc tylko jedno z nich może być zainstalowane. Najpierw odinstaluj ReShade na stronie ReShade.
+
+{0} uses bin\dxgi.dll, the file ReShade needs, so ReShade can't go next to it. Uninstall {0} on the Mods page to use ReShade.
+{0} używa pliku bin\dxgi.dll, którego potrzebuje ReShade, więc ReShade nie może stanąć obok. Odinstaluj {0} na stronie Mody, aby używać ReShade.
+
+ReShade can't go in
+Nie można zainstalować ReShade
+
+Uninstall ReShade first
+Najpierw odinstaluj ReShade
+
+Widescreen
+Szeroki ekran
+
+Screen size
+Rozmiar ekranu
+
+Field of view
+Pole widzenia
+
+HUD width
+Szerokość HUD
+
+Auto (from Resolution)
+Auto (z rozdzielczości)
+
+From the CNF Ultrawide mod. It stretches the picture to 21:9 or 32:9 for an ultrawide monitor. Off starts the game at 16:9 and keeps the mod installed.
+Z moda CNF Ultrawide. Rozciąga obraz do 21:9 lub 32:9 na monitor ultrawide. Wyłączone uruchamia grę w 16:9 i zostawia mod zainstalowany.
+
+Auto widens Resolution, so 2560 × 1440 becomes 3440 × 1440 at 21:9. Pick your monitor's own size if it isn't one of those.
+Auto poszerza rozdzielczość, więc 2560 × 1440 staje się 3440 × 1440 przy 21:9. Wybierz rozmiar swojego monitora, jeśli nie ma go na liście.
+
+Below 1 moves the camera closer, above 1 moves it further away. At 32:9, try 0.85 or 0.9.
+Poniżej 1 przybliża kamerę, powyżej 1 ją oddala. Przy 32:9 spróbuj 0,85 lub 0,9.
+
+How far the minimap, money and hints spread out. Menus and the map stay 16:9 in the middle.
+Jak daleko rozsuwają się minimapa, pieniądze i podpowiedzi. Menu i mapa zostają w 16:9 na środku.
+
+All save files
+Wszystkie zapisy
+
+No save files match.
+Żaden zapis nie pasuje.
+
+No save files yet. Check again later.
+Nie ma jeszcze zapisów. Sprawdź później.
+
+Save list checked.
+Lista zapisów sprawdzona.
+
+Add to my saves
+Dodaj do moich zapisów
+
+Remove
+Usuń
+
+Remove {0}?
+Usunąć {0}?
+
+Mangrove takes its saves out and puts back the saves of yours that it replaced.
+Mangrove wyjmuje swoje zapisy i przywraca twoje, które zastąpił.
+
+{0} is removed, and your own saves are back.
+{0} usunięty, a twoje zapisy wróciły.
+
+Replace {0}?
+Zastąpić {0}?
+
+{0} and {1} use the same save slots, so only one of them can be in your saves. Mangrove takes out {1} first and puts your own saves back.
+{0} i {1} używają tych samych miejsc zapisu, więc tylko jeden z nich może być w twoich zapisach. Mangrove najpierw wyjmuje {1} i przywraca twoje zapisy.
+
+{0} is in your saves. Load it from the game's menu.
+{0} jest w twoich zapisach. Wczytaj go z menu gry.
+
+Add a save
+Dodaj zapis
+
+Each save goes into the game's save slots it uses. Mangrove backs up every save first, and Remove puts your own saves back.
+Każdy zapis trafia do miejsc zapisu gry, których używa. Mangrove najpierw robi kopię każdego zapisu, a Usuń przywraca twoje.
+
+Add…
+Dodaj…
+
+Esc keeps the old key.
+Esc zostawia poprzedni klawisz.
+
+larp-dilih reads this box when the game starts. Its README says what goes in it.
+larp-dilih odczytuje to pole przy starcie gry. Jego README mówi, co w nim wpisać.
+
+Open larp-dilih's README
+Otwórz README larp-dilih
+
+The disk has {0} free, and the backup needs about {1}.
+Na dysku jest {0} wolnego miejsca, a kopia zapasowa potrzebuje około {1}.

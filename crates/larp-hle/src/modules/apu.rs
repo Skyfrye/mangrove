@@ -223,7 +223,7 @@ pub(crate) fn threads_for(cpus: usize, per: usize, most: usize) -> usize {
 fn workers() -> &'static [Mutex<Sender<Job>>] {
     static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        let count = threads_for(std::thread::available_parallelism().map_or(4, |n| n.get()), 4, 4);
+        let count = threads_for(larp_gpu::cpus::logical(), 4, 4);
         (0..count)
             .filter_map(|i| {
                 let (tx, rx) = channel::<Job>();

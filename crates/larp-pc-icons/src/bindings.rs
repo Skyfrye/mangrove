@@ -11,6 +11,15 @@
 //! a vehicle) and `[Menu]` (the title's menus, map and loading screens). `Name =` with no key: none
 //! there.
 //!
+//! A key of a line may be a combo, `Shift+X` or `Ctrl+Alt+K` or `Ctrl+Mouse4` (modifiers Shift, Ctrl
+//! and Alt, `LShift`.. for one side, then the key), mixed with single keys: `DpadLeft = Left,
+//! Shift+X`. A combo fires when its last key goes down while its modifiers are held, and stays down
+//! until that key is let go (a modifier let go first changes nothing: no stuck button). While a combo
+//! is down its last key's single bindings in that context do nothing, so `X` and `Shift+X` can press
+//! different buttons; X pressed without Shift presses X's, whatever Shift does after. A modifier bound
+//! alone (`LS = Shift`) goes on working when it starts a combo. See [`Chord`], [`ChordState`].
+//! A combo's PC key icon is its last key, unless the line has a single key to show.
+//!
 //! The icons ([`crate::keys`]) draw each pad button as one key ([`LAYOUT`]): A Space, B Ctrl, X R,
 //! Y F, LB Tab, RB Q, LT the right mouse button and RT the left one, the stick clicks Shift and C,
 //! Menu Esc, View M, the d-pad the arrows, the left stick W/A/S/D and the right one the mouse. One
@@ -345,12 +354,236 @@ pub fn overlaps(a: u8, b: u8) -> bool {
     a == b || (family(a).is_some() && family(a) == family(b) && (a < 0x20 || b < 0x20))
 }
 
-/// One binding line read: its section (`None`: the shared lines), name and keys.
+/// Whether `v` is a modifier key (Shift, Ctrl or Alt, either side or not).
+pub fn is_modifier(v: u8) -> bool {
+    modifier_order(v).is_some()
+}
+
+/// A modifier's place in a combo's name: Ctrl, Alt, then Shift (`None`: not a modifier).
+fn modifier_order(v: u8) -> Option<u8> {
+    match v {
+        0x11 | 0xA2 | 0xA3 => Some(0),
+        0x12 | 0xA4 | 0xA5 => Some(1),
+        0x10 | 0xA0 | 0xA1 => Some(2),
+        _ => None,
+    }
+}
+
+/// A key combination: modifiers held, then a key pressed (`Shift+X`, `Ctrl+Alt+K`, `Ctrl+Mouse4`;
+/// `LShift` and `RShift` name one side, `Shift` either).
+///
+/// It fires when its last key (`key`) goes down while every modifier is held, and stays down until
+/// that key is let go, whatever happens to the modifiers meanwhile ([`ChordState`]). `key` may be
+/// a modifier itself (`Ctrl+Shift`: Shift pressed while Ctrl is held).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Chord {
+    /// In the order the name writes them (Ctrl, Alt, Shift).
+    pub mods: Vec<u8>,
+    pub key: u8,
+}
+
+impl Chord {
+    /// A combo of `mods` and `key`: at least one modifier, none twice (nor one that is `key`).
+    pub fn new(mods: &[u8], key: u8) -> Result<Chord, String> {
+        if mods.is_empty() {
+            return Err("a combo needs a modifier (Shift, Ctrl or Alt) before its key".into());
+        }
+        let mut sorted: Vec<u8> = Vec::new();
+        for &m in mods {
+            if !is_modifier(m) {
+                return Err(format!("{} is no modifier (Shift, Ctrl, Alt)", key_name(m)));
+            }
+            if sorted.iter().any(|o| overlaps(*o, m)) || overlaps(m, key) {
+                return Err(format!("{} is in the combo twice", key_name(m)));
+            }
+            sorted.push(m);
+        }
+        sorted.sort_by_key(|m| (modifier_order(*m), *m));
+        Ok(Chord { mods: sorted, key })
+    }
+
+    /// `Shift+X`: names of keys (any case) joined by `+`; the last one is the key, the others
+    /// modifiers.
+    pub fn parse(text: &str) -> Result<Chord, String> {
+        let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        let name = |p: &str| vk(p).ok_or_else(|| format!("{p} is no key"));
+        let (last, mods) = parts.split_last().ok_or_else(|| "no key".to_string())?;
+        if last.is_empty() || mods.iter().any(|m| m.is_empty()) {
+            return Err(format!("{}: a key is missing beside a +", text.trim()));
+        }
+        let key = name(last)?;
+        let mods = mods.iter().map(|m| name(m)).collect::<Result<Vec<_>, _>>()?;
+        Chord::new(&mods, key)
+    }
+
+    /// How a file writes it: `Ctrl+Alt+K`.
+    pub fn name(&self) -> String {
+        let mut out = String::new();
+        for m in &self.mods {
+            out += &key_name(*m);
+            out.push('+');
+        }
+        out + &key_name(self.key)
+    }
+
+    /// Whether every modifier is among `held` (the plain Shift, Ctrl and Alt read as either side).
+    pub fn mods_held(&self, held: &[u8]) -> bool {
+        self.mods.iter().all(|m| held.iter().any(|h| overlaps(*m, *h)))
+    }
+}
+
+/// One key of a binding line: a single key or a [`Chord`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Entry {
+    Key(u8),
+    Chord(Chord),
+}
+
+impl Entry {
+    /// `X` or `Shift+X` (a key name, or names joined by `+`).
+    pub fn parse(text: &str) -> Result<Entry, String> {
+        let t = text.trim();
+        if t.contains('+') {
+            return Chord::parse(t).map(Entry::Chord);
+        }
+        vk(t).map(Entry::Key).ok_or_else(|| format!("{t} is no key"))
+    }
+
+    /// The name a file writes.
+    pub fn name(&self) -> String {
+        match self {
+            Entry::Key(k) => key_name(*k),
+            Entry::Chord(c) => c.name(),
+        }
+    }
+
+    /// The key that fires it: a single key, or a combo's last key.
+    pub fn last_key(&self) -> u8 {
+        match self {
+            Entry::Key(k) => *k,
+            Entry::Chord(c) => c.key,
+        }
+    }
+
+    /// Whether pressing one of the two can press the other's binding as a pair of entries in one
+    /// context: the same key (sides of Shift, Ctrl and Alt alike), or the same combo. A combo and
+    /// its last key alone are no clash: the combo wins while its modifiers are held.
+    pub fn clashes(&self, other: &Entry) -> bool {
+        match (self, other) {
+            (Entry::Key(a), Entry::Key(b)) => overlaps(*a, *b),
+            (Entry::Chord(a), Entry::Chord(b)) => {
+                overlaps(a.key, b.key)
+                    && a.mods.len() == b.mods.len()
+                    && a.mods.iter().all(|m| b.mods.iter().any(|n| overlaps(*m, *n)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// An entry as a file writes it, from any spelling of it (`shift + x`: `Shift+X`); `None`: not a
+/// key or a combo.
+pub fn entry_name(text: &str) -> Option<String> {
+    Entry::parse(text).ok().map(|e| e.name())
+}
+
+/// Which combos are down: a combo is *latched* when its key goes down with its modifiers held (the
+/// most specific one, when several fit: `Ctrl+Shift+X` over `Shift+X`), and stays until its key
+/// is let go, whatever the modifiers do meanwhile. So a modifier let go first leaves the pad
+/// button down until the key follows (it never sticks), and a combo wins over its key's own
+/// binding for as long as it is latched ([`ChordState::blocks`]): that key's single bindings do
+/// nothing from the press to the release, though the modifiers go away. A key pressed with the
+/// modifiers not held presses its single bindings for as long as it is held; modifiers pressed
+/// after it make no combo of it. A modifier that is itself bound alone (Shift: run) goes on
+/// working as it is pressed and released, with or without a combo.
+#[derive(Clone, Debug, Default)]
+pub struct ChordState {
+    latched: Vec<Chord>,
+    /// The keys held at the last [`ChordState::step`].
+    prev: Vec<u8>,
+}
+
+impl ChordState {
+    /// A poll: `chords` are the combos of the context now, `held` the keys held now.
+    pub fn step(&mut self, chords: &[Chord], held: &[u8]) {
+        let down = |k: u8, set: &[u8]| set.iter().any(|h| overlaps(k, *h));
+        self.latched.retain(|c| chords.contains(c) && down(c.key, held));
+        let mut fresh: Vec<&Chord> = chords
+            .iter()
+            .filter(|c| {
+                !self.latched.contains(c)
+                    && down(c.key, held)
+                    && !down(c.key, &self.prev)
+                    && c.mods_held(held)
+                    && !self.latched.iter().any(|l| overlaps(l.key, c.key))
+            })
+            .collect();
+        // One key, several combos: the one with the most modifiers.
+        let best = |key: u8, f: &[&Chord]| f.iter().filter(|c| overlaps(c.key, key)).map(|c| c.mods.len()).max();
+        let keep: Vec<Chord> = fresh
+            .iter()
+            .filter(|c| best(c.key, &fresh) == Some(c.mods.len()))
+            .map(|c| (*c).clone())
+            .collect();
+        fresh.clear();
+        self.latched.extend(keep);
+        self.prev = held.to_vec();
+    }
+
+    /// The combos [`ChordState::step`] would have latched, without taking the step.
+    pub fn peek(&self, chords: &[Chord], held: &[u8]) -> Vec<Chord> {
+        let mut next = self.clone();
+        next.step(chords, held);
+        next.latched
+    }
+
+    /// Whether `chord` is down.
+    pub fn active(&self, chord: &Chord) -> bool {
+        self.latched.contains(chord)
+    }
+
+    /// The combos down.
+    pub fn latched(&self) -> &[Chord] {
+        &self.latched
+    }
+
+    /// Whether a combo that is down has `key` as its last key: its single bindings are off.
+    pub fn blocks(&self, key: u8) -> bool {
+        self.latched.iter().any(|c| overlaps(c.key, key))
+    }
+
+    /// The state as it carries into a context with the combos `chords`: those of the combos down
+    /// that it has go on, the others are gone.
+    pub fn carried(&self, chords: &[Chord]) -> ChordState {
+        ChordState {
+            latched: self.latched.iter().filter(|c| chords.contains(c)).cloned().collect(),
+            prev: self.prev.clone(),
+        }
+    }
+
+    /// Forgets the combos down and the keys held (a reload of the bindings).
+    pub fn clear(&mut self) {
+        *self = ChordState::default();
+    }
+}
+
+/// One binding line read: its section (`None`: the shared lines), name and keys (singles and
+/// combos, in the order written).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub section: Option<Context>,
     pub name: &'static str,
-    pub keys: Vec<u8>,
+    pub entries: Vec<Entry>,
+}
+
+impl Line {
+    /// The single keys of the line.
+    pub fn keys(&self) -> impl Iterator<Item = u8> + '_ {
+        self.entries.iter().filter_map(|e| match e {
+            Entry::Key(k) => Some(*k),
+            Entry::Chord(_) => None,
+        })
+    }
 }
 
 /// A bindings file read: its settings and binding lines.
@@ -378,38 +611,65 @@ impl Bindings {
             .unwrap_or_default()
     }
 
-    /// The keys of `name` in `ctx`: those of the first section on its [`Context::chain`] that has
-    /// a line of that name (all its lines of that name), else none. `Sprint` has none off foot.
-    pub fn keys(&self, ctx: Context, name: &str) -> Vec<u8> {
+    /// The entries (single keys and combos) of `name` in `ctx`: those of the first section on its
+    /// [`Context::chain`] that has a line of that name (all its lines of that name), else none.
+    /// `Sprint` has none off foot.
+    pub fn entries(&self, ctx: Context, name: &str) -> Vec<Entry> {
         if name.eq_ignore_ascii_case("Sprint") && !ctx.on_foot() {
             return Vec::new();
         }
         for level in ctx.chain() {
             let mut found = false;
-            let mut keys = Vec::new();
+            let mut entries = Vec::new();
             for l in self
                 .lines
                 .iter()
                 .filter(|l| l.section == level && l.name.eq_ignore_ascii_case(name))
             {
                 found = true;
-                for k in &l.keys {
-                    if !keys.contains(k) {
-                        keys.push(*k);
+                for e in &l.entries {
+                    if !entries.contains(e) {
+                        entries.push(e.clone());
                     }
                 }
             }
             if found {
-                return keys;
+                return entries;
             }
         }
         if ADDED_LATER.iter().any(|n| n.eq_ignore_ascii_case(name))
             && !self.lines.iter().any(|l| l.name.eq_ignore_ascii_case(name))
         {
-            let held = |k: u8| self.lines.iter().any(|l| l.keys.iter().any(|o| overlaps(*o, k)));
-            return defaults().keys(ctx, name).into_iter().filter(|k| !held(*k)).collect();
+            let held = |k: u8| self.lines.iter().any(|l| l.keys().any(|o| overlaps(o, k)));
+            return defaults()
+                .entries(ctx, name)
+                .into_iter()
+                .filter(|e| !matches!(e, Entry::Key(k) if held(*k)))
+                .collect();
         }
         Vec::new()
+    }
+
+    /// The single keys of `name` in `ctx` ([`Bindings::entries`] without the combos).
+    pub fn keys(&self, ctx: Context, name: &str) -> Vec<u8> {
+        self.entries(ctx, name)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Key(k) => Some(k),
+                Entry::Chord(_) => None,
+            })
+            .collect()
+    }
+
+    /// The combos of `name` in `ctx`.
+    pub fn chords(&self, ctx: Context, name: &str) -> Vec<Chord> {
+        self.entries(ctx, name)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Chord(c) => Some(c),
+                Entry::Key(_) => None,
+            })
+            .collect()
     }
 
     /// Every binding name with its keys in `ctx`.
@@ -464,16 +724,16 @@ pub fn read(text: &str) -> Result<Bindings, String> {
             continue;
         }
         let n = name(left).ok_or_else(|| err("no such button, stick way or setting"))?;
-        let keys = right
+        let entries = right
             .split(',')
             .map(str::trim)
             .filter(|k| !k.is_empty())
-            .map(|k| vk(k).ok_or_else(|| err(&format!("{k} is no key"))))
+            .map(|k| Entry::parse(k).map_err(|e| err(&e)))
             .collect::<Result<Vec<_>, _>>()?;
         b.lines.push(Line {
             section,
             name: n,
-            keys,
+            entries,
         });
     }
     Ok(b)
@@ -488,6 +748,123 @@ fn defaults() -> &'static Bindings {
 /// The defaults: GTA V's PC keys on the title's Default control scheme. Written beside the game
 /// for the player at the first start (the launcher), and made the icons' way by [`with_icon_keys`].
 pub const DEFAULTS: &str = "\
+# larp's mouse and keyboard: GTA V's PC keys on the game's Default control scheme
+# (Settings > Control Scheme > Default). One line per pad button or stick direction:
+# `Name = key, key`. Keys: A-Z, 0-9, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace,
+# Up, Down, Left, Right, PageUp, PageDown, Home, End, Insert, Delete, CapsLock, Num0-Num9,
+# F1-F12, Period, Comma, Minus, Equals, LShift/RShift/LCtrl/RCtrl/LAlt/RAlt, Mouse1 (left
+# button) to Mouse5, WheelUp and WheelDown (one short press per notch), or a Windows virtual
+# key code such as 0xA2. `Name =` with no key: nothing.
+#
+# The lines above the first [section] hold everywhere. A section changes the lines it names:
+# [OnFoot] on foot, [Aiming] on foot with the aim held (else as on foot), [Vehicle] in any
+# seat of a car, bike or boat, [Aircraft] at the controls of a plane or helicopter (else as in
+# a vehicle), [Menu] on the game's menus, map, pause and loading screens.
+#
+# The mouse: NativeAim = 1 aims 1:1 through the game's own camera (AimSensitivity: radians per
+# mouse count, 0.00005 to 0.05; InvertY = 1 swaps up and down); NativeAim = 0 moves the right
+# stick, Sensitivity being its deflection per cursor pixel over 8 ms. MenuMouse = 1 shows the
+# cursor on the game's menus and map: hover selects, left click selects, right click goes
+# back, the wheel scrolls; on the map drag pans, the wheel zooms, a click sets a waypoint.
+# VehicleCamera: auto (GTA V's PC way: the driving camera stays where the mouse put it for
+# 1.5 s, then centres behind), on (the game's own centring) or off (it never centres).
+# Getting into a vehicle (a carjack, a break-in at a locked door, its hotwire): without a
+# controller the hotwire turns the right stick by itself, and the mouse looks around as
+# anywhere. EntryMouse is no longer used. StickDragRange: how far the mouse
+# moves (counts, 100 to 2000) from the stick's centre to its edge, there and for the
+# RightStickDrag / LeftStickDrag keys below.
+# ButtonPrompts: the button pictures the game shows: auto (keyboard keys without a controller,
+# the Xbox buttons with one), keyboard or controller. Mouse, keyboard and controller all work
+# whichever it is; a change shows at the next start.
+ButtonPrompts = auto
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+VehicleCamera = auto
+EntryMouse = off
+StickDragRange = 400
+# Run: hold Shift while moving. The game runs on the left stick's click, which SprintMode
+# presses: click (once as you start moving), hold (held in while moving).
+SprintMode = click
+
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+RT = Mouse1            # shoot
+LT = Mouse2            # aim / interact
+A = Space, Enter       # jump / climb (Enter: the phone's select and prompts)
+B = Ctrl, Backspace    # crouch, hold: rest (Backspace: the phone's back)
+X = R                  # melee
+Y = F, E               # interact: enter a vehicle, pick up, talk
+LB = Tab               # holster, hold: loadout
+RB = Q                 # cover, hold: quick throw
+LS = Shift             # (on foot: run, as Sprint below)
+RS = C                 # look behind (hold)
+Menu = Esc, P          # pause
+View = M               # map
+DpadUp = Up            # cellphone, hold: its app
+DpadDown = Down, Z     # objective / minimap, hold: quick navigation
+DpadLeft = Left        # radio, hold: radio menu
+DpadRight = Right      # detonate explosives, hold: partner menu
+# The right stick from keys, for puzzles without a mouse (a diagonal is the stick's rim).
+LookLeft = J
+LookRight = L
+LookUp = I
+LookDown = K
+# Stick puzzles (a lock to pick, a slim jim, wires to hotwire, a reel): hold one and move the
+# mouse; the stick stays where the mouse leaves it (circle it to turn the stick round), the
+# camera holds, and letting go centres the stick.
+RightStickDrag = Mouse5
+LeftStickDrag = Mouse4
+
+[OnFoot]
+LS =
+Sprint = Shift
+FirstPerson = V        # first / third person (GTA V's next camera key; larp's, no pad button)
+
+[Aiming]
+DpadUp = Up, WheelUp       # zoom the scope in
+DpadDown = Down, WheelDown # zoom the scope out
+DpadLeft = Left, X, Mouse3 # switch shoulder (the game's D-pad Left while aiming)
+
+[Vehicle]
+# GTA V's driving: W and S are gas and brake / reverse, A and D steer, Space is the handbrake,
+# the mouse looks around.
+# MoveUp / MoveDown: the left stick's up and down, which a forklift's forks and a tow truck's
+# arm read (GTA V's Num8 / Num5; PageUp / PageDown without a number pad). Not W and S:
+# driving forward would raise the forks.
+MoveUp = Num8, PageUp
+MoveDown = Num5, PageDown
+RT = W                 # accelerate
+LT = S                 # brake / reverse
+RB = Q, Mouse1         # shoot (the left button: GTA V's drive-by)
+Y = F                  # exit the vehicle
+LS = Shift, E          # horn / nitrous (E: GTA V's horn)
+B = Ctrl, Backspace, H, X  # headlights (H), hold: duck (X)
+
+[Aircraft]
+# GTA V's flying: W and S throttle, A and D yaw, the number pad pitches and rolls.
+MoveUp = Num8          # nose down
+MoveDown = Num5        # nose up
+MoveLeft = Num4        # roll left
+MoveRight = Num6       # roll right
+X = R, A               # yaw left
+B = Ctrl, Backspace, D # yaw right
+LS = Shift, G          # undercarriage (G: GTA V's landing gear)
+
+[Menu]
+# Enter selects, Esc and Backspace go back, P pauses and resumes, the mouse points.
+B = Ctrl, Backspace, Esc
+Menu = P
+";
+
+/// [`DEFAULTS`] before the shoulder switch keys in [Aiming] (X and Mouse3 beside Left, 12-11):
+/// a file that is still this one is the player's stock file and takes the new defaults
+/// ([`upgrade_stock`]).
+const DEFAULTS_BEFORE_SHOULDER: &str = "\
 # larp's mouse and keyboard: GTA V's PC keys on the game's Default control scheme
 # (Settings > Control Scheme > Default). One line per pad button or stick direction:
 # `Name = key, key`. Keys: A-Z, 0-9, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace,
@@ -836,7 +1213,13 @@ impl Layout {
             if run && button != "LS" {
                 keys.extend(b.keys(Context::OnFoot, "Sprint"));
             }
-            let named: Vec<&'static str> = keys.into_iter().filter_map(static_key_name).collect();
+            let mut named: Vec<&'static str> = keys.into_iter().filter_map(static_key_name).collect();
+            // A combo's icon is its last key, when the line has no single key to show.
+            let mut chords = b.chords(Context::OnFoot, button);
+            if run {
+                chords.extend(b.chords(Context::OnFoot, "Sprint"));
+            }
+            named.extend(chords.iter().filter_map(|c| static_key_name(c.key)));
             let free = |k: &&str| {
                 let v = vk(k).unwrap_or(0);
                 !out.iter().any(|(_, o)| vk(o).is_some_and(|w| overlaps(v, w)))
@@ -950,6 +1333,7 @@ pub const ACTIONS: &[Action] = &[
     act(Context::OnFoot, "DpadRight", "Detonate explosives (hold: partner menu)"),
     act(Context::Aiming, "DpadUp", "Zoom scope in"),
     act(Context::Aiming, "DpadDown", "Zoom scope out"),
+    act(Context::Aiming, "DpadLeft", "Switch shoulder"),
     act(Context::Vehicle, "RT", "Accelerate"),
     act(Context::Vehicle, "LT", "Brake / reverse"),
     act(Context::Vehicle, "MoveLeft", "Steer left"),
@@ -1016,9 +1400,9 @@ pub fn actions_in(file: &str) -> Result<Vec<ActionKeys>, String> {
     let defaults = read(DEFAULTS).map_err(|e| format!("larp's defaults: {e}"))?;
     let file = read(file)?;
     let names = |b: &Bindings, a: &Action| -> Vec<String> {
-        b.keys(a.context, a.name)
-            .into_iter()
-            .map(key_name)
+        b.entries(a.context, a.name)
+            .iter()
+            .map(Entry::name)
             .collect()
     };
     Ok(ACTIONS
@@ -1371,7 +1755,7 @@ pub fn set_setting(text: &str, name: &str, value: &str) -> String {
 /// defaults before the first-person key (V and M both the map). A file whose bindings are exactly
 /// one of them was never made the player's. The last: the defaults before the stick puzzles'
 /// keys (the look keys, the stick drags).
-const FORMER_STOCK: [&str; 5] = [
+const FORMER_STOCK: [&str; 6] = [
     "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nSprint = Shift\nRT = Mouse1\n\
      LT = Mouse2\nA = Enter\nB = R, Backspace\nX = Space\nY = F\nLB = Tab\nRB = Q\nLS = Ctrl\n\
      RS = Mouse3\nMenu = Esc\nView = V\nDpadUp = Up\nDpadDown = Down\nDpadLeft = Left\n\
@@ -1400,14 +1784,15 @@ const FORMER_STOCK: [&str; 5] = [
      B = Ctrl, Backspace, D\nLS = Shift, G\n\
      [Menu]\nB = Ctrl, Backspace, Esc\nMenu = P\n",
     DEFAULTS_BEFORE_FORKS,
+    DEFAULTS_BEFORE_SHOULDER,
 ];
 
 /// The bindings of a file as a set: (section, name, keys in order), each line once.
-fn binding_set(b: &Bindings) -> Vec<(Option<Context>, &'static str, Vec<u8>)> {
+fn binding_set(b: &Bindings) -> Vec<(Option<Context>, &'static str, Vec<Entry>)> {
     let mut v: Vec<_> = b
         .lines
         .iter()
-        .map(|l| (l.section, l.name, l.keys.clone()))
+        .map(|l| (l.section, l.name, l.entries.clone()))
         .collect();
     v.sort();
     v.dedup();
@@ -1528,7 +1913,10 @@ pub fn with_layout_keys(user: Option<&str>, source: &str, path: Option<&str>, la
                 matches!(l, Edit::Binding { section: s, name, keys, .. }
                     if *s == section
                         && names.iter().any(|n| n.eq_ignore_ascii_case(name))
-                        && keys.iter().any(|k| vk(k) == want))
+                        && keys.iter().any(|k| {
+                            vk(k) == want
+                                || matches!(Entry::parse(k), Ok(Entry::Chord(c)) if Some(c.key) == want)
+                        }))
             })
         };
         let overrides = |lines: &[Edit], section: Option<Context>, n: &str| {
@@ -1616,9 +2004,11 @@ pub fn mismatches_with(text: &str, layout: &Layout) -> Vec<String> {
                 continue;
             }
             let Some(want) = vk(key) else { continue };
-            let mut on = b.keys(c, button).iter().any(|k| *k == want);
+            let mut on = b.keys(c, button).iter().any(|k| *k == want)
+                || b.chords(c, button).iter().any(|ch| ch.key == want);
             if c.on_foot() && mode.button() == button {
-                on |= b.keys(c, "Sprint").contains(&want);
+                on |= b.keys(c, "Sprint").contains(&want)
+                    || b.chords(c, "Sprint").iter().any(|ch| ch.key == want);
             }
             if !on {
                 note(format!("{key} is not {button} (its icon shows {key})"), c);
@@ -1798,6 +2188,8 @@ DpadRight = Right
         assert_eq!(names(&up.keys(Context::OnFoot, "FirstPerson")), ["V"]);
         let mut was = read(FORMER_STOCK[2]).unwrap();
         let mut now = read(DEFAULTS).unwrap();
+        // The shoulder keys came later (DEFAULTS_BEFORE_SHOULDER).
+        now.lines.retain(|l| !(l.section == Some(Context::Aiming) && l.name == "DpadLeft"));
         was.lines.retain(|l| l.name != "View");
         now.lines.retain(|l| {
             l.name != "View"
@@ -1815,6 +2207,8 @@ DpadRight = Right
         assert_eq!(names(&up.keys(Context::Vehicle, "RightStickDrag")), ["Mouse5"]);
         let was = read(FORMER_STOCK[3]).unwrap();
         let mut now = read(DEFAULTS).unwrap();
+        // The shoulder keys came later (DEFAULTS_BEFORE_SHOULDER).
+        now.lines.retain(|l| !(l.section == Some(Context::Aiming) && l.name == "DpadLeft"));
         now.lines.retain(|l| !ADDED_LATER.contains(&l.name));
         let forks = |b: &mut Bindings| {
             b.lines.retain(|l| !(l.section == Some(Context::Vehicle) && l.name.starts_with("Move")))
@@ -1837,6 +2231,20 @@ DpadRight = Right
         let made = with_icon_keys(Some(LARP), "bindings.ini", None);
         assert_eq!(made.changes.len(), 1, "{:?}", made.changes);
         assert!(mismatches(&made.text).is_empty(), "{:?}", mismatches(&made.text));
+    }
+
+    #[test]
+    fn shoulder_switch_keys() {
+        // Aiming, the game's D-pad Left switches the camera's shoulder: X and the middle button
+        // beside the arrow, which stays first (its icon).
+        let d = read(DEFAULTS).unwrap();
+        assert_eq!(names(&d.keys(Context::Aiming, "DpadLeft")), ["Left", "X", "Mouse3"]);
+        assert_eq!(names(&d.keys(Context::OnFoot, "DpadLeft")), ["Left"]);
+        assert!(mismatches(DEFAULTS).is_empty(), "{:?}", mismatches(DEFAULTS));
+        // A stock file from before takes them, keeping the player's settings.
+        let up = read(&upgrade_stock(&DEFAULTS_BEFORE_SHOULDER.replace("Sensitivity = 0.135", "Sensitivity = 0.2")).unwrap()).unwrap();
+        assert_eq!(names(&up.keys(Context::Aiming, "DpadLeft")), ["Left", "X", "Mouse3"]);
+        assert_eq!(up.setting("Sensitivity"), Some("0.2"));
     }
 
     #[test]
@@ -1966,7 +2374,7 @@ DpadRight = Right
         let mut keys: Vec<String> = b
             .lines
             .iter()
-            .flat_map(|l| l.keys.iter().copied())
+            .flat_map(|l| l.keys())
             .filter(|k| !is_mouse_button(*k) && !matches!(k, 0x0E | 0x0F | 0x21 | 0x22 | 0x60..=0x6F))
             .map(key_name)
             .collect();
@@ -2063,5 +2471,225 @@ DpadRight = Right
                 assert!(read(&text).is_ok(), "{text}");
             }
         }
+    }
+
+    fn ch(t: &str) -> Chord {
+        Chord::parse(t).unwrap()
+    }
+
+    fn keyvk(n: &str) -> u8 {
+        vk(n).unwrap()
+    }
+
+    #[test]
+    fn combos_parse_and_name_themselves() {
+        assert_eq!(ch("shift+x").name(), "Shift+X");
+        assert_eq!(ch("Shift + Ctrl + k").name(), "Ctrl+Shift+K", "Ctrl, Alt, Shift in that order");
+        assert_eq!(ch("Alt+Ctrl+K").name(), "Ctrl+Alt+K");
+        assert_eq!(ch("Ctrl+Mouse4").key, 5);
+        assert_eq!(ch("LShift+Space").mods, vec![0xA0]);
+        assert_eq!(ch("Ctrl+Shift").key, 0x10, "a modifier may be the last key");
+        for bad in ["X+Shift", "Shift+", "+X", "Shift+Shift+X", "Shift+LShift", "Shift+Nope", "Ctrl+Ctrl", "A+B"] {
+            assert!(Chord::parse(bad).is_err(), "{bad}");
+            assert!(read(&format!("A = {bad}")).is_err(), "{bad}");
+        }
+        assert!(Chord::parse("Shift+Wheelup").is_ok());
+        assert_eq!(entry_name("shift+x").as_deref(), Some("Shift+X"));
+        assert_eq!(entry_name("caps").as_deref(), Some("CapsLock"));
+        assert_eq!(entry_name("Shift+"), None);
+    }
+
+    #[test]
+    fn a_line_mixes_single_keys_and_combos() {
+        let b = read("DpadLeft = Left, Shift+X, Mouse3\n[Vehicle]\nA = Ctrl+Space\n").unwrap();
+        let l = &b.lines[0];
+        assert_eq!(l.entries.len(), 3);
+        assert_eq!(b.keys(Context::OnFoot, "DpadLeft"), vec![0x25, 5 - 1 + 0]);
+        assert_eq!(b.chords(Context::OnFoot, "DpadLeft"), vec![ch("Shift+X")]);
+        let names: Vec<String> = b.entries(Context::OnFoot, "DpadLeft").iter().map(Entry::name).collect();
+        assert_eq!(names, ["Left", "Shift+X", "Mouse3"], "the order written");
+        // A section's line overrides the shared one wholly, combos too; a chords-only line
+        // still overrides (it says there is no single key there).
+        assert!(b.entries(Context::Vehicle, "DpadLeft").len() == 3, "no Vehicle line: the shared one");
+        assert_eq!(b.entries(Context::Vehicle, "A"), vec![Entry::Chord(ch("Ctrl+Space"))]);
+        assert!(b.keys(Context::Vehicle, "A").is_empty());
+        assert_eq!(b.entries(Context::Aircraft, "A"), b.entries(Context::Vehicle, "A"), "Aircraft inherits Vehicle");
+    }
+
+    #[test]
+    fn the_old_format_reads_the_same() {
+        let b = read(DEFAULTS).unwrap();
+        assert!(b.lines.iter().all(|l| l.entries.iter().all(|e| matches!(e, Entry::Key(_)))));
+        assert_eq!(b.keys(Context::OnFoot, "A"), vec![keyvk("Space"), keyvk("Enter")]);
+        assert!(mismatches(DEFAULTS).is_empty(), "{:?}", mismatches(DEFAULTS));
+        let acts = actions_in(DEFAULTS).unwrap();
+        let a = acts.iter().find(|a| a.id == "OnFoot.A").unwrap();
+        assert_eq!(a.current, ["Space", "Enter"]);
+        assert_eq!(a.defaults, a.current);
+    }
+
+    #[test]
+    fn combos_round_trip_through_the_writer_and_keep_everything_else() {
+        let text = "# my keys\nSensitivity = 0.2   # fast\n\nA = Space   # jump\nUnknownThing = 1\n[Aiming]\n# aim\nDpadLeft = Left\n";
+        let new = set_keys(text, Some(Context::Aiming), "DpadLeft", &["Left".into(), entry_name("shift+x").unwrap()]);
+        assert!(new.contains("DpadLeft = Left, Shift+X"));
+        for keep in ["# my keys", "Sensitivity = 0.2   # fast", "A = Space   # jump", "UnknownThing = 1", "# aim"] {
+            assert!(new.contains(keep), "{keep}");
+        }
+        // UnknownThing is no name larp knows: the reader refuses that file, as before.
+        assert!(read(&new).is_err());
+        let ok = new.replace("UnknownThing = 1\n", "");
+        let b = read(&ok).unwrap();
+        assert_eq!(b.chords(Context::Aiming, "DpadLeft"), vec![ch("Shift+X")]);
+        // Written again from what was read: the same text.
+        let acts = actions_in(&ok).unwrap();
+        let a = acts.iter().find(|a| a.id == "Aiming.DpadLeft").unwrap();
+        assert_eq!(a.current, ["Left", "Shift+X"]);
+        let again = set_keys(&ok, Some(Context::Aiming), "DpadLeft", &a.current);
+        assert_eq!(again, ok.replace("DpadLeft = Left, Shift+X", "DpadLeft = Left, Shift+X"));
+        // A line with a comment keeps it as its keys change to a combo.
+        let c = set_keys("A = Space   # jump\n", None, "A", &["Ctrl+Space".into()]);
+        assert_eq!(c, "A = Ctrl+Space   # jump\n");
+    }
+
+    fn held(names: &[&str]) -> Vec<u8> {
+        names.iter().map(|n| keyvk(n)).collect()
+    }
+
+    /// Steps `state` through polls, each a list of key names held, with `chords` as the table.
+    fn run(state: &mut ChordState, chords: &[Chord], polls: &[&[&str]]) {
+        for p in polls {
+            state.step(chords, &held(p));
+        }
+    }
+
+    #[test]
+    fn a_combo_fires_when_its_key_goes_down_with_the_modifiers_held() {
+        let c = [ch("Shift+X")];
+        let mut s = ChordState::default();
+        run(&mut s, &c, &[&[], &["Shift"]]);
+        assert!(!s.active(&c[0]), "the modifier alone");
+        run(&mut s, &c, &[&["Shift", "X"]]);
+        assert!(s.active(&c[0]));
+        run(&mut s, &c, &[&["Shift", "X"], &["X"]]);
+        assert!(s.active(&c[0]), "the modifier let go first: still down");
+        run(&mut s, &c, &[&[]]);
+        assert!(!s.active(&c[0]) && !s.blocks(keyvk("X")), "the key let go: nothing stuck");
+        // The key first, the modifier after it: no combo.
+        run(&mut s, &c, &[&["X"], &["X", "Shift"]]);
+        assert!(!s.active(&c[0]) && !s.blocks(keyvk("X")));
+        // Sides: LShift's combo wants the left one; Shift's takes either.
+        let l = [ch("LShift+X")];
+        let mut s = ChordState::default();
+        run(&mut s, &l, &[&["RShift"], &["RShift", "X"]]);
+        assert!(!s.active(&l[0]));
+        run(&mut s, &l, &[&[], &["LShift"], &["LShift", "X"]]);
+        assert!(s.active(&l[0]));
+        let mut s = ChordState::default();
+        run(&mut s, &c, &[&[], &["RShift", "X"]]);
+        assert!(s.active(&c[0]));
+        // The plain modifier held (as the game polls it) serves for either side.
+        let mut s = ChordState::default();
+        run(&mut s, &l, &[&[], &[ "Shift", "X"]]);
+        assert!(s.active(&l[0]));
+    }
+
+    #[test]
+    fn a_combo_wins_over_its_keys_single_binding_while_down_and_until_the_key_is_let_go() {
+        let c = [ch("Shift+X")];
+        let x = keyvk("X");
+        let mut s = ChordState::default();
+        run(&mut s, &c, &[&[], &["Shift", "X"]]);
+        assert!(s.blocks(x), "X alone does nothing while Shift+X is down");
+        run(&mut s, &c, &[&["X"]]);
+        assert!(s.blocks(x), "Shift let go: still the combo's, not X's");
+        run(&mut s, &c, &[&["X", "Shift"]]);
+        assert!(s.blocks(x), "Shift pressed again: nothing new");
+        run(&mut s, &c, &[&[]]);
+        assert!(!s.blocks(x));
+        // Without the modifiers the single works, and Shift pressed later does not take it away.
+        run(&mut s, &c, &[&["X"], &["X", "Shift"], &["X"]]);
+        assert!(!s.blocks(x));
+        // A combo of another key does not block X.
+        let other = [ch("Shift+Y")];
+        let mut s = ChordState::default();
+        run(&mut s, &other, &[&[], &["Shift", "X"], &["Shift", "X", "Y"]]);
+        assert!(!s.blocks(x));
+        assert!(s.blocks(keyvk("Y")), "Y went down with Shift held");
+    }
+
+    #[test]
+    fn the_most_specific_combo_wins_and_a_pressed_key_does_not_fire_a_second_time() {
+        let c = [ch("Shift+X"), ch("Ctrl+Shift+X")];
+        let mut s = ChordState::default();
+        run(&mut s, &c, &[&[], &["Ctrl", "Shift", "X"]]);
+        assert!(s.active(&c[1]) && !s.active(&c[0]));
+        run(&mut s, &c, &[&["Ctrl", "Shift"]]);
+        assert!(!s.active(&c[1]), "the key let go");
+        run(&mut s, &c, &[&["Shift", "X"]]);
+        assert!(s.active(&c[0]) && !s.active(&c[1]));
+        // A combo is not latched again while held: a context change drops it and it is not
+        // brought back by the held key.
+        let mut s = ChordState::default();
+        run(&mut s, &c[..1], &[&[], &["Shift", "X"]]);
+        run(&mut s, &[], &[&["Shift", "X"]]);
+        assert!(!s.active(&c[0]));
+        run(&mut s, &c[..1], &[&["Shift", "X"]]);
+        assert!(!s.active(&c[0]), "no new key-down");
+    }
+
+    #[test]
+    fn a_modifier_bound_alone_still_works_beside_a_combo() {
+        // Shift = run (a single key) and Shift+X = a button: the run key's own press is the
+        // single's business (`Table` reads it as held while Shift is), the combo only adds.
+        let b = read("LS = Shift\nA = Shift+X\n").unwrap();
+        let shift = keyvk("Shift");
+        assert_eq!(b.keys(Context::OnFoot, "LS"), vec![shift]);
+        let chords = b.chords(Context::OnFoot, "A");
+        let mut s = ChordState::default();
+        run(&mut s, &chords, &[&[], &["Shift"], &["Shift", "X"]]);
+        assert!(s.active(&chords[0]));
+        assert!(!s.blocks(shift), "Shift is not the combo's last key: its own binding is not blocked");
+        // A combo whose last key is a modifier (Ctrl+Shift) does block that key's own.
+        let cs = [ch("Ctrl+Shift")];
+        let mut s = ChordState::default();
+        run(&mut s, &cs, &[&["Ctrl"], &["Ctrl", "Shift"]]);
+        assert!(s.active(&cs[0]) && s.blocks(shift));
+    }
+
+    #[test]
+    fn peek_looks_without_stepping() {
+        let c = [ch("Shift+X")];
+        let mut s = ChordState::default();
+        run(&mut s, &c, &[&[]]);
+        let p = s.peek(&c, &held(&["Shift", "X"]));
+        assert_eq!(p, vec![c[0].clone()]);
+        assert!(!s.active(&c[0]));
+    }
+
+    #[test]
+    fn clashes_are_the_same_key_or_the_same_combo() {
+        let e = |t: &str| Entry::parse(t).unwrap();
+        assert!(e("X").clashes(&e("x")));
+        assert!(e("Shift").clashes(&e("LShift")));
+        assert!(!e("LShift").clashes(&e("RShift")));
+        assert!(!e("X").clashes(&e("Shift+X")), "a combo and its key do not clash: the combo wins");
+        assert!(e("Shift+X").clashes(&e("LShift+X")));
+        assert!(!e("Shift+X").clashes(&e("Ctrl+X")));
+        assert!(!e("Shift+X").clashes(&e("Ctrl+Shift+X")));
+    }
+
+    #[test]
+    fn a_combos_icon_is_its_last_key_unless_the_line_has_a_single_key() {
+        let l = Layout::of(Some("A = Ctrl+U\nB = Mouse3, Shift+K\nX = Shift+L, G\n"));
+        assert_eq!(l.key("A"), Some("U"));
+        assert_eq!(l.key("B"), Some("Mouse3"), "the single key first");
+        assert_eq!(l.key("X"), Some("G"));
+        // The made file keeps the combo, and does not add its last key as a single beside it.
+        let made = with_icon_keys(Some("A = Ctrl+U\n"), "test", None);
+        assert!(made.text.contains("A = Ctrl+U\n"), "{}", made.text);
+        assert!(read(&made.text).unwrap().keys(Context::OnFoot, "A").is_empty());
+        assert!(mismatches(&made.text).is_empty(), "{:?}", mismatches(&made.text));
+        assert!(mismatches(DEFAULTS).is_empty());
     }
 }

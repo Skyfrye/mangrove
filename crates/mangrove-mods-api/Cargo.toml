@@ -1,0 +1,13 @@
+[package]
+name = "mangrove-mods-api"
+description = "The C-ABI table of Mangrove's mod switches, between the game's program and its Menyoo DX12 plugin (the trainer's Mods submenu)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

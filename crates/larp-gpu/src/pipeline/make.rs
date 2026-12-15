@@ -445,6 +445,10 @@ impl Pending {
     /// `super::blobs::pipeline`): `None` if it cannot be made.
     fn host_new(&self) -> Option<HostPipeline> {
         match &self.base {
+            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
+                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                None
+            }
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
@@ -493,8 +497,10 @@ impl Pending {
 
     /// Whether it is a compute pipeline kept once made, asked for or not: every compute
     /// ([`keep_all_computes`]), or with that off those the title dispatched in an earlier run.
+    /// None in the launcher's shader compile ([`prepare`]): no title dispatches there, every
+    /// compute is made only for its blob, as unasked graphics.
     fn keeps_compute(&self) -> bool {
-        self.computes() && (self.dispatched_compute || keep_all_computes())
+        self.computes() && !PREPARING.load(Ordering::Relaxed) && (self.dispatched_compute || keep_all_computes())
     }
 
     /// What kind of pipeline it is, for the slow pipelines' lines.
@@ -2012,21 +2018,40 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            // Feeds in a row with nothing but background pipelines queued ([`WHY_BACKGROUND`]).
+            let mut background_alone = 0u64;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let why = feed_reasons();
+                if at == 0 || why != WHY_BACKGROUND {
+                    background_alone = 0;
+                }
+                if at != 0 && why != 0 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
+                    FED_WHY.store(why, Ordering::Relaxed);
+                    FED_AT_MS.store(feed_clock_ms(), Ordering::Relaxed);
+                    if why & (WHY_WAIT | WHY_PHASES | WHY_ALWAYS) == 0 {
+                        FEEDS_QUEUE_ALONE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if why == WHY_BACKGROUND {
+                        FEEDS_BACKGROUND_ALONE.fetch_add(1, Ordering::Relaxed);
+                        background_alone += 1;
+                        BACKGROUND_ALONE_MOST.fetch_max(background_alone, Ordering::Relaxed);
+                        // 60 feeds: the watchdog's own 30 seconds.
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if background_alone == 60 && !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                queued = WAITING.load(Ordering::Relaxed),
+                                "title's watchdog: fed for 30 s with only background pipelines queued (none needed, no title thread waiting, not at a loading screen): while that lasts the watchdog cannot end a stalled run; said once, the counts are in each crash record and stall report"
+                            );
+                        }
+                    }
                     if !fed {
                         fed = true;
                         if feeds_always() {
@@ -2048,6 +2073,97 @@ fn feeder() {
 
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Why the watchdog is fed, as bits ([`feed_reasons`]): a title thread waits
+/// for a pipeline; the loading screen's wait; validation; pipelines the
+/// loading screen needs are queued; only background pipelines are queued.
+const WHY_WAIT: u32 = 1;
+const WHY_PHASES: u32 = 2;
+const WHY_ALWAYS: u32 = 4;
+const WHY_NEEDED: u32 = 8;
+const WHY_BACKGROUND: u32 = 16;
+
+/// The reasons of the last feed, and when ([`feed_clock_ms`]).
+static FED_WHY: AtomicU32 = AtomicU32::new(0);
+static FED_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Feeds with nothing but queued pipelines as their reason (no title thread
+/// in [`wait_for`], not at the loading screen's wait, no validation); of
+/// those, the ones with none needed; and the longest run of the latter.
+/// A queue that stands (the background workers held back in the world: one
+/// tester's runs ended with 28,672 and 76,502 queued and none being made)
+/// keeps the watchdog fed for as long, so a stall of the title in that time
+/// is not ended by it. Counted and said, not changed: the reason to feed on
+/// the queue is the start ([`feeder`]).
+static FEEDS_QUEUE_ALONE: AtomicU64 = AtomicU64::new(0);
+static FEEDS_BACKGROUND_ALONE: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_ALONE_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the first ask (a clock of this file's own).
+fn feed_clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Why the feeder feeds now (0: it does not).
+fn feed_reasons() -> u32 {
+    let mut why = 0;
+    if IN_WAIT.load(Ordering::Relaxed) != 0 {
+        why |= WHY_WAIT;
+    }
+    if AT_PHASES.load(Ordering::Relaxed) {
+        why |= WHY_PHASES;
+    }
+    if feeds_always() {
+        why |= WHY_ALWAYS;
+    }
+    if WAITING.load(Ordering::Relaxed) != 0 {
+        why |= if NEEDED.load(Ordering::Relaxed) != 0 { WHY_NEEDED } else { WHY_BACKGROUND };
+    }
+    why
+}
+
+/// [`feed_reasons`]' bits in words.
+fn feed_reasons_text(why: u32) -> String {
+    let names = [
+        (WHY_WAIT, "a title thread waits for a pipeline"),
+        (WHY_PHASES, "the loading screen's wait"),
+        (WHY_ALWAYS, "validation"),
+        (WHY_NEEDED, "needed pipelines are queued"),
+        (WHY_BACKGROUND, "only background pipelines are queued"),
+    ];
+    let said: Vec<&str> = names.iter().filter(|(bit, _)| why & bit != 0).map(|(_, name)| *name).collect();
+    if said.is_empty() { "nothing".to_owned() } else { said.join(", ") }
+}
+
+/// One line on the title's watchdog for a crash record or a stall report:
+/// how often it was fed and why, and what would feed it now. Empty when
+/// this build's heartbeat is not known. It takes no lock of the layer's
+/// (it runs on a faulting thread): atomic loads and the text.
+pub(crate) fn watchdog_note() -> String {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return String::new();
+    }
+    let feeds = FEEDS.load(Ordering::Relaxed);
+    let last = if feeds == 0 {
+        "never fed".to_owned()
+    } else {
+        format!(
+            "last fed {} ms ago ({})",
+            feed_clock_ms().saturating_sub(FED_AT_MS.load(Ordering::Relaxed)),
+            feed_reasons_text(FED_WHY.load(Ordering::Relaxed))
+        )
+    };
+    format!(
+        "title's watchdog: fed {feeds} times, {} of them with nothing but queued pipelines ({} with none needed, the longest such stretch {} s), {last}; now: {} queued ({} needed), {} title threads waiting for a pipeline, would feed for: {}",
+        FEEDS_QUEUE_ALONE.load(Ordering::Relaxed),
+        FEEDS_BACKGROUND_ALONE.load(Ordering::Relaxed),
+        BACKGROUND_ALONE_MOST.load(Ordering::Relaxed) / 2,
+        WAITING.load(Ordering::Relaxed),
+        NEEDED.load(Ordering::Relaxed),
+        IN_WAIT.load(Ordering::Relaxed),
+        feed_reasons_text(feed_reasons())
+    )
+}
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
 /// the title asks for once (as first made they did not):
@@ -2288,6 +2404,13 @@ fn queue(p: &Arc<Pending>) {
     if super::names::if_ready().is_some_and(|names| leave_out(p, names)) {
         return;
     }
+    // The launcher's count ([`count`]): counted once, not made.
+    if COUNTING.load(Ordering::Relaxed) {
+        if p.queue_state.swap(QUEUED, Ordering::Relaxed) == NOT_QUEUED {
+            TO_MAKE.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     start(p, QUEUED);
 }
 
@@ -2452,7 +2575,7 @@ fn variants_of_set(base: &Arc<Pending>) {
     if !new {
         return;
     }
-    let spawned = std::thread::Builder::new().name("larp-pipelines-variants".into()).spawn(move || {
+    let spawned = super::worker_builder().name("larp-pipelines-variants".into()).spawn(move || {
         let began = Instant::now();
         let all: Vec<Arc<Pending>> =
             SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default();
@@ -2492,7 +2615,6 @@ fn variants_of_set(base: &Arc<Pending>) {
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -2545,7 +2667,7 @@ fn listed() {
              LARP_KEEP_DRAWN_COMMIT_MB, 0: not looked at)"
         );
     }
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let spawned = super::worker_builder().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // The blobs' names of earlier runs first: the listed ones whose blob
         // is on disk are left out of the queue ([`leave_out`]); the workers
@@ -2631,6 +2753,117 @@ fn listed() {
 /// Whether [`listed`] is queueing the listed pipelines (the queue can stand
 /// empty for a moment while it does).
 static LISTING: AtomicBool = AtomicBool::new(false);
+
+/// [`listed`] once: at the title's first creation ([`created`]), or by the
+/// launcher's shader compile ([`prepare`], [`count`]).
+static LISTED: std::sync::Once = std::sync::Once::new();
+
+/// The launcher's shader compile (`prepare-shaders`, [`prepare`]): no title
+/// runs in this process. [`COUNTING`]: the listed ones are only counted
+/// ([`count`]), none is made.
+static PREPARING: AtomicBool = AtomicBool::new(false);
+static COUNTING: AtomicBool = AtomicBool::new(false);
+/// The listed pipelines [`count`] found to make (not left out).
+static TO_MAKE: AtomicU64 = AtomicU64::new(0);
+
+/// What [`prepare`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prepared {
+    /// Pipelines queued and made (compiled, created from a blob, or passed
+    /// over with their blob on disk), of those queued.
+    pub made: u64,
+    pub of: u64,
+    /// Compiled by the driver (no blob on disk, a damaged one, one refused).
+    pub compiled: u64,
+    /// Passed over: their blob was on disk under a name no start recorded.
+    pub passed_over: u64,
+    /// Left out: their blob is known on disk (the names of earlier starts).
+    pub left_out: u64,
+    /// The driver could not make them (the game cannot either).
+    pub failed: u64,
+    /// Blobs still in the writer's queue at the end (lost, made again).
+    pub not_written: u64,
+    /// Ended by `stop` before all were made.
+    pub stopped: bool,
+}
+
+/// No title runs: every pipeline is made only for its blob ([`for_blob_only`]:
+/// computes too, [`Pending::keeps_compute`]; none of the drawn list kept,
+/// [`KEEP_FULL`]), the workers at normal priority ([`AT_PHASES`]), and the
+/// host device made (the names' identity reads it, the workers' count too).
+fn begin_prepare() {
+    PREPARING.store(true, Ordering::Relaxed);
+    KEEP_FULL.store(true, Ordering::Relaxed);
+    AT_PHASES.store(true, Ordering::Relaxed);
+    let _ = crate::host::host();
+}
+
+/// The launcher's shader compile (`mangrove-game.exe prepare-shaders`): every
+/// pipeline the records of earlier runs name goes the way the game's start
+/// takes it ([`listed`]): queued unless its blob is known on disk
+/// ([`leave_out`]), then translated and made by the driver for its blob
+/// ([`Pending::make`]), which the writer puts on disk with its name for the
+/// next start. The game's workers ([`worker_count`]). `progress(made, of)`
+/// about four times a second; `stop()` true ends it early: the workers take
+/// no more, what is written stays (the next run goes on from there).
+pub fn prepare(stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(u64, u64)) -> Prepared {
+    begin_prepare();
+    LISTED.call_once(listed);
+    let mut stopped = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let made = FINISHED.load(Ordering::Relaxed);
+        let waiting = WAITING.load(Ordering::Relaxed);
+        progress(made, made + waiting);
+        if !LISTING.load(Ordering::Relaxed) && waiting == 0 {
+            break;
+        }
+        if stop() {
+            stopped = true;
+            break;
+        }
+    }
+    let made = FINISHED.load(Ordering::Relaxed);
+    let of = made + WAITING.load(Ordering::Relaxed);
+    if stopped {
+        // Those being made finish (a driver's compile is not given up).
+        stop_workers();
+        let began = Instant::now();
+        while BUSY.load(Ordering::Relaxed) > 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // Every blob made on disk before the end (which waits 15 s at most).
+    let began = Instant::now();
+    while super::blobs::writer_counts()[2] > 0 && began.elapsed() < Duration::from_secs(180) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let not_written = super::blobs::writer_counts()[2];
+    super::blobs::end();
+    super::blobs::save_created();
+    Prepared {
+        made,
+        of,
+        compiled: COMPILED.iter().map(|c| c.load(Ordering::Relaxed)).sum(),
+        passed_over: super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        left_out: super::names::LEFT_OUT.load(Ordering::Relaxed),
+        failed: FAILED.load(Ordering::Relaxed),
+        not_written,
+        stopped,
+    }
+}
+
+/// What [`prepare`] would make, nothing made: the listed pipelines that are
+/// not left out with their blob known on disk, and those left out.
+pub fn count() -> (u64, u64) {
+    COUNTING.store(true, Ordering::Relaxed);
+    begin_prepare();
+    LISTED.call_once(listed);
+    while LISTING.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (TO_MAKE.load(Ordering::Relaxed), super::names::LEFT_OUT.load(Ordering::Relaxed))
+}
 
 /// Whether the title stands in [`wait_until_all_made`]: its watchdog is
 /// fed meanwhile ([`feeder`]) and the workers run at normal priority
@@ -2929,8 +3162,8 @@ fn mark_needed(p: &Pending) {
     }
 }
 
-/// `LARP_PIPELINE_WAIT_NEEDED=1` (with skipped draws on): the loading
-/// screen's wait ([`wait_until_all_made`]) lasts until the needed pipelines
+/// `LARP_PIPELINE_WAIT_NEEDED` (default on since 12-13, with skipped draws
+/// on; `=0` waits for all): the loading screen's wait ([`wait_until_all_made`]) lasts until the needed pipelines
 /// are made ([`NEEDED`]): asked pipelines, dispatched compute, drawn list
 /// (including built-in seed), and `LARP_PIPELINE_LIKELY` (`lasting`); the
 /// rest compile once the world is up.
@@ -2945,22 +3178,110 @@ fn mark_needed(p: &Pending) {
 /// minutes later, four workers busy all the while and each mesh pipeline
 /// 3-8 s to make, and a shootout ran at 50-55 ms a frame with the card
 /// 49-91 % busy.
+///
+/// On again by default since 12-13, with the world's speculative fill off
+/// ([`parse_world_fill`]: `compute`), which was what cost those frames: the
+/// pipelines left are compiled only when the title first draws one. A first
+/// start after build 41's translator change entered the world at 68 s on an
+/// RTX 5080 (b41c) with a whole picture, where the wait for all held the
+/// loading screen past 20 minutes (b41w: 103k pipelines, "Preparing shaders
+/// 4%"); the user 12-13 of the fill in the world: "it impact performance and
+/// compile at a pace that will finish only after a year".
 fn waits_for_needed_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = skip_on() && needed_only_asked(std::env::var("LARP_PIPELINE_WAIT_NEEDED").ok().as_deref());
         tracing::info!(
             on,
-            "LARP_PIPELINE_WAIT_NEEDED: the loading screen waits for needed pipelines only (default off: it waits for all; =1 for needed only)"
+            "LARP_PIPELINE_WAIT_NEEDED: the loading screen waits for needed pipelines only (default on; =0 waits for all)"
         );
         on
     })
 }
 
-/// Whether `LARP_PIPELINE_WAIT_NEEDED`'s value asks for the needed-only wait:
-/// `1` or `on`.
+/// Whether `LARP_PIPELINE_WAIT_NEEDED`'s value keeps the needed-only wait:
+/// unset or anything but `0`, `off`, `false`, `no`.
 fn needed_only_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+mod compile_throttle_tests {
+    use super::{COMMIT_LOW_BYTES, COMMIT_RESUME_BYTES, CRITICAL_BYTES, THROTTLED_WORKERS, active_workers, throttle_waits};
+    use super::{glass_override, glass_safe_device, skip_glass, workers_for};
+
+    /// vodka 5120b1b / 79a6612: under the low mark only the first two workers
+    /// compile, until the headroom is back over the resume mark.
+    #[test]
+    fn workers_compiling_by_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        // Plenty, or not known: all of them.
+        assert_eq!(active_workers(18, None, false), 18);
+        assert_eq!(active_workers(18, Some(10 * GIB), false), 18);
+        assert_eq!(active_workers(18, Some(COMMIT_LOW_BYTES), false), 18);
+        // Low: the first two.
+        assert_eq!(active_workers(18, Some(COMMIT_LOW_BYTES - 1), false), THROTTLED_WORKERS);
+        assert_eq!(active_workers(18, Some(CRITICAL_BYTES), false), 2);
+        // Critical (vodka ad61e45 `BulkLimit`): the first one only, until back over the low mark.
+        assert_eq!(active_workers(18, Some(CRITICAL_BYTES - 1), false), 1);
+        assert_eq!(active_workers(18, Some(0), false), 1);
+        assert_eq!(active_workers(18, Some(3 * GIB / 2), true), 1);
+        assert_eq!(active_workers(18, Some(COMMIT_LOW_BYTES), true), 2);
+        // Between the marks: as it was (hysteresis).
+        assert_eq!(active_workers(18, Some(5 * GIB / 2), false), 18);
+        assert_eq!(active_workers(18, Some(5 * GIB / 2), true), 2);
+        assert_eq!(active_workers(18, Some(COMMIT_RESUME_BYTES), true), 18);
+        // Fewer workers than are kept: none waits.
+        assert_eq!(active_workers(1, Some(0), false), 1);
+        assert_eq!(active_workers(2, Some(GIB + 1), true), 1);
+        // Which ones wait.
+        assert!(!throttle_waits(0, Some(0), true));
+        assert!(throttle_waits(1, Some(0), true));
+        assert!(!throttle_waits(1, Some(CRITICAL_BYTES), false));
+        assert!(throttle_waits(2, Some(0), false));
+    }
+
+    /// Workers: three quarters of the processors (2 to 24), at most eight on AMD (larp #208),
+    /// at most one per GiB of free RAM but never under two (vodka ad61e45, at 1 GiB).
+    #[test]
+    fn pipeline_workers_by_host_and_free_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(workers_for(32, false, None), 24);
+        assert_eq!(workers_for(32, true, None), 8);
+        assert_eq!(workers_for(16, false, Some(64 * GIB)), 12);
+        assert_eq!(workers_for(16, true, Some(64 * GIB)), 8);
+        // 9 GiB free: nine workers; 13 GiB on 16 processors: the twelve of three quarters.
+        assert_eq!(workers_for(32, false, Some(9 * GIB)), 9);
+        assert_eq!(workers_for(16, false, Some(13 * GIB)), 12);
+        // Almost nothing free: still two.
+        assert_eq!(workers_for(32, false, Some(GIB)), 2);
+        assert_eq!(workers_for(2, false, Some(0)), 2);
+    }
+
+    /// vodka ad61e45's tests: the glass prepass is made on known RX 6000/7000 cards, left out on
+    /// other AMD cards, and the switch only ever touches that shader on an AMD host.
+    #[test]
+    fn glass_prepass_defaults_to_known_radeon_rx_devices() {
+        for id in [0x73A5, 0x73BF, 0x73DF, 0x73FF, 0x743F, 0x744C, 0x747E, 0x7480] {
+            assert!(glass_safe_device(id), "{id:#06x}");
+        }
+        for id in [0x7550, 0x7551, 0x7590, 0x164E, 0x15BF, 0x0000] {
+            assert!(!glass_safe_device(id), "{id:#06x}");
+        }
+        let glass = "CAD3ECFDCDCF2A7D";
+        for value in [None, Some(""), Some("x")] {
+            let asked = glass_override(value);
+            assert!(skip_glass(glass, true, false, asked));
+            assert!(!skip_glass(glass, true, true, asked));
+        }
+        for safe in [false, true] {
+            let force_off = glass_override(Some(" 0 "));
+            assert!(skip_glass(glass, true, safe, force_off));
+            assert!(!skip_glass(glass, true, safe, glass_override(Some(" 1 "))));
+            assert!(!skip_glass(glass, false, safe, force_off));
+            assert!(!skip_glass("cad3ecfdcdcf2a7e", true, safe, force_off));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2968,11 +3289,12 @@ mod needed_only_tests {
     use super::needed_only_asked;
 
     #[test]
-    fn the_loading_screen_waits_for_all_unless_asked() {
-        assert!(!needed_only_asked(None));
+    fn the_loading_screen_waits_for_needed_only_unless_turned_off() {
+        assert!(needed_only_asked(None));
         assert!(!needed_only_asked(Some("0")));
         assert!(!needed_only_asked(Some("off")));
-        assert!(!needed_only_asked(Some("")));
+        assert!(!needed_only_asked(Some(" False ")));
+        assert!(needed_only_asked(Some("")));
         assert!(needed_only_asked(Some("1")));
         assert!(needed_only_asked(Some(" ON ")));
     }
@@ -3099,14 +3421,15 @@ fn depth_wait_on() -> bool {
 }
 
 /// What a frame's depth-only first asks in the world may wait in all, over the title's
-/// threads ([`wait_depth`]): `LARP_PIPELINE_DEPTH_WAIT_MS`, 1000 by default. One made from
-/// its blob takes a driver about a tenth of a second; past this its draws are skipped until
-/// made (a caster can then be missing from a cached shadow map for a while, not the frame
-/// held for seconds).
+/// threads ([`wait_depth`]): `LARP_PIPELINE_DEPTH_WAIT_MS`, 50 by default (1000 before
+/// 12-14: a VIrage flyover through areas never drawn held 14 frames 100-1042 ms each on
+/// mesh pipelines compiled there; the player felt them with G-Sync and chose shorter
+/// hitches). Past this its draws are skipped until made (a caster can then be missing from
+/// a cached shadow map for a while, not the frame held).
 fn depth_wait_budget() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| {
-        let ms = std::env::var("LARP_PIPELINE_DEPTH_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000);
+        let ms = std::env::var("LARP_PIPELINE_DEPTH_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
         tracing::info!(
             ms,
             "pipelines in the world: a depth-only draw waits for its pipeline in the frame of its first ask, up to \
@@ -3317,7 +3640,7 @@ fn probe() {
     if n == 0 {
         return;
     }
-    let spawned = std::thread::Builder::new().name("larp-pipelines-probe".into()).spawn(move || {
+    let spawned = super::worker_builder().name("larp-pipelines-probe".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs(20));
         // SAFETY: a plain call on our own thread.
         unsafe {
@@ -3520,7 +3843,7 @@ fn prewarm() {
         return;
     }
     let threads = prewarm_threads();
-    let spawned = std::thread::Builder::new().name("larp-pipelines-prewarm".into()).spawn(move || {
+    let spawned = super::worker_builder().name("larp-pipelines-prewarm".into()).spawn(move || {
         // The world's first draws first.
         std::thread::sleep(Duration::from_secs(5));
         let began = Instant::now();
@@ -3989,9 +4312,9 @@ fn background_open() -> bool {
 /// queue empty ([`next`]): it looks again in half a second at the latest.
 /// What background pipeline classes are drained once the world is up
 /// (`LARP_PIPELINE_WORLD_FILL`):
-/// - `all` / `1` (default): drain all background classes in the world (unchanged
-///   behaviour).
-/// - `compute`: drain undispatched compute pipelines (`C_COMPUTE_BG`) so compute
+/// - `all` / `1`: drain all background classes in the world (the default until
+///   12-13).
+/// - `compute` (default since 12-13): drain undispatched compute pipelines (`C_COMPUTE_BG`) so compute
 ///   dispatches don't stall, but stop speculative background compilation of the
 ///   ~81k never-drawn graphics/mesh permutations (`C_FIRST`..=`C_VARIANT`). Any
 ///   pipeline actually drawn in the world still jumps to `Queue::requested` and
@@ -4007,9 +4330,9 @@ enum WorldFill {
 
 fn parse_world_fill(value: Option<&str>) -> WorldFill {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("compute") => WorldFill::Compute,
+        Some("all" | "1" | "on" | "true") => WorldFill::All,
         Some("off" | "0" | "false" | "none") => WorldFill::Off,
-        _ => WorldFill::All,
+        _ => WorldFill::Compute,
     }
 }
 
@@ -4017,13 +4340,12 @@ fn world_fill() -> WorldFill {
     static MODE: OnceLock<WorldFill> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = parse_world_fill(std::env::var("LARP_PIPELINE_WORLD_FILL").ok().as_deref());
-        if mode != WorldFill::All {
-            tracing::info!(
-                ?mode,
-                "LARP_PIPELINE_WORLD_FILL: background pipeline compilation in the world \
-                 (default: all; =compute drains undispatched compute only, =off pauses all background fill)"
-            );
-        }
+        tracing::info!(
+            ?mode,
+            "LARP_PIPELINE_WORLD_FILL: background pipeline compilation in the world \
+             (default compute: undispatched compute only, a drawn pipeline is made when first drawn; \
+             =all every queued one, =off none)"
+        );
         mode
     })
 }
@@ -4223,9 +4545,221 @@ fn worker_count() -> usize {
         logical = logical.min(allowed.count_ones() as usize);
     }
     LOGICAL.store(logical, Ordering::Relaxed);
-    let workers = (logical * 3 / 4).clamp(2, 24);
-    tracing::info!(workers, logical_processors = logical, "host pipeline workers: started");
+    let amd = larp_shader::emit::host_is_amd();
+    let avail_phys = memory_status().map(|m| m.ullAvailPhys);
+    let workers = workers_for(logical, amd, avail_phys);
+    tracing::info!(
+        workers,
+        logical_processors = logical,
+        amd_cap = amd.then_some(AMD_WORKERS),
+        avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        "host pipeline workers: started (one per {} MiB of free RAM at most, at most {AMD_WORKERS} on AMD)",
+        PHYS_PER_WORKER >> 20
+    );
     workers
+}
+
+/// The most pipeline workers on an AMD host: its driver's compiler can crash with more than
+/// eight jobs in flight (larp #208). Port of vodka ad61e45 (Radeon support), GPL-3.0.
+const AMD_WORKERS: usize = 8;
+
+/// Free physical RAM each pipeline worker is sized for at the start: a translation and the
+/// driver's compile, with the title loading alongside ("8 workers on a 32 GiB PC still ran it
+/// out of physical RAM", vodka #244). Port of vodka ad61e45 `fit_to_free_ram`, GPL-3.0, at
+/// 1 GiB where vodka sizes 1.5: a 31 GiB PC starting the title with 12-14 GiB free got 7-9
+/// workers in place of its 12 (build 41's first walks), the cold fill slower by as much, and
+/// the commit-headroom throttle ([`THROTTLED_WORKERS`]) already holds the compiles back when
+/// memory runs short.
+const PHYS_PER_WORKER: u64 = 1 << 30;
+
+/// The pipeline workers for `logical` processors: three quarters of them, 2 to 24; at most
+/// [`AMD_WORKERS`] on an AMD host; and at most one per [`PHYS_PER_WORKER`] of `avail_phys`
+/// free physical RAM (never under [`THROTTLED_WORKERS`]; as counted when it is not known).
+fn workers_for(logical: usize, amd: bool, avail_phys: Option<u64>) -> usize {
+    let mut workers = (logical * 3 / 4).clamp(2, 24);
+    if amd {
+        workers = workers.min(AMD_WORKERS);
+    }
+    if let Some(avail) = avail_phys {
+        let cap = usize::try_from(avail / PHYS_PER_WORKER).unwrap_or(usize::MAX).max(THROTTLED_WORKERS);
+        workers = workers.min(cap);
+    }
+    workers
+}
+
+/// Windows' memory status (`GlobalMemoryStatusEx`).
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data; the length set as the call asks.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized, owned output.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+// Radeon glass prepass: port of vodka ad61e45 (from vodka-rdna 830c64b / 66a9a94), GPL-3.0.
+// The breakable-glass prepass `cad3ecfdcdcf2a7d` crashes amdxc64 on RX 9000, but leaving it
+// out can make car glass black or flickering on RX 6000/7000: it is left out on AMD cards
+// other than the known RX 6000/7000 ones. `LARP_AMD_GLASS_PREPASS=1` makes it, `=0` leaves it
+// out on every AMD card. Never on other hosts.
+static GLASS_SAFE: AtomicBool = AtomicBool::new(false);
+
+/// Called for the host's AMD adapter when the host device is made, before any pipeline.
+pub(crate) fn set_glass_safe_device(device: u32) {
+    GLASS_SAFE.store(glass_safe_device(device), Ordering::Relaxed);
+}
+
+/// Whether an AMD PCI device id is a Radeon RX 6000/7000 card known to make the glass prepass
+/// (display ids from pci.ids; the ranges around them also hold other devices).
+fn glass_safe_device(device: u32) -> bool {
+    matches!(
+        device,
+        0x73A5 | 0x73AF | 0x73BF // Navi 21
+        | 0x73DF // Navi 22
+        | 0x73EF | 0x73FF // Navi 23
+        | 0x7424 | 0x743F // Navi 24
+        | 0x744C // Navi 31
+        | 0x747E // Navi 32
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
+    )
+}
+
+fn glass_override(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the shader `hash` is left out of pipelines on this host (the glass prepass on AMD
+/// cards not known to make it).
+pub(crate) fn left_out_on_amd(hash: &str) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    skip_glass(
+        hash,
+        larp_shader::emit::host_is_amd(),
+        GLASS_SAFE.load(Ordering::Relaxed),
+        *ASKED.get_or_init(|| glass_override(std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref())),
+    )
+}
+
+/// Whether this host leaves the glass prepass out (for the AMD measures' line, `crate::amd`).
+pub(crate) fn glass_prepass_left_out() -> bool {
+    left_out_on_amd("cad3ecfdcdcf2a7d")
+}
+
+fn skip_glass(hash: &str, amd: bool, safe: bool, asked: Option<bool>) -> bool {
+    amd && !asked.unwrap_or(safe) && hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d")
+}
+
+/// Under this much memory headroom (the least of Windows' commit headroom,
+/// the commit limit less the commit charge, and the free physical RAM) the
+/// compile workers past [`THROTTLED_WORKERS`] wait ([`wait_for_commit_headroom`]);
+/// they go on again from [`COMMIT_RESUME_BYTES`]. Each compile holds some
+/// hundreds of MB of the driver's memory, and on a PC with little RAM and a
+/// small pagefile a cold start's compiles ran the commit out: the title then
+/// failed its allocations (os error 1455). From vodka 5120b1b and its fix in
+/// 79a6612. Physical RAM too, and one worker under [`CRITICAL_BYTES`]: two
+/// workers still ran a 16 GB PC out of physical RAM while the commit looked
+/// healthy (port of vodka ad61e45 `BulkLimit`, #244, GPL-3.0).
+const COMMIT_LOW_BYTES: u64 = 2 << 30;
+const COMMIT_RESUME_BYTES: u64 = 3 << 30;
+/// Under this much headroom only the first worker compiles, until it is back
+/// over [`COMMIT_LOW_BYTES`].
+const CRITICAL_BYTES: u64 = 1 << 30;
+/// The (non-urgent) workers that keep compiling while the headroom is low.
+const THROTTLED_WORKERS: usize = 2;
+
+/// `LARP_COMPILE_THROTTLE` (on; `=0` off): the compile workers past the
+/// first two wait while the commit headroom is low ([`COMMIT_LOW_BYTES`]).
+fn compile_throttle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_COMPILE_THROTTLE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(
+            on,
+            low_mb = COMMIT_LOW_BYTES >> 20,
+            resume_mb = COMMIT_RESUME_BYTES >> 20,
+            "host pipeline workers: while Windows' commit headroom is low only {THROTTLED_WORKERS} (and the urgent ones) \
+             compile (LARP_COMPILE_THROTTLE=0: all of them)"
+        );
+        on
+    })
+}
+
+/// Whether non-urgent worker `index` waits with `headroom` bytes of commit
+/// headroom left (`None`: not known, never); `throttled`: a wait is on
+/// already, so the bar is [`COMMIT_RESUME_BYTES`], not [`COMMIT_LOW_BYTES`].
+fn throttle_waits(index: usize, headroom: Option<u64>, throttled: bool) -> bool {
+    let Some(h) = headroom else { return false };
+    let critical = if throttled { COMMIT_LOW_BYTES } else { CRITICAL_BYTES };
+    if index >= 1 && h < critical {
+        return true;
+    }
+    let bar = if throttled { COMMIT_RESUME_BYTES } else { COMMIT_LOW_BYTES };
+    index >= THROTTLED_WORKERS && h < bar
+}
+
+/// Of `workers` non-urgent workers, how many compile with `headroom` bytes
+/// of commit headroom ([`throttle_waits`]).
+#[cfg(test)]
+fn active_workers(workers: usize, headroom: Option<u64>, throttled: bool) -> usize {
+    (0..workers).filter(|&i| !throttle_waits(i, headroom, throttled)).count()
+}
+
+/// The memory headroom the throttle reads: the least of Windows' commit
+/// headroom (`ullAvailPageFile`) and the free physical RAM (`ullAvailPhys`).
+fn avail_commit_bytes() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPageFile.min(m.ullAvailPhys))
+}
+
+/// Throttle waits begun, and the milliseconds workers waited in them.
+static THROTTLE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Before non-urgent worker `index` takes its next pipeline: past the first
+/// [`THROTTLED_WORKERS`], it waits while the commit headroom is low (under
+/// [`COMMIT_LOW_BYTES`] until it is back to [`COMMIT_RESUME_BYTES`]). The
+/// headroom is asked every 16th turn while no wait is on, every turn while
+/// one is. It waits holding no pipeline (vodka 79a6612's fix: a worker that
+/// waited with one taken held up whoever waited for that pipeline, at the
+/// menu hold for good), and stops waiting at the end ([`STOPPED`]).
+fn wait_for_commit_headroom(index: usize) {
+    const SAMPLE_STRIDE: u64 = 16;
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if index < 1 || !compile_throttle() {
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && CHECKS.fetch_add(1, Ordering::Relaxed) % SAMPLE_STRIDE != 0 {
+        return;
+    }
+    let Some(mut avail) = avail_commit_bytes() else { return };
+    if !throttle_waits(index, Some(avail), already) {
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    THROTTLE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_mb = avail >> 20,
+            "host pipeline workers: memory headroom (commit or free RAM) is low; only {THROTTLED_WORKERS} (one under 1 GB; \
+             and the urgent ones) compile until it is back over {} MB (said once)",
+            COMMIT_RESUME_BYTES >> 20
+        );
+    }
+    let began = Instant::now();
+    while throttle_waits(index, Some(avail), true) && !STOPPED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        match avail_commit_bytes() {
+            Some(next) => avail = next,
+            None => break,
+        }
+    }
+    THROTTLE_WAITS[1].fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+    THROTTLED.store(false, Ordering::Relaxed);
 }
 
 /// The workers take no more pipelines: the process ends
@@ -4251,7 +4785,8 @@ fn workers() -> bool {
         for i in 0..workers + urgent {
             let is_urgent = i >= workers;
             let name = if is_urgent { format!("larp-pipelines-urgent-{}", i - workers) } else { format!("larp-pipelines-{i}") };
-            let spawned = std::thread::Builder::new().name(name).spawn(move || work(is_urgent));
+            // (8 MiB stacks: `super::worker_builder`)
+            let spawned = super::worker_builder().name(name).spawn(move || work(is_urgent, i));
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
@@ -4283,7 +4818,7 @@ fn workers() -> bool {
 /// workers held the title's loading threads back, and a start that
 /// translated every shader again stood 527 s on its loading screen before
 /// its render phases (27 s warm).
-fn work(urgent: bool) {
+fn work(urgent: bool, index: usize) {
     high_qos();
     // This thread's real handle, for [`boost`].
     // SAFETY: plain calls on our own thread; the handle is kept for the
@@ -4302,6 +4837,12 @@ fn work(urgent: bool) {
     // looked at, the next is made whatever it waits for.
     let mut passed = 0usize;
     loop {
+        // Low commit headroom: past the first two, a worker waits here, before
+        // it takes a pipeline, so none is held while it waits
+        // ([`wait_for_commit_headroom`]). The urgent ones never wait.
+        if !urgent {
+            wait_for_commit_headroom(index);
+        }
         let asked = Instant::now();
         let (p, requested, queued, class, _slot) = next(urgent);
         // The stages the look counted in flight, given back at the end of
@@ -4757,6 +5298,7 @@ fn say_drained() {
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
+            watchdog_feeds_queue_alone = FEEDS_QUEUE_ALONE.load(Ordering::Relaxed),
             resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
             workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             workers_making_s = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
@@ -5177,9 +5719,10 @@ mod tests {
         assert_eq!(needed_share(0, 4000), 1.0);
         // More left than the most seen (a reading between two of them): none made.
         assert_eq!(needed_share(5000, 4000), 0.0);
-        // The loading screen waits for every queued pipeline by default (8688082), so the progress is of all of them.
-        assert!(!waits_for_needed_only());
-        assert!(!progress_of_needed());
+        // The loading screen waits for the needed pipelines only by default (12-13, with skipped draws on),
+        // and its progress is then of the needed ones.
+        assert_eq!(waits_for_needed_only(), skip_on());
+        assert_eq!(progress_of_needed(), waits_for_needed_only());
     }
 
     #[test]
@@ -5324,8 +5867,9 @@ mod tests {
     }
 
     #[test]
-    fn world_fill_defaults_to_all_and_opt_in_stops_speculative_graphics_in_world() {
-        assert_eq!(parse_world_fill(None), WorldFill::All);
+    fn world_fill_defaults_to_compute_and_stops_speculative_graphics_in_world() {
+        assert_eq!(parse_world_fill(None), WorldFill::Compute);
+        assert_eq!(parse_world_fill(Some("")), WorldFill::Compute);
         assert_eq!(parse_world_fill(Some("all")), WorldFill::All);
         assert_eq!(parse_world_fill(Some("1")), WorldFill::All);
         assert_eq!(parse_world_fill(Some("compute")), WorldFill::Compute);

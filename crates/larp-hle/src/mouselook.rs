@@ -289,7 +289,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         }
         return;
     }
-    let (dx, dy) = take_delta(block as usize);
+    // Radians per count (yaw, pitch) as applied below, for Reflex 2 Frame
+    // Warp's calibration (`larp_gpu::framewarp`), while it is on.
+    let scale = larp_gpu::framewarp::active().then(|| {
+        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+        // SAFETY: `block` is the live `LookInputBlock` the look just filled.
+        let zoom = |at: usize| zoom_scale(unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() });
+        let (sx, sy) = (zoom(0x30), zoom(0x34));
+        [sens * sx, if INVERT_Y.load(Ordering::Relaxed) { sens * sy } else { -sens * sy }]
+    });
+    let (dx, dy) = take_delta(block as usize, scale);
     if dx == 0 && dy == 0 {
         return;
     }
@@ -319,8 +328,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
-/// The counts for one run of the look on `block`.
-fn take_delta(block: usize) -> (i32, i32) {
+/// The counts for one run of the look on `block` (`scale`: radians per
+/// count, given while Reflex 2 Frame Warp is on).
+fn take_delta(block: usize, scale: Option<[f32; 2]>) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let scripted = SCRIPT_DX.load(Ordering::Relaxed) != 0 || SCRIPT_DY.load(Ordering::Relaxed) != 0;
@@ -343,6 +353,10 @@ fn take_delta(block: usize) -> (i32, i32) {
     let dx = RAW_DX.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DX.swap(0, Ordering::AcqRel));
     let dy = RAW_DY.swap(0, Ordering::AcqRel).saturating_add(SCRIPT_DY.swap(0, Ordering::AcqRel));
     *latch = (block, now, dx, dy, frame_ms);
+    // Only a fresh drain moves Frame Warp's watermark (a second camera reuses the latch).
+    if let Some(scale) = scale {
+        larp_gpu::framewarp::mark_input_consumed(scale);
+    }
     (dx, dy)
 }
 
@@ -403,6 +417,7 @@ fn drop_counts() {
     for c in [&RAW_DX, &RAW_DY, &SCRIPT_DX, &SCRIPT_DY] {
         c.store(0, Ordering::Relaxed);
     }
+    larp_gpu::framewarp::discard_mouse();
 }
 
 /// Gives the mouse to a stick (`on`: the camera holds, [`take_stick_counts`] has the counts) or
@@ -410,6 +425,7 @@ fn drop_counts() {
 pub fn set_mouse_on_stick(on: bool) {
     if ON_STICK.swap(on, Ordering::Relaxed) != on {
         drop_counts();
+        larp_gpu::framewarp::set_look_locked(on);
         tracing::debug!(on, "mouse aiming: the mouse moves a stick, the camera holds");
     }
 }
@@ -429,8 +445,13 @@ pub fn take_stick_counts() -> (i32, i32) {
 
 /// A test script's mouse motion (`LARP_MNK_SCRIPT`'s `move`): counts as raw input's, focus or not.
 pub fn add_script_counts(dx: i32, dy: i32) {
-    SCRIPT_DX.fetch_add(dx, Ordering::Relaxed);
-    SCRIPT_DY.fetch_add(dy, Ordering::Relaxed);
+    {
+        // As raw input's, for Reflex 2 Frame Warp too (`raw_input`).
+        let _drain = larp_gpu::framewarp::active().then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+        SCRIPT_DX.fetch_add(dx, Ordering::Relaxed);
+        SCRIPT_DY.fetch_add(dy, Ordering::Relaxed);
+        larp_gpu::framewarp::record_mouse_counts(dx, dy);
+    }
     if (dx != 0 || dy != 0) && !ON_STICK.load(Ordering::Relaxed) {
         vehicle::note_mouse_motion();
     }
@@ -641,8 +662,14 @@ fn raw_input(lparam: isize) {
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        {
+            // While Reflex 2 Frame Warp is on, under the look's lock: what it
+            // records stays in step with what the look drains (`take_delta`).
+            let _drain = larp_gpu::framewarp::active().then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+            RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+        }
         // A stick's motion is not the camera's (the driving camera's auto-centre).
         if (mouse.lLastX != 0 || mouse.lLastY != 0) && !ON_STICK.load(Ordering::Relaxed) {
             vehicle::note_mouse_motion();

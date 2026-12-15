@@ -67,6 +67,19 @@ const ONLY_VALID_NOW: u32 = 0;
 
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+/// `DLSSGFlags::eShowOnlyInterpolatedFrame`: only the generated pictures are
+/// shown (a check of what DLSS-G makes; `LARP_DLSSG_ONLY_GENERATED=1`, off by
+/// default).
+const SHOW_ONLY_INTERPOLATED: u32 = 1 << 0;
+
+fn only_generated() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("LARP_DLSSG_ONLY_GENERATED").is_ok_and(|v| v.trim() == "1")) {
+        SHOW_ONLY_INTERPOLATED
+    } else {
+        0
+    }
+}
 
 const INVALID_FLOAT: f32 = f32::MAX;
 
@@ -360,13 +373,173 @@ pub(crate) fn init(device: &ID3D12Device) {
         load(device)
     });
     match found {
-        Ok(_) => tracing::info!(
-            "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
-        ),
+        Ok(_) => {
+            tracing::info!("Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy");
+            keep_generating_unfocused();
+        }
         Err(why) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
              the system's"
         ),
+    }
+}
+
+/// Whether DLSS-G is kept generating while another program's window is in
+/// front (0 not tried yet, 1 done, 2 given up or off).
+static FOCUS_HOOK: AtomicU32 = AtomicU32::new(0);
+
+/// Streamline's DLSS-G turns itself off while the foreground window is not
+/// the program's own ("DLSS-G disabled: window not focused" in
+/// `sl.dlss_g.dll`: it shows one frame a present and says status 0). Its
+/// check reads `GetForegroundWindow` through `sl.common.dll`. In the owner's
+/// sessions and in testq runs fgh1b and fgh2 every collapse to one frame a
+/// present began at the moment the game lost the front (a chat window, a
+/// search box, Alt+Tab) and, in the owner's, ended a moment after it was
+/// clicked back; the title's frames, the constants, the tags, the memory and
+/// the markers were the same through it. This makes that one import answer
+/// with the game's window while the game's window is not minimised, so the
+/// frames go on being generated while a window of another program is
+/// in front (`LARP_FG_BACKGROUND=0` leaves it to Streamline).
+fn keep_generating_unfocused() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if FOCUS_HOOK.load(Acquire) != 0 {
+        return;
+    }
+    if std::env::var("LARP_FG_BACKGROUND").is_ok_and(|v| v.trim() == "0") {
+        FOCUS_HOOK.store(2, Release);
+        return;
+    }
+    match patch_streamline_imports(foreground_for_streamline as usize) {
+        Ok(found) => {
+            FOCUS_HOOK.store(1, Release);
+            tracing::info!(
+                "Streamline: DLSS-G keeps generating while another program's window is in front (GetForegroundWindow \
+                 answers with the game's window in {}; LARP_FG_BACKGROUND=0 off)",
+                found.join(", ")
+            );
+        }
+        // Its plugins may not be loaded yet: tried again at the next ask.
+        Err(why) => {
+            static TRIES: AtomicU32 = AtomicU32::new(0);
+            if TRIES.fetch_add(1, Relaxed) >= 3 {
+                FOCUS_HOOK.store(2, Release);
+                tracing::warn!("Streamline: DLSS-G stops generating while another program's window is in front: {why}");
+            }
+        }
+    }
+}
+
+/// Points `GetForegroundWindow` in Streamline's `sl.common` and `sl.pcl`
+/// plugins at `to`. Streamline loads the copies NGX keeps for it (folders
+/// `sl_common_override_0`, `sl_pcl_override_0`, all of a file name `1B0_...dll`)
+/// when their version is the folder's, so they are found by their paths among
+/// the process's modules, not by name. The modules patched, as folder names.
+fn patch_streamline_imports(to: usize) -> Result<Vec<String>, String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut modules = vec![std::ptr::null_mut(); 1024];
+    let mut needed = 0u32;
+    // SAFETY: a list of handles of our size for it to fill.
+    let listed = unsafe {
+        EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), (modules.len() * size_of::<*mut c_void>()) as u32, &mut needed)
+    };
+    if listed == 0 {
+        return Err("the process's modules could not be listed".to_owned());
+    }
+    modules.truncate(needed as usize / size_of::<*mut c_void>());
+    let mut found = Vec::new();
+    for module in modules {
+        let mut path = [0u16; 520];
+        // SAFETY: a loaded module and a buffer of ours.
+        let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&path[..n]).to_ascii_lowercase().replace('/', "\\");
+        let plugin = ["sl_common", "sl_pcl", "sl.common", "sl.pcl"].into_iter().find(|p| path.contains(p));
+        if let Some(plugin) = plugin
+            && let Ok(n) = patch_import_at(module as usize, plugin, c"GetForegroundWindow", to)
+        {
+            found.push(format!("{plugin} ({n})"));
+        }
+    }
+    if found.is_empty() {
+        Err("no loaded plugin of Streamline's imports GetForegroundWindow (sl.common, sl.pcl)".to_owned())
+    } else {
+        Ok(found)
+    }
+}
+
+/// What Streamline's `GetForegroundWindow` answers: the real foreground
+/// window where it is one of this program's or the game's window is
+/// minimised (or not up yet), else the game's window.
+unsafe extern "system" fn foreground_for_streamline() -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsIconic};
+    // SAFETY: plain window queries.
+    unsafe {
+        let real = GetForegroundWindow();
+        let shown = HWND(crate::host::shown_window() as *mut c_void);
+        if shown.0.is_null() || IsIconic(shown).as_bool() {
+            return real;
+        }
+        if !real.0.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(real, Some(&mut pid));
+            if pid == std::process::id() {
+                return real;
+            }
+        }
+        shown
+    }
+}
+
+/// Points the import of `function` (from any library) in the image loaded at
+/// `base` (`module` for messages) at `to`; how many it changed.
+fn patch_import_at(base: usize, module: &str, function: &CStr, to: usize) -> Result<usize, String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    // SAFETY: a loaded image's headers and import table, read where its
+    // own header says they are.
+    unsafe {
+        let u32_at = |off: usize| std::ptr::read_unaligned((base + off) as *const u32);
+        let nt = u32_at(0x3c) as usize;
+        if u32_at(nt) != 0x0000_4550 {
+            return Err(format!("{module}: no PE header"));
+        }
+        // PE32+: the import directory is the second of the optional header's.
+        let imports = u32_at(nt + 24 + 120) as usize;
+        if imports == 0 {
+            return Err(format!("{module}: no imports"));
+        }
+        let mut changed = 0;
+        let mut d = base + imports;
+        while std::ptr::read_unaligned((d + 12) as *const u32) != 0 {
+            let lookup = std::ptr::read_unaligned(d as *const u32) as usize;
+            let first = std::ptr::read_unaligned((d + 16) as *const u32) as usize;
+            let mut i = 0;
+            while lookup != 0 {
+                let entry = std::ptr::read_unaligned((base + lookup + i * 8) as *const u64);
+                if entry == 0 {
+                    break;
+                }
+                if entry >> 63 == 0 {
+                    let by_name = (base + entry as usize + 2) as *const c_char;
+                    if CStr::from_ptr(by_name) == function {
+                        let slot = (base + first + i * 8) as *mut usize;
+                        let mut old = 0;
+                        if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) != 0 {
+                            std::ptr::write_volatile(slot, to);
+                            VirtualProtect(slot.cast(), 8, old, &mut old);
+                            changed += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            d += 20;
+        }
+        if changed == 0 {
+            return Err(format!("{module} has no usable import of {}", function.to_string_lossy()));
+        }
+        Ok(changed)
     }
 }
 
@@ -821,8 +994,10 @@ pub(crate) fn dlssg_kept_when_off() -> Option<bool> {
 /// Whether DLSS-G keeps its resources while it is off: so it comes back
 /// without a stall, but on a card under 10 GB they are given back
 /// (STUTTER.md fix 2: up to 0.3-0.7 GB stayed on the 8 GB testers' cards
-/// after the step that switched it off). `LARP_FG_KEEP_WHEN_OFF=1` keeps
-/// them there too, `=0` gives them back on every card.
+/// after the step that switched it off), and on any card when it was the
+/// memory governor that switched it off ([`off_for_memory`]).
+/// `LARP_FG_KEEP_WHEN_OFF=1` keeps them in both cases, `=0` gives them
+/// back on every card.
 pub(crate) fn keeps_when_off() -> bool {
     keep_when_off()
 }
@@ -832,8 +1007,35 @@ fn keep_when_off() -> bool {
     match std::env::var("LARP_FG_KEEP_WHEN_OFF").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !crate::cardmem::small_now(),
+        _ => !crate::cardmem::small_now() && !OFF_FOR_MEMORY.load(Relaxed),
     }
+}
+
+/// Whether the off now asked for is the memory governor's
+/// (`crate::cardmem` `pressure`): the card was over its budget with the
+/// streamed textures at their lowest level, and the governor does not
+/// switch frame generation back on, so nothing is saved by keeping its
+/// 0.3-0.7 GB for a return. A tester's 12 GB card stayed over its budget
+/// from that step to the end of the run with them kept (build 47, 12-14).
+static OFF_FOR_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whose the off is: `true` from the memory governor as it asks for
+/// frame generation off, `false` when frames are asked for again
+/// (`crate::dlssfg::ask`). From any thread.
+pub(crate) fn off_for_memory(yes: bool) {
+    OFF_FOR_MEMORY.store(yes, Relaxed);
+}
+
+/// Whether `slDLSSGSetOptions` took the options: success, or for an off
+/// (`on` false) eWarnOutOfVRAM, a warning the SDK gives with the off made.
+/// Taken as a failure, the same off went to the SDK again at every
+/// present, and it never said whether its resources were kept (a tester's
+/// 12 GB card, build 47, 12-14). With that warning an on is given again at
+/// the next present, as before: whether the SDK generates frames after it
+/// is not known here, and room may be made meanwhile
+/// (`crate::cardmem::out_of_card_memory`).
+fn options_taken(result: i32, on: bool) -> bool {
+    result == 0 || (result == OUT_OF_VRAM && !on)
 }
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
@@ -844,20 +1046,39 @@ fn keep_when_off() -> bool {
 /// small card ([`keep_when_off`]). Build 33rc1 gave them back on every off:
 /// each brief off then cost a ~265 ms remake when it came back on, every
 /// few seconds for minutes (testq g33-small).
-pub(crate) fn dlssg(on: bool, count: u32, lasting: bool) -> bool {
-    let Some(api) = api() else { return false };
-    let keep = !lasting || keep_when_off();
-    // Bit 64: given with its resources not retained, so a lasting off after
-    // a brief one (same mode and count) still reaches the SDK.
-    let key = (1 + u32::from(on) * 8 + count) | if keep { 0 } else { 64 };
-    if GIVEN.load(Relaxed) == key {
-        return true;
-    }
-    let options = DlssgOptions {
+/// Dynamic frame generation asked for (`crate::dlssfg::ask`), its target in
+/// frames a second (0: the screen's refresh), and whether DLSS-G says it has
+/// it (0 not yet asked, 1 yes, 2 no).
+static DYNAMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DYNAMIC_TARGET: AtomicU32 = AtomicU32::new(0);
+static DYNAMIC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_dynamic(on: bool) {
+    DYNAMIC.store(on, Relaxed);
+}
+
+pub(crate) fn set_dynamic_target(fps: u32) {
+    DYNAMIC_TARGET.store(fps, Relaxed);
+}
+
+/// Dynamic asked for and not refused by DLSS-G: (target frames a second).
+fn dynamic_now() -> Option<u32> {
+    (DYNAMIC.load(Relaxed) && DYNAMIC_SUPPORTED.load(Relaxed) != 2).then(|| DYNAMIC_TARGET.load(Relaxed))
+}
+
+/// Whether frame generation runs dynamic now, and its target (for the menu's line).
+pub(crate) fn dynamic_status() -> Option<(bool, u32)> {
+    DYNAMIC.load(Relaxed).then(|| (DYNAMIC_SUPPORTED.load(Relaxed) != 2, DYNAMIC_TARGET.load(Relaxed)))
+}
+
+/// DLSS-G's options with every field at its plain value (off, one frame,
+/// nothing retained); callers set what they give.
+fn options_base() -> DlssgOptions {
+    DlssgOptions {
         base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-        mode: u32::from(on),
-        num_frames_to_generate: count.max(1),
-        flags: if keep { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
+        mode: 0,
+        num_frames_to_generate: 1,
+        flags: 0,
         dynamic_res_width: 0,
         dynamic_res_height: 0,
         num_back_buffers: 0,
@@ -875,29 +1096,82 @@ pub(crate) fn dlssg(on: bool, count: u32, lasting: bool) -> bool {
         queue_parallelism_mode: 0,
         enable_user_interface_recomposition: 0,
         dynamic_target_frame_rate: 0.0,
+    }
+}
+
+pub(crate) fn dlssg(on: bool, count: u32, lasting: bool) -> bool {
+    let Some(api) = api() else { return false };
+    let keep = !lasting || keep_when_off();
+    // Bit 64: given with its resources not retained, so a lasting off after
+    // a brief one (same mode and count) still reaches the SDK.
+    let dynamic = if on { dynamic_now() } else { None };
+    // Dynamic and its target (bits 7 up): a change of either is given again.
+    let key = (1 + u32::from(on) * 8 + count) | if keep { 0 } else { 64 } | dynamic.map_or(0, |fps| 128 | (fps.min(4095) << 8));
+    let given = GIVEN.load(Relaxed);
+    if given == key {
+        return true;
+    }
+    // Leaving dynamic for a fixed count: DLSS-G kept generating its dynamic
+    // most (3 presented to each frame) through every later fixed 2x, even
+    // after an off with its resources retained (user's play, 12-14). One
+    // frame of a full off (resources given back) first; the fixed count is
+    // given at the next frame's call.
+    if on && dynamic.is_none() && given & 128 != 0 && given & 63 > 8 {
+        let off = DlssgOptions { mode: 0, flags: 0, num_frames_to_generate: 1, dynamic_target_frame_rate: 0.0, ..options_base() };
+        let viewport = viewport();
+        // SAFETY: options of the SDK's layout, alive for the call.
+        let result = unsafe { (api.dlssg_set_options)(&viewport, &off) };
+        said("slDLSSGSetOptions", result);
+        if options_taken(result, false) {
+            GIVEN.store(1 | 64, Relaxed);
+            tracing::info!("frame generation (DLSS-G): leaving dynamic; one frame off with its resources given back before the fixed count");
+            return false;
+        }
+    }
+    keep_generating_unfocused();
+    let options = DlssgOptions {
+        // eOff 0, eOn 1, eDynamic 3.
+        mode: if dynamic.is_some() { 3 } else { u32::from(on) },
+        num_frames_to_generate: count.max(1),
+        flags: if keep { RETAIN_RESOURCES_WHEN_OFF } else { 0 } | only_generated(),
+        dynamic_target_frame_rate: dynamic.unwrap_or(0) as f32,
+        ..options_base()
     };
     let viewport = viewport();
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
     said("slDLSSGSetOptions", result);
-    if result == 0 {
+    if options_taken(result, on) {
         let before = GIVEN.swap(key, Relaxed);
         // On before, or off briefly with its resources still retained.
         let was_on = before & 63 > 8 || (before != 0 && before & 64 == 0);
         tracing::debug!(on, count, keep, "Streamline: DLSS-G options given");
+        // said once per change of the mode or target (not at each off-and-on of a frame without inputs)
+        static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+        let said = if on { dynamic.map_or(0, |fps| 1 + fps.min(4095)) } else { SAID.load(Relaxed) };
+        if SAID.swap(said, Relaxed) != said {
+            match dynamic {
+                Some(0) => tracing::info!("frame generation (DLSS-G): dynamic, aiming for the screen's refresh rate, up to {} generated to a frame", count),
+                Some(fps) => tracing::info!("frame generation (DLSS-G): dynamic, aiming for {fps} frames a second, up to {} generated to a frame", count),
+                None if on => tracing::info!("frame generation (DLSS-G): fixed, {count} generated to each frame"),
+                None => {}
+            }
+        }
         if !on && was_on && lasting {
             KEPT_WHEN_OFF.store(if keep { 1 } else { 2 }, Relaxed);
             tracing::info!(
                 "frame generation (DLSS-G) off: its resources {}",
                 if keep {
                     "kept for its return (LARP_FG_KEEP_WHEN_OFF=0 gives them back)"
+                } else if OFF_FOR_MEMORY.load(Relaxed) && !crate::cardmem::small_now() {
+                    "given back (the card was over its memory budget; LARP_FG_KEEP_WHEN_OFF=1 keeps them)"
                 } else {
                     "given back (a card under 10 GB; LARP_FG_KEEP_WHEN_OFF=1 keeps them)"
                 }
             );
         }
     }
-    result == 0
+    options_taken(result, on)
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
@@ -922,5 +1196,40 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
+    if result == 0 {
+        let supported = if state.is_dynamic_mfg_supported != 0 { 1 } else { 2 };
+        if DYNAMIC_SUPPORTED.swap(supported, Relaxed) != supported {
+            tracing::info!(
+                dynamic = supported == 1,
+                most_generated = state.num_frames_to_generate_max,
+                vsync = state.is_vsync_support_available != 0,
+                "Streamline: DLSS-G says dynamic frame generation is {}",
+                if supported == 1 { "there" } else { "not there (the fixed count is given instead)" }
+            );
+        }
+    }
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The import of a function is found by name in a loaded image's table
+    /// and pointed at the function it already points at (the program
+    /// goes on); a function it does not import is an error.
+    #[test]
+    fn import_patch_finds_by_name() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let kernel = wide(std::ffi::OsStr::new("kernel32.dll"));
+        // SAFETY: the system library every program has loaded, and a name it exports.
+        let (exe, same) = unsafe {
+            (GetModuleHandleW(std::ptr::null()) as usize, GetProcAddress(GetModuleHandleW(kernel.as_ptr()), c"GetCurrentProcessId".as_ptr().cast()))
+        };
+        let same = same.expect("kernel32 exports it") as usize;
+        let n = patch_import_at(exe, "this program", c"GetCurrentProcessId", same).expect("the test program imports it");
+        assert!(n >= 1);
+        assert_eq!(std::process::id(), unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() });
+        assert!(patch_import_at(exe, "this program", c"NoSuchImportAnywhere", same).is_err());
+    }
 }

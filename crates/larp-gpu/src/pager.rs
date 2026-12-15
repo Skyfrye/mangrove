@@ -29,12 +29,14 @@
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
-//! buffer is a piece (the pieces' line counts those reads). It reads a
-//! piece's system copy with a copy that fails instead of faulting
-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
-//! handed out again holds the next owner's bytes, as on the console. A
-//! read-back's rows (`crate::host` `read_backs`) are written to the
+//! buffer is a piece (the pieces' line counts those reads). A deferred
+//! read holds the pieces lock from checking the recorded identity through
+//! copying the vertices. A released or reissued piece leaves the rectangles
+//! zeroed and counted, even if its old system copy is still readable.
+//! This deliberately suppresses stale geometry where the console could
+//! read the next owner's bytes after reuse (larpcity larp aef59fad,
+//! #6285).
+//! A read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
 //! its piece's and no memory at all (`crate::pieces`).
 //!
@@ -189,8 +191,20 @@ fn auto_stream_budget(asked: u64, process: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process.min(physical) / 3) & !0xFFFF
+    let third = (process.min(physical) / 3) & !0xFFFF;
+    if third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
 }
+
+/// The least pool budget [`auto_stream_budget`] lowers the title's to (a multiple
+/// of 64 KiB). On a 6 GB card (a process budget of about 5.1 GB) a third is about
+/// 1.7 GB, which the title cannot fit what it must show in: it retries the refused
+/// loads without end, leaves roads, faces and lights unloaded, and the run ends at
+/// `larp-image+0x2279daa`. The same card at 2200 and 2500 MB ran 14 and 31 minutes
+/// without that crash (larpcity/larp #5690, #3080).
+const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// The budget the launch asked for (`larp run --stream-budget`) lowers
 /// the title's category budgets in its ratio to the pool's; with `LARP_AUTO_STREAM_BUDGET=1` and none asked, one for a card under 10 GiB
@@ -653,12 +667,12 @@ impl State {
             ));
             return None;
         }
+        // Lock order: pager then pieces. Finish any deferred vertex copy
+        // and invalidate its identity before decommitting or reusing the block.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -765,11 +779,11 @@ impl State {
             ));
             return FreedSlots::default();
         }
+        // As in unblock, wait for the copy before publishing free slots.
+        // A page with live siblings is immediately reusable via set_small.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);
@@ -805,11 +819,12 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 // arena) each retry takes the title's pager lock and the state's and is
 // refused again, until something is given back. A thread refused
 // [`REFUSAL_SPIN_THRESHOLD`] times in a row with nothing given back between
-// then waits, with no lock held, until a release that could satisfy it
-// ([`notify_freed`]: the pool's use fell, or a small page of its class has a
-// free run as long as it asks) or [`REFUSAL_BACKOFF`] at most. Short bursts
-// are not slowed; a hand-out that succeeds clears the thread's streaks.
-// `LARP_PAGER_BACKOFF=0` turns it off.
+// then yields its core at each refusal (larpcity #6659, [`backoff_refusal`]);
+// with `LARP_REFUSAL_PARK=1` it waits instead, with no lock held, until a
+// release that could satisfy it ([`notify_freed`]: the pool's use fell, or a
+// small page of its class has a free run as long as it asks) or
+// [`REFUSAL_BACKOFF`] at most. Short bursts are not slowed; a hand-out that
+// succeeds clears the thread's streaks. `LARP_PAGER_BACKOFF=0` turns it off.
 
 /// The longest run of slots a small page already counted can hand out: a
 /// chunk of 16 slots needs a page of its own, from the budget.
@@ -826,6 +841,9 @@ static REFUSALS: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static WAITS_WOKEN: AtomicU64 = AtomicU64::new(0);
 static WAITED_NS: AtomicU64 = AtomicU64::new(0);
+/// Refusals past the burst that yielded the core instead of waiting
+/// ([`backoff_refusal`]).
+static YIELDS: AtomicU64 = AtomicU64::new(0);
 
 fn backoff_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1019,7 +1037,22 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> bool {
         return false;
     }
     let epoch = kind.epoch();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    if !note_refusal(kind, epoch) {
+        return false;
+    }
+    let start = Instant::now();
+    let woken = kind.wait(epoch, backoff);
+    WAITS.fetch_add(1, Relaxed);
+    WAITS_WOKEN.fetch_add(u64::from(woken), Relaxed);
+    WAITED_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    true
+}
+
+/// Counts one refusal of `kind` in this thread's streak at `epoch`: true
+/// once the streak is past [`REFUSAL_SPIN_THRESHOLD`] with nothing given
+/// back since it began.
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[kind.spin_index()];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1031,20 +1064,45 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> bool {
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return false;
-    }
-    let start = Instant::now();
-    let woken = kind.wait(epoch, backoff);
-    WAITS.fetch_add(1, Relaxed);
-    WAITS_WOKEN.fetch_add(u64::from(woken), Relaxed);
-    WAITED_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-    true
+    past_threshold
 }
 
+/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): the title's refusal path
+/// parks past the burst as before ([`backoff_refusal`]), for hosts where the
+/// yield's core use shows. Read once.
+fn refusal_park() -> bool {
+    static PARK: OnceLock<bool> = OnceLock::new();
+    *PARK.get_or_init(|| {
+        let park = std::env::var("LARP_REFUSAL_PARK")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(park, "streamed memory: refusal streaks yield the core (LARP_REFUSAL_PARK=1: park up to 1 ms as before)");
+        park
+    })
+}
+
+/// The title's refusal path: past the burst, give the core away
+/// ([`std::thread::yield_now`]) instead of parking, unless [`refusal_park`]
+/// asks for the park.
+///
+/// A timed park is rounded up to the OS timer tick, about 15.6 ms on
+/// Windows at the default resolution, not [`REFUSAL_BACKOFF`]. When the
+/// title's own frame thread waits on a streamed load while the pool is full,
+/// every refusal then costs a tick: a few hundred of them froze play for
+/// 0.5-4 s at a time in larpcity's matched run (RTX 3070 8 GB: 11 freezes
+/// over 0.5 s on one route, none with the park off). A yield returns at once
+/// when nothing else is ready to run, and hands the core to the threads that
+/// free memory when something is, so the threshold still eases the core and
+/// the locks without the title's thread sleeping out a timer tick. The
+/// streak is counted as before ([`note_refusal`]).
 fn backoff_refusal(kind: RefusalKind) {
-    if backoff_on() {
+    if !backoff_on() {
+        return;
+    }
+    if refusal_park() {
         backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        YIELDS.fetch_add(1, Relaxed);
+        std::thread::yield_now();
     }
 }
 
@@ -1325,6 +1383,29 @@ static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
+    if i == REFUSED_BUDGET || i == REFUSED_ROOM {
+        REFUSED_TOTAL.fetch_add(n, Relaxed);
+    }
+}
+
+/// Hand-outs refused at the pool's budget or for room since the start: never
+/// reset, so a reader takes differences (`crate::cardmem`'s streaming pressure,
+/// larpcity/larp #5690).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let t = TITLE.get()?;
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, as the frame line does.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The refusals and the back-off's waits since the start, at most every 5 s
@@ -1344,8 +1425,9 @@ fn backoff_line() {
     let waits = WAITS.load(Relaxed);
     tracing::info!(
         "streamed memory: hand-outs refused since the start {refusals}; refusal back-off {} (LARP_PAGER_BACKOFF): \
-         {waits} waits, {} of them ended by a release, {:.1} ms waited in all",
+         {} yields, {waits} waits, {} of them ended by a release, {:.1} ms waited in all",
         if backoff_on() { "on" } else { "off" },
+        YIELDS.load(Relaxed),
         WAITS_WOKEN.load(Relaxed),
         WAITED_NS.load(Relaxed) as f64 / 1e6,
     );
@@ -1418,10 +1500,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod auto_stream_budget_tests {
-    use super::{auto_stream_budget, scaled_category};
+    use super::{AUTO_FLOOR, auto_stream_budget, scaled_category};
     use super::{
-        backoff_refusal_with, notify_freed, reset_refusal_spin, FreedSlots, RefusalKind, BUDGET_FREE,
-        REFUSAL_SPIN_THRESHOLD,
+        backoff_on, backoff_refusal, backoff_refusal_with, notify_freed, refusal_park, reset_refusal_spin,
+        FreedSlots, RefusalKind, BUDGET_FREE, REFUSAL_SPIN_THRESHOLD, WAITS, YIELDS,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -1445,7 +1527,12 @@ mod auto_stream_budget_tests {
         // None asked: a third of the smaller of the process budget and the card's memory,
         // for a card under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // A third under the floor is raised to it: a 6 GB card's process budget (5226 MB) would
+        // give 1742 MB, which the title cannot fit in; an asked-for budget under it still stands.
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
         // A large card whose process budget sits below the gate is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
@@ -1507,5 +1594,34 @@ mod auto_stream_budget_tests {
         let waited = waiter.join().expect("the waiter");
         assert!(waited < Duration::from_secs(1), "a release wakes it (waited {waited:?})");
         assert_eq!(BUDGET_FREE.waiters[0].load(Ordering::SeqCst), 0);
+    }
+
+    /// The title's refusal path (larpcity #6659): past the burst a refusal
+    /// yields the core and is counted as such, and never parks; the streak
+    /// is counted as for the park.
+    #[test]
+    fn refusal_streaks_on_the_title_path_yield_instead_of_parking() {
+        let _serial = BACKOFF_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !backoff_on() || refusal_park() {
+            eprintln!("skipped: LARP_PAGER_BACKOFF=0 or LARP_REFUSAL_PARK=1 in this process");
+            return;
+        }
+        let kind = RefusalKind::CpuSlots(5);
+        reset_refusal_spin();
+        let (waits, yields) = (WAITS.load(Ordering::SeqCst), YIELDS.load(Ordering::SeqCst));
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal(kind);
+        }
+        assert_eq!(YIELDS.load(Ordering::SeqCst), yields, "a short burst does not yield");
+        // Twice the burst plus a margin; nothing frees here.
+        let past = REFUSAL_SPIN_THRESHOLD + 16;
+        for _ in 0..past {
+            backoff_refusal(kind);
+        }
+        assert_eq!(YIELDS.load(Ordering::SeqCst) - yields, u64::from(past), "each refusal past the burst yields");
+        assert_eq!(WAITS.load(Ordering::SeqCst), waits, "none parks");
+        // The streak is the one the park counts: the park path sees it past the burst.
+        assert!(backoff_refusal_with(kind, Duration::from_millis(1)), "the streak carried over");
+        reset_refusal_spin();
     }
 }

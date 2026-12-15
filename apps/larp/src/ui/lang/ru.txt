@@ -1,0 +1,4166 @@
+# Mangrove: Русский. Pairs of lines: the English text, then its translation; "\n" is a line break.
+# Machine-drafted; corrections welcome.
+
+Saves folder
+Папка сохранений
+
+Open log
+Открыть лог
+
+Game folder
+Папка игры
+
+Package folder
+Папка пакета
+
+My library
+Моя библиотека
+
+Shortcuts
+Ярлыки
+
+STOP
+СТОП
+
+CHOOSE A FOLDER
+ВЫБРАТЬ ПАПКУ
+
+Controls
+Управление
+
+KEYBOARD & MOUSE
+КЛАВИАТУРА И МЫШЬ
+
+CONTROLLER
+КОНТРОЛЛЕР
+
+Save
+Сохранить
+
+Cancel
+Отмена
+
+Reset to defaults
+Сбросить по умолчанию
+
+Mouse
+Мышь
+
+Sensitivity
+Чувствительность
+
+Invert up and down
+Инвертировать вверх и вниз
+
+Invert the mouse wheel
+Инвертировать колесо мыши
+
+Driving
+Вождение
+
+Keyboard driving: move forward and back are gas and brake at the wheel
+Вождение с клавиатуры: вперёд и назад — газ и тормоз за рулём
+
+The vehicle camera turns back behind the vehicle by itself
+Камера транспорта сама возвращается за транспорт
+
+Keys
+Клавиши
+
+Click a key, then press the new key or mouse button. Right-click puts back larp's default.
+Нажмите на клавишу, затем нажмите новую клавишу или кнопку мыши. Правый клик возвращает значение larp.
+
+Mangrove saves these to controls.ini next to options.ini, and larp reads it when the game starts. Older larp builds don't read it. Newer builds also let you edit it in the game under F10 > Controls.
+Сохраняется в controls.ini рядом с options.ini и читается при запуске игры. Старые сборки larp его не читают; новые также меняют его в игре в F10 > Controls.
+
+PRESS A KEY…
+НАЖМИТЕ КЛАВИШУ…
+
+NOT SET
+НЕ ЗАДАНО
+
+Input
+Ввод
+
+AUTO
+АВТО
+
+CONTROLLER ONLY
+ТОЛЬКО КОНТРОЛЛЕР
+
+Auto uses whatever you touched last. A controller wins while you use it, and the keyboard and mouse take over once it has been idle for a moment. Keyboard & mouse keeps your keys working with a pad plugged in. Controller ignores the keyboard and mouse.
+Авто: используемый контроллер в приоритете, а клавиатура и мышь перехватывают управление, когда он немного простоит. Клавиатура и мышь сохраняют ваши клавиши при подключённом геймпаде; Только контроллер игнорирует клавиатуру и мышь.
+
+Button prompts
+Подсказки кнопок
+
+KEYBOARD
+КЛАВИАТУРА
+
+Which buttons the game shows. Auto shows keys without a pad, PlayStation buttons with a DualSense or DualShock 4, and Xbox buttons otherwise.
+Какие кнопки показывает игра. Авто показывает клавиши без геймпада, кнопки PlayStation с DualSense или DualShock 4 и кнопки Xbox в остальных случаях.
+
+Adaptive triggers
+Адаптивные триггеры
+
+Trigger rumble: the game's rumble also in the triggers
+Вибрация триггеров: вибрация игры также в триггерах
+
+Light bar
+Световая панель
+
+GAME
+ИГРА
+
+RED
+КРАСНЫЙ
+
+AMBER
+ЯНТАРНЫЙ
+
+PINK
+РОЗОВЫЙ
+
+WHITE
+БЕЛЫЙ
+
+CUSTOM…
+СВОЙ…
+
+Gamepads
+Геймпады
+
+Xbox pads, plus DualShock 4 and DualSense pads over USB or Bluetooth, work without any setup. Close Steam and DS4Windows before you play, because they hide the pad from larp.
+Геймпады Xbox, а также DualShock 4 и DualSense по USB или Bluetooth работают без настройки. Закройте Steam и DS4Windows перед игрой: они скрывают геймпад от larp.
+
+These are handed to larp when the game starts. Builds without these switches ignore them.
+Передаются в larp при запуске игры. Сборки без этих параметров их игнорируют.
+
+Couldn't save the controls.
+Не удалось сохранить управление.
+
+Move forward / Gas
+Вперёд / Газ
+
+Move back / Brake
+Назад / Тормоз
+
+Move left / Steer left
+Влево / Руль влево
+
+Move right / Steer right
+Вправо / Руль вправо
+
+Sprint (A)
+Бег (A)
+
+Jump (X)
+Прыжок (X)
+
+Melee (X)
+Ближний бой (X)
+
+Handbrake
+Ручной тормоз
+
+Reload (B)
+Перезарядка (B)
+
+Enter / leave vehicle (Y)
+Сесть / выйти из транспорта (Y)
+
+Interact (D-pad right)
+Взаимодействие (крестовина вправо)
+
+Weapon wheel (LB)
+Колесо оружия (LB)
+
+Cover (RB)
+Укрытие (RB)
+
+Crouch (left stick)
+Присесть (левый стик)
+
+Look behind (right stick)
+Смотреть назад (правый стик)
+
+Focus / special (both sticks)
+Фокус / особое (оба стика)
+
+Aim / brake (LT)
+Прицел / тормоз (LT)
+
+Shoot / gas (RT)
+Выстрел / газ (RT)
+
+Camera view (View)
+Вид камеры (View)
+
+Pause menu (Menu)
+Меню паузы (Menu)
+
+Pause
+Пауза
+
+Map
+Карта
+
+Confirm (A)
+Подтвердить (A)
+
+Back (B)
+Назад (B)
+
+D-pad up / phone
+Крестовина вверх / телефон
+
+D-pad down
+Крестовина вниз
+
+D-pad left
+Крестовина влево
+
+D-pad right
+Крестовина вправо
+
+The graphics card stopped responding (DXGI device removed, hung or reset).
+Видеокарта перестала отвечать (устройство DXGI удалено, зависло или сброшено).
+
+NVIDIA: the driver's shader heap for larp.exe is usually too small. In an administrator PowerShell run bin\larp.exe nv-profile --mb 2048 (1024 on 8 GB cards), if your larp build has it, or set it with NVIDIA Profile Inspector. Turn on Resizable BAR and hardware-accelerated GPU scheduling.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: куча шейдеров драйвера для larp.exe обычно слишком мала. В PowerShell от администратора выполните bin\larp.exe nv-profile --mb 2048 (1024 на картах с 8 ГБ), если ваша сборка larp это умеет, или задайте её в NVIDIA Profile Inspector. Включите Resizable BAR и аппаратное ускорение планирования GPU.\nAMD или мало видеопамяти: играйте как Series S, задайте бюджет стриминга 2500 МБ и один раз очистите кэш шейдеров.
+
+Access violation: the game or a driver read memory it may not.
+Нарушение доступа: игра или драйвер прочитали память, к которой нет доступа.
+
+Update larp (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new build. On AMD RX 9000 cards this was a driver compiler crash fixed in newer larp builds. Remove mods from mods\ to rule them out.
+Обновите larp (Настройки > Обновления > Проверить), затем очистите кэш шейдеров (Настройки > Игра), чтобы новая сборка создала шейдеры заново. На картах AMD RX 9000 это был сбой компилятора драйвера, исправленный в новых сборках larp. Уберите моды из mods\, чтобы исключить их.
+
+The game stopped itself (stack buffer check or an intentional abort, often "WaterTarget: no host copy of the texture").
+Игра остановила себя сама (проверка буфера стека или намеренное прерывание, часто «WaterTarget: no host copy of the texture»).
+
+Laptops and PCs with built-in graphics: in Windows Settings > System > Display > Graphics, add bin\larp.exe and set it to High performance. Cards with 8 GB or less: play as Series S and set the stream budget to 2000–2500 MB. Let Windows manage the page file size, on an SSD with free space.
+Ноутбуки и ПК со встроенной графикой: в Параметрах Windows > Система > Дисплей > Графика добавьте bin\larp.exe и выберите Высокая производительность. Карты с 8 ГБ и меньше: играйте как Series S и задайте бюджет стриминга 2000–2500 МБ. Пусть Windows управляет размером файла подкачки, на SSD со свободным местом.
+
+An assertion in the game (a breakpoint).
+Проверка (assertion) в игре (точка останова).
+
+Open data\7952987A\crashes.log and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+Откройте data\7952987A\crashes.log и найдите число +0x… после dll игры у последнего сбоя; введите это число здесь (например +0x3e42541), чтобы узнать точную причину.
+
+Illegal instruction: the processor lacks an instruction larp needs.
+Недопустимая инструкция: процессору не хватает инструкции, нужной larp.
+
+larp needs a processor with AVX2 (Intel Haswell / AMD Zen or newer). Older processors can't run it.
+larp нужен процессор с AVX2 (Intel Haswell / AMD Zen или новее). Старые процессоры не могут его запустить.
+
+A DLL is missing or failed to start.
+DLL отсутствует или не запустилась.
+
+bin\ is incomplete: install the FULL larp zip again (Settings > Updates, or drop the zip next to Mangrove.exe). Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+bin\ неполная: установите FULL-zip larp заново (Настройки > Обновления или положите zip рядом с Mangrove.exe). Установите последний Microsoft Visual C++ Redistributable (x64) и перезагрузите Windows.
+
+Out of memory.
+Недостаточно памяти.
+
+The game reserves far more than your RAM: set the page file to System managed (Win+R, SystemPropertiesPerformance.exe > Advanced > Virtual memory) on an SSD with free space. Close browsers and other heavy programs, and play as Series S.
+Игра резервирует намного больше вашей RAM: задайте файл подкачки «По выбору системы» (Win+R, SystemPropertiesPerformance.exe > Дополнительно > Виртуальная память) на SSD со свободным местом. Закройте браузеры и другие тяжёлые программы и играйте как Series S.
+
+Stack overflow or heap corruption inside the game.
+Переполнение стека или повреждение кучи внутри игры.
+
+Update larp and clear the shader cache. Remove mods from mods\. If it keeps happening at the same place, copy a bug report (Log tab) and ask in larp's Fluxer server.
+Обновите larp и очистите кэш шейдеров. Уберите моды из mods\. Если это повторяется в том же месте, скопируйте отчёт об ошибке (вкладка Лог) и спросите на Fluxer-сервере larp.
+
+An unhandled C++ exception, usually in a graphics driver.
+Необработанное исключение C++, обычно в графическом драйвере.
+
+Update your graphics driver to the newest one, then clear the shader cache once.
+Обновите графический драйвер до последней версии, затем один раз очистите кэш шейдеров.
+
+larp stopped on an internal error (a Rust panic).
+larp остановился из-за внутренней ошибки (паника Rust).
+
+The Log tab shows a line with "panic" and the reason. Update larp; if it stays, copy a bug report (Log tab) and post it in larp's Fluxer server.
+Вкладка Лог показывает строку с «panic» и причиной. Обновите larp; если не помогло, скопируйте отчёт об ошибке (вкладка Лог) и опубликуйте его на Fluxer-сервере larp.
+
+larp printed an error and quit before the game started.
+larp вывел ошибку и закрылся до запуска игры.
+
+Read the first lines of the Log tab: usually the game folder is wrong (no game_scarlett_master.exe), options.ini has a bad value, or bin\shader-replace is missing (install the FULL zip again).
+Прочитайте первые строки на вкладке Лог: обычно неверна папка игры (нет game_scarlett_master.exe), в options.ini неверное значение или нет bin\shader-replace (установите FULL-zip заново).
+
+The game was ended from outside (Force stop, Task Manager, or its console closed).
+Игра была завершена извне (Принудительная остановка, Диспетчер задач или закрыта её консоль).
+
+Not a crash. Closing it this way loses the pipelines compiled in that run, so the next start compiles them again: close the game with its own close button or Stop.
+Это не сбой. При таком закрытии теряются конвейеры, скомпилированные за сеанс, и следующий запуск компилирует их снова: закрывайте игру её собственной кнопкой закрытия или кнопкой Стоп.
+
+Direct3D refused a call (invalid call, unsupported, or invalid argument).
+Direct3D отклонил вызов (неверный вызов, не поддерживается или неверный аргумент).
+
+Your card may lack DirectX 12 Ultimate features (ray tracing, mesh shaders, shader model 6.6): GTX 10 and 16 series cards aren't supported. Otherwise update the driver and clear the shader cache.
+У вашей карты может не быть функций DirectX 12 Ultimate (трассировка лучей, mesh-шейдеры, shader model 6.6): карты GTX 10 и 16 серий не поддерживаются. Иначе обновите драйвер и очистите кэш шейдеров.
+
+Crash a few seconds after the title screen: a game file is missing.
+Сбой через несколько секунд после титульного экрана: не хватает файла игры.
+
+Your game folder lacks data\ttdb\graphics\ttdb_graphics.ttpf (34,411,776 bytes). Copy it in from a complete copy of the game and check the game folder in Settings.
+В папке игры нет data\ttdb\graphics\ttdb_graphics.ttpf (34 411 776 байт). Скопируйте его из полной копии игры и проверьте папку игры в Настройках.
+
+Crash at start after changing the resolution.
+Сбой при запуске после смены разрешения.
+
+Delete the resolution = … line in data\7952987A\settings.ini. Keep the console's own output size and change the upscaler's scale in the game's F10 menu instead; for ultrawide use an ultrawide mod.
+Удалите строку resolution = … в data\7952987A\settings.ini. Оставьте выходной размер консоли и меняйте масштаб апскейлера в меню F10 игры; для ultrawide используйте ultrawide-мод.
+
+Crash during the boot screens as Series S.
+Сбой на заставках при запуске как Series S.
+
+Series S doesn't support native 1080p (upscaler_scale = 1.0). In data\7952987A\settings.ini set upscaler_scale to quality or performance, or play as Series X.
+Series S не поддерживает нативные 1080p (upscaler_scale = 1.0). В data\7952987A\settings.ini задайте upscaler_scale = quality или performance либо играйте как Series X.
+
+Crash within a second: the game's packages couldn't be opened.
+Сбой в течение секунды: не удалось открыть пакеты игры.
+
+appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe isn't in the same folder as the .rpf files. Put them together and pick that folder in Settings.
+appdata0.rpf отсутствует, повреждён или переименован, либо game_scarlett_master.exe лежит не в одной папке с файлами .rpf. Сложите их вместе и выберите эту папку в Настройках.
+
+Crash during boot or the first minutes of loading: a damaged game file.
+Сбой при загрузке или в первые минуты: повреждённый файл игры.
+
+An .rpf file was cut short or filled with zeros by an interrupted copy (often story000_restofworld.rpf or levels.rpf). Copy those files again from your original.
+Файл .rpf обрезан или заполнен нулями из-за прерванного копирования (часто story000_restofworld.rpf или levels.rpf). Скопируйте эти файлы заново из оригинала.
+
+Crash about 15 seconds in: no usable audio output.
+Сбой примерно через 15 секунд: нет рабочего аудиовыхода.
+
+Update larp (newer builds keep running without sound). Setting Spatial sound once on your playback device (Windows Settings > System > Sound > your device) fixed it for others.
+Обновите larp (новые сборки продолжают работать без звука). Другим помогло один раз включить пространственный звук на устройстве воспроизведения (Параметры Windows > Система > Звук > ваше устройство).
+
+Freeze for 30 seconds, then a crash: the game's hang watchdog.
+Зависание на 30 секунд, затем сбой: сторожевой таймер зависаний игры.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and cache\ on an SSD.
+Обычно это первая тяжёлая компиляция шейдеров или медленный диск. Запустите снова: скомпилированное сохраняется, так что следующий запуск продвинется дальше. Держите игру и cache\ на SSD.
+
+Pipelines compile again every time I start the game
+Конвейеры компилируются заново при каждом запуске игры
+
+Close the game with its own close button, Alt+F4 or Stop here, not Task Manager: larp writes what it compiled when it closes. Always start from the same folder (cache\ lives in it), keep antivirus cleanup away from cache\, and expect one full compile after a graphics driver or a larp update that changes shaders.
+Закрывайте игру её кнопкой закрытия, Alt+F4 или кнопкой Стоп здесь, а не через Диспетчер задач: larp записывает скомпилированное при закрытии. Всегда запускайте из одной и той же папки (cache\ лежит в ней), не давайте антивирусу чистить cache\ и ожидайте полную компиляцию после обновления графического драйвера или larp, меняющего шейдеры.
+
+I used the .cmd scripts or another launcher before
+Раньше я пользовался .cmd-скриптами или другим лаунчером
+
+Put Mangrove.exe in the same folder as bin\ and options.ini. Mangrove reads the same game-dir.txt, options.ini and controls.ini, so nothing needs setting again, and the scripts keep working beside it.
+Положите Mangrove.exe в ту же папку, что bin\ и options.ini. Mangrove читает те же game-dir.txt, options.ini и controls.ini, так что ничего не нужно настраивать заново, а скрипты продолжают работать рядом.
+
+Moving to a new larp folder lost my progress or my compiled shaders
+При переезде в новую папку larp пропал прогресс или скомпилированные шейдеры
+
+Copy data\ (saves), cache\ (compiled shaders) and game-dir.txt from the old folder into the new one.
+Скопируйте data\ (сохранения), cache\ (скомпилированные шейдеры) и game-dir.txt из старой папки в новую.
+
+Saves copied from Darner or VIctory start a new game or crash
+Сохранения, скопированные из Darner или VIctory, начинают новую игру или вылетают
+
+Copy only the saves and storage folders into data\7952987A\, never settings.ini or temp\. Delete data\7952987A\settings.ini if you copied it.
+Копируйте в data\7952987A\ только папки saves и storage, никогда settings.ini или temp\. Удалите data\7952987A\settings.ini, если скопировали его.
+
+The controller or keyboard doesn't respond at the title screen
+Контроллер или клавиатура не реагируют на титульном экране
+
+Wait until the pipeline counter at the top has finished: input is held until then. Close Steam and DS4Windows; larp reads Xbox, DualShock 4 and DualSense pads itself.
+Дождитесь окончания счётчика конвейеров вверху: до этого ввод задерживается. Закройте Steam и DS4Windows; larp сам читает геймпады Xbox, DualShock 4 и DualSense.
+
+My key bindings are ignored
+Мои назначения клавиш игнорируются
+
+Edit them with Edit controls in Settings: controls.ini must sit next to options.ini, and only newer larp builds read it. The Log tab says whether controls.ini was loaded.
+Меняйте их через «Изменить управление» в Настройках: controls.ini должен лежать рядом с options.ini, и читают его только новые сборки larp. Вкладка Лог показывает, загружен ли controls.ini.
+
+The game runs on my laptop's built-in graphics
+Игра работает на встроенной графике ноутбука
+
+Windows Settings > System > Display > Graphics: add bin\larp.exe and set it to High performance.
+Параметры Windows > Система > Дисплей > Графика: добавьте bin\larp.exe и выберите Высокая производительность.
+
+Stutter every few seconds, or long loads
+Фризы каждые несколько секунд или долгие загрузки
+
+Keep the game and the larp folder on an SSD, let Windows manage the page file, and close browsers and overlays. The first runs are slow while shaders are translated.
+Держите игру и папку larp на SSD, пусть Windows управляет файлом подкачки, закройте браузеры и оверлеи. Первые запуски медленные, пока переводятся шейдеры.
+
+Windows Defender flags larp.exe
+Защитник Windows ругается на larp.exe
+
+A false positive: larp is unsigned and patches the game in memory. Its source is public on GitHub if you'd rather build it yourself.
+Ложное срабатывание: larp не подписан и патчит игру в памяти. Его исходный код открыт на GitHub, если хотите собрать его сами.
+
+My GTX 10 or 16 series card doesn't work
+Моя карта GTX 10 или 16 серии не работает
+
+The game needs DirectX 12 Ultimate (ray tracing, mesh shaders, shader model 6.6). Those cards don't have it.
+Игре нужен DirectX 12 Ultimate (трассировка лучей, mesh-шейдеры, shader model 6.6). У этих карт его нет.
+
+How do I play full screen?
+Как играть в полноэкранном режиме?
+
+Press Alt+Enter in the game for borderless full screen.
+Нажмите Alt+Enter в игре для полноэкранного окна без рамки.
+
+I'm stuck in first-person view
+Я застрял в виде от первого лица
+
+Press F7, or set first_person = off in data\7952987A\settings.ini.
+Нажмите F7 или задайте first_person = off в data\7952987A\settings.ini.
+
+The Play button says Choose a folder
+Кнопка Играть показывает «Выбрать папку»
+
+Pick the folder that holds game_scarlett_master.exe, together with its .rpf files.
+Выберите папку, где лежит game_scarlett_master.exe вместе с файлами .rpf.
+
+OK
+OK
+
+Crash
+Сбой
+
+Look up a crash code
+Найти код сбоя
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from data\7952987A\crashes.log.
+Введите код, с которым завершилась игра (страница Играть и вкладка Лог показывают его как «exit …»), или число +0x… из data\7952987A\crashes.log.
+
+EXIT OR ERROR CODE
+КОД ВЫХОДА ИЛИ ОШИБКИ
+
+LOOK UP
+НАЙТИ
+
+Common issues
+Частые проблемы
+
+Problems people often run into, especially when they come from other launchers or the .cmd scripts.
+Проблемы, с которыми сталкиваются многие, особенно при переходе с других лаунчеров или .cmd-скриптов.
+
+Ask in larp's Fluxer server
+Спросить на Fluxer-сервере larp
+
+larp Fluxer server
+Fluxer-сервере larp
+
+Mangrove doesn't know this error code, or it's uncommon. Please ask for help in the {0}.
+Код ошибки не распознан или редкий. Поищите помощь на {0}.
+
+PLAY TIME
+ВРЕМЯ В ИГРЕ
+
+Not played yet
+Ещё не играли
+
+this session {0}
+этот сеанс {0}
+
+Playing as Xbox Series {0}
+Играет как Xbox Series {0}
+
+{0} fps
+{0} fps
+
+In the launcher
+В лаунчере
+
+{0} played
+сыграно {0}
+
+No mods yet. When the game starts, larp builds with the mods loader load the .dll and .asi files in mods\.
+Модов пока нет. Сборки larp с загрузчиком модов загружают файлы .dll и .asi из mods\ при запуске игры.
+
+larp builds with the mods loader load the ticked mods when the game starts. Unticked mods stay in mods\ but don't load.
+Отмеченные моды загружаются при запуске игры (сборками larp с загрузчиком модов). Неотмеченные остаются в mods\, но не загружаются.
+
+Couldn't change the mod:
+Не удалось изменить мод:
+
+MODS
+МОДЫ
+
+OPEN MODS FOLDER
+ОТКРЫТЬ ПАПКУ МОДОВ
+
+REFRESH
+ОБНОВИТЬ
+
+Start the game without any mods
+Запускать игру без модов
+
+LANGUAGE
+ЯЗЫК
+
+Mangrove restarts in the new language. The translations are new, so tell me in the Fluxer server if something reads wrong.
+Mangrove перезапустится на новом языке. Переводы новые: сообщите на Fluxer-сервере, если что-то звучит неправильно.
+
+Mangrove uses the new language the next time it starts.
+Новый язык будет использован при следующем запуске Mangrove.
+
+PLAY PAGE LAYOUT
+МАКЕТ СТРАНИЦЫ ИГРАТЬ
+
+CLASSIC
+КЛАССИКА
+
+MINIMAL
+МИНИМУМ
+
+CENTERED
+ПО ЦЕНТРУ
+
+Classic puts Play on the left with shortcut tiles beside it. Minimal shows only the left column. Centered puts everything in the middle, over the picture.
+Классика: Играть слева, плитки ярлыков рядом. Минимум: только левая колонка. По центру: всё посередине, поверх картинки.
+
+DISCORD
+DISCORD
+
+Show in Discord what you're playing
+Показывать в Discord, во что вы играете
+
+Your Discord profile shows when you're in the launcher or playing, and for how long. Only the Discord app on this PC is told.
+Ваш профиль Discord показывает, когда вы в лаунчере или в игре и как долго. Сообщается только приложению Discord на этом ПК.
+
+This build doesn't support it, because it has no Discord application ID (discord_app_id in launcher.ini).
+Недоступно в этой сборке: нет ID приложения Discord (discord_app_id в launcher.ini).
+
+LARP SOURCE
+ИСТОЧНИК LARP
+
+USE
+ИСПОЛЬЗОВАТЬ
+
+DEFAULT
+ПО УМОЛЧАНИЮ
+
+Updates come from {0}, larp's own releases. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Обновления берутся из {0}, официальных релизов larp. Чтобы запускать другую сборку larp (форк), введите её репозиторий GitHub в виде owner/name и нажмите Использовать; тогда Проверить предложит её новейший релиз, который установится вместо вашего (сохранения сначала копируются).
+
+Updates come from {0}, not larp's own releases. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Обновления берутся из {0}, а не из официальных релизов larp. Его zip-архивы должны содержать bin\larp.exe, как у larp. По умолчанию вернёт {1}.
+
+That isn't a GitHub repository. Type it as owner/name, for example gamingwithhomie/larp.
+Это не репозиторий GitHub: введите его как owner/name, например gamingwithhomie/larp.
+
+Controls saved. The game uses them the next time it starts.
+Управление сохранено. Оно будет использовано при следующем запуске игры.
+
+Controls saved.
+Управление сохранено.
+
+Play
+Играть
+
+Settings
+Настройки
+
+Log
+Лог
+
+CONSOLE
+КОНСОЛЬ
+
+Log: the game's output from the last run
+Лог: вывод игры за последний запуск
+
+Saves: open the game's data folder
+Сохранения: открыть папку данных игры
+
+Game folder: open it in Explorer
+Папка игры: открыть в Проводнике
+
+Game
+Игра
+
+GAME FOLDER
+ПАПКА ИГРЫ
+
+BROWSE…
+ОБЗОР…
+
+Play the intro video
+Показывать вступительное видео
+
+CONTROLS
+УПРАВЛЕНИЕ
+
+EDIT CONTROLS
+ИЗМЕНИТЬ УПРАВЛЕНИЕ
+
+Keyboard and mouse keys, mouse sensitivity and controller options (input mode, button prompts, DualSense). The game reads them when it starts.
+Клавиши клавиатуры и мыши, чувствительность мыши и настройки контроллера (режим ввода, подсказки кнопок, DualSense). Читаются при запуске игры.
+
+SAVES
+СОХРАНЕНИЯ
+
+BACK UP NOW
+СДЕЛАТЬ КОПИЮ
+
+OPEN BACKUPS
+ОТКРЫТЬ КОПИИ
+
+SHADER CACHE
+КЭШ ШЕЙДЕРОВ
+
+CLEAR CACHE
+ОЧИСТИТЬ КЭШ
+
+Counting…
+Подсчёт…
+
+Performance
+Производительность
+
+FRAME RATE
+ЧАСТОТА КАДРОВ
+
+STREAM BUDGET
+БЮДЖЕТ СТРИМИНГА
+
+Game default
+Как в игре
+
+Lower it if your card's memory fills up (the VRAM row of the F9 panel). The game's own value is 6236 MB as a Series X and 3977 MB as a Series S. A value at or above that changes nothing.
+Уменьшите, если память карты заполняется (строка VRAM в панели F9). У игры это 6236 МБ как Series X и 3977 МБ как Series S; значение выше этого ничего не меняет.
+
+Launcher
+Лаунчер
+
+OPENING ANIMATION
+АНИМАЦИЯ ЗАПУСКА
+
+Pick one to play it. Ctrl+1 to Ctrl+7 play them from anywhere.
+Выбор запускает её. Ctrl+1 – Ctrl+7 запускают их откуда угодно.
+
+BACKGROUND PICTURE
+ФОНОВАЯ КАРТИНКА
+
+CHOOSE PICTURE…
+ВЫБРАТЬ КАРТИНКУ…
+
+USE THE DEFAULT
+ПО УМОЛЧАНИЮ
+
+VERSION
+ВЕРСИЯ
+
+Show Mangrove's version under the logo
+Показывать версию Mangrove под логотипом
+
+UPDATES
+ОБНОВЛЕНИЯ
+
+Check GitHub for new versions of larp and Mangrove at start
+Проверять на GitHub новые версии larp и Mangrove при запуске
+
+CHECK NOW
+ПРОВЕРИТЬ
+
+Mangrove checks the release pages of larp and Mangrove on GitHub. It asks you before it installs anything.
+Смотрит страницы релизов larp и Mangrove на GitHub. Перед любой установкой вас спросят.
+
+LARP BUILD
+СБОРКА LARP
+
+About
+О программе
+
+BUILD
+СБОРКА
+
+Mangrove {0}. Mangrove finds new versions of larp and Mangrove on GitHub (see Updates above). It also finds a larp zip you put next to Mangrove.exe, and asks before installing it.
+Mangrove {0}. Новые версии larp и Mangrove находятся на GitHub (см. Обновления выше). Zip larp, положенный рядом с Mangrove.exe, тоже находится, и лаунчер спрашивает перед установкой.
+
+GRAPHICS
+ГРАФИКА
+
+No graphics card found.
+Видеокарта не найдена.
+
+FONT
+ШРИФТ
+
+DISCLAIMER
+ОТКАЗ ОТ ОТВЕТСТВЕННОСТИ
+
+Copy bug report
+Скопировать отчёт об ошибке
+
+Open play.log
+Открыть play.log
+
+Saves (data)
+Сохранения (data)
+
+default budget
+бюджет по умолчанию
+
+{0} MB budget
+бюджет {0} МБ
+
+intro
+вступление
+
+Game: {0}
+Игра: {0}
+
+No game folder yet. Choose the one that holds {0}.
+Папка игры ещё не выбрана: выберите ту, где лежит {0}.
+
+The game's folder: the one with {0}
+Папка игры: та, где лежит {0}
+
+Error
+Ошибка
+
+Pick the folder that holds {0}.
+Выберите папку, где лежит {0}.
+
+{0} found
+{0} найден
+
+No {0} in this folder
+В этой папке нет {0}
+
+Showing the one picture in the backgrounds folder.
+Показывается единственная картинка из папки backgrounds.
+
+A slideshow of the {0} pictures in the backgrounds folder. Mangrove picks a new one at random every 15 seconds. Empty that folder to use the picture below instead.
+Слайд-шоу из {0} картинок в папке backgrounds: новая, выбранная случайно, каждые 15 секунд. Очистите эту папку, чтобы использовать картинку ниже.
+
+Showing {0} from the package's folder.
+Показывается {0} из папки пакета.
+
+{0} could not be read; showing the default.
+Не удалось прочитать {0}; показана картинка по умолчанию.
+
+Showing the default picture. Pick any picture you like (a wide one, 1920×1080 or larger, looks best). Mangrove copies it into the package's folder as background.jpg or .png.
+Показана картинка по умолчанию. Выберите любую картинку (лучше широкую, 1920×1080 или больше); она копируется в папку пакета как background.jpg или .png.
+
+Background picture
+Фоновая картинка
+
+Background
+Фон
+
+Mangrove can't read that file as a picture. Pick a .jpg, .png or .bmp.
+Этот файл не картинка, которую может прочитать лаунчер. Выберите .jpg, .png или .bmp.
+
+bin\larp.exe is missing. Unzip the package again.
+Нет bin\larp.exe. Распакуйте пакет заново.
+
+Could not start the game. See the Log tab.
+Не удалось запустить игру. См. вкладку Лог.
+
+Open game folder
+Открыть папку игры
+
+Force the game to stop?
+Принудительно остановить игру?
+
+The game is still saving its compiled pipelines. If you stop it now, you lose them and the next start compiles them again.
+Игра ещё сохраняет скомпилированные конвейеры. Если остановить её сейчас, они потеряются, и следующий запуск скомпилирует их снова.
+
+Wait
+Подождать
+
+Force stop
+Остановить принудительно
+
+Stop the game?
+Остановить игру?
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so larp keeps the pipelines it compiled and the next start is quicker.
+Прогресс с последнего сохранения будет потерян. Игра закрывается так же, как кнопкой закрытия окна, поэтому larp сохраняет скомпилированные конвейеры и следующий запуск будет быстрее.
+
+Stop game
+Остановить игру
+
+Closing the game. larp is saving its compiled pipelines…
+Игра закрывается: larp сохраняет скомпилированные конвейеры…
+
+The game ended after {0}.
+Игра завершилась через {0}.
+
+The game ended.
+Игра завершилась.
+
+The game closed with code {0}. The Crash tab explains what it usually means, and the Log tab has the details.
+Игра завершилась с кодом {0}. Вкладка Сбой подскажет, что он обычно значит; подробности на вкладке Лог.
+
+Running. The first few runs translate shaders, so loading is slow at first.
+Запущено. Первые запуски переводят шейдеры, поэтому сначала загрузка медленная.
+
+Not there yet: {0}
+Ещё нет: {0}
+
+The update failed; nothing was changed.
+Обновление не удалось; ничего не изменено.
+
+Update failed
+Ошибка обновления
+
+Updated larp to {0}.
+larp обновлён до {0}.
+
+the zip's build
+сборки из zip
+
+Updated
+Обновлено
+
+Mangrove also updated the launcher. Restart now to use the new version?
+Лаунчер тоже обновлён. Перезапустить его сейчас, чтобы использовать новый?
+
+Later
+Позже
+
+Restart
+Перезапустить
+
+This larp build has no controls.example.ini, so it may not read controls.ini yet. Update larp to get it.
+В этой сборке larp нет controls.example.ini, поэтому она, возможно, ещё не читает controls.ini. Обновите larp, чтобы получить его.
+
+Backing up your saves…
+Копирование сохранений…
+
+The backup failed:
+Не удалось сделать копию:
+
+No saves to back up yet.
+Сохранений для копирования пока нет.
+
+Saves backed up to {0}.
+Сохранения скопированы в {0}.
+
+Before each larp update, Mangrove zips a copy of data\ (the game's saves and settings) into backups\. It keeps the newest 10.
+Перед каждым обновлением larp копия data\ (сохранения и настройки игры) упаковывается в backups\; хранятся 10 последних.
+
+No backups yet.
+Копий пока нет.
+
+Newest: {0}
+Последняя: {0}
+
+The translated shaders and compiled pipelines in cache\: {0}. Clearing it can help after a larp update or with broken graphics. The first loads are slow again while larp rebuilds it.
+Переведённые шейдеры и скомпилированные конвейеры в cache\: {0}. Очистка может помочь после обновления larp или при сломанной графике; первые загрузки снова будут медленными, пока он пересобирается.
+
+Close the game with its own close button or Stop instead of Task Manager, so it keeps what it compiled for the next start.
+Закрывайте игру её кнопкой закрытия или кнопкой Стоп, а не через Диспетчер задач, чтобы скомпилированное сохранилось до следующего запуска.
+
+Clear the shader cache?
+Очистить кэш шейдеров?
+
+Clear cache
+Очистить кэш
+
+Couldn't clear the cache:
+Не удалось очистить кэш:
+
+The shader cache is cleared.
+Кэш шейдеров очищен.
+
+Bug report copied. Paste it into larp's Fluxer channel or a GitHub issue, and attach logs\play.log for the whole log.
+Отчёт об ошибке скопирован. Вставьте его в канал larp на Fluxer или в issue на GitHub и приложите logs\play.log для полного лога.
+
+Couldn't copy:
+Не удалось скопировать:
+
+Made Mangrove on the desktop.
+Ярлык Mangrove создан на рабочем столе.
+
+Couldn't make the shortcut:
+Не удалось создать ярлык:
+
+Desktop shortcut
+Ярлык на рабочем столе
+
+larp is installed. Put a shortcut to Mangrove on the desktop?
+larp установлен. Создать ярлык Mangrove на рабочем столе?
+
+No
+Нет
+
+Add shortcut
+Создать ярлык
+
+Ready.
+Готово.
+
+Checking GitHub…
+Проверка GitHub…
+
+Couldn't reach GitHub.
+Не удалось связаться с GitHub.
+
+Skip this version
+Пропустить эту версию
+
+Not now
+Не сейчас
+
+Update and restart
+Обновить и перезапустить
+
+Download and update
+Скачать и обновить
+
+Downloading {0}…
+Загрузка {0}…
+
+The download failed; nothing was changed.
+Загрузка не удалась; ничего не изменено.
+
+Download failed
+Ошибка загрузки
+
+The download isn't a larp package, so Mangrove didn't change anything.
+Загруженный файл не пакет larp; ничего не изменено.
+
+The launcher update failed, and nothing changed.
+Обновление лаунчера не удалось; ничего не изменено.
+
+Close the launcher?
+Закрыть лаунчер?
+
+The game is still running, and closing the launcher stops it. You lose any progress since your last save.
+Игра ещё запущена, и закрытие лаунчера остановит её. Прогресс с последнего сохранения будет потерян.
+
+Stop and close
+Остановить и закрыть
+
+Remake desktop shortcut
+Пересоздать ярлык на рабочем столе
+
+Create desktop shortcut
+Создать ярлык на рабочем столе
+
+\n\nA file in bin\ may be open in another program.
+\n\nВозможно, файл в bin\ открыт в другой программе.
+
+Classic
+Классика
+
+Logo to corner
+Логотип в угол
+
+Scene fade-up
+Проявление сцены
+
+Sidebar wipe
+Боковая шторка
+
+Loading line
+Линия загрузки
+
+Quiet
+Тихо
+
+Logo + scene
+Логотип + сцена
+
+Mangrove ran into a problem and has to close. logs\launcher-crash.log says what happened.
+В Mangrove произошла ошибка, и он будет закрыт. Подробности в logs\launcher-crash.log.
+
+PLAY
+ИГРАТЬ
+
+unknown
+неизвестно
+
+Yours: {0}\nIn the zip: {1}
+Ваша: {0}\nВ zip: {1}
+
+Mangrove keeps your saves, settings, options and game folder, then moves the zip to the Recycle Bin.
+Сохранения, настройки, параметры и папка игры остаются. Потом zip отправляется в корзину.
+
+Same build
+Та же сборка
+
+Install anyway
+Всё равно установить
+
+{0} holds the build you already have.
+В {0} та же сборка, что у вас.
+
+Older build
+Более старая сборка
+
+Install older build
+Установить старую сборку
+
+{0} holds an older build than yours.
+В {0} сборка старее вашей.
+
+Update found
+Найдено обновление
+
+Update
+Обновить
+
+{0} holds a new build of larp.
+В {0} новая сборка larp.
+
+Mangrove couldn't back up your saves, so it didn't start the update.
+Не удалось сначала скопировать сохранения, поэтому обновление не запущено.
+
+Nothing was changed.
+Ничего не изменено.
+
+A file in bin\ may be open in another program.
+Возможно, файл в bin\ открыт в другой программе.
+
+AMD (test)
+AMD (тест)
+
+Auto picks the build for your graphics card, which is {0}.
+Авто выбирает сборку под вашу видеокарту: {0}.
+
+Updates use the {0} build instead of the one Auto would pick ({1}).
+Обновления используют сборку {0}, а не ту, что выбрал бы Авто ({1}).
+
+Updates use the {0} build.
+Обновления используют сборку {0}.
+
+You have the {0} build installed. Check now offers the other one.
+У вас установлена сборка {0}: Проверить предложит другую.
+
+Mangrove {0} is out
+Вышел Mangrove {0}
+
+You have {0}. Mangrove downloads the new launcher from GitHub{1}, replaces this one with it and starts it. Your settings stay as they are.
+У вас {0}. Новый лаунчер скачивается с GitHub{1}, заменяет этот и запускается. Ваши настройки сохраняются.
+
+What's new:
+Что нового:
+
+larp {0} is out
+Вышел larp {0}
+
+Yours: {0}\nNew: {1}, released {2}
+Ваша: {0}\nНовая: {1}, выпущена {2}
+
+This is larp's AMD build (chosen in Settings), which larp publishes as a test version.
+Это AMD-сборка larp (выбрана в Настройках), которую larp выпускает как тестовую.
+
+Your PC has an AMD graphics card, so this is larp's AMD build, which larp publishes as a test version.
+В вашем ПК видеокарта AMD, поэтому это AMD-сборка larp, которую larp выпускает как тестовую.
+
+Mangrove downloads {0}{1} from larp's GitHub releases and installs it. It backs up your saves first and keeps your settings, options and game folder.
+{0}{1} скачивается из релизов larp на GitHub и устанавливается. Сначала копируются сохранения; настройки, параметры и папка игры остаются.
+
+the build of {0}
+сборка от {0}
+
+DESIGN
+ОФОРМЛЕНИЕ
+
+A whole look: its own colors, shapes and font. Mangrove starts again in it. Neon: violet and pink. Terminal: green on black, square corners. Daylight: light and plain.
+Целый стиль: свои цвета, формы и шрифт. Mangrove перезапустится в нём. Neon: фиолетовый и розовый. Terminal: зелёный на чёрном, прямые углы. Daylight: светлый и простой.
+
+Mangrove uses the new design the next time it starts.
+Новое оформление будет использовано при следующем запуске Mangrove.
+
+Now
+Сейчас
+
+LIBRARY
+БИБЛИОТЕКА
+
+LAST PLAYED
+ПОСЛЕДНЯЯ ИГРА
+
+Continue playing
+Продолжить игру
+
+FILES
+ФАЙЛЫ
+
+Status
+Состояние
+
+LAST RUN
+ПОСЛЕДНИЙ ЗАПУСК
+
+Showcase, Dashboard and Library also arrange the window their own way: Showcase has a top bar and a play card, Dashboard frames the picture beside a status column, Library is light, with an icon rail and posters.
+Showcase, Dashboard и Library ещё и по-своему располагают окно: у Showcase верхняя панель и карточка запуска, Dashboard обрамляет картинку рядом с колонкой состояния, Library светлый, с панелью значков и постерами.
+
+QUICK ACCESS
+БЫСТРЫЙ ДОСТУП
+
+Saves
+Сохранения
+
+Installed
+Установлена
+
+Ready to play
+Можно играть
+
+Launch options
+Параметры запуска
+
+Never
+Никогда
+
+Update available
+Есть обновление
+
+Your shortcuts
+Ваши ярлыки
+
+The game's output from the last run
+Вывод игры с последнего запуска
+
+Open it in Explorer
+Открыть в Проводнике
+
+Check now
+Проверить сейчас
+
+LAUNCHER
+ЛАУНЧЕР
+
+Yesterday, {0}
+Вчера, {0}
+
+Up to date
+Актуально
+
+{0} arranges the window its own way: these layouts are for Mangrove, Neon, Terminal and Daylight.
+{0} по-своему располагает окно: эти макеты для Mangrove, Neon, Terminal и Daylight.
+
+Open the game's data folder
+Открыть папку данных игры
+
+Updates
+Обновления
+
+No game folder
+Нет папки игры
+
+NEW
+НОВОЕ
+
+Today, {0}
+Сегодня, {0}
+
+Playing now
+Идёт игра
+
+COLORS
+ЦВЕТА
+
+How the window is laid out, with its own fonts and corners. Classic has the sidebar, the picture and labels in capitals. Showcase has a top bar and a play card. Dashboard frames the picture beside a status column. Library has an icon rail, a banner and posters.
+Как устроено окно, со своими шрифтами и углами. Classic: боковая панель и картинка, подписи заглавными. Showcase: верхняя панель и карточка запуска. Dashboard: картинка в рамке рядом с колонкой состояния. Library: панель значков, баннер и постеры.
+
+Any colors work with any design. Mangrove restarts to use them.
+Любые цвета подходят к любому дизайну. Mangrove перезапустится с ними.
+
+{0} lays out the window its own way. These layouts are for the Classic design.
+{0} по-своему располагает окно: эти макеты для дизайна Classic.
+
+GTA VI: not played yet
+GTA VI: ещё не играл
+
+GTA VI: {0} played
+GTA VI: сыграно {0}
+
+Playing GTA VI
+Играет в GTA VI
+
+Xbox Series {0}, {1} fps
+Xbox Series {0}, {1} FPS
+
+In the settings
+В настройках
+
+Reading the game's log
+Читает лог игры
+
+Looking up a crash
+Ищет причину вылета
+
+Just played for {0}
+Только что играл {0}
+
+Changing the controls
+Меняет управление
+
+Installing an update
+Устанавливает обновление
+
+Your Discord profile shows what you're doing (playing, or where you are in the launcher) and your GTA VI play time. Mangrove only talks to the Discord app on this PC.
+Ваш профиль Discord показывает, чем вы заняты (игра или раздел лаунчера), и ваше время в GTA VI. Сообщается только приложению Discord на этом ПК.
+
+Graphics
+Графика
+
+GRAPHICS CARD
+ВИДЕОКАРТА
+
+UPSCALING AND FRAME GENERATION
+АПСКЕЙЛИНГ И ГЕНЕРАЦИЯ КАДРОВ
+
+The upscaler (DLSS or FSR), its mode and sharpening, frame generation and Reflex are set in the game: press F10 while it runs. A change there takes effect at once and is kept.
+Апскейлер (DLSS или FSR), его режим и резкость, генерация кадров и Reflex настраиваются в игре: нажмите F10, пока она запущена. Изменение там действует сразу и сохраняется.
+
+RESOLUTION
+РАЗРЕШЕНИЕ
+
+UPSCALER
+АПСКЕЙЛЕР
+
+UPSCALER MODE
+РЕЖИМ АПСКЕЙЛЕРА
+
+SHARPENING
+РЕЗКОСТЬ
+
+FRAME GENERATION
+ГЕНЕРАЦИЯ КАДРОВ
+
+NVIDIA REFLEX
+NVIDIA REFLEX
+
+TEXTURE DETAIL
+ДЕТАЛИЗАЦИЯ ТЕКСТУР
+
+SUN SHADOWS
+ТЕНИ ОТ СОЛНЦА
+
+LIGHT SHADOWS
+ТЕНИ ОТ ИСТОЧНИКОВ
+
+RAY TRACING
+ТРАССИРОВКА ЛУЧЕЙ
+
+REFLECTIONS
+ОТРАЖЕНИЯ
+
+GLOBAL ILLUMINATION
+ГЛОБАЛЬНОЕ ОСВЕЩЕНИЕ
+
+LIGHTING
+ОСВЕЩЕНИЕ
+
+FOG AND LIGHT SHAFTS
+ТУМАН И ЛУЧИ СВЕТА
+
+WATER
+ВОДА
+
+PARTICLES
+ЧАСТИЦЫ
+
+Off
+Выкл
+
+On
+Вкл
+
+Boost
+Boost
+
+Quality
+Качество
+
+Balanced
+Баланс
+
+Performance
+Производительность
+
+Ultra perf.
+Ультра произв.
+
+Full
+Полная
+
+1 level down
+На 1 ниже
+
+2 levels down
+На 2 ниже
+
+Low
+Низко
+
+Medium
+Средне
+
+High
+Высоко
+
+Ultra
+Ультра
+
+Default
+По умолчанию
+
+Saved.
+Сохранено.
+
+Saved. The game uses it the next time it starts.
+Сохранено. Игра применит это при следующем запуске.
+
+Mangrove writes these into larp's settings file. larp creates that file the first time the game runs, so start the game once, then set them here.
+Они записываются в файл настроек larp, который larp создаёт при первом запуске игры: запустите игру один раз, затем настройте их здесь.
+
+Read when the game starts; the F10 menu in the game changes them too. Default leaves the game's own.
+Читаются при запуске игры; меню F10 в игре тоже их меняет. «По умолчанию» оставляет значение игры.
+
+The game's own quality settings. larp passes them on but hasn't tested what each one changes: some may change little or nothing.
+Собственные настройки качества игры. larp передаёт их, но не проверял, что меняет каждая: некоторые могут почти ничего не менять.
+
+GitHub's check limit for your internet address is used up for now. Everyone on the same VPN or network shares it.
+Лимит GitHub на проверки с вашего интернет-адреса пока исчерпан (он общий для всех в той же VPN или сети).
+
+Try again after {0}.
+Попробуйте снова после {0}.
+
+GTA VI: building shaders
+GTA VI: сборка шейдеров
+
+Preset
+Пресет
+
+Custom
+Свой
+
+Unlimited
+Без ограничения
+
+The game is made for 30 and 60 fps. Above 60, it may run too fast in places.
+Игра рассчитана на 30 и 60. Выше 60 местами она может идти слишком быстро.
+
+Saved. Mangrove uses it the next time it starts.
+Сохранено. Mangrove применит это при следующем запуске.
+
+Restart now
+Перезапустить сейчас
+
+Restart GTA VI to see this
+Перезапусти GTA VI, чтобы увидеть это
+
+Mangrove has to restart to use this. Your choice is saved, so you can restart later.
+Mangrove нужно перезапустить, чтобы применить это. Всё сохранено, так что можно перезапустить и позже.
+
+GTA VI reads these settings when it starts. Mangrove saved your change, and the game uses it the next time you start it.
+GTA VI читает эти настройки при запуске. Изменение сохранено и будет применено при следующем запуске игры.
+
+Restart Mangrove?
+Перезапустить Mangrove?
+
+{0} cache files are in use, so Mangrove left them. Close whatever is using them and clear again.
+Файлов кэша в использовании: {0}, они остались. Закрой то, что их использует, и очисти снова.
+
+Puts Mangrove on the desktop. The Grand Theft Auto VI shortcut, which starts the game right away, is in the ⋯ menu next to Play.
+Помещает Mangrove на рабочий стол. Ярлык Grand Theft Auto VI, который сразу запускает игру, есть в меню ⋯ рядом с «Играть».
+
+Mangrove put a Grand Theft Auto VI shortcut on the desktop. It starts the game through Mangrove.
+Grand Theft Auto VI теперь на рабочем столе. Он запускает игру через Mangrove.
+
+DESKTOP SHORTCUT
+ЯРЛЫК НА РАБОЧЕМ СТОЛЕ
+
+CREATE LAUNCHER SHORTCUT
+СОЗДАТЬ ЯРЛЫК ЛАУНЧЕРА
+
+Stop GTA VI
+Остановить GTA VI
+
+Open Mangrove
+Открыть Mangrove
+
+Mangrove: GTA VI is running
+Mangrove: GTA VI запущена
+
+installed
+установлен
+
+The download has nothing that matches {0}.
+В загрузке нет ничего, что подходит под {0}.
+
+Stop the game first. Mods can only change while it isn't running.
+Сначала останови игру: моды меняются, только пока она не запущена.
+
+Downloading… {0}%
+Загрузка… {0}%
+
+Installing…
+Установка…
+
+Mangrove removes its files and puts back any file it replaced.
+Его файлы удаляются, а замененные им файлы возвращаются.
+
+Mods
+Моды
+
+by {0}
+автор: {0}
+
+No mods yet
+Модов пока нет
+
+Couldn't load the mods
+Не удалось загрузить моды
+
+Couldn't install:
+Не удалось установить:
+
+BROWSE MODS
+КАТАЛОГ МОДОВ
+
+Downloading…
+Загрузка…
+
+Uninstall {0}?
+Удалить {0}?
+
+Browsing mods
+Смотрит моды
+
+Mods are added to the list as they are checked. Look again later.
+Моды добавляются в список после проверки. Загляни позже.
+
+{0} is installed. The game uses it the next time it starts.
+{0} установлен. Он будет использован при следующем запуске игры.
+
+Loading mods…
+Загрузка модов…
+
+Uninstall
+Удалить
+
+Install
+Установить
+
+Choose the game folder first, because this mod installs into it.
+Сначала выбери папку игры: этот мод ставится в нее.
+
+{0} is uninstalled.
+{0} удален.
+
+Installed: v{0}. An update is there.
+Установлен: v{0}. Есть обновление.
+
+Mod page
+Страница мода
+
+VISE is installed. Mods load the next time the game starts.
+VISE установлен. Моды загрузятся при следующем запуске игры.
+
+v{0} is out
+Вышла v{0}
+
+Install VISE
+Установить VISE
+
+Mods are off. The game starts without VISE and every mod.
+Моды выключены: игра запускается без VISE и без модов.
+
+Update VISE
+Обновить VISE
+
+VISE, the mod loader, isn't installed yet, and mods need it.
+VISE, загрузчик модов, ещё не установлен. Он нужен модам.
+
+Downloading VISE… {0}%
+Загрузка VISE… {0}%
+
+All mods
+Все моды
+
+F4 or Insert opens its menu in the game.
+F4 или Insert открывает его меню в игре.
+
+All
+Все
+
+Mangrove found no VISE release with a Windows bundle.
+Не найдено версии VISE с пакетом для Windows.
+
+Mods are on. They load the next time the game starts.
+Моды включены. Они загрузятся при следующем запуске игры.
+
+No mods yet. Mods show up in the list once they've been checked. Check again later.
+Модов пока нет. Они добавляются в список после проверки. Загляните позже.
+
+Mods on (VISE)
+Моды включены (VISE)
+
+No mods match.
+Нет подходящих модов.
+
+An update is there
+Есть обновление
+
+Load order
+Порядок загрузки
+
+Mods higher up load first. A mod that's off stays installed but doesn't load.
+Моды выше загружаются первыми. Выключенный мод остаётся установленным, но не загружается.
+
+{0} is off. It stays installed but doesn't load.
+{0} выключен. Он остаётся установленным, но не загружается.
+
+This mod has no download right now. Try again later.
+У этого мода сейчас нет загрузки. Попробуйте позже.
+
+Turn off
+Выключить
+
+No mods installed yet. Install one from All, then set its place here.
+Модов пока не установлено. Установите мод во вкладке «Все», затем задайте здесь его место.
+
+Installed, turned off
+Установлен, выключен
+
+Turn on
+Включить
+
+{0} is on. The game uses it the next time it starts.
+{0} включён. Он будет использован при следующем запуске игры.
+
+Clear the search to change the order.
+Очистите поиск, чтобы изменить порядок.
+
+Original:
+Оригинал:
+
+Installed, off while VISE is off
+Установлен, выключен, пока выключен VISE
+
+VISE is off, so every mod is off. Turn VISE on to use them.
+VISE выключен, поэтому все моды выключены. Включите VISE, чтобы пользоваться ими.
+
+Install larp
+Установить larp
+
+Download larp
+Скачать larp
+
+Choose zip…
+Выбрать ZIP…
+
+Close
+Закрыть
+
+Mangrove is the launcher only; larp itself comes from its own release.
+Mangrove — это только лаунчер; сам larp берётся из его собственного релиза.
+
+Download it from larp's GitHub releases (the build for your {0} graphics card), or put a larp zip in this folder, next to {1}, and it is installed as soon as it appears. Or choose the zip where it is.
+Скачайте его из релизов larp на GitHub (сборку для вашей видеокарты {0}) или положите ZIP larp в эту папку, рядом с {1}, — он установится, как только появится. Или выберите ZIP там, где он лежит.
+
+Waiting for larp.zip…
+Ожидание larp.zip…
+
+Waiting for {0} to finish copying…
+Ожидание окончания копирования {0}…
+
+Install here?
+Установить сюда?
+
+larp's files (bin\, scripts\, assets\, data\ and more) will go into this folder, which already has other things in it:
+Файлы larp (bin\, scripts\, assets\, data\ и другие) попадут в эту папку, где уже есть другие файлы:
+
+A folder of its own keeps them together: move {0} and the zip into an empty folder and start it from there.
+Отдельная папка держит их вместе: переместите {0} и ZIP в пустую папку и запустите оттуда.
+
+A folder of its own keeps them together.
+Отдельная папка держит их вместе.
+
+Install here
+Установить сюда
+
+larp package
+Пакет larp
+
+Couldn't read that zip:
+Не удалось прочитать этот ZIP:
+
+{0} isn't a larp package (it has no bin\larp.exe).
+{0} — не пакет larp (в нём нет bin\larp.exe).
+
+{0} only updates an installed larp. Choose the FULL zip.
+{0} только обновляет установленный larp. Выберите ZIP FULL.
+
+Looking up larp's releases on GitHub…
+Поиск релизов larp на GitHub…
+
+larp's GitHub page has no Windows {0} build to download.
+На странице larp в GitHub нет сборки для Windows {0}.
+
+The download failed:
+Не удалось скачать:
+
+The download isn't a larp package.
+Скачанный файл — не пакет larp.
+
+Installing larp{0} from {1} into:
+Установка larp{0} из {1} в:
+
+Starting…
+Запуск…
+
+The install failed; nothing was left behind.
+Установка не удалась; ничего не осталось.
+
+Installed.
+Установлено.
+
+Unpacking the update…
+Распаковка обновления…
+
+Replacing files…
+Замена файлов…
+
+Putting the old files back…
+Возврат старых файлов…
+
+1 mod
+1 мод
+
+{0} mods
+Модов: {0}
+
+View
+Вид
+
+Grid
+Сетка
+
+List
+Список
+
+Small cards
+Маленькие карточки
+
+Medium cards
+Средние карточки
+
+Large cards
+Большие карточки
+
+Plays in your browser
+Открывается в браузере
+
+Video
+Видео
+
+The mod list isn't online yet. Check again later.
+Списка модов пока нет в сети. Загляните позже.
+
+VISE is updated to v{0}.
+VISE обновлён до v{0}.
+
+Mangrove is installing a mod or VISE. Play when it's done.
+Сейчас устанавливается мод или VISE. Играйте, когда установка закончится.
+
+NVIDIA: the driver's shader heap is too small. Make it bigger with NVIDIA Profile Inspector (download it with the link below):\n1. Unzip it and start nvidiaProfileInspector.exe.\n2. Top left, click New and name the profile cnf.\n3. Right of the search box, click the sort icon (three lines) and tick all the boxes.\n4. Search the settings for 0x001abc0f and change 0x00000000 to 0x40000000.\n5. Click Apply changes.\n6. In the top bar, click Add application (the green button), browse to the game and choose game_scarlett_master.exe, then OK.\n7. Click Add application again and choose bin\larp.exe in your larp folder, then OK.\n8. Top right, click Apply changes.\nAMD or little video memory: play as Series S, set the stream budget to 2500 MB, and clear the shader cache once.
+NVIDIA: куча шейдеров драйвера слишком мала. Увеличьте её в NVIDIA Profile Inspector (скачайте по ссылке ниже):\n1. Распакуйте архив и запустите nvidiaProfileInspector.exe.\n2. Слева вверху нажмите New и назовите профиль cnf.\n3. Справа от поля поиска нажмите значок сортировки (три полоски) и отметьте все флажки.\n4. Найдите в настройках 0x001abc0f и замените 0x00000000 на 0x40000000.\n5. Нажмите Apply changes.\n6. На верхней панели нажмите Add application (зелёная кнопка), перейдите к игре, выберите game_scarlett_master.exe и нажмите OK.\n7. Снова нажмите Add application, выберите bin\larp.exe в папке larp и нажмите OK.\n8. Справа вверху нажмите Apply changes.\nAMD или мало видеопамяти: играйте как Series S, задайте бюджет стриминга 2500 МБ и один раз очистите кэш шейдеров.
+
+Download NVIDIA Profile Inspector
+Скачать NVIDIA Profile Inspector
+
+This picks which buttons the game shows, and the game checks it when it starts. Auto only shows keys when no controller is connected, so a pad left plugged in, Steam Input, DS4Windows or vJoy all make it show controller buttons. To always see your keys, pick Keyboard here or Keyboard & mouse above.
+Какие кнопки показывает игра, выбирается при запуске. Авто показывает клавиши, только если не подключён ни один контроллер, поэтому подключённый геймпад, Steam Input, DS4Windows или vJoy заставляют её показывать кнопки контроллера: выберите «Клавиатура» или «Клавиатура и мышь» выше, чтобы всегда видеть свои клавиши.
+
+Looking at saves
+Смотрит сохранения
+
+Smoother shader loading
+Более плавная загрузка шейдеров
+
+{0} mods you use have updates. Open Mods to get them.
+У {0} ваших модов есть обновления: откройте «Моды», чтобы получить их.
+
+Mod list checked.
+Список модов проверен.
+
+Nothing to back up yet.
+Пока нечего сохранять в резервную копию.
+
+Back up now
+Создать копию сейчас
+
+A frame waits a moment for a shader that's still compiling instead of skipping it. You get fewer long freezes and a few short hitches instead.
+Кадр немного ждёт шейдер, который ещё компилируется, вместо того чтобы пропустить его: меньше долгих зависаний, вместо них несколько коротких подтормаживаний.
+
+Backed up to {0}
+Копия сохранена в {0}
+
+1 save
+1 сохранение
+
+Refresh
+Обновить
+
+Shaders prepared.
+Шейдеры подготовлены.
+
+Looking for saves…
+Ищем сохранения…
+
+Start the game and save once first, because this mod goes next to your saves.
+Сначала запустите игру и сохранитесь один раз: этот мод кладётся рядом с вашими сохранениями.
+
+Preparing shaders ended with code {0}. The Log tab has the details.
+Подготовка шейдеров завершилась с кодом {0}. Подробности на вкладке «Лог».
+
+Preparing shaders. larp closes on its own when they're done.
+Подготовка шейдеров. larp закроется сам, когда закончит.
+
+Saves: your saves, with their pictures
+Сохранения: ваши сохранения с их картинками
+
+PREPARE SHADERS
+ПОДГОТОВИТЬ ШЕЙДЕРЫ
+
+{0} saves
+Сохранений: {0}
+
+A mod you use has an update. Open Mods to get it.
+У мода, который вы используете, есть обновление: откройте «Моды», чтобы получить его.
+
+No saves yet. They show here once the game has saved.
+Сохранений пока нет. Они появятся здесь, когда игра сохранится.
+
+The larp folder is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. Move the larp folder (with cache and data) to an SSD.
+Папка larp находится на жёстком диске, а не на SSD: загрузка шейдеров оттуда тормозит гораздо сильнее. Перенесите папку larp (с cache и data) на SSD.
+
+Preparing shaders
+Готовит шейдеры
+
+Save files
+Сохранения
+
+Compiles the shaders the cache already knows before you play, so they don't freeze the game the first time they're needed. larp ends by itself when it's done; do it after a driver or larp update.
+Компилирует шейдеры, уже известные кэшу, до начала игры, чтобы они не замораживали игру при первом использовании. larp закроется сам, когда закончит; делайте это после обновления драйвера или larp.
+
+Open folder
+Открыть папку
+
+Couldn't back up:
+Не удалось создать копию:
+
+STUTTERING
+ПОДТОРМАЖИВАНИЯ
+
+Press the keys…
+Нажмите клавиши…
+
+Press it in the game to close the game the same way Stop does. larp then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Нажатое в игре, закрывает игру так же, как «Стоп», поэтому larp сохраняет скомпилированные шейдеры и следующий запуск быстрее. Нажмите кнопку, затем клавиши; Backspace отключает. Прогресс с последнего сохранения теряется.
+
+QUIT HOTKEY
+КЛАВИШИ ВЫХОДА
+
+Note: the larp Mangrove installs ({0}) is a community version of larp made by its own authors. It isn't the original larp, and Mangrove didn't make it.
+Примечание: larp, который устанавливает Mangrove ({0}), — это версия larp от сообщества, а не оригинал. Её делают её собственные авторы, а не Mangrove.
+
+Updates come from {0}, a community version of larp. To run another build of larp (a fork), type its GitHub repository as owner/name and press Use; Check now then offers its newest release, installed in place of yours (your saves are backed up first).
+Обновления берутся из {0}, версии larp от сообщества. Чтобы запускать другую сборку larp (форк), введите её репозиторий GitHub в виде owner/name и нажмите Использовать; тогда Проверить предложит её новейший релиз, который установится вместо вашего (сохранения сначала копируются).
+
+Updates come from {0}, not the default. Its zips must hold bin\larp.exe like larp's. Default goes back to {1}.
+Обновления берутся из {0}, а не из источника по умолчанию. Его zip-архивы должны содержать bin\larp.exe, как у larp. По умолчанию вернёт {1}.
+
+Download larp below installs a community version ({0}), not the official build.
+«Скачать larp» ниже устанавливает версию от сообщества ({0}), а не официальную сборку.
+
+Yes, install
+Да, установить
+
+Yes, update
+Да, обновить
+
+This is not an official build of larp. It is a community version ({0}), made by its own authors.
+Это не официальная сборка larp. Это версия от сообщества ({0}), её делают её собственные авторы.
+
+Open the Fluxer server
+Открыть сервер Fluxer
+
+Are you sure?
+Вы уверены?
+
+I recommend getting the official build of larp from larp's Fluxer server: {0}
+Я рекомендую брать официальную сборку larp на сервере larp в Fluxer: {0}
+
+The download isn't darner.exe, so Mangrove didn't change anything.
+Загруженный файл — не darner.exe; ничего не изменено.
+
+Download Darner?
+Скачать Darner?
+
+Darner is another translation layer, made by its own authors. Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) into the darner folder here.
+Darner — другой слой перевода, его делают свои авторы. Mangrove скачивает darner.exe{0} из релизов Darner на GitHub ({1}) в папку darner здесь.
+
+Darner keeps its settings, saves and shader cache in its own folder ({0}). It needs an NVIDIA RTX graphics card, 32 GB of RAM and an SSD. Its first start prepares every shader before the game, which takes a while.
+Darner хранит свои настройки, сохранения и кэш шейдеров в собственной папке ({0}). Ему нужны видеокарта NVIDIA RTX, 32 ГБ RAM и SSD. Первый запуск готовит все шейдеры перед игрой, это занимает время.
+
+Download Darner
+Скачать Darner
+
+For Darner, this is F1's FRAME RATE CAP. If you change one, the other changes with it.
+Для Darner это FRAME RATE CAP из F1: изменение в одном видно в другом.
+
+Check GitHub for new versions of Darner and Mangrove at start
+Проверять на GitHub новые версии Darner и Mangrove при запуске
+
+Mangrove checks the release pages of Darner and Mangrove on GitHub. It asks you before it installs anything.
+Смотрит страницы релизов Darner и Mangrove на GitHub. Перед любой установкой вас спросят.
+
+Mangrove {0}. Mangrove finds new versions of Darner and Mangrove on GitHub (see Updates above).
+Mangrove {0}. Новые версии Darner и Mangrove ищутся на GitHub (см. Обновления выше).
+
+Mangrove is installing an update. Play when it's done.
+Устанавливается обновление. Играйте, когда оно закончится.
+
+Darner is starting the game again. Stop it once it's running.
+Darner перезапускает игру. Остановите её, когда она запустится.
+
+You lose any progress since your last save. Mangrove closes the game like its window's close button does, so Darner keeps the pipelines it compiled and the next start is quicker.
+Прогресс с последнего сохранения будет потерян. Игра закрывается так же, как кнопкой закрытия окна, поэтому Darner сохраняет скомпилированные конвейеры и следующий запуск будет быстрее.
+
+Closing the game. Darner is saving its compiled pipelines…
+Игра закрывается: Darner сохраняет скомпилированные конвейеры…
+
+Darner is starting the game again…
+Darner перезапускает игру…
+
+Running.
+Запущено.
+
+Running. The first start of each Darner version prepares every shader in a separate window before the game opens. That takes a while.
+Запущено. Первый запуск каждой версии Darner готовит все шейдеры перед игрой, в отдельном окне: это занимает время.
+
+Before each Darner update, Mangrove zips a copy of Darner's data folder (the game's saves and settings) into backups\. It keeps the newest 10.
+Перед каждым обновлением Darner копия папки данных Darner (сохранения и настройки игры) упаковывается в backups\; хранятся 10 последних.
+
+Darner's translated shaders and compiled pipelines, in {0}: {1}. Clearing them can fix broken graphics. The next start makes them again before the game opens, which takes a while.
+Переведённые шейдеры и скомпилированные конвейеры Darner, в {0}: {1}. Очистка может помочь при сломанной графике; следующий запуск создаёт их заново перед игрой, это занимает время.
+
+Mangrove deleted Darner's translated shaders and compiled pipelines. Its next start makes them again before the game opens, which takes a while. Mangrove didn't touch your saves or Darner's settings.
+Переведённые шейдеры и скомпилированные конвейеры Darner удаляются. Следующий запуск создаёт их заново перед игрой, это занимает время. Ваши сохранения и настройки Darner не затрагиваются.
+
+Clearing the shader cache…
+Очистка кэша шейдеров…
+
+Bug report copied. Paste it into Darner's Discord server or an issue, and attach the zip that ZIP LOGS (Settings > Game) makes.
+Отчёт об ошибке скопирован. Вставьте его на Discord-сервер Darner или в issue и приложите zip, который делает УПАКОВАТЬ ЛОГИ (Настройки > Игра).
+
+Darner is installed. Put a shortcut to Mangrove on the desktop?
+Darner установлен. Создать ярлык Mangrove на рабочем столе?
+
+TRANSLATION LAYER
+СЛОЙ ПЕРЕВОДА
+
+Mangrove starts with {0} the next time it opens.
+Mangrove запустится с {0} при следующем открытии.
+
+The game starts with {0}, from Darner's GitHub releases ({1}). Darner keeps its settings, saves and shader cache in its own folder ({2}) instead of this one. If you pick larp, Mangrove restarts with larp.
+Игра запускается с {0}, из релизов Darner на GitHub ({1}). Darner хранит свои настройки, сохранения и кэш шейдеров в собственной папке, {2}, а не в этой. Выбор larp перезапускает Mangrove с larp.
+
+The game starts with larp. Darner is another translation layer, made by different authors. If you pick it, Mangrove downloads darner.exe from Darner's GitHub releases ({0}) if it isn't here yet, then restarts with it. Your larp stays as it is.
+Игра запускается с larp. Darner — другой слой перевода, его делают свои авторы: при выборе darner.exe скачивается из релизов Darner на GitHub ({0}), если его здесь ещё нет, и Mangrove перезапускается с ним. Ваш larp остаётся как есть.
+
+Stop the game first, then pick the translation layer.
+Сначала остановите игру, затем выберите слой перевода.
+
+Mangrove is installing an update. Pick the translation layer when it's done.
+Устанавливается обновление. Выберите слой перевода, когда оно закончится.
+
+Download larp?
+Скачать larp?
+
+larp isn't in this folder yet. Mangrove downloads it from larp's GitHub releases, installs it here and restarts with it. Darner stays as it is.
+larp ещё нет в этой папке. Mangrove скачивает его из релизов larp на GitHub, устанавливает сюда и перезапускается с ним. Darner остаётся как есть.
+
+Mangrove stays with {0}.
+Mangrove остаётся с {0}.
+
+Stop the game first, because Mangrove can't replace darner.exe while it runs.
+Сначала остановите игру: darner.exe нельзя заменить, пока он работает.
+
+Looking up Darner's releases on GitHub…
+Поиск релизов Darner на GitHub…
+
+Darner's GitHub page has no darner.exe to download.
+На странице Darner на GitHub нет darner.exe для скачивания.
+
+Darner wasn't installed, and nothing changed.
+Darner не установлен; ничего не изменено.
+
+Darner wasn't installed
+Darner не установлен
+
+darner.exe may be open in another program.
+Возможно, darner.exe открыт в другой программе.
+
+Installed {0}.
+Установлено: {0}.
+
+Darner {0} is out
+Вышел Darner {0}
+
+Mangrove downloads darner.exe{0} from Darner's GitHub releases ({1}) and replaces yours with it. It backs up your saves first and keeps Darner's settings and your game folder. The first start of a new Darner prepares every shader before the game opens, which takes a while.
+darner.exe{0} скачивается из релизов Darner на GitHub ({1}) и заменяет ваш. Сначала копируются ваши сохранения; настройки Darner и папка игры остаются. Первый запуск готовит все шейдеры перед игрой, это занимает время.
+
+DARNER
+DARNER
+
+OPEN DARNER'S FOLDER
+ОТКРЫТЬ ПАПКУ DARNER
+
+ZIP LOGS
+УПАКОВАТЬ ЛОГИ
+
+Zipping Darner's logs…
+Упаковка логов Darner…
+
+Mangrove zipped Darner's logs. File Explorer shows the zip so you can attach it to a bug report.
+Логи Darner упакованы: Проводник показывает zip, который нужно приложить к отчёту об ошибке.
+
+Darner's own settings (resolution, DLSS, frame generation, ray tracing, controls and more) are in its F1 menu in the game. Zip logs packs Darner's newest logs for a bug report.
+Собственные настройки Darner (разрешение, DLSS, генерация кадров, трассировка лучей, управление и другое) находятся в его меню F1 в игре. «Упаковать логи» собирает последние логи Darner для отчёта об ошибке.
+
+GET DLSS FILES
+СКАЧАТЬ ФАЙЛЫ DLSS
+
+Get NVIDIA's DLSS files?
+Скачать файлы DLSS от NVIDIA?
+
+Darner downloads NVIDIA's DLSS and frame generation files (about 70 MB) from NVIDIA's own GitHub page (github.com/NVIDIA-RTX/Streamline). NVIDIA owns and licenses them. They aren't part of Darner or Mangrove.
+Darner скачивает файлы DLSS и генерации кадров от NVIDIA (около 70 МБ) с собственной страницы NVIDIA на GitHub (github.com/NVIDIA-RTX/Streamline). Они принадлежат NVIDIA, по лицензиям NVIDIA, и не входят в Darner или Mangrove.
+
+Download
+Скачать
+
+Getting NVIDIA's DLSS files…
+Скачивание файлов DLSS от NVIDIA…
+
+NVIDIA's DLSS files are in. Turn DLSS on in F1 in the game.
+Файлы DLSS от NVIDIA на месте. Включите DLSS в F1 в игре.
+
+GET FSR FILES
+СКАЧАТЬ ФАЙЛЫ FSR
+
+Get AMD's FSR 3 files?
+Скачать файлы FSR 3 от AMD?
+
+Darner downloads AMD's FSR 3 frame generation files (about 85 MB) from AMD's own GitHub page (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). AMD owns and licenses them. They aren't part of Darner or Mangrove.
+Darner скачивает файлы генерации кадров FSR 3 от AMD (около 85 МБ) с собственной страницы AMD на GitHub (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK). Они принадлежат AMD, по лицензии AMD, и не входят в Darner или Mangrove.
+
+Getting AMD's FSR 3 files…
+Скачивание файлов FSR 3 от AMD…
+
+AMD's FSR 3 files are in. Pick FSR 3 frame generation in F1 in the game.
+Файлы FSR 3 от AMD на месте. Выберите генерацию кадров FSR 3 в F1 в игре.
+
+When Mangrove starts Darner, Darner doesn't stop to ask about these downloads, so the game runs without them until you get them here. Turning DLSS on in F1 also downloads NVIDIA's files at the next start.
+При запуске из Mangrove Darner не останавливается, чтобы спросить об этих загрузках, поэтому игра работает без них, пока вы не скачаете их здесь. Включение DLSS в F1 тоже скачивает файлы NVIDIA при следующем запуске.
+
+Stop the game first, because Darner's files are in use while it runs.
+Сначала остановите игру: файлы Darner используются, пока она работает.
+
+Darner couldn't be started. See the Log tab.
+Не удалось запустить Darner. См. вкладку Лог.
+
+darner.exe {0} ended with code {1}. The Log tab has what it said.
+darner.exe {0} завершился с кодом {1}. Во вкладке Лог есть то, что он вывел.
+
+Type the code the game ended with (the Play page and the Log tab show it as "exit …"), or the +0x… number from {0}.
+Введите код, с которым завершилась игра (страница Играть и вкладка Лог показывают его как «exit …»), или число +0x… из {0}.
+
+Problems people often meet with Darner, and what helps.
+Частые проблемы с Darner и что помогает.
+
+Ask in Darner's Discord server
+Спросить на Discord-сервере Darner
+
+Darner Discord server
+Discord-сервере Darner
+
+Press it in the game to close the game the same way Stop does. Darner then keeps the shaders it compiled, so the next start is quicker. Click the button, then press the keys. Backspace turns it off. You lose any progress since your last save.
+Нажатое в игре, закрывает игру так же, как «Стоп», поэтому Darner сохраняет скомпилированные шейдеры и следующий запуск быстрее. Нажмите кнопку, затем клавиши; Backspace отключает. Прогресс с последнего сохранения теряется.
+
+Darner's shader cache is on a hard disk instead of an SSD, so loading shaders from it stutters a lot more. In the game, F1 > TOOLS > SHADER CACHE FOLDER moves it to an SSD.
+Кэш шейдеров Darner находится на жёстком диске, а не на SSD: загрузка шейдеров оттуда тормозит гораздо сильнее. В игре F1 > TOOLS > SHADER CACHE FOLDER переносит его на SSD.
+
+Or download Darner, another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Или скачайте Darner, другой слой перевода, из его релизов на GitHub ({0}). Ему нужна видеокарта NVIDIA RTX.
+
+Update your graphics driver. In F1 in the game: play as Series S, keep RAY TRACING off, and set MEMORY > VIDEO MEMORY LIMIT a little under your card's size. Then clear the shader cache once (Settings > Game).
+Обновите графический драйвер. В F1 в игре: играйте как Series S, оставьте RAY TRACING выключенным и задайте MEMORY > VIDEO MEMORY LIMIT чуть ниже объёма памяти вашей карты. Затем один раз очистите кэш шейдеров (Настройки > Игра).
+
+Update Darner (Settings > Updates > Check now), then clear the shader cache (Settings > Game) so shaders are made again by the new version. If it stays, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Обновите Darner (Настройки > Обновления > Проверить), затем очистите кэш шейдеров (Настройки > Игра), чтобы новая версия создала шейдеры заново. Если не помогло, нажмите УПАКОВАТЬ ЛОГИ (Настройки > Игра) и спросите с этим zip на Discord-сервере Darner.
+
+The game stopped itself (stack buffer check or an intentional abort).
+Игра остановила себя сама (проверка буфера стека или намеренное прерывание).
+
+Laptops and PCs with two graphics cards: pick the fast one in F1 > PICTURE > GPU. Cards with 8 GB or less: play as Series S and set VIDEO MEMORY LIMIT in F1 a little under your card's size. Let Windows manage the page file size, on an SSD with free space.
+Ноутбуки и ПК с двумя видеокартами: выберите быструю в F1 > PICTURE > GPU. Карты с 8 ГБ и меньше: играйте как Series S и задайте VIDEO MEMORY LIMIT в F1 чуть ниже объёма памяти вашей карты. Пусть Windows управляет размером файла подкачки, на SSD со свободным местом.
+
+Open crashes.log (where it is, is at the top of this page) and find the +0x… number after the game's dll on the last crash; type that number here (for example +0x3e42541) for the exact cause.
+Откройте crashes.log (где он лежит, написано вверху этой страницы) и найдите число +0x… после dll игры у последнего сбоя; введите это число здесь (например +0x3e42541), чтобы узнать точную причину.
+
+darner.exe may be damaged or held back by antivirus: delete darner\darner.exe next to Mangrove.exe and press Play, and Mangrove downloads it again. Install the latest Microsoft Visual C++ Redistributable (x64), then restart Windows.
+darner.exe может быть повреждён или заблокирован антивирусом: удалите darner\darner.exe рядом с Mangrove.exe и нажмите Играть, и Mangrove скачает его заново. Установите последний Microsoft Visual C++ Redistributable (x64), затем перезагрузите Windows.
+
+Update Darner and clear the shader cache. If it keeps happening at the same place, press ZIP LOGS (Settings > Game) and ask in Darner's Discord server with the zip.
+Обновите Darner и очистите кэш шейдеров. Если это повторяется в одном и том же месте, нажмите УПАКОВАТЬ ЛОГИ (Настройки > Игра) и спросите с этим zip на Discord-сервере Darner.
+
+Darner stopped on an internal error (a Rust panic).
+Darner остановился из-за внутренней ошибки (паника Rust).
+
+The Log tab shows a line with "panic" and the reason. Update Darner; if it stays, press ZIP LOGS (Settings > Game) and post the zip in Darner's Discord server.
+Вкладка Лог показывает строку с «panic» и причину. Обновите Darner; если не помогло, нажмите УПАКОВАТЬ ЛОГИ (Настройки > Игра) и выложите zip на Discord-сервере Darner.
+
+The game was ended from outside (Force stop or Task Manager).
+Игру завершили извне (принудительная остановка или Диспетчер задач).
+
+Not a crash. Close the game with its own close button, Alt+F4 or Stop instead, so it can finish writing what it keeps.
+Это не сбой. Закрывайте игру её собственной кнопкой закрытия, Alt+F4 или кнопкой Стоп, чтобы она успела дописать то, что сохраняет.
+
+Update your graphics driver and clear the shader cache once (Settings > Game). In F1, turn RAY TRACING off. If it stays, press ZIP LOGS and ask in Darner's Discord server with the zip.
+Обновите графический драйвер и один раз очистите кэш шейдеров (Настройки > Игра). В F1 выключите RAY TRACING. Если не помогло, нажмите УПАКОВАТЬ ЛОГИ и спросите с этим zip на Discord-сервере Darner.
+
+Usually the first heavy shader compiling or a slow disk. Start again: what was compiled is kept, so the next start gets further. Keep the game and Darner's shader cache on an SSD (F1 > TOOLS > SHADER CACHE FOLDER moves it).
+Обычно это первая тяжёлая компиляция шейдеров или медленный диск. Запустите снова: скомпилированное сохраняется, так что следующий запуск продвинется дальше. Держите игру и кэш шейдеров Darner на SSD (F1 > TOOLS > SHADER CACHE FOLDER переносит его).
+
+Where are Darner's settings?
+Где настройки Darner?
+
+The game is slow
+Игра тормозит
+
+Stutter in the first minutes of a new Darner version
+Рывки в первые минуты новой версии Darner
+
+Stutters or crashes with an 8 GB card
+Рывки или сбои с картой на 8 ГБ
+
+The picture is broken after an update
+Картинка сломалась после обновления
+
+The game is too dark
+Игра слишком тёмная
+
+The game runs on the wrong graphics card
+Игра работает не на той видеокарте
+
+My larp saves aren't in Darner
+Моих сохранений larp нет в Darner
+
+Reporting a problem
+Сообщить о проблеме
+
+Press F1 in the game: resolution, DLSS, frame generation, ray tracing, controls and more are there. SAVE AND RESTART starts the game again with them, and Mangrove follows it. The console and frame rate cap set in Mangrove are the same ones F1 has.
+Нажмите F1 в игре: разрешение, DLSS, генерация кадров, трассировка лучей, управление и другое находятся там. SAVE AND RESTART перезапускает игру с ними, и Mangrove следует за ней. Консоль и ограничение кадров, выбранные в Mangrove, — те же, что в F1.
+
+Press F2 in the game (WHAT LIMITS FPS). If it says the card (GPU): turn RAY TRACING off in F1, then lower RESOLUTION or use DLSS Quality or Performance, then try Series S. If it says the CPU: Series S helps the most.
+Нажмите F2 в игре (WHAT LIMITS FPS). Если там видеокарта (GPU): выключите RAY TRACING в F1, затем снизьте RESOLUTION или включите DLSS Quality или Performance, затем попробуйте Series S. Если там процессор (CPU): больше всего помогает Series S.
+
+Darner prepares the shaders at the first start of each new version, and F1 > TOOLS > PRELOAD SHADERS does it again. Keep the game and Darner's shader cache on an SSD.
+Darner готовит шейдеры при первом запуске каждой новой версии, а F1 > TOOLS > PRELOAD SHADERS делает это снова. Держите игру и кэш шейдеров Darner на SSD.
+
+Play as Series S, keep RAY TRACING off, and set F1 > MEMORY > VIDEO MEMORY LIMIT a little under your card's size.
+Играйте как Series S, оставьте RAY TRACING выключенным и задайте F1 > MEMORY > VIDEO MEMORY LIMIT чуть ниже объёма памяти вашей карты.
+
+Clear the shader cache (Settings > Game, or F1 > TOOLS > CLEAR SHADER CACHE). If it's still broken, use RESET ALL TO PLAY DEFAULTS in F1.
+Очистите кэш шейдеров (Настройки > Игра или F1 > TOOLS > CLEAR SHADER CACHE). Если всё ещё сломано, используйте RESET ALL TO PLAY DEFAULTS в F1.
+
+In F1, raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
+В F1 поднимите LIGHT ESTIMATE до 1 или используйте GRAY SHADOW LIFT.
+
+Pick your fast card in F1 > PICTURE > GPU. The play log's "host device on the card" line says which card Darner chose.
+Выберите быструю карту в F1 > PICTURE > GPU. Строка «host device on the card» в логе игры показывает, какую карту выбрал Darner.
+
+Darner keeps its own data folder. Copy the saves and storage folders from data\7952987A\ in the larp folder into data\7952987A\ in Darner's data folder, never settings.ini or temp\.
+У Darner своя папка данных. Скопируйте папки saves и storage из data\7952987A\ в папке larp в data\7952987A\ в папке данных Darner, никогда settings.ini или temp\.
+
+Press ZIP LOGS (Settings > Game) after the run that went wrong and attach the zip File Explorer shows. Say which graphics card, Windows version and Darner version you used.
+После неудачного запуска нажмите УПАКОВАТЬ ЛОГИ (Настройки > Игра) и приложите zip, который показывает Проводник. Укажите видеокарту, версию Windows и версию Darner.
+
+Install larp or Darner
+Установить larp или Darner
+
+This PC has no NVIDIA graphics card, so Darner may not run on it.
+На этом ПК нет видеокарты NVIDIA: Darner может на нём не работать.
+
+Darner's picture settings are in Settings > Graphics, and its F1 menu in the game has all of them. Zip logs packs Darner's newest logs for a bug report.
+Настройки изображения Darner находятся в «Настройки > Графика», а все настройки — в его меню F1 в игре. «Архивировать логи» собирает свежие логи Darner для отчёта об ошибке.
+
+Not set
+Не задано
+
+Ultra performance plays as a Series S at 960×540. It also turns off ray tracing, the water light, the light, reflection and fog estimates, repainted textures and the gray shadow lift, whatever the rows below say. It keeps video memory under 6 GB.
+«Ультра производительность» запускает игру как Series S в 960×540 и также отключает трассировку лучей, свет воды, оценку света, отражений и тумана, перерисованные текстуры и серое осветление теней, что бы ни было в строках ниже. Видеопамять держится ниже 6 ГБ.
+
+A preset sets the console, resolution, DLSS, ray tracing, light and texture rows all at once, from Ultra performance (most frames) to Max (best picture). If you change one of those rows yourself, the preset becomes Custom.
+Пресет сразу задаёт консоль, разрешение, DLSS, трассировку лучей, свет и текстуры — от «Ультра производительности» (больше всего кадров) до «Максимума» (лучшая картинка). Если изменить одну из этих строк вручную, пресет станет «Своим».
+
+Darner's settings file couldn't be written.
+Не удалось записать файл настроек Darner.
+
+These are Darner's own settings, the same ones as in its F1 menu in the game. When you change one here, Mangrove saves it to Darner's settings file right away, and the game uses it the next time it starts. Anything you save in F1 shows up here.
+Собственные настройки Darner, те же, что в его меню F1 в игре: изменённые здесь, они сразу сохраняются в файл настроек Darner и применяются при следующем запуске игры. То, что сохраняет F1, тоже видно здесь.
+
+PICTURE
+ИЗОБРАЖЕНИЕ
+
+AUTO-DETECT FOR THIS PC
+ПОДОБРАТЬ ДЛЯ ЭТОГО ПК
+
+Auto-detect Darner's settings?
+Подобрать настройки Darner автоматически?
+
+Darner looks at this PC (graphics card, video memory, memory and monitor) and picks a preset and settings for it. They replace all the picture settings you set yourself.
+Darner изучает этот ПК (видеокарту, видеопамять, память, монитор) и подбирает пресет и настройки. Они заменят настройки изображения, в том числе ваши собственные.
+
+Auto-detect
+Подобрать
+
+Darner is picking settings for this PC…
+Darner подбирает настройки для этого ПК…
+
+Darner picked settings for this PC. The Log tab says what changed and why.
+Darner подобрал настройки для этого ПК. На вкладке «Лог» видно, что изменилось и почему.
+
+Frame generation adds frames between the game's own. The picture gets smoother, with a little more delay. 3× and higher need an RTX 50 card. FSR 3 needs DLSS on.
+Генерация кадров добавляет кадры между кадрами игры: плавнее, но с чуть большей задержкой. Для 3× и больше нужна карта RTX 50. FSR 3 работает только с включённым DLSS.
+
+SCREEN EFFECTS
+ЭФФЕКТЫ ЭКРАНА
+
+Turning an effect off makes Darner translate the game's shaders again, once.
+Отключение эффекта один раз заново переводит шейдеры игры.
+
+MEMORY
+ПАМЯТЬ
+
+DISPLAY
+ЭКРАН
+
+HDR needs HDR turned on in Windows first.
+Для HDR сначала включите HDR в Windows.
+
+These are Darner's own controls. You change the mouse and keyboard keys in its F1 menu in the game (Controls > Key bindings).
+Собственное управление Darner. Клавиши мыши и клавиатуры меняются в его меню F1 в игре («Управление > Назначение клавиш»).
+
+PRESET
+ПРЕСЕТ
+
+ASPECT RATIO
+СООТНОШЕНИЕ СТОРОН
+
+PICTURE SIZE
+РАЗМЕР КАРТИНКИ
+
+DLSS MODEL
+МОДЕЛЬ DLSS
+
+SHARPENER
+ФИЛЬТР РЕЗКОСТИ
+
+FRAME GEN TYPE
+ТИП ГЕНЕРАЦИИ
+
+PAUSED IN VIDEOS
+ПАУЗА В РОЛИКАХ
+
+LIGHT ESTIMATE
+ОЦЕНКА СВЕТА
+
+REFLECTION ESTIMATE
+ОЦЕНКА ОТРАЖЕНИЙ
+
+FOG CAP
+ПРЕДЕЛ ТУМАНА
+
+GRAY SHADOW LIFT
+СЕРОЕ ОСВЕТЛЕНИЕ ТЕНЕЙ
+
+EXPOSURE
+ЭКСПОЗИЦИЯ
+
+NEUTRAL PROBE LIGHT
+НЕЙТРАЛЬНЫЙ СВЕТ ЗОНДОВ
+
+WATER LIGHT
+СВЕТ ВОДЫ
+
+REPAINTED TEXTURES
+ПЕРЕРИСОВАННЫЕ ТЕКСТУРЫ
+
+FACE RELOCATION AND HEAT HAZE
+СМЕЩЕНИЕ ЛИЦ И МАРЕВО
+
+VIGNETTE
+ВИНЬЕТКА
+
+AIM AND SPEED VIGNETTE
+ВИНЬЕТКА ПРИЦЕЛА И СКОРОСТИ
+
+DARK SCREEN EDGES
+ТЁМНЫЕ КРАЯ ЭКРАНА
+
+SCREEN OVERLAY
+НАЛОЖЕНИЕ НА ЭКРАН
+
+LENS FLARE
+БЛИКИ ОБЪЕКТИВА
+
+DEPTH OF FIELD
+ГЛУБИНА РЕЗКОСТИ
+
+TEXTURE QUALITY
+КАЧЕСТВО ТЕКСТУР
+
+VIDEO MEMORY LIMIT
+ПРЕДЕЛ ВИДЕОПАМЯТИ
+
+FULLSCREEN
+ПОЛНЫЙ ЭКРАН
+
+FPS AT THE TOP
+FPS СВЕРХУ
+
+STATS PANEL (F3)
+ПАНЕЛЬ СТАТИСТИКИ (F3)
+
+WHAT LIMITS FPS (F2)
+ЧТО ОГРАНИЧИВАЕТ FPS (F2)
+
+FPS AND STATS CORNER
+УГОЛ ДЛЯ FPS И СТАТИСТИКИ
+
+INPUT
+ВВОД
+
+MOUSE AND KEYBOARD
+МЫШЬ И КЛАВИАТУРА
+
+MOUSE CAPTURE
+ЗАХВАТ МЫШИ
+
+VEHICLE AUTO-CENTER
+АВТОЦЕНТРОВКА В ТРАНСПОРТЕ
+
+MAP KEY SPEED
+СКОРОСТЬ КЛАВИШ НА КАРТЕ
+
+ENGLISH KEYBOARD
+АНГЛИЙСКАЯ КЛАВИАТУРА
+
+Ultra performance
+Ультра производительность
+
+Very high
+Очень высокое
+
+Max
+Максимум
+
+1920×1080 to 2560×1440
+1920×1080 в 2560×1440
+
+1280×720 (the game's)
+1280×720 (как в игре)
+
+640×360 (arms flicker)
+640×360 (руки мерцают)
+
+1920×1080 (the game's)
+1920×1080 (как в игре)
+
+DLAA (native)
+DLAA (нативно)
+
+Auto
+Авто
+
+Software
+Программно
+
+Hardware
+Аппаратно
+
+2.0 (max)
+2,0 (макс.)
+
+None
+Нет
+
+Every frame
+Каждый кадр
+
+Every 4 frames
+Каждые 4 кадра
+
+Left out
+Пропущено
+
+Run (slower)
+Выполнять (медленнее)
+
+Half
+Половина
+
+Top left
+Сверху слева
+
+Top right
+Сверху справа
+
+Bottom left
+Снизу слева
+
+Bottom right
+Снизу справа
+
+Keyboard
+Клавиатура
+
+Controller
+Геймпад
+
+Series S has no DLAA: Quality is used.
+У Series S нет DLAA: используется «Качество».
+
+RENDER DISTANCE
+ДАЛЬНОСТЬ ПРОРИСОВКИ
+
+GRASS DISTANCE
+ДАЛЬНОСТЬ ТРАВЫ
+
+RAY-TRACED MOVING SHADOWS
+ДВИЖУЩИЕСЯ ТЕНИ С ТРАССИРОВКОЙ
+
+RAY-TRACED DISTANT LIGHTS
+ДАЛЬНИЕ ОГНИ С ТРАССИРОВКОЙ
+
+LONG SHADOWS
+ДЛИННЫЕ ТЕНИ
+
+PARTICLE SHADOWS
+ТЕНИ ЧАСТИЦ
+
+WATER REFLECTIONS
+ОТРАЖЕНИЯ В ВОДЕ
+
+Render distance: how far away things keep their detail, as a part of the game's own distance. Lower is faster; the presets leave it as it is.
+Дальность прорисовки: насколько далеко объекты сохраняют детали, как доля дальности самой игры. Меньше — быстрее; пресеты её не меняют.
+
+Effects you can switch off. The game itself has no Off for sun shadows, ray tracing and reflections above: Low is the least it does.
+Эффекты, которые можно отключить. Для теней от солнца, трассировки лучей и отражений выше в самой игре нет «Выкл»: «Низко» — минимум.
+
+Mouse camera
+Камера мышью
+
+DIRECT
+НАПРЯМУЮ
+
+AS A STICK
+КАК СТИК
+
+Direct moves the camera exactly as far as the mouse moves, with no smoothing or dead zone. Pick it if the mouse feels jittery or slow to start. As a stick treats the mouse like a controller's right stick, the way older larp builds did.
+«Напрямую» поворачивает камеру ровно на столько, на сколько сдвинулась мышь, без сглаживания и мёртвой зоны: выберите, если мышь дёргается или медленно трогается. «Как стик» делает мышь правым стиком контроллера, как в старых сборках larp.
+
+Also VISE's own mouse and keyboard (vise-mnk)
+Также собственные мышь и клавиатура VISE (vise-mnk)
+
+VISE, the mod loader, has its own mouse and keyboard that acts as a second controller. Together with larp's, it makes the camera jitter, flips the prompts between keys and pad buttons, and counts presses twice. That's why Mangrove keeps it off. Only turn it on if larp's mouse and keyboard don't work for you.
+У VISE, загрузчика модов, есть свои мышь и клавиатура, которые работают как второй контроллер. Вместе с управлением larp камера дёргается, подсказки скачут между клавишами и кнопками геймпада, а нажатия срабатывают дважды, поэтому Mangrove держит их выключенными. Включайте, только если мышь и клавиатура larp у вас не работают.
+
+Auto-detect larp's settings?
+Определить настройки larp автоматически?
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks a preset, the upscaler, render distance and resolution for it. They replace the settings you set, your own included.
+Mangrove смотрит на этот ПК (видеокарта, видеопамять, экран) и подбирает пресет, апскейлер, дальность прорисовки и разрешение. Они заменят текущие настройки, в том числе ваши.
+
+Picked settings for this PC. The Log tab says what and why.
+Настройки для этого ПК выбраны. Во вкладке «Лог» написано, какие и почему.
+
+OFF / LOWEST
+ВЫКЛ / МИНИМУМ
+
+LOWEST
+МИНИМУМ
+
+Some of the save's data files are missing.
+Некоторых файлов данных сохранения нет.
+
+Restore…
+Восстановить…
+
+Import…
+Импорт…
+
+Close the game first, because it may write the save while it runs.
+Сначала закройте игру: пока она запущена, она может записывать сохранение.
+
+Restore saves from a backup
+Восстановить сохранения из резервной копии
+
+Zip files
+Zip-файлы
+
+That zip doesn't hold a backup of saves. Use Import for an exported save.
+В этом zip нет резервной копии сохранений. Экспортированное сохранение добавляется через «Импорт».
+
+Restore saves
+Восстановить сохранения
+
+Put back the {0} saves from {1}? Each one replaces the save with the same name, and saves made since then stay. Mangrove backs up every save first.
+Вернуть {0} сохранений из {1}? Каждое заменит сохранение с тем же именем; сделанные позже останутся. Сначала все сохранения копируются.
+
+Restore
+Восстановить
+
+Restored {0} saves.
+Восстановлено сохранений: {0}.
+
+Couldn't restore the saves:
+Не удалось восстановить сохранения:
+
+Save once in the game first, so Mangrove knows where its saves go.
+Сначала сохранитесь в игре хотя бы раз: тогда Mangrove узнает, куда кладутся сохранения.
+
+The game keeps saves in more than one place, so Mangrove can't tell where to put it. Use Open folder to copy it in.
+Игра хранит сохранения в нескольких местах, поэтому Mangrove не знает, куда его положить. Скопируйте его через «Открыть папку».
+
+Import a save
+Импортировать сохранение
+
+That zip holds no save.
+В этом zip нет сохранения.
+
+Replace saves?
+Заменить сохранения?
+
+{0} of the saves in the zip replace saves you have: {1}. Mangrove backs up every save first.
+{0} из сохранений в zip заменяют ваши: {1}. Сначала все сохранения копируются.
+
+Replace
+Заменить
+
+Imported 1 save.
+Импортировано 1 сохранение.
+
+Imported {0} saves.
+Импортировано сохранений: {0}.
+
+Couldn't import:
+Не удалось импортировать:
+
+Name in the save list
+Имя в списке сохранений
+
+Saved
+Сохранено
+
+Size
+Размер
+
+Save slot
+Слот
+
+Play from this save
+Играть с этого сохранения
+
+Export…
+Экспорт…
+
+Delete…
+Удалить…
+
+Play from this save makes it the newest save larp tells the game about, then starts the game. If the game doesn't start on it, load it from the game's menu. The name is the one larp keeps for the save, and the game may show a different one. Mangrove can't change what's inside a save (money, progress), because that's the game's own format.
+«Играть с этого сохранения» делает его самым новым из тех, о которых larp сообщает игре, и запускает игру: если она начнётся не с него, загрузите его из меню игры. Имя — то, что larp хранит для сохранения; игра может показывать своё. Содержимое сохранения (деньги, прогресс) — собственный формат игры, и здесь его не изменить.
+
+Give the save a name.
+Дайте сохранению имя.
+
+Couldn't change the save:
+Не удалось изменить сохранение:
+
+Export the save
+Экспортировать сохранение
+
+Exported to {0}
+Экспортировано в {0}
+
+Couldn't export the save:
+Не удалось экспортировать сохранение:
+
+Delete the save?
+Удалить сохранение?
+
+"{0}" goes to the Recycle Bin. Mangrove backs up every save first, so you can get it back.
+«{0}» отправится в корзину, а все сохранения сначала копируются, так что его можно вернуть.
+
+Delete
+Удалить
+
+Couldn't delete the save:
+Не удалось удалить сохранение:
+
+GAME'S RENDER SCALE
+МАСШТАБ РЕНДЕРА ИГРЫ
+
+TEMPORAL ANTI-ALIASING
+ВРЕМЕННОЕ СГЛАЖИВАНИЕ
+
+EXPOSURE (EV)
+ЭКСПОЗИЦИЯ (EV)
+
+GAMMA
+ГАММА
+
+SYNC INTERVAL
+ИНТЕРВАЛ СИНХРОНИЗАЦИИ
+
+FRAME GENERATOR
+ГЕНЕРАТОР КАДРОВ
+
+SMALL OBJECT CULL SIZE
+ПОРОГ ОТСЕЧЕНИЯ МЕЛКИХ ОБЪЕКТОВ
+
+IMPOSTER QUALITY
+КАЧЕСТВО ИМПОСТОРОВ
+
+VEHICLE DETAIL BIAS
+СМЕЩЕНИЕ ДЕТАЛИЗАЦИИ ТРАНСПОРТА
+
+HIGH-DETAIL VEHICLES
+ТРАНСПОРТ В ВЫСОКОЙ ДЕТАЛИЗАЦИИ
+
+GRAPHICS QUALITY PRESET
+ПРЕСЕТ КАЧЕСТВА ГРАФИКИ
+
+SUBSURFACE SCATTERING
+ПОДПОВЕРХНОСТНОЕ РАССЕИВАНИЕ
+
+TESSELLATION
+ТЕССЕЛЯЦИЯ
+
+LIGHT THROUGH THIN SURFACES
+СВЕТ СКВОЗЬ ТОНКИЕ ПОВЕРХНОСТИ
+
+DECAL QUALITY
+КАЧЕСТВО ДЕКАЛЕЙ
+
+DEEP SURFACE QUALITY
+КАЧЕСТВО ДЕФОРМИРУЕМЫХ ПОВЕРХНОСТЕЙ
+
+FUR DISPLAY QUALITY
+КАЧЕСТВО МЕХА
+
+HAIR SIMULATION QUALITY
+КАЧЕСТВО СИМУЛЯЦИИ ВОЛОС
+
+HAIR MEMORY BUDGET
+БЮДЖЕТ ПАМЯТИ НА ВОЛОСЫ
+
+PARALLAX OCCLUSION QUALITY
+КАЧЕСТВО ПАРАЛЛАКС-ОККЛЮЗИИ
+
+TREE QUALITY
+КАЧЕСТВО ДЕРЕВЬЕВ
+
+TREE TESSELLATION
+ТЕССЕЛЯЦИЯ ДЕРЕВЬЕВ
+
+DAMAGE MODELS
+МОДЕЛИ ПОВРЕЖДЕНИЙ
+
+TIME-OF-DAY QUALITY
+КАЧЕСТВО СМЕНЫ ВРЕМЕНИ СУТОК
+
+LENS FLARE RESOLUTION SHIFT
+СДВИГ РАЗРЕШЕНИЯ БЛИКОВ
+
+SCREEN-SPACE SAMPLES
+СЭМПЛЫ В ЭКРАННОМ ПРОСТРАНСТВЕ
+
+SHARPENING STRENGTH (ADV.)
+СИЛА РЕЗКОСТИ (ДОП.)
+
+MAP MULTISAMPLING
+МУЛЬТИСЭМПЛИНГ КАРТЫ
+
+VARIABLE-RATE SHADING
+ЗАТЕНЕНИЕ С ПЕРЕМЕННОЙ ЧАСТОТОЙ
+
+DESIRED FRAME RATE
+ЖЕЛАЕМАЯ ЧАСТОТА КАДРОВ
+
+SUN SCREEN-SPACE SHADOWS
+ТЕНИ СОЛНЦА В ЭКРАННОМ ПРОСТРАНСТВЕ
+
+SOFT SHADOWS
+МЯГКИЕ ТЕНИ
+
+GRASS SHADOWS
+ТЕНИ ТРАВЫ
+
+SEE-THROUGH SHADOW QUALITY
+КАЧЕСТВО ПРОЗРАЧНЫХ ТЕНЕЙ
+
+TINTED SEE-THROUGH SHADOWS
+ЦВЕТНЫЕ ПРОЗРАЧНЫЕ ТЕНИ
+
+HEIGHT-MAP SHADOW QUALITY
+КАЧЕСТВО ТЕНЕЙ КАРТЫ ВЫСОТ
+
+RAY-TRACED SUN SHADOWS
+ТЕНИ СОЛНЦА С ТРАССИРОВКОЙ
+
+RAY-TRACED LOCAL SHADOWS
+ЛОКАЛЬНЫЕ ТЕНИ С ТРАССИРОВКОЙ
+
+MIRROR QUALITY
+КАЧЕСТВО ЗЕРКАЛ
+
+WATER REFLECTION WIDTH
+ШИРИНА ОТРАЖЕНИЯ ВОДЫ
+
+WATER REFLECTION HEIGHT
+ВЫСОТА ОТРАЖЕНИЯ ВОДЫ
+
+WATER LIGHTING QUALITY
+КАЧЕСТВО ОСВЕЩЕНИЯ ВОДЫ
+
+WATER SIMULATION QUALITY
+КАЧЕСТВО СИМУЛЯЦИИ ВОДЫ
+
+WATER WAVE SIMULATION
+СИМУЛЯЦИЯ ВОЛН
+
+WATER TESSELLATION
+ТЕССЕЛЯЦИЯ ВОДЫ
+
+VOLUMETRIC LIGHTING QUALITY
+КАЧЕСТВО ОБЪЁМНОГО ОСВЕЩЕНИЯ
+
+VOLUMETRIC FULL RESOLUTION
+ОБЪЁМНЫЕ ЭФФЕКТЫ В ПОЛНОМ РАЗРЕШЕНИИ
+
+MOTION BLUR
+РАЗМЫТИЕ В ДВИЖЕНИИ
+
+MOTION BLUR LIMIT
+ПРЕДЕЛ РАЗМЫТИЯ
+
+MOTION BLUR SCALE
+СИЛА РАЗМЫТИЯ
+
+TEXTURE STREAMING QUALITY
+КАЧЕСТВО ПОДГРУЗКИ ТЕКСТУР
+
+TEXTURE LEVEL BIAS
+СМЕЩЕНИЕ УРОВНЯ ТЕКСТУР
+
+DECORATION TEXTURE SHIFT
+СДВИГ ТЕКСТУР ДЕКОРА
+
+PEOPLE TEXTURE LIMIT
+ПРЕДЕЛ ТЕКСТУР ЛЮДЕЙ
+
+PEOPLE PROPS TEXTURE LIMIT
+ПРЕДЕЛ ТЕКСТУР АКСЕССУАРОВ
+
+VEHICLE TEXTURE LIMIT
+ПРЕДЕЛ ТЕКСТУР ТРАНСПОРТА
+
+WEAPON TEXTURE LIMIT
+ПРЕДЕЛ ТЕКСТУР ОРУЖИЯ
+
+TEXTURE DISTANCE, ALL
+ДАЛЬНОСТЬ ТЕКСТУР, ВСЕ
+
+TEXTURE DISTANCE, HIGH MAT.
+ДАЛЬНОСТЬ ТЕКСТУР, ВЫС. МАТ.
+
+TEXTURE DISTANCE, MEDIUM MAT.
+ДАЛЬНОСТЬ ТЕКСТУР, СРЕД. МАТ.
+
+TEXTURE DISTANCE, LOW MAT.
+ДАЛЬНОСТЬ ТЕКСТУР, НИЗ. МАТ.
+
+TEXTURE DISTANCE, BUILDINGS
+ДАЛЬНОСТЬ ТЕКСТУР, ЗДАНИЯ
+
+TEXTURE DISTANCE, OBJECTS
+ДАЛЬНОСТЬ ТЕКСТУР, ОБЪЕКТЫ
+
+TEXTURE DISTANCE, HD MODELS
+ДАЛЬНОСТЬ ТЕКСТУР, HD-МОДЕЛИ
+
+TEXTURE DISTANCE, LONE HD
+ДАЛЬНОСТЬ ТЕКСТУР, ОДИНОЧНЫЕ HD
+
+TEXTURE DISTANCE, DISTANT
+ДАЛЬНОСТЬ ТЕКСТУР, ДАЛЬНИЕ
+
+TEXTURE DISTANCE, FAR 1
+ДАЛЬНОСТЬ ТЕКСТУР, ДАЛЕКО 1
+
+TEXTURE DISTANCE, FAR 2
+ДАЛЬНОСТЬ ТЕКСТУР, ДАЛЕКО 2
+
+TEXTURE DISTANCE, FAR 3
+ДАЛЬНОСТЬ ТЕКСТУР, ДАЛЕКО 3
+
+TEXTURE DISTANCE, FAR 4
+ДАЛЬНОСТЬ ТЕКСТУР, ДАЛЕКО 4
+
+TEXTURE UPGRADES A FRAME
+УЛУЧШЕНИЙ ТЕКСТУР ЗА КАДР
+
+CPU-VISIBLE VIDEO MEMORY
+ВИДЕОПАМЯТЬ, ВИДИМАЯ CPU
+
+ASYNCHRONOUS COMPUTE
+АСИНХРОННЫЕ ВЫЧИСЛЕНИЯ
+
+TRANSFER QUEUES
+ОЧЕРЕДИ ПЕРЕДАЧИ
+
+HUD PLACEMENT
+РАСПОЛОЖЕНИЕ HUD
+
+HUD SCALE
+МАСШТАБ HUD
+
+FIRST-PERSON VIEW
+ВИД ОТ ПЕРВОГО ЛИЦА
+
+QUALITY
+КАЧЕСТВО
+
+SHADOWS AND RAY TRACING
+ТЕНИ И ТРАССИРОВКА ЛУЧЕЙ
+
+WATER AND FOG
+ВОДА И ТУМАН
+
+TEXTURES
+ТЕКСТУРЫ
+
+Options larp knows work. Default leaves the game's own.
+Параметры, работу которых larp проверил. «По умолчанию» оставляет настройки игры.
+
+Frame generation adds frames between the game's own: smoother, with a little more delay.
+Генерация кадров добавляет кадры между кадрами игры: плавнее, но с чуть большей задержкой.
+
+The game itself has no Off for sun shadows, light shadows and ray tracing: Low is the least it does. Lowest sets every one of them to Low and switches the others off.
+В самой игре нет «Выкл» для теней солнца, теней от источников света и трассировки лучей: «Низко» — минимум. «Минимум» ставит их все на «Низко» и выключает остальное.
+
+The game has no Off for reflections and mirrors either: Low is the least. Water reflections can be switched off.
+Для отражений и зеркал в игре тоже нет «Выкл»: «Низко» — минимум. Отражения в воде можно выключить.
+
+Motion blur is the game's own.
+Размытие в движении — собственное у игры.
+
+Texture detail lowers what larp asks the card for; the rest are the game's own texture settings.
+«Детализация текстур» снижает то, что larp запрашивает у видеокарты; остальное — настройки текстур самой игры.
+
+Native
+Нативное
+
+Ultra quality
+Ультра качество
+
+Centered
+По центру
+
+Screen edges
+Края экрана
+
+The game reads these when it starts. While it runs, they're locked here, so change them in its F10 menu, which saves them as well. Default keeps the game's own value.
+Читаются при запуске игры. Пока она запущена, здесь они заблокированы: меняйте их в её меню F10, которое тоже их сохраняет. «По умолчанию» оставляет значения игры.
+
+A preset sets texture detail and the game's quality levels, which are among the untested settings below.
+Пресет задаёт детализацию текстур и уровни качества игры, которые входят в непроверенные настройки ниже.
+
+Mangrove looks at this PC (graphics card, video memory, screen) and picks the resolution, the upscaler and its mode, Reflex, texture detail and a preset for it. They replace all the settings you set yourself.
+Mangrove смотрит на этот ПК (видеокарта, видеопамять, экран) и подбирает разрешение, апскейлер и его режим, Reflex, детализацию текстур и пресет. Они заменят ваши настройки, включая собственные.
+
+UNTESTED GAME SETTINGS
+НЕПРОВЕРЕННЫЕ НАСТРОЙКИ ИГРЫ
+
+larp puts these into the game's own settings when it starts, but larp's authors haven't confirmed that the game uses them. Many may change nothing, including render distance and shadows. For more frames, lower the resolution, the upscaler mode or texture detail above.
+larp передаёт их в собственные настройки игры при запуске, но авторы larp не подтвердили, что игра их использует: многие могут ничего не менять, включая дальность прорисовки и тени. Для большего FPS снизьте выше разрешение, режим апскейлера или детализацию текстур.
+
+How far away things keep their detail, as a part of the game's own distance.
+На каком расстоянии объекты сохраняют детали, как доля собственной дальности игры.
+
+The game's own quality levels.
+Собственные уровни качества игры.
+
+Texture detail lowers what larp asks the card for: less video memory, softer textures.
+Детализация текстур снижает то, что larp запрашивает у видеокарты: меньше видеопамяти, мягче текстуры.
+
+The game's own texture settings.
+Собственные настройки текстур игры.
+
+not on this PC
+нет на этом ПК
+
+Let Windows decide
+На усмотрение Windows
+
+Power saving
+Энергосбережение
+
+High performance
+Высокая производительность
+
+Windows' graphics setting: 
+Настройка графики Windows: 
+
+Game runs on
+Игра работает на
+
+Windows' own graphics setting for the game (Settings > System > Display > Graphics).
+Собственная настройка графики Windows для игры (Параметры > Система > Дисплей > Графика).
+
+larp asks Windows for the high performance card itself, so it may use that one whatever you pick here.
+larp сам запрашивает у Windows высокопроизводительную карту, поэтому может использовать её, что бы здесь ни было выбрано.
+
+This PC has one graphics card, so the game runs on it.
+На этом ПК одна видеокарта, поэтому игра работает на ней.
+
+WHAT LARP CAN USE HERE
+ЧТО LARP МОЖЕТ ИСПОЛЬЗОВАТЬ ЗДЕСЬ
+
+Judged for {0}.
+Оценено для {0}.
+
+SOUND
+ЗВУК
+
+Windows default
+По умолчанию Windows
+
+{0} (not connected)
+{0} (не подключено)
+
+Saved output
+Сохранённый выход
+
+Sound output
+Вывод звука
+
+The output GTA VI plays sound on, as the Windows volume mixer sets it. Mangrove sets it every time the game starts, as soon as the game plays a sound.
+Выход, на котором звучит GTA VI, задаётся так же, как в микшере громкости Windows. Mangrove задаёт его при каждом запуске игры, как только игра издаёт звук.
+
+DLSS upscaling
+Масштабирование DLSS
+
+FSR upscaling
+Масштабирование FSR
+
+DittoSR upscaling
+Масштабирование DittoSR
+
+DLSS frame generation
+Генерация кадров DLSS
+
+FSR frame generation
+Генерация кадров FSR
+
+MVFG frame generation
+Генерация кадров MVFG
+
+DittoSR frame generation
+Генерация кадров DittoSR
+
+yes
+да
+
+needs an NVIDIA RTX card
+нужна карта NVIDIA RTX
+
+needs an NVIDIA RTX 40 or 50 card
+нужна NVIDIA RTX 40 или 50
+
+nvngx_dlss.dll isn't in bin\dlss
+nvngx_dlss.dll нет в bin\dlss
+
+nvngx_dlssg.dll isn't in bin\dlss
+nvngx_dlssg.dll нет в bin\dlss
+
+FSR's files aren't in bin\fsr
+Файлов FSR нет в bin\fsr
+
+DittoSR's files aren't in bin\dittosr
+Файлов DittoSR нет в bin\dittosr
+
+yes, 2x to 6x
+да, от 2x до 6x
+
+yes, 2x (3x to 6x with larp's MFG unlocker)
+да, 2x (от 3x до 6x с разблокировкой MFG от larp)
+
+yes: larp's own, any card
+да: собственная larp, любая карта
+
+PC
+ПК
+
+LARP'S DEFAULT
+ПО УМОЛЧАНИЮ LARP
+
+CUSTOM
+СВОЯ
+
+PC: Space jumps, Shift runs, Ctrl crouches, R reloads, F and E interact, as in PC games, for the game's own Default control scheme. larp's default puts Shift on jump and Space on reload unless the game's control scheme is set to Classic: pick it only then. Changing a key makes it Custom.
+ПК: Пробел — прыжок, Shift — бег, Ctrl — присесть, R — перезарядка, F и E — взаимодействие, как в играх на ПК, для стандартной схемы управления игры. По умолчанию larp ставит прыжок на Shift, а перезарядку на Пробел, если только в игре не выбрана классическая схема: выбирайте его только тогда. Изменение клавиши делает раскладку своей.
+
+Click a key, then press the new key or mouse button. Right-click a key to put the PC layout's key back.
+Нажмите на клавишу, затем новую клавишу или кнопку мыши. Правый щелчок возвращает клавишу раскладки ПК.
+
+Stopped before the shaders were done.
+Остановлено до завершения шейдеров.
+
+Compiled {0} new shaders. {1} were already compiled.
+Скомпилировано новых шейдеров: {0}; уже были скомпилированы: {1}.
+
+Nothing new to compile. All {0} shaders were already compiled.
+Нечего компилировать: все {0} шейдеров уже скомпилированы.
+
+The shaders are compiled already
+Шейдеры уже скомпилированы
+
+The last start found all {0} of the game's shaders in the cache for this larp and this graphics driver, so there's nothing to compile. Each start loads them from the cache. larp compiles them again after a larp or driver update, or after you clear the cache.
+При последнем запуске все {0} шейдеров игры нашлись в кэше для этого larp и этого видеодрайвера, так что компилировать нечего: каждый запуск загружает их из кэша. Они компилируются заново после обновления larp или драйвера либо после очистки кэша.
+
+Run it anyway
+Всё равно запустить
+
+This compiles every shader the game makes while it loads, without playing, then closes. It only has work to do after a larp or graphics driver update, or after you clear the cache. Otherwise every start loads them all from the cache, and this one does as well.
+Компилирует все шейдеры, которые игра создаёт при загрузке, без игры, и завершается. Работа есть только после обновления larp или видеодрайвера либо после очистки кэша: иначе каждый запуск загружает их все из кэша, и это тоже.
+
+Jump / climb (A)
+Прыжок / подъём (A)
+
+Sprint (left stick click)
+Бег (нажатие левого стика)
+
+Crouch (B)
+Присесть (B)
+
+Reload / melee (X)
+Перезарядка / ближний бой (X)
+
+Reload / melee, more keys (X)
+Перезарядка / ближний бой, ещё клавиши (X)
+
+Interact / enter vehicle (Y)
+Взаимодействие / сесть в транспорт (Y)
+
+Handbrake at the wheel (A)
+Ручной тормоз за рулём (A)
+
+Weapon wheel / loadout (LB)
+Колесо оружия / снаряжение (LB)
+
+Look behind (right stick click)
+Взгляд назад (нажатие правого стика)
+
+Aim (LT), besides the right mouse button
+Прицел (LT), помимо правой кнопки мыши
+
+Shoot (RT), besides the left mouse button
+Выстрел (RT), помимо левой кнопки мыши
+
+Map (View)
+Карта (Просмотр)
+
+Pause menu, another key
+Меню паузы, ещё клавиша
+
+Pause menu, a third key
+Меню паузы, третья клавиша
+
+Confirm in menus (A)
+Подтвердить в меню (A)
+
+Back in menus (B)
+Назад в меню (B)
+
+Phone (D-pad up)
+Телефон (крестовина вверх)
+
+D-pad right, another key
+Крестовина вправо, ещё клавиша
+
+Ready on this PC
+Работает на этом ПК
+
+Mangrove's pick
+Выбор Mangrove
+
+{0} on this PC. larp uses DLSS if the card supports it, and FSR otherwise.
+{0} на этом ПК: larp берёт DLSS, если карта его поддерживает, иначе FSR.
+
+The game's own
+Собственный игры
+
+The game's own upscaler, from two thirds of the screen's size.
+Собственный апскейлер игры, из двух третей размера экрана.
+
+AI upscaling, the sharpest picture. NVIDIA RTX cards.
+Апскейлинг на ИИ, самая чёткая картинка. Карты NVIDIA RTX.
+
+FSR 4 on the AMD cards that have it, else FSR 3.1. Runs on any card.
+FSR 4 на картах AMD, где он есть, иначе FSR 3.1. Работает на любой карте.
+
+Add-on
+Дополнение
+
+An upscaler of its own, in bin\dittosr, set up by its dittosr.ini.
+Отдельный апскейлер в bin\dittosr, настраивается в его dittosr.ini.
+
+Up to 6x on RTX 50 cards, 2x on RTX 40.
+До 6x на картах RTX 50, 2x на RTX 40.
+
+2x, on any card.
+2x, на любой карте.
+
+larp's own
+Собственный larp
+
+Up to 6x, on any card.
+До 6x, на любой карте.
+
+2x, with frame_gen=1 in its dittosr.ini.
+2x, с frame_gen=1 в его dittosr.ini.
+
+WHAT THE GAME USES
+ЧТО ИСПОЛЬЗУЕТ ИГРА
+
+Read when the game starts. Default is what larp picks by itself, shown in brackets.
+Читается при запуске игры. По умолчанию — то, что larp выбирает сам, указано в скобках.
+
+larp's default
+по умолчанию larp
+
+Not on this PC: {0}.
+Не на этом ПК: {0}.
+
+Off: the game's own upscaler
+Выкл.: собственный апскейлер игры
+
+Renders at {0} and fills {1}.
+Рендерит в {0} и заполняет {1}.
+
+Renders at {0} % of the game's resolution each way, then fills the screen.
+Рендерит в {0} % разрешения игры по каждой стороне, затем заполняет экран.
+
+{0}, but it needs an upscaler, so it's off while the upscaler is off.
+{0}, но нужен апскейлер: выключено, пока апскейлер выключен.
+
+{0} by {1}
+{0} через {1}
+
+FSR and DittoSR make 2x at most.
+FSR и DittoSR дают не больше 2x.
+
+NVIDIA cards only, so it does nothing on this card.
+Только карты NVIDIA: на этой карте ничего не делает.
+
+Default ({0})
+По умолчанию ({0})
+
+The size of the game's window and picture. Read once, when the game starts.
+Размер окна и картинки игры. Читается один раз, при запуске.
+
+How small the game renders before the upscaler fills the screen: lower modes give more frames and a softer picture. Native renders at full size and only smooths edges.
+Насколько мелко игра рендерит, прежде чем апскейлер заполнит экран: низшие режимы дают больше кадров и более мягкую картинку. «Родной» рендерит в полный размер и только сглаживает края.
+
+Sharpens the upscaled picture: FSR's own sharpening under FSR, NVIDIA Image Scaling under DLSS. DittoSR sharpens by its own dittosr.ini.
+Повышает резкость увеличенной картинки: собственная резкость FSR под FSR, NVIDIA Image Scaling под DLSS. DittoSR берёт её из своего dittosr.ini.
+
+The game's own render size, as a part of the screen. Only used while no larp upscaler runs.
+Собственный размер рендера игры, как доля экрана. Используется, только пока не работает апскейлер larp.
+
+The game's own anti-aliasing: 0 is off. Leave it at Default with an upscaler, which smooths edges itself.
+Собственное сглаживание игры: 0 — выкл. С апскейлером оставьте «По умолчанию»: он сам сглаживает края.
+
+Makes the finished picture brighter or darker, in steps of light (EV). Changes at once.
+Делает готовую картинку светлее или темнее, шагами экспозиции (EV). Меняется сразу.
+
+The picture's gamma. The game's own is 15, which is gamma 2.4.
+Гамма картинки. У игры 15, это гамма 2,4.
+
+How many screen refreshes each frame waits for: 2 on a 60 Hz screen is 30 frames a second. It only limits the frame rate while the game has no frame rate cap.
+Сколько обновлений экрана ждёт каждый кадр: 2 на экране 60 Гц — это 30 кадров в секунду. Ограничивает частоту, только пока у игры нет своего предела.
+
+How many pictures are on screen for each frame the game makes: 2x doubles them. Needs an upscaler. FSR and DittoSR make 2x at most.
+Сколько картинок на экране на каждый кадр игры: 2x удваивает их. Нужен апскейлер. FSR и DittoSR дают не больше 2x.
+
+The graphics driver starts each frame as late as it can, so what you press shows sooner. Boost also keeps the card at its highest clock. NVIDIA cards only.
+Видеодрайвер начинает каждый кадр как можно позже, поэтому нажатия видны быстрее. Boost ещё держит карту на максимальной частоте. Только карты NVIDIA.
+
+The longest a blur can get. The game's own is 16.
+Наибольшая длина размытия. У игры 16.
+
+How strong the blur is. The game's own is 1.
+Сила размытия. У игры 1.
+
+Asks for textures one or two levels coarser than the game wants, at every distance. Each level down saves about three quarters of the nearest textures' video memory: for a card whose memory fills.
+Запрашивает текстуры на один-два уровня грубее, чем хочет игра, на любом расстоянии. Каждый уровень экономит около трёх четвертей видеопамяти ближних текстур: для карт, у которых кончается память.
+
+For NVIDIA cards with Resizable BAR where Windows lacks GPU upload heaps: RTX 20, or RTX 30 to 50 on Windows 10 or Windows 11 before 24H2. Read when the game starts.
+Для карт NVIDIA с Resizable BAR, если в Windows нет GPU upload heaps: RTX 20 или RTX 30–50 на Windows 10 либо Windows 11 до 24H2. Читается при запуске игры.
+
+Experimental: where the radar sits on an ultrawide screen.
+Экспериментально: где радар на сверхшироком экране.
+
+Experimental: the radar's size, from its bottom left corner.
+Экспериментально: размер радара от его левого нижнего угла.
+
+The view from the character's eyes, on foot and driving. F7 switches it in the game. Game build 1.0.2.1 only.
+Вид глазами персонажа, пешком и за рулём. F7 переключает его в игре. Только сборка игры 1.0.2.1.
+
+larp found nothing in the game that reads this.
+larp не нашёл в игре ничего, что это читает.
+
+The flat stand-ins the game draws in place of far away objects.
+Плоские заменители, которые игра рисует вместо дальних объектов.
+
+Light passing under skin and similar surfaces.
+Свет, проходящий под кожу и похожие поверхности.
+
+Light through leaves, cloth and other thin surfaces.
+Свет сквозь листья, ткань и другие тонкие поверхности.
+
+Snow, mud and sand that give way underfoot and under wheels.
+Снег, грязь и песок, продавливающиеся под ногами и колёсами.
+
+Depth drawn onto flat surfaces such as bricks and cobbles.
+Глубина, нарисованная на плоских поверхностях вроде кирпича и брусчатки.
+
+Objects smaller than this aren't drawn: higher draws fewer.
+Объекты меньше этого не рисуются: больше — меньше объектов.
+
+How many vehicles can be in high detail at once.
+Сколько машин может быть в высокой детализации одновременно.
+
+Each step halves the lens flares' resolution.
+Каждый шаг вдвое снижает разрешение бликов.
+
+Each step halves the resolution of decoration textures.
+Каждый шаг вдвое снижает разрешение декоративных текстур.
+
+Below 0 textures are sharper, above 0 blurrier.
+Ниже 0 текстуры чётче, выше 0 — размытее.
+
+How many textures the game may sharpen in one frame, at most.
+Сколько текстур игра может уточнить за один кадр, не больше.
+
+Samples for screen-space reflections and shading: more is smoother and slower.
+Выборки для экранных отражений и затенения: больше — глаже и медленнее.
+
+Lets the game run some of its work on the card's compute queue, beside the drawing.
+Позволяет игре выполнять часть работы в вычислительной очереди карты, параллельно с отрисовкой.
+
+Lets the game copy data on the card's own copy queues.
+Позволяет игре копировать данные в собственных очередях копирования карты.
+
+The detail of the scene the game traces its rays through.
+Детализация сцены, через которую игра трассирует лучи.
+
+Shades parts of the picture in less detail where it hardly shows: on saves work.
+Затеняет части картинки с меньшей детализацией там, где это почти не видно: вкл. экономит работу.
+
+Dents and damage on vehicles and objects.
+Вмятины и повреждения машин и предметов.
+
+Fog and light shafts at full resolution.
+Туман и лучи света в полном разрешении.
+
+Smooth edges on the map.
+Сглаженные края на карте.
+
+larp's own folder
+Папка larp
+
+Transfer saves…
+Перенести сохранения…
+
+Looking for saves from other launchers…
+Ищу сохранения других лаунчеров…
+
+Transfer saves
+Перенос сохранений
+
+Saves from another launcher:\n{0}\n\nTransfer copies them here and leaves the originals where they are. If your other launcher keeps them somewhere else, pick its folder.
+Сохранения другого лаунчера:\n{0}\n\nПеренос копирует их сюда; там они тоже остаются. Если другой лаунчер хранит их в другом месте, выбери его папку.
+
+Pick a folder…
+Выбрать папку…
+
+Transfer
+Перенести
+
+Mangrove found no saves from other launchers in the usual places. Pick the other launcher's folder, or the folder its saves are in.
+В обычных местах нет сохранений других лаунчеров. Выбери папку другого лаунчера или папку с его сохранениями.
+
+The other launcher's folder, or the folder its saves are in
+Папка другого лаунчера или папка с его сохранениями
+
+Those are the saves this launcher already has.
+Это сохранения, которые у этого лаунчера уже есть.
+
+No saves in that folder.
+В этой папке нет сохранений.
+
+You already have {0} of these saves here: {1}. Replace them with the other launcher's copies? Mangrove backs up every save first.
+{0} из этих сохранений уже есть здесь: {1}. Заменить их копиями другого лаунчера? Сначала все сохранения копируются в резерв.
+
+Keep mine
+Оставить мои
+
+Transferred 1 save.
+Перенесено 1 сохранение.
+
+Transferred {0} saves.
+Перенесено сохранений: {0}.
+
+Mangrove couldn't copy {0}. The Log tab says why.
+Не скопировано: {0}. Причина на вкладке Log.
+
+Model {0}
+Модель {0}
+
+DLSS model
+Модель DLSS
+
+The AI model DLSS uses to draw the picture. J and K are from DLSS 4. L and M are the newer DLSS 4.5 models. M is made for Performance and L for Ultra Performance. larp picks M by default.
+ИИ-модель, которой DLSS рисует картинку. J и K — модели DLSS 4; L и M — более новые из DLSS 4.5, M сделана для «Производительности», L — для «Ультрапроизводительности». larp сам выбирает M.
+
+FSR auto exposure
+Автоэкспозиция FSR
+
+FSR can work out the picture's brightness itself when the game asks it to. Off leaves that to the game. This is experimental, so try Off if the brightness looks wrong with FSR.
+FSR может сам подбирать яркость картинки, когда игра его об этом просит. «Выкл.» оставляет это игре. Экспериментально: попробуй «Выкл.», если с FSR яркость выглядит неправильно.
+
+{0} (a larp fork)
+{0} (форк larp)
+
+larp fork found
+Найден форк larp
+
+Install the fork
+Установить форк
+
+{0} holds a fork of larp, which is a build someone else made from larp with their own changes.
+В {0} форк larp: сборка, которую кто-то другой сделал из larp, со своими изменениями.
+
+Mangrove starts the fork with its own options (options.ini and bin\extra-env.txt). Your saves and settings stay in Mangrove's data folder. If the fork kept saves somewhere else, bring them over with Saves > Transfer saves. Mangrove doesn't offer larp updates while a fork is installed, but Check now in Settings still finds them.
+Mangrove запускает форк и с его собственными настройками (options.ini, bin\extra-env.txt). Твои сохранения и настройки остаются в папке data Mangrove; сохранения, которые форк держал в другом месте, можно перенести через Сохранения > Перенести сохранения. Пока установлен форк, обновления larp не предлагаются: «Проверить сейчас» в настройках всё равно их находит.
+
+The game asked to be started again. Starting it…
+Игра попросила перезапуск. Запускаю…
+
+larp (CNF)
+larp (CNF)
+
+Custom…
+Своё…
+
+Choose what to install
+Выбери, что установить
+
+larp (CNF) below installs a community version ({0}), not the official build.
+larp (CNF) ниже устанавливает версию сообщества ({0}), а не официальную сборку.
+
+Mangrove is the launcher only. Choose what it starts the game with:
+Mangrove — только лаунчер. Выбери, чем он запускает игру:
+
+larp (CNF): downloaded from its GitHub releases ({0}), the build for your {1} graphics card.
+larp (CNF): скачивается из его релизов на GitHub ({0}), сборка для твоей видеокарты {1}.
+
+Darner: another translation layer, from its GitHub releases ({0}). It needs an NVIDIA RTX graphics card.
+Darner: другой слой трансляции, из его релизов на GitHub ({0}). Нужна видеокарта NVIDIA RTX.
+
+Custom: a fork of larp, from its GitHub repository or a zip.
+Своё: форк larp, из его репозитория на GitHub или из zip.
+
+If you put a larp zip in this folder, next to {0}, Mangrove installs it as soon as it appears.
+Zip larp, положенный в эту папку рядом с {0}, устанавливается, как только появится.
+
+Looking up the releases of {0} on GitHub…
+Ищу релизы {0} на GitHub…
+
+{0} has no release with a zip to download. Download the fork's zip yourself and choose it with "Is your fork not on GitHub?".
+У {0} нет релиза с zip для скачивания. Скачай zip форка сам и выбери его через «Твоего форка нет на GitHub?».
+
+Install a larp fork
+Установить форк larp
+
+Type the fork's GitHub repository as owner/name, or paste its link. Mangrove downloads the zip from its newest release and installs it. Updates for it also come from there.
+Введи репозиторий форка larp на GitHub в виде owner/name или вставь ссылку на него. Mangrove скачает zip его новейшего релиза и установит его; обновления тоже будут приходить оттуда.
+
+Is your fork not on GitHub?
+Твоего форка нет на GitHub?
+
+Type the fork's repository first.
+Сначала введи репозиторий форка.
+
+Install a fork from a zip
+Установить форк из zip
+
+Choose the fork's zip. Mangrove looks for bin\larp.exe in it and puts every file where it keeps larp's own. A zip put next to {0} is installed as soon as it appears, too.
+Выбери zip форка. Mangrove ищет в нём bin\larp.exe и кладёт каждый файл туда, где хранит файлы larp. Zip рядом с {0} тоже устанавливается, как только появится.
+
+FORKS MANGROVE SUPPORTS
+ФОРКИ, КОТОРЫЕ ПОДДЕРЖИВАЕТ MANGROVE
+
+GimzzyLarp (GimzzyLarpV4.0.4.zip and later): started with its own options in options.ini, bin\extra-env.txt, its keyboard bindings, its MFG Unlocker set-up and F10 > Restart now.
+GimzzyLarp (GimzzyLarpV4.0.4.zip и новее): запускается со своими настройками в options.ini, bin\extra-env.txt, своей раскладкой клавиш, настройкой MFG Unlocker и F10 > Restart now.
+
+Any other fork packaged like larp, with bin\larp.exe in its zip: installed and started the way larp is.
+Любой другой форк, упакованный как larp, с bin\larp.exe в zip: устанавливается и запускается так же, как larp.
+
+The fork's zip
+Zip форка
+
+none
+нет
+
+FORK ON GITHUB
+ФОРК НА GITHUB
+
+Is your fork not on GitHub? Choose a zip
+Твоего форка нет на GitHub? Выбери zip
+
+Updates come from {0}. Its zips must hold bin\larp.exe like larp's. Picking larp goes back to {1}.
+Обновления приходят из {0}. Его zip должны содержать bin\larp.exe, как у larp. Выбор larp возвращает к {1}.
+
+{0} is installed from a zip. A newer one installs the same way: choose it below, or put it next to {1}.
+{0} установлен из zip. Более новый ставится так же: выбери его ниже или положи рядом с {1}.
+
+Type the GitHub repository of a larp fork as owner/name, or paste its link, then press Use. Mangrove finds its newest release and offers to install it in place of yours. It backs up your saves first.
+Введи репозиторий форка larp на GitHub в виде owner/name или вставь ссылку и нажми «Использовать». Mangrove найдёт его новейший релиз и предложит установить его вместо твоего; сохранения сначала копируются.
+
+Updates come from larp again. Check now in Settings offers its newest release.
+Обновления снова приходят из larp. «Проверить сейчас» в настройках предложит его новейший релиз.
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the zip where it is.
+Твои сохранения, настройки, параметры и папка игры остаются, и zip тоже.
+
+Install a fork from a zip or folder
+Установить форк из zip или папки
+
+Choose the fork's zip, or the folder you unzipped it into. If you put a zip next to {0}, Mangrove also installs it as soon as it appears.
+Выбери zip форка или папку, в которую его распаковали. Zip, положенный рядом с {0}, тоже устанавливается, как только появляется.
+
+HOW MANGROVE READS A FORK
+КАК MANGROVE ЧИТАЕТ ФОРК
+
+Mangrove looks for larp.exe anywhere inside it, in a bin\ folder or loose with its files around it. It puts each file where it keeps larp's own files.
+larp.exe ищется где угодно внутри: в папке bin\ или среди своих файлов. Каждый файл попадает туда, где Mangrove держит файлы larp.
+
+Mangrove takes the version from its BUILD.txt. If a fork has no BUILD.txt, or one that isn't larp's, Mangrove names it after the zip, the folder or its notes.
+Версия берётся из его BUILD.txt. Форк, чей BUILD.txt не от larp или у которого его нет, называется по имени zip или папки либо по своим заметкам.
+
+Mangrove reads its launch script (bin\launch.ps1) but never runs it. Instead, Mangrove passes larp the same switches from options.ini and from bin\extra-env.txt.
+Его скрипт запуска (bin\launch.ps1) читается, но никогда не запускается: переключатели, которые он дал бы larp из options.ini, передаёт Mangrove, как и из bin\extra-env.txt.
+
+Choose folder…
+Выбрать папку…
+
+The folder the fork is in (the one with larp.exe or its bin\ folder)
+Папка с форком (та, где larp.exe или его папка bin\)
+
+Choose a folder
+Выбери папку
+
+Yours: {0}\nIn the folder: {1}
+Твой: {0}\nВ папке: {1}
+
+Mangrove keeps your saves, settings, options and game folder, and it leaves the folder where it is.
+Твои сохранения, настройки, параметры и папка игры остаются, как и сама папка.
+
+Updates come from {0}, whatever the layout of its zips. If you pick larp, updates come from {1} again.
+Обновления приходят из {0}, как бы ни были устроены его zip. Выбор larp возвращает к {1}.
+
+Mangrove installed {0} from a zip or folder. Install a newer one the same way, by choosing it below or by putting its zip next to {1}.
+{0} установлен из zip или папки. Более новый ставится так же: выбери его ниже или положи его zip рядом с {1}.
+
+The larp builds below are community versions. None of them is the official build.
+Сборки larp ниже — версии сообщества, а не официальная сборка.
+
+larp: a build of larp from its GitHub releases, the one for your {0} graphics card. Pick which: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) or dilih ({4}).
+larp: сборка larp из его релизов на GitHub, для твоей видеокарты {0}. Выбери какую: CNF ({1}), LarpCity ({2}), DelusionFix ({3}) или dilih ({4}).
+
+Custom: a fork of larp, from its GitHub repository, a zip or a folder.
+Свой: форк larp из его репозитория на GitHub, zip или папки.
+
+Mangrove found a larp installation next to it:
+Рядом с Mangrove найдена установка larp:
+
+Do you want to use it? Mangrove copies its files into its own folder, along with its saves and settings (data\) if it has any. The original folder stays as it is.
+Использовать её? Её файлы копируются в папку Mangrove, её сохранения и настройки (data\) тоже, если есть; сама папка остаётся как есть.
+
+Do you want to use it? Mangrove installs it into its own folder and leaves the zip as it is.
+Использовать её? Она устанавливается в папку Mangrove; zip остаётся как есть.
+
+larp found
+Найден larp
+
+No, see other options
+Нет, показать другие варианты
+
+Use it
+Использовать
+
+Install the fork?
+Установить форк?
+
+That folder holds too many files to be a larp. Choose the folder the fork is in.
+В этой папке слишком много файлов для larp. Выбери папку, где лежит форк.
+
+Couldn't read that folder:
+Не удалось прочитать эту папку:
+
+There's no larp.exe in {0}, so it holds no larp.
+В {0} нет larp: внутри нет larp.exe.
+
+larp.exe: {0}
+larp.exe: {0}
+
+It has no bin\ folder, so Mangrove puts the files around larp.exe into bin\.
+У него нет папки bin\: файлы рядом с larp.exe попадают в bin\.
+
+and
+и
+
+the zip's name
+имени zip
+
+the folder's name
+имени папки
+
+Build: {0}, a larp fork, from its BUILD.txt.
+Сборка: {0}, форк larp, по его BUILD.txt.
+
+Build: {0}. It has no BUILD.txt, so Mangrove names it after {1}.
+Сборка: {0}. У неё нет BUILD.txt, поэтому Mangrove называет её по {1}.
+
+Build: {0}. Its BUILD.txt isn't larp's, so it's a fork. Mangrove names it after {1}.
+Сборка: {0}. Её BUILD.txt не от larp, значит это форк; Mangrove называет её по {1}.
+
+Build: {0}, from its BUILD.txt.
+Сборка: {0}, по её BUILD.txt.
+
+It doesn't bring {0}, so Mangrove keeps your larp's.
+В нём нет {0}: остаются файлы твоего larp.
+
+It doesn't bring {0}, which larp needs to start. Run its configure.cmd (in scripts\) once after installing.
+В нём нет {0}, без которых larp не запустится: после установки один раз запусти его configure.cmd (в scripts\).
+
+Launch script (bin\launch.ps1): its switches are passed too, as options.ini sets them: {0}.
+Скрипт запуска (bin\launch.ps1): его переключатели тоже передаются, как их задаёт options.ini: {0}.
+
+Launch script (bin\launch.ps1): it sets nothing Mangrove doesn't set itself.
+Скрипт запуска (bin\launch.ps1): он не задаёт ничего, чего Mangrove не задаёт сам.
+
+bin\extra-env.txt: Mangrove also passes its LARP_ lines.
+bin\extra-env.txt: его строки LARP_ тоже передаются.
+
+That folder is Mangrove's own, or holds it. Choose the folder the fork is in.
+Это папка самого Mangrove или содержит её. Выбери папку, где лежит форк.
+
+That folder is inside the larp Mangrove runs, and the install replaces it. Copy it somewhere else first.
+Эта папка внутри larp, который запускает Mangrove и который установка заменит. Сначала скопируй её в другое место.
+
+Copying its saves and settings…
+Копирую сохранения и настройки…
+
+Its saves couldn't be copied:
+Не удалось скопировать сохранения:
+
+Mod browser
+Каталог модов
+
+Mangrove is setting up ReShade. Play when it's done.
+ReShade настраивается. Играй, когда закончится.
+
+INSTALL RESHADE
+УСТАНОВИТЬ RESHADE
+
+TURN OFF
+ВЫКЛЮЧИТЬ
+
+TURN ON
+ВКЛЮЧИТЬ
+
+OPEN ITS FOLDER
+ОТКРЫТЬ ЕГО ПАПКУ
+
+UNINSTALL
+УДАЛИТЬ
+
+REINSTALL
+ПЕРЕУСТАНОВИТЬ
+
+UPDATE TO {0}
+ОБНОВИТЬ ДО {0}
+
+LOOK
+ВИД
+
+Sharper
+Чётче
+
+Vivid
+Ярко
+
+Cinematic
+Кино
+
+My own
+Свой
+
+No effects: ReShade is there, but the picture is the game's own.
+Без эффектов: ReShade есть, но картинка такая, как в игре.
+
+Contrast Adaptive Sharpening: crisper edges and textures, most of all with an upscaler.
+Contrast Adaptive Sharpening: чётче края и текстуры, особенно с апскейлером.
+
+Richer colours (Vibrance), a little more contrast (Curves) and light sharpening.
+Насыщеннее цвета (Vibrance), чуть больше контраста (Curves) и лёгкая резкость.
+
+Filmic colours (Tonemap and Curves), a soft vignette and fine film grain.
+Киношные цвета (Tonemap и Curves), мягкая виньетка и мелкое зерно.
+
+ReShade's own preset (ReShadePreset.ini): the effects you switch on in its menu in the game.
+Собственный пресет ReShade (ReShadePreset.ini): эффекты, которые ты включаешь в его меню в игре.
+
+IN THE GAME
+В ИГРЕ
+
+Set in the game
+Задана в игре
+
+Open ReShade's menu
+Открыть меню ReShade
+
+No key
+Без клавиши
+
+Effects on or off
+Эффекты вкл. или выкл.
+
+Screenshot
+Скриншот
+
+Show the frame rate in a corner (ReShade's own counter)
+Показывать частоту кадров в углу (счётчик ReShade)
+
+Performance mode (the effects run faster, but you can't change them in the game)
+Режим производительности: эффекты работают быстрее, но их нельзя менять в игре
+
+ReShade's menu in the game sets every effect and its values, and saves your changes into the look you're using. You control it with the mouse and keyboard, and the controller keeps controlling the game.
+Меню ReShade в игре настраивает каждый эффект и его значения; то, что ты там меняешь, сохраняется в текущем виде. Управление мышью и клавиатурой: контроллер остаётся за игрой.
+
+SCREENSHOTS
+СКРИНШОТЫ
+
+OPEN FOLDER
+ОТКРЫТЬ ПАПКУ
+
+CHANGE…
+ИЗМЕНИТЬ…
+
+EFFECT PACKAGES
+ПАКЕТЫ ЭФФЕКТОВ
+
+The packages ReShade's own setup offers. Mangrove downloads each one from its GitHub repository. The looks above use SweetFX's effects. If you untick a package, Mangrove removes it.
+Пакеты, которые предлагает установщик самого ReShade, каждый скачивается из своего репозитория на GitHub. Виды выше используют эффекты SweetFX. Пакет, с которого снята галочка, удаляется.
+
+ABOUT RESHADE
+О RESHADE
+
+ReShade is made by crosire and isn't part of Mangrove or {0}. Mangrove downloads it from reshade.me and puts it next to {1} as dxgi.dll. It only ever runs inside the game. If the game doesn't start or its picture looks wrong with ReShade, turn it off here.
+ReShade сделан crosire и не входит в Mangrove или {0}. Mangrove скачивает его с reshade.me и кладёт рядом с {1} как dxgi.dll; вне игры он никогда не запускается. Если с ReShade игра не запускается или картинка ломается, выключи его здесь.
+
+{0} already has a dxgi.dll from another tool. Mangrove leaves it alone, so ReShade can't go next to it.
+В {0} уже есть dxgi.dll, который не ReShade (другого инструмента). Mangrove его не трогает, поэтому ReShade туда не встанет.
+
+ReShade isn't installed. It draws effects over the game's picture to make it sharper, more colorful or more like a film. Mangrove downloads it from reshade.me and sets it up for {0}. Press Home in the game to open its menu.
+ReShade не установлен. Он рисует эффекты поверх картинки игры: резче, ярче или как в кино. Mangrove скачивает его с reshade.me и настраивает для {0}: Home открывает его меню в игре.
+
+ReShade {0} is installed and on. Press Home, or the key below, in the game to open its menu.
+ReShade {0} установлен и включён. Home или клавиша ниже открывает его меню в игре.
+
+ReShade {0} is installed but off, so the game starts without it.
+ReShade {0} установлен, но выключен: игра запускается без него.
+
+ReShade {0} is out.
+Вышел ReShade {0}.
+
+ReShade saves screenshots (PNG) into {0}
+ReShade сохраняет скриншоты (PNG) в {0}
+
+Stop the game first, because ReShade reads its settings when the game starts.
+Сначала останови игру: ReShade читает свои настройки при запуске игры.
+
+Saved. ReShade uses it the next time the game starts.
+Сохранено. ReShade применит это при следующем запуске игры.
+
+Where ReShade saves its screenshots
+Куда ReShade сохраняет скриншоты
+
+Couldn't set up ReShade:
+Не удалось настроить ReShade:
+
+Downloading {0}… {1}%
+Загрузка {0}… {1}%
+
+reshade.me didn't say which ReShade version is the newest.
+reshade.me не сообщил, какой ReShade новейший.
+
+ReShade is installed with the Sharper look. Press Home in the game to open its menu.
+ReShade установлен с видом «Чётче». Home открывает его меню в игре.
+
+ReShade is installed. The game uses it the next time it starts.
+ReShade установлен. Он будет работать при следующем запуске игры.
+
+ReShade is on. The game uses it the next time it starts.
+ReShade включён. Он будет работать при следующем запуске игры.
+
+ReShade is off: the game starts without it.
+ReShade выключен: игра запускается без него.
+
+Uninstall ReShade?
+Удалить ReShade?
+
+Mangrove moves ReShade, its settings, effects and looks out of {0} to the Recycle Bin. The game starts without it.
+ReShade, его настройки, эффекты и виды убираются из {0} в Корзину. Игра запускается без него.
+
+ReShade is uninstalled.
+ReShade удалён.
+
+The {0} look is set. The game uses it the next time it starts.
+Вид «{0}» выбран. Он будет работать при следующем запуске игры.
+
+Mangrove installed {0}. Its effects show in ReShade's menu the next time the game starts.
+{0} установлен. Его эффекты появятся в меню ReShade при следующем запуске игры.
+
+{0} is taken out.
+{0} удалён.
+
+The look is now None, because the other looks need its effects.
+Вид теперь «Нет»: остальным нужны его эффекты.
+
+{0} already has a dxgi.dll that isn't ReShade. Remove it first.
+В {0} уже есть dxgi.dll, который не ReShade. Сначала убери его.
+
+The download from reshade.me isn't ReShade.
+Загруженное с reshade.me — не ReShade.
+
+{0} has no effects in it.
+В {0} нет эффектов.
+
+Keep your mods?
+Сохранить моды?
+
+Installing this larp replaces bin\, where these are kept: {0}.
+Установка этого larp заменяет bin\, где лежат: {0}.
+
+Update with mods. They move into the new build as they are.
+Обновить с модами: они переходят в новую сборку как есть.
+
+Update without mods. Mangrove uninstalls every mod, and VISE and ReShade stay with the old bin\. You can install them again from Mods whenever you like.
+Обновить без модов: каждый мод удаляется, VISE и ReShade уходят вместе со старой bin\. Установи их снова в «Моды», когда захочешь.
+
+Mods made for one larp build usually work on the next. If the game crashes after the update, update without them.
+Моды для одной сборки larp обычно работают и на следующей. Если после обновления игра вылетает, обнови без них.
+
+Update without mods
+Обновить без модов
+
+Update with mods
+Обновить с модами
+
+Not updated; nothing was changed.
+Не обновлено; ничего не изменилось.
+
+Mods are off. The game starts without VISE, ReShade and every mod.
+Моды выключены: игра запускается без VISE, ReShade и всех модов.
+
+ReShade {0} is off because the other mods are off (Mods on (VISE) is unticked). It comes back when you turn them on.
+ReShade {0} выключен вместе с другими модами («Моды включены (VISE)» не отмечено). Он вернётся вместе с ними.
+
+No mods yet. When the game starts, Darner loads the .dll files in its mods folder (%LOCALAPPDATA%\darner\mods).
+Модов пока нет. Darner загружает файлы .dll из своей папки модов (%LOCALAPPDATA%\darner\mods) при запуске игры.
+
+Darner loads the ticked mods when it starts the game. Unticked mods stay in its mods folder but don't load.
+Отмеченные моды загружаются, когда Darner запускает игру. Неотмеченные остаются в его папке модов, но не загружаются.
+
+OPEN EFFECTS FOLDER
+ОТКРЫТЬ ПАПКУ ЭФФЕКТОВ
+
+Put your own effects (.fx files, with their .fxh files) in this folder. ReShade's menu lists them the next time the game starts.
+Свои эффекты (файлы .fx вместе с их .fxh) кладите в эту папку: меню ReShade покажет их при следующем запуске игры.
+
+This mod needs {0}, and it isn't there.
+Этому моду нужен {0}, а его нет.
+
+HIDE CURSOR HOTKEY
+КЛАВИШИ: СКРЫТЬ КУРСОР
+
+Press it in the game to hide the mouse pointer, and press it again to show it. The pointer comes back on its own when you switch to another window or the game closes. Click the button, then press the keys. Backspace turns it off.
+Нажатое в игре, скрывает указатель мыши, а нажатое снова показывает его. Указатель возвращается сам, когда вы переключаетесь на другое окно или игра закрывается. Нажмите кнопку, затем нужные клавиши; Backspace отключает.
+
+A folder of its own keeps them together. New folder makes one here, Choose folder lets you pick or make one somewhere else, and then {0} moves there.
+Отдельная папка держит их вместе. «Новая папка» создаст её здесь, «Выбрать папку…» позволит выбрать или создать папку в другом месте, и {0} переместится туда.
+
+New folder
+Новая папка
+
+Choose or make the folder larp goes into.
+Выбери или создай папку для larp.
+
+Mangrove couldn't be moved there:
+Не удалось переместить Mangrove туда:
+
+Mangrove brought your settings and saves over from {0}.
+Твои настройки и сохранения перенесены из {0}.
+
+MODERN
+СОВРЕМЕННАЯ
+
+PC is larp's own Classic PC layout and matches the game's Default control scheme. Space jumps, Shift runs, Ctrl crouches, B is melee, and F and E interact. larp adds the keys of newer builds to it automatically. Modern is larp's older layout, which puts jump on Shift. Only pick it if the game's control scheme is set to Classic. If you change a key, the layout becomes Custom.
+ПК — это собственная раскладка larp Classic PC для схемы управления игры «По умолчанию»: пробел — прыжок, Shift — бег, Ctrl — присесть, B — ближний бой, F и E — взаимодействие, а клавиши новых версий larp добавляет сам. Современная — старая раскладка larp, где прыжок на Shift: выбирай её, только если в игре стоит схема управления «Классическая». Если изменить клавишу, раскладка станет своей.
+
+SDL3.dll is in larp's bin folder. While it's there, larp reads controllers through SDL, and the adaptive triggers and light bar don't get anything from the game.
+SDL3.dll лежит в папке bin у larp. Пока он там, larp читает контроллеры через SDL, и адаптивные триггеры и световая панель ничего не получают от игры.
+
+Turn SDL3.dll off
+Отключить SDL3.dll
+
+Mangrove renamed SDL3.dll to SDL3.dll.off. The adaptive triggers and light bar will work the next time you start the game.
+SDL3.dll отключён (переименован в SDL3.dll.off): адаптивные триггеры и световая панель заработают со следующего запуска.
+
+Couldn't rename SDL3.dll:
+Не удалось переименовать SDL3.dll:
+
+Haptics over USB (the game's vibration through the DualSense's own motors)
+Тактильная отдача по USB: вибрация игры через моторы самого DualSense
+
+Trigger strength
+Сила триггеров
+
+STRONG
+СИЛЬНАЯ
+
+MEDIUM
+СРЕДНЯЯ
+
+WEAK
+СЛАБАЯ
+
+Mangrove only passes a setting to larp if you changed it from the default. A setting passed this way overrides larp's own F10 > Controls. If you leave everything at the defaults, F10 decides. Builds that don't have these settings ignore them.
+larp при запуске игры получает только то, что ты изменил относительно стандартного, и тогда это важнее собственного F10 > Controls в larp. Если оставить по умолчанию, решает F10. Версии без этих переключателей их игнорируют.
+
+Changelog
+Список изменений
+
+Changelog: what changed in each version
+Список изменений: что изменилось в каждой версии
+
+What changed in each version
+Что изменилось в каждой версии
+
+MANGROVE
+MANGROVE
+
+Reading the changelog
+Читает список изменений
+
+Open on GitHub
+Открыть на GitHub
+
+Loading the changelog from GitHub…
+Загрузка списка изменений с GitHub…
+
+Couldn't load the changelog from GitHub:
+Не удалось загрузить список изменений с GitHub:
+
+GitHub lists no releases of Mangrove yet.
+На GitHub пока нет версий Mangrove.
+
+The version you have
+Твоя версия
+
+Mission
+Миссия
+
+Progress
+Прогресс
+
+Type
+Тип
+
+Autosave
+Автосохранение
+
+Manual save
+Ручное сохранение
+
+Manual
+Вручную
+
+{0} added the mission names, progress and pictures.
+Автор названий миссий, прогресса и картинок: {0}.
+
+GAME WINDOW TITLE
+ЗАГОЛОВОК ОКНА ИГРЫ
+
+Show the frame rate in the game window's title
+Показывать частоту кадров в заголовке окна игры
+
+larp and its forks write the frame rate, the time per frame and the draw calls after the game window's title, for example "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Mangrove takes that part out unless you turn this on.
+larp и его форки дописывают частоту кадров, время кадра и вызовы отрисовки после заголовка окна игры, например "Grand Theft Auto VI | 60 fps 16.7 ms/frame". Mangrove убирает эту часть, если ты не включишь эту настройку.
+
+Open controls.ini
+Открыть controls.ini
+
+Put back dilih's keys
+Вернуть клавиши dilih
+
+larp-dilih's keys only do what their names say with the game's Classic control scheme. In the game, open Settings > Controls and set Control scheme to Classic. With the Default scheme, Shift jumps, Space hits and V crouches.
+Клавиши larp-dilih делают то, что написано в их названиях, только со схемой управления игры «Классическая». В игре открой Настройки > Управление и выбери схему управления «Классическая». Со схемой «По умолчанию» Shift прыгает, Пробел бьёт, а V приседает.
+
+Click a key, then press the new key or mouse button. Right-click a key to clear it. Mangrove saves them to dilih's controls.ini, by situation, and dilih reads it when the game starts.
+Нажми на клавишу, затем нажми новую клавишу или кнопку мыши. Правый клик по клавише очищает её. Mangrove сохраняет их в controls.ini dilih по ситуациям, и dilih читает его при запуске игры.
+
+Getting dilih's keys from GitHub…
+Загружаю клавиши dilih с GitHub…
+
+Couldn't get dilih's keys from GitHub ({0}). Until then dilih plays with its built-in keys.
+Не удалось загрузить клавиши dilih с GitHub ({0}). Пока dilih использует встроенные клавиши.
+
+Your keys are in {0} now. Getting dilih's keys from GitHub…
+Твои клавиши теперь в {0}. Загружаю клавиши dilih с GitHub…
+
+Everywhere
+Везде
+
+On foot
+Пешком
+
+Aiming (right mouse held)
+Прицеливание (правая кнопка зажата)
+
+Flying
+Полёт
+
+Cycling
+Велосипед
+
+Swimming
+Плавание
+
+Parachute
+Парашют
+
+Phone
+Телефон
+
+Weapon wheel (Tab held)
+Колесо оружия (Tab зажат)
+
+Minigame (U switches it)
+Мини-игра (U переключает)
+
+Menus and the map
+Меню и карта
+
+MOUSE LOCK
+ЗАХВАТ МЫШИ
+
+Keep the mouse inside the game window
+Держать мышь в окне игры
+
+When you click into the game, the mouse pointer stays inside its window and can't slip onto another screen. Alt+Tab or the Windows key lets it go.
+Когда вы щёлкаете в игре, указатель остаётся в её окне и не уходит на другой экран. Alt+Tab или клавиша Windows отпускают его.
+
+Another program already uses {0}. Choose other keys for it in Settings.
+Другая программа уже использует {0}. Выберите другие клавиши в настройках.
+
+Mangrove couldn't download {0}. {1}
+Mangrove не удалось скачать {0}. {1}
+
+ACCOUNTS
+АККАУНТЫ
+
+MANAGE ACCOUNTS
+УПРАВЛЕНИЕ АККАУНТАМИ
+
+You play as {0}. Each account has its own saves and game settings.
+Вы играете как {0}. У каждого аккаунта свои сохранения и настройки игры.
+
+Accounts
+Аккаунты
+
+Each account has its own saves and game settings. The game starts with the account you use here.
+У каждого аккаунта свои сохранения и настройки игры. Игра запускается с аккаунтом, который вы выбрали здесь.
+
+Add account
+Добавить аккаунт
+
+Done
+Готово
+
+Edit
+Изменить
+
+Use
+Выбрать
+
+Player
+Игрок
+
+Account
+Аккаунт
+
+Stop the game first, then switch accounts.
+Сначала остановите игру, потом смените аккаунт.
+
+Stop the game first, then delete the account you play with.
+Сначала остановите игру, потом удалите аккаунт, которым играете.
+
+Delete account
+Удалить аккаунт
+
+Delete {0}? Mangrove moves its saves and game settings into the backups folder, so you can still get them back.
+Удалить {0}? Mangrove перенесёт его сохранения и настройки игры в папку резервных копий, так что их можно будет вернуть.
+
+Edit account
+Изменить аккаунт
+
+The name and picture show in Mangrove. A new account starts with no saves.
+Имя и картинка показываются в Mangrove. Новый аккаунт начинается без сохранений.
+
+NAME
+ИМЯ
+
+Choose a picture…
+Выбрать картинку…
+
+Remove the picture
+Убрать картинку
+
+The account's picture
+Картинка аккаунта
+
+Pictures
+Картинки
+
+Mangrove can't read that picture. Choose a PNG, JPG, BMP or GIF file.
+Mangrove не может прочитать эту картинку. Выберите файл PNG, JPG, BMP или GIF.
+
+Type a name for the account first.
+Сначала введите имя аккаунта.
+
+Another account already has that name.
+Это имя уже есть у другого аккаунта.
+
+Manage accounts…
+Управление аккаунтами…
+
+Switch version
+Сменить версию
+
+Normal
+Обычная
+
+Normal is the released version. The other versions come straight from the mod's branches on GitHub. They have the newest changes before they come out, and they can have bugs.
+Обычная это выпущенная версия. Другие версии берутся прямо из веток мода на GitHub. В них новейшие изменения до выхода, и в них могут быть ошибки.
+
+{0} is now on {1}. The game uses it the next time it starts.
+{0} теперь на версии {1}. Игра использует её при следующем запуске.
+
+Installed: {0}. An update is there.
+Установлен: {0}. Есть обновление.
+
+Switch to {0}
+Переключить на {0}
+
+Which version?
+Какая версия?
+
+Switch versions?
+Сменить версию?
+
+Choose which version of {0} to install.
+Выберите, какую версию {0} установить.
+
+Mangrove puts the other version of {0} in place of this one, in the same place in the load order.
+Mangrove ставит другую версию {0} вместо этой, на то же место в порядке загрузки.
+
+CHOOSE VERSION
+ВЫБРАТЬ ВЕРСИЮ
+
+larp stays on {0}, so Mangrove doesn't offer its updates. Choose the newest version here to get them again.
+larp остаётся на {0}, поэтому Mangrove не предлагает его обновления. Выберите здесь новейшую версию, чтобы снова их получать.
+
+Install any release of {0}, older ones included. Mangrove backs up your saves first.
+Установите любой релиз {0}, в том числе старый. Mangrove сначала делает копию ваших сохранений.
+
+Stop the game first, then choose the version.
+Сначала закройте игру, потом выберите версию.
+
+Mangrove is installing an update. Choose the version when it's done.
+Mangrove устанавливает обновление. Выберите версию, когда оно закончится.
+
+Looking up the releases of {0}…
+Ищу релизы {0}…
+
+{0} has no Windows {1} build to download.
+У {0} нет сборки Windows {1} для загрузки.
+
+Couldn't list the versions.
+Mangrove не смог показать список версий.
+
+newest
+новейшая
+
+test
+тестовая
+
+larp is already on {0}.
+larp уже на {0}.
+
+Install {0}?
+Установить {0}?
+
+Mangrove downloads {0}{1} from {2} and installs it in place of your larp. It backs up your saves first and keeps your settings, options and game folder.
+Mangrove скачивает {0}{1} из {2} и устанавливает его вместо вашего larp. Сначала он делает копию ваших сохранений и оставляет ваши настройки, опции и папку игры.
+
+This isn't the newest version, so Mangrove stops offering larp's updates. Choose the newest version here to get them again.
+Это не новейшая версия, поэтому Mangrove перестаёт предлагать обновления larp. Выберите здесь новейшую версию, чтобы снова их получать.
+
+This is a test version, and it can have bugs.
+Это тестовая версия, в ней могут быть ошибки.
+
+larp stays on {0}, as you chose in Settings.
+larp остаётся на {0}, как выбрано в настройках.
+
+LARP VERSION
+ВЕРСИЯ LARP
+
+{0} and ReShade both need bin\dxgi.dll, so only one of them can be installed. Uninstall ReShade on the ReShade page first.
+{0} и ReShade оба используют bin\dxgi.dll, поэтому установлен может быть только один из них. Сначала удалите ReShade на странице ReShade.
+
+{0} uses bin\dxgi.dll, the file ReShade needs, so ReShade can't go next to it. Uninstall {0} on the Mods page to use ReShade.
+{0} использует bin\dxgi.dll, файл, который нужен ReShade, поэтому ReShade не может стоять рядом. Удалите {0} на странице модов, чтобы пользоваться ReShade.
+
+ReShade can't go in
+ReShade нельзя установить
+
+Uninstall ReShade first
+Сначала удалите ReShade
+
+Widescreen
+Широкий экран
+
+Screen size
+Размер экрана
+
+Field of view
+Поле зрения
+
+HUD width
+Ширина HUD
+
+Auto (from Resolution)
+Авто (по разрешению)
+
+From the CNF Ultrawide mod. It stretches the picture to 21:9 or 32:9 for an ultrawide monitor. Off starts the game at 16:9 and keeps the mod installed.
+Из мода CNF Ultrawide. Растягивает картинку до 21:9 или 32:9 для сверхширокого монитора. «Выкл.» запускает игру в 16:9 и оставляет мод установленным.
+
+Auto widens Resolution, so 2560 × 1440 becomes 3440 × 1440 at 21:9. Pick your monitor's own size if it isn't one of those.
+«Авто» расширяет разрешение, так что 2560 × 1440 становится 3440 × 1440 при 21:9. Выберите размер своего монитора, если его нет среди этих.
+
+Below 1 moves the camera closer, above 1 moves it further away. At 32:9, try 0.85 or 0.9.
+Меньше 1 приближает камеру, больше 1 отдаляет. При 32:9 попробуйте 0,85 или 0,9.
+
+How far the minimap, money and hints spread out. Menus and the map stay 16:9 in the middle.
+Насколько широко расходятся миникарта, деньги и подсказки. Меню и карта остаются 16:9 посередине.
+
+All save files
+Все сохранения
+
+No save files match.
+Нет подходящих сохранений.
+
+No save files yet. Check again later.
+Сохранений пока нет. Загляните позже.
+
+Save list checked.
+Список сохранений проверен.
+
+Add to my saves
+Добавить в мои сохранения
+
+Remove
+Убрать
+
+Remove {0}?
+Убрать {0}?
+
+Mangrove takes its saves out and puts back the saves of yours that it replaced.
+Mangrove убирает свои сохранения и возвращает ваши, которые заменил.
+
+{0} is removed, and your own saves are back.
+{0} убрано, ваши сохранения вернулись.
+
+Replace {0}?
+Заменить {0}?
+
+{0} and {1} use the same save slots, so only one of them can be in your saves. Mangrove takes out {1} first and puts your own saves back.
+{0} и {1} используют одни и те же слоты сохранений, поэтому в ваших сохранениях может быть только одно из них. Mangrove сначала убирает {1} и возвращает ваши сохранения.
+
+{0} is in your saves. Load it from the game's menu.
+{0} теперь в ваших сохранениях. Загрузите его из меню игры.
+
+Add a save
+Добавить сохранение
+
+Each save goes into the game's save slots it uses. Mangrove backs up every save first, and Remove puts your own saves back.
+Каждое сохранение занимает слоты игры, которые оно использует. Mangrove сначала делает копию всех сохранений, а «Убрать» возвращает ваши.
+
+Add…
+Добавить…
+
+Esc keeps the old key.
+Esc оставляет прежнюю клавишу.
+
+larp-dilih reads this box when the game starts. Its README says what goes in it.
+larp-dilih читает это поле при запуске игры. Что в него писать, сказано в его README.
+
+Open larp-dilih's README
+Открыть README larp-dilih
+
+The disk has {0} free, and the backup needs about {1}.
+На диске свободно {0}, а резервной копии нужно около {1}.
