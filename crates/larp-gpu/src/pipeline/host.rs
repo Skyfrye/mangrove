@@ -34,8 +34,27 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// The title's depth format was one of the console's 16-bit ones
+    /// (118-120), which the host holds in 24 bits ([`Self::host_rasterizer`]).
+    depth_d16: bool,
     samples: DXGI_SAMPLE_DESC,
 }
+
+/// `LARP_D16_BIAS=1`: the constant depth bias of the console's 16-bit depth
+/// is scaled to the host's 24 bits ([`GraphicsState::host_rasterizer`]). Off
+/// by default: it moves the shadows' bias, and what the picture gains or
+/// loses by it is to be judged on stills first.
+///
+/// Ported from ka1qux/clancy-larp 87084edf (on by default there).
+fn d16_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_D16_BIAS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The mark a blob's name ends with when its pipeline was made with the
+/// 16-bit depth's bias scaled ([`GraphicsState::host_text`]): a blob made
+/// without the scaling is not taken for one made with it.
+const D16_BIAS_MARK: &str = " d16 bias x256";
 
 impl Default for GraphicsState {
     fn default() -> Self {
@@ -85,6 +104,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            depth_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -227,6 +247,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.depth_d16 = matches!(f, 118..=120);
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -249,6 +270,42 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.depth.DepthEnable.as_bool()
             && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+    }
+
+    /// Its depth compare, if draws with it may be recorded in another order
+    /// than the title's among themselves with the same final depth
+    /// (`crate::list` `defer`, `LARP_DEPTH_SORT`): depth written with a
+    /// compare that keeps the nearest or the farthest, no colour written,
+    /// no stencil written, no depth bounds test (it reads the depth there).
+    /// 0 otherwise.
+    pub(crate) fn depth_sort_func(&self) -> u8 {
+        let d = &self.depth;
+        let keeps = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            f.StencilFailOp == D3D12_STENCIL_OP_KEEP
+                && f.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP
+                && f.StencilPassOp == D3D12_STENCIL_OP_KEEP
+        };
+        let stencil_written =
+            d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && !(keeps(&d.FrontFace) && keeps(&d.BackFace));
+        let colour_written = (0..(self.targets.NumRenderTargets as usize).min(8)).any(|i| {
+            let blend = if self.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
+            self.targets.RTFormats[i] != DXGI_FORMAT_UNKNOWN && self.blend.RenderTarget[blend].RenderTargetWriteMask != 0
+        });
+        let nearest_or_farthest = [
+            D3D12_COMPARISON_FUNC_LESS,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            D3D12_COMPARISON_FUNC_GREATER,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        ]
+        .contains(&d.DepthFunc);
+        let sortable = self.depth_format != DXGI_FORMAT_UNKNOWN
+            && d.DepthEnable.as_bool()
+            && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && nearest_or_farthest
+            && !self.depth_bounds
+            && !stencil_written
+            && !colour_written;
+        if sortable { d.DepthFunc.0 as u8 } else { 0 }
     }
 
     /// [`Self::describe`] with `rasterizer` in the rasterizer state's place.
@@ -289,18 +346,45 @@ impl GraphicsState {
     /// lets a list set it, and the bias; else the state as the title gave
     /// it and no flag.
     fn host_form(&self, dynamic: bool) -> HostForm {
-        match dynamic.then(|| dynamic_bias(&self.rasterizer)).flatten() {
+        self.host_form_scaled(dynamic, d16_bias())
+    }
+
+    /// [`Self::host_form`] with the 16-bit depth's bias scaled or not
+    /// ([`Self::host_rasterizer`]).
+    fn host_form_scaled(&self, dynamic: bool, d16: bool) -> HostForm {
+        let rasterizer = self.host_rasterizer(d16);
+        match dynamic.then(|| dynamic_bias(&rasterizer)).flatten() {
             Some(bias) => HostForm {
-                rasterizer: without_bias(&self.rasterizer),
+                rasterizer: without_bias(&rasterizer),
                 flags: D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS,
                 bias: Some(bias),
             },
             None => HostForm {
-                rasterizer: self.rasterizer,
+                rasterizer,
                 flags: D3D12_PIPELINE_STATE_FLAG_NONE,
                 bias: None,
             },
         }
+    }
+
+    /// The title's rasterizer state as the host takes it. On a depth buffer
+    /// of N-bit unsigned normalized values D3D12 adds `DepthBias * 2^-N`: the
+    /// console's 16-bit depth is held in 24 bits on the host, where the
+    /// title's constant bias is 256 times smaller than on the console, so
+    /// with `d16` ([`d16_bias`]) it is scaled by 256. The slope-scaled bias
+    /// and the clamp are in depth units and stay as they are.
+    fn host_rasterizer(&self, d16: bool) -> D3D12_RASTERIZER_DESC {
+        if !(d16 && self.depth_d16) || self.rasterizer.DepthBias == 0 {
+            return self.rasterizer;
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                bias = self.rasterizer.DepthBias,
+                "LARP_D16_BIAS=1: a pipeline of the console's 16-bit depth has its constant depth bias scaled by 256 (said once)"
+            );
+        });
+        D3D12_RASTERIZER_DESC { DepthBias: self.rasterizer.DepthBias.saturating_mul(256), ..self.rasterizer }
     }
 
     /// The state as `form` has the host given it, as text, for the name of
@@ -313,6 +397,9 @@ impl GraphicsState {
     fn host_text(&self, form: &HostForm, quad: bool) -> String {
         let text = match form.bias {
             Some(_) => format!("{}{DYNAMIC_BIAS_MARK}", self.described(&form.rasterizer)),
+            None if form.rasterizer.DepthBias != self.rasterizer.DepthBias => {
+                format!("{}{D16_BIAS_MARK}", self.described(&form.rasterizer))
+            }
             None => self.describe(),
         };
         if quad { format!("{text} quad mask") } else { text }
@@ -701,6 +788,12 @@ pub(crate) struct Stage {
     /// the host having refused the pipeline with it
     /// (`Shader::translate_unreplaced`, larpcity larp d490b4bc).
     pub(crate) fallback: bool,
+    /// The stage runs its mesh program's variant for a pipeline without a pixel stage
+    /// (`Shader::depth_trimmed`, `LARP_MESH_DEPTH_TRIM`).
+    pub(crate) depth: bool,
+    /// The stage runs its mesh program's vertex form (`Shader::vertex_translated`,
+    /// `LARP_MESHVS=1`): the first stage of a vertex-form variant ([`HostPipeline::new_vertex`]).
+    pub(crate) vertex: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -853,8 +946,45 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        stage_translation(&self.shader, self.quad, self.fallback).expect("host pipelines are made from translated shaders")
+        if self.vertex {
+            return &self.shader.vertex_translated().expect("vertex-form variants are made from vertex forms").translated;
+        }
+        stage_translation_of(&self.shader, self.quad, self.fallback, self.depth)
+            .expect("host pipelines are made from translated shaders")
     }
+}
+
+/// The root parameters' visibility of a pipeline's first stage: the mesh stage's, the
+/// vertex stage's for a vertex program and for a mesh program's vertex form (`vertex`).
+/// Nothing else of the root signature differs between a mesh pipeline and its vertex-form
+/// variant: the same loop makes both from lists that are the same.
+fn first_visibility(mesh: bool, vertex: bool) -> D3D12_SHADER_VISIBILITY {
+    if mesh && !vertex { D3D12_SHADER_VISIBILITY_MESH } else { D3D12_SHADER_VISIBILITY_VERTEX }
+}
+
+/// Whether the pixel program `dxil` reads `SV_PrimitiveID`: by its input signature
+/// (`ISG1`: rows of 32 bytes, the system value at 12; 7 is the primitive's number). A
+/// vertex form's primitives are numbered otherwise than a mesh program's.
+fn reads_primitive_id(dxil: &[u8]) -> bool {
+    let word = |at: usize| dxil.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let Some(parts) = word(28) else { return false };
+    (0..parts.min(64)).filter_map(|i| word(32 + 4 * i)).any(|part| {
+        if dxil.get(part..part + 4) != Some(b"ISG1") {
+            return false;
+        }
+        let (Some(count), Some(rows)) = (word(part + 8), word(part + 12)) else { return false };
+        (0..count.min(256)).any(|row| word(part + 8 + rows + 32 * row + 12) == Some(7))
+    })
+}
+
+/// What a draw needs of a vertex-form variant ([`HostPipeline::vertex_form`]).
+pub(crate) struct VertexDraw {
+    /// The vertices of a group.
+    pub(crate) vertices: u32,
+    /// The class of the mesh program's first-lane reads: `a`, `b` or `c`.
+    pub(crate) class: char,
+    /// The draw records of that vertex count (`crate::meshvs::Fixed::records`).
+    pub(crate) records: ID3D12Resource,
 }
 
 /// A stage's translation: its quad mask variant's with `quad`, else, with
@@ -868,6 +998,57 @@ fn stage_translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translat
         return Some(t);
     }
     s.translated()
+}
+
+/// [`stage_translation`], or with `vertex` for a mesh program its vertex form
+/// (`Shader::vertex_translated`): the stages of a vertex-form variant; or with `depth` a mesh
+/// stage's variant for a pipeline without a pixel stage (`Shader::depth_trimmed`).
+fn variant_translation(s: &Shader, quad: bool, fallback: bool, vertex: bool, depth: bool) -> Option<&Translated> {
+    if vertex && s.stage == "mesh" {
+        return s.vertex_translated().ok().map(|form| &form.translated);
+    }
+    stage_translation_of(s, quad, fallback, depth)
+}
+
+/// [`stage_translation`], or with `depth` a mesh stage's variant for a pipeline without a
+/// pixel stage (`Shader::depth_trimmed`).
+fn stage_translation_of(s: &Shader, quad: bool, fallback: bool, depth: bool) -> Option<&Translated> {
+    if depth && s.stage == "mesh" {
+        return s.depth_trimmed();
+    }
+    stage_translation(s, quad, fallback)
+}
+
+/// `LARP_MESH_DEPTH_TRIM=1` (off unless set, read once): a mesh pipeline without a pixel
+/// stage is made from its mesh program's variant that writes only what the rasterizer reads
+/// (`Shader::depth_trimmed`).
+fn mesh_depth_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_DEPTH_TRIM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_MESH_DEPTH_TRIM: mesh pipelines without a pixel stage write only what the rasterizer reads");
+        }
+        on
+    })
+}
+
+/// Whether a pipeline of these stages takes its mesh program's variant
+/// ([`mesh_depth_trim`]): one with a mesh stage and no pixel stage, neither its own nor the
+/// one its quad mask variant adds (`quad`), not made again without replacements
+/// (`fallback`), and only where the switch is on.
+fn takes_mesh_depth(on: bool, mesh: bool, pixel: bool, quad: bool, fallback: bool) -> bool {
+    on && mesh && !pixel && !quad && !fallback
+}
+
+/// Counts the pipelines made with the variant and says so at the first, and then each time
+/// their number has doubled.
+fn mesh_depth_taken() {
+    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(pipelines = n, "mesh depth trim: pipelines made with a mesh program that writes position only");
+    }
 }
 
 /// Whether a pipeline the host refused is made again from its stages'
@@ -914,6 +1095,9 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// A vertex-form variant of a mesh pipeline ([`HostPipeline::new_vertex`]): what its
+    /// draws need. `None` for every other pipeline.
+    pub(crate) vertex_form: Option<VertexDraw>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -921,10 +1105,17 @@ pub(crate) struct HostPipeline {
     /// ([`dynamic_bias_on`]): every bind sets it on the list after the
     /// pipeline (`crate::draw`'s `bind`). `None`: `pso` has its own.
     pub(crate) bias: Option<DepthBias>,
+    /// Its depth compare where its draws may be recorded in another order
+    /// among themselves (`GraphicsState::depth_sort_func`, no stage that
+    /// stores, not a quad mask variant); 0 otherwise.
+    pub(crate) depth_sort: u8,
     /// Counts it among the host pipelines alive ([`alive`]); held for its
     /// drop.
     #[allow(dead_code)]
     pub(crate) alive: Alive,
+    /// What its programs can reach, for the drain diet
+    /// (`crate::draindiet::glue`): none with `LARP_DRAINDIET` unset.
+    pub(crate) dd: Option<Box<crate::draindiet::glue::ProgramClass>>,
 }
 
 /// Host pipelines alive (graphics and mesh, compute) and the bytes of the
@@ -937,6 +1128,9 @@ static ALIVE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::At
 pub(crate) struct Alive {
     compute: bool,
     bytes: u64,
+    /// What its pipeline is counted or shared under (`super::dedup`; none
+    /// with `LARP_PSO_DEDUP` unset).
+    share: Option<Box<(String, usize)>>,
 }
 
 impl Alive {
@@ -946,7 +1140,7 @@ impl Alive {
         let bytes = super::blobs::made_note().0;
         ALIVE[usize::from(compute)].fetch_add(1, Relaxed);
         ALIVE[2].fetch_add(bytes, Relaxed);
-        Self { compute, bytes }
+        Self { compute, bytes, share: super::dedup::taken() }
     }
 }
 
@@ -955,6 +1149,9 @@ impl Drop for Alive {
         use std::sync::atomic::Ordering::Relaxed;
         ALIVE[usize::from(self.compute)].fetch_sub(1, Relaxed);
         ALIVE[2].fetch_sub(self.bytes, Relaxed);
+        if let Some(share) = &self.share {
+            super::dedup::released(share);
+        }
     }
 }
 
@@ -981,13 +1178,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// [`HostPipeline::depth_sort`] of a graphics or mesh pipeline.
+fn depth_sort_of(g: &GraphicsState, quad: bool, stages: &[Stage]) -> u8 {
+    let stores = |s: &Stage| {
+        let t = s.translated();
+        t.stores || t.stores_by_address || t.stores_images
+    };
+    if quad || stages.iter().any(stores) { 0 } else { g.depth_sort_func() }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         REFUSED.with(|r| r.set(false));
-        if let Some(made) = Self::new_once(shaders, g, quad, false) {
+        if let Some(made) = Self::new_once(shaders, g, quad, false, false) {
             return Some(made);
         }
         if !REFUSED.with(|r| r.get()) {
@@ -1002,10 +1208,44 @@ impl HostPipeline {
             return None;
         }
         tracing::warn!(?shaders, "host pipeline: refused with a shader replacement, made again from the translations");
-        Self::new_once(shaders, g, quad, true)
+        Self::new_once(shaders, g, quad, true, false)
     }
 
-    fn new_once(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, fallback: bool) -> Option<HostPipeline> {
+    /// The vertex-form variant of a mesh pipeline (`LARP_MESHVS=1`, `super::vertex`): its
+    /// mesh program's vertex form in the vertex stage, the group word as its one input, and
+    /// every other state the mesh pipeline's (with `quad`, its quad mask variant's). Or why
+    /// there is none: the program has no vertex form, the pipeline has what a vertex form
+    /// cannot stand for, or the host refused it. It is not made again without a replacement:
+    /// its draws take the mesh form then.
+    pub(crate) fn new_vertex(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Result<HostPipeline, String> {
+        let ms = shaders.iter().find(|s| s.stage == "mesh").ok_or("no mesh stage")?;
+        let form = ms.vertex_translated().map_err(|why| format!("no vertex form: {why}"))?;
+        let g = g.ok_or("graphics state not kept")?;
+        if g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF {
+            return Err("conservative rasterisation".to_owned());
+        }
+        if let Some(ps) = shaders.iter().find(|s| s.stage == "pixel") {
+            let pixel = stage_translation(ps, quad, false).ok_or("its pixel program does not translate")?;
+            if reads_primitive_id(&pixel.host.dxil) {
+                return Err("its pixel program reads the primitive's number".to_owned());
+            }
+        }
+        crate::meshvs::fixed()
+            .ok_or("the fixed buffers were refused")?
+            .records(form.vertices)
+            .map_err(|e| format!("its draw records were refused: {e}"))?;
+        Self::new_once(shaders, Some(g), quad, false, true).ok_or_else(|| "the host refused it".to_owned())
+    }
+
+    /// `vertex`: the vertex-form variant ([`HostPipeline::new_vertex`]); false for every
+    /// pipeline made without `LARP_MESHVS=1`.
+    fn new_once(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        fallback: bool,
+        vertex: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1026,6 +1266,9 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        if vertex && mesh.is_none() {
+            return None;
+        }
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
@@ -1039,8 +1282,8 @@ impl HostPipeline {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, first_visibility(true, vertex), false),
+                (None, Some(vs)) => (vs, first_visibility(false, vertex), false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
@@ -1051,8 +1294,12 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        // (`LARP_MESH_DEPTH_TRIM`; false without it, and nothing below changes)
+        let depth = !vertex
+            && takes_mesh_depth(mesh_depth_trim(), mesh.is_some(), find("pixel").is_some(), quad, fallback)
+            && mesh.is_some_and(|ms| ms.depth_trimmed().is_some());
         for &(s, _, quad) in &stages {
-            stage_translation(s, quad, fallback)?;
+            variant_translation(s, quad, fallback, vertex, depth)?;
         }
         let host = host()?;
 
@@ -1066,7 +1313,7 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = stage_translation(shader, quad, fallback)?;
+            let translated = variant_translation(shader, quad, fallback, vertex, depth)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -1082,6 +1329,8 @@ impl HostPipeline {
                     && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: fallback && !quad && shader.translate_unreplaced().is_some(),
+                depth: depth && shader.stage == "mesh",
+                vertex: vertex && shader.stage == "mesh",
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -1192,8 +1441,14 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // Anisotropy with a point mip filter as the device takes it (`sampler::host_filter`).
+            let statics: Vec<_> = t
+                .static_samplers
+                .iter()
+                .map(|s| larp_shader::emit::StaticSampler { filter: crate::sampler::host_filter(s.filter), ..*s })
+                .collect();
+            places.extend(super::samplers::places(&host.device, &statics));
+            for (n, s) in statics.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -1272,7 +1527,7 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| variant_translation(s, quad, fallback, vertex, depth)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -1292,6 +1547,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
+                &host.device,
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1314,6 +1570,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                dd: crate::draindiet::glue::class_made(&bound, true, || super::census_names(shaders)),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1327,8 +1584,10 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                vertex_form: None,
                 card_name: std::sync::OnceLock::new(),
                 bias: None,
+                depth_sort: 0,
                 alive: Alive::new(true),
             });
         }
@@ -1358,7 +1617,7 @@ impl HostPipeline {
         // otherwise. The blob's name follows what the host is given.
         let mut form = g.host_form(dynamic_bias_on()).taken_up();
         let mut state = g.host_text(&form, quad);
-        if mesh.is_some() {
+        if mesh.is_some() && !vertex {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = |state: &str| {
                 super::blobs::name("mesh triangles", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state)
@@ -1392,12 +1651,17 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            if depth {
+                mesh_depth_taken();
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                dd: crate::draindiet::glue::class_made(&bound, false, || super::census_names(shaders)),
                 compute: false,
                 mesh: true,
                 pso,
                 root,
+                depth_sort: depth_sort_of(g, quad, &bound),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1407,18 +1671,29 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                vertex_form: None,
                 card_name: std::sync::OnceLock::new(),
                 bias: form.made(),
                 alive: Alive::new(false),
             });
         }
+        // A vertex-form variant: the group word for each instance is its one input, and it
+        // draws triangle lists (`crate::meshvs::Fixed`).
+        let group_input = [crate::meshvs::group_input()];
+        let vertex_form = if vertex {
+            let form = mesh?.vertex_translated().ok()?;
+            let records = crate::meshvs::fixed()?.records(form.vertices).ok()?;
+            Some(VertexDraw { vertices: form.vertices, class: form.class, records })
+        } else {
+            None
+        };
 
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && !vertex {
             let ps = stages.get(1).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback));
             let vs = &stage_translation(stages[0].0, false, fallback)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -1441,14 +1716,19 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: form.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: g.inputs.as_ptr(),
-                NumElements: g.inputs.len() as u32,
+            InputLayout: if vertex {
+                D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: group_input.as_ptr(), NumElements: 1 }
+            } else {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: g.inputs.as_ptr(),
+                    NumElements: g.inputs.len() as u32,
+                }
             },
-            IBStripCutValue: g.strip_cut,
+            IBStripCutValue: if vertex { D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED } else { g.strip_cut },
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
             PrimitiveTopologyType: match g.topology.0 {
+                _ if vertex => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
@@ -1468,6 +1748,9 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 state,
             ),
+            None if vertex => {
+                super::blobs::name("graphics of a mesh program", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state)
+            }
             None => super::blobs::name("graphics", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1475,6 +1758,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
+                &host.device,
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1542,18 +1826,21 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         Some(HostPipeline {
+            dd: crate::draindiet::glue::class_made(&bound, false, || super::census_names(shaders)),
             compute: false,
             mesh: false,
             pso,
             root,
+            depth_sort: depth_sort_of(g, quad, &bound),
             stages: bound,
             name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
+            slots: if vertex { 0 } else { g.slots() },
+            inputs: if vertex { Vec::new() } else { g.elements() },
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            vertex_form,
             card_name: std::sync::OnceLock::new(),
             bias: form.made(),
             alive: Alive::new(false),
@@ -1634,8 +1921,10 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
+    let host_device = device;
     let device = device.cast::<ID3D12Device2>()?;
     super::blobs::pipeline(
+        host_device,
         name,
         kind,
         |cached| match cached {
@@ -1875,13 +2164,103 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((super::dedup::root(bytes, || device.CreateRootSignature(0, bytes))?, bytes.to_vec()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_MESH_DEPTH_TRIM`: only a mesh pipeline without a pixel stage takes the variant,
+    /// not the quad mask variant of one (a pixel stage is added to it) nor one made again
+    /// without replacements; and with the switch off, none does.
+    #[test]
+    fn only_mesh_pipelines_without_a_pixel_stage_take_the_depth_variant() {
+        assert!(takes_mesh_depth(true, true, false, false, false));
+        for (mesh, pixel, quad, fallback) in
+            [(false, false, false, false), (true, true, false, false), (true, false, true, false), (true, false, false, true)]
+        {
+            assert!(!takes_mesh_depth(true, mesh, pixel, quad, fallback), "{mesh} {pixel} {quad} {fallback}");
+        }
+        for bits in 0..16u8 {
+            assert!(!takes_mesh_depth(false, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0), "off, {bits:04b}");
+        }
+    }
+
+    /// The variant is used only if it binds what the program's translation binds: the code
+    /// may differ, nothing else.
+    #[test]
+    fn a_depth_variant_must_bind_what_its_program_binds() {
+        let shader = |dxil: &[u8], half_accesses| larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ms,
+            dxil: dxil.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            table_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses,
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            lds_meetings: [0; 2],
+        };
+        let full = shader(&[1, 2, 3, 4], 0);
+        assert!(super::super::mesh_depth_binds_alike(&shader(&[1, 2], 0), &full));
+        assert!(!super::super::mesh_depth_binds_alike(&shader(&[1, 2], 1), &full));
+    }
+
+    /// A mesh pipeline's parameters are the mesh stage's; its vertex-form variant's and a
+    /// vertex pipeline's are the vertex stage's.
+    #[test]
+    fn the_first_stage_s_visibility_follows_the_form() {
+        assert_eq!(first_visibility(true, false), D3D12_SHADER_VISIBILITY_MESH);
+        assert_eq!(first_visibility(true, true), D3D12_SHADER_VISIBILITY_VERTEX);
+        assert_eq!(first_visibility(false, false), D3D12_SHADER_VISIBILITY_VERTEX);
+    }
+
+    /// A container of one part.
+    fn container(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = b"DXBC".to_vec();
+        c.extend([0; 16]);
+        c.extend(1u32.to_le_bytes());
+        c.extend((36 + 8 + data.len() as u32).to_le_bytes());
+        c.extend(1u32.to_le_bytes());
+        c.extend(36u32.to_le_bytes());
+        c.extend(fourcc);
+        c.extend((data.len() as u32).to_le_bytes());
+        c.extend(data);
+        c
+    }
+
+    /// An input signature of rows with these system values.
+    fn signature(values: &[u32]) -> Vec<u8> {
+        let mut part = (values.len() as u32).to_le_bytes().to_vec();
+        part.extend(8u32.to_le_bytes());
+        for &value in values {
+            let mut row = [0u8; 32];
+            row[12..16].copy_from_slice(&value.to_le_bytes());
+            part.extend(row);
+        }
+        part
+    }
+
+    #[test]
+    fn a_pixel_program_s_primitive_number_is_found_in_its_inputs() {
+        assert!(!reads_primitive_id(&container(b"ISG1", &signature(&[1, 0, 0]))));
+        assert!(reads_primitive_id(&container(b"ISG1", &signature(&[1, 0, 7]))));
+        assert!(reads_primitive_id(&container(b"ISG1", &signature(&[7]))));
+        // An output of that kind is no input, and no part or a cut one reads nothing.
+        assert!(!reads_primitive_id(&container(b"OSG1", &signature(&[7]))));
+        assert!(!reads_primitive_id(&container(b"ISG1", &signature(&[]))));
+        assert!(!reads_primitive_id(b"DXBC"));
+        let whole = container(b"ISG1", &signature(&[1, 7]));
+        assert!(!reads_primitive_id(&whole[..whole.len() - 24]));
+    }
 
     /// A graphics state with this depth bias (D3D12's defaults otherwise).
     fn biased(bias: i32, clamp: f32, slope: f32) -> GraphicsState {
@@ -1937,6 +2316,38 @@ mod tests {
 
     fn bits(bias: f32, clamp: f32, slope: f32) -> DepthBias {
         DepthBias([bias.to_bits(), clamp.to_bits(), slope.to_bits()])
+    }
+
+    #[test]
+    fn the_16_bit_depth_s_bias_is_scaled_only_with_its_switch() {
+        let mut g = shadow(3, 0.01, 1.5);
+        g.depth_d16 = true;
+        // Without the switch: as the title gave it, under the name it had.
+        let plain = g.host_form_scaled(false, false);
+        assert_eq!(plain.rasterizer, g.rasterizer);
+        assert_eq!(g.host_text(&plain, false), g.describe());
+        // With it: the constant bias times 256, the clamp and the slope as
+        // they were, and another name for the blob.
+        let scaled = g.host_form_scaled(false, true);
+        assert_eq!(scaled.rasterizer.DepthBias, 768);
+        assert_eq!(scaled.rasterizer.DepthBiasClamp.to_bits(), g.rasterizer.DepthBiasClamp.to_bits());
+        assert_eq!(scaled.rasterizer.SlopeScaledDepthBias.to_bits(), g.rasterizer.SlopeScaledDepthBias.to_bits());
+        assert_eq!(scaled.flags, D3D12_PIPELINE_STATE_FLAG_NONE);
+        assert!(g.host_text(&scaled, false).ends_with(D16_BIAS_MARK));
+        assert_ne!(g.host_text(&scaled, false), g.describe());
+        // Set by the draws: the scaled bias, the pipeline without it.
+        let dynamic = g.host_form_scaled(true, true);
+        assert_eq!(dynamic.bias, Some(bits(768.0, 0.01, 1.5)));
+        assert_eq!(dynamic.rasterizer.DepthBias, 0);
+        // A depth format of the host's own width, or no constant bias: untouched.
+        let other = shadow(3, 0.01, 1.5);
+        assert_eq!(other.host_form_scaled(false, true).rasterizer, other.rasterizer);
+        let mut none = shadow(0, 0.01, 1.5);
+        none.depth_d16 = true;
+        assert_eq!(none.host_form_scaled(false, true).rasterizer, none.rasterizer);
+        let mut large = shadow(i32::MAX / 2, 0.0, 0.0);
+        large.depth_d16 = true;
+        assert_eq!(large.host_form_scaled(false, true).rasterizer.DepthBias, i32::MAX);
     }
 
     #[test]
@@ -2179,6 +2590,55 @@ mod tests {
             }
         }
         assert!(binds > 100_000);
+    }
+
+    #[test]
+    fn only_a_state_that_writes_depth_alone_lets_its_draws_be_reordered() {
+        let g = shadow(1, 0.0, 1.0);
+        assert_eq!(g.depth_sort_func(), D3D12_COMPARISON_FUNC_LESS.0 as u8);
+        let refused = |change: &dyn Fn(&mut GraphicsState)| {
+            let mut g = shadow(1, 0.0, 1.0);
+            change(&mut g);
+            g.depth_sort_func() == 0
+        };
+        // A colour target written.
+        assert!(refused(&|g| {
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }));
+        // Stencil written.
+        assert!(refused(&|g| {
+            g.depth.StencilEnable = true.into();
+            g.depth.StencilWriteMask = 0xff;
+            g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        }));
+        // Depth not written, not tested, or no depth target.
+        assert!(refused(&|g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO));
+        assert!(refused(&|g| g.depth.DepthEnable = false.into()));
+        assert!(refused(&|g| g.depth_format = DXGI_FORMAT_UNKNOWN));
+        // A compare whose result depends on the order.
+        for func in [
+            D3D12_COMPARISON_FUNC_ALWAYS,
+            D3D12_COMPARISON_FUNC_EQUAL,
+            D3D12_COMPARISON_FUNC_NOT_EQUAL,
+            D3D12_COMPARISON_FUNC_NEVER,
+        ] {
+            assert!(refused(&|g| g.depth.DepthFunc = func));
+        }
+        // The depth bounds test reads the depth there.
+        assert!(refused(&|g| g.depth_bounds = true));
+        // Allowed: a colour target with its writes off, stencil tested and kept, the farthest kept.
+        let allowed = |change: &dyn Fn(&mut GraphicsState)| !refused(change);
+        assert!(allowed(&|g| {
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            g.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        }));
+        assert!(allowed(&|g| {
+            g.depth.StencilEnable = true.into();
+            g.depth.StencilWriteMask = 0;
+        }));
+        assert!(allowed(&|g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL));
     }
 
     #[test]

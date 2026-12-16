@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from DropItLikeItsHot crates/larp-gpu/src/copyback/readbacks.rs (DILIH 1.4.2):
+// the upload's snapshot under the `seq` count (`begin_land` to `Compared`,
+// `upload_snapshot`, `closing_under_count`, the four `UPLOAD_*` counts), behind
+// `LARP_READBACK_SNAPSHOT`.
 //! Readback objects: the buffers the title creates with the readback mark
 //! (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and a GPU-write bind,
 //! in either heap: the members of the readback rings `gbuf_readback_create`
@@ -28,7 +33,7 @@
 //! ahead of the next submission ([`closing`]).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
@@ -74,6 +79,10 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// (`LARP_READBACK_SNAPSHOT`) An upload went up with no settled
+    /// snapshot: the next close sends the object again whatever it finds
+    /// ([`closing`]).
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -134,6 +143,149 @@ impl Readback {
         }
         Some(buffer)
     }
+
+    // From here to the end of `Compared`: ported from DropItLikeItsHot (the
+    // file's header), used with `LARP_READBACK_SNAPSHOT`
+    // ([`snapshot_under_count`]).
+
+    /// Marks the start of a landing write to title memory (even -> odd `seq`).
+    fn begin_land(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
+    }
+
+    /// Publishes `hash` and ends a landing write (odd -> even `seq`) under
+    /// `self.hash` so readers cannot compare a pre-landing byte snapshot
+    /// against a post-landing hash.
+    fn finish_land(&self, hash: Option<[u8; 32]>) {
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = hash;
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
+    fn finish_upload(&self, hash: [u8; 32]) {
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    /// One try at the upload's snapshot: with `seq` even, `out` filled
+    /// through `read` and its hash published under `self.hash` if `seq`
+    /// has not moved since. False if a landing was writing or ran meanwhile.
+    fn try_snapshot(&self, out: &mut [u8], read: &mut impl FnMut(&mut [u8])) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if !seq.is_multiple_of(2) {
+            return false;
+        }
+        read(out);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let hash = *blake3::hash(out).as_bytes();
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
+        *slot = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+        true
+    }
+
+    /// Fills `out` with title memory through `read` and publishes its hash
+    /// as one snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so
+    /// a landing meanwhile neither sends bytes from before it up nor leaves
+    /// their hash for the next close to take for a CPU write. A try that
+    /// met a landing is made again (counted). After [`Self::TRIES`] of them
+    /// (counted): one more once `seq` is even; failing that the last read
+    /// goes up as it is and the next close sends the object again
+    /// (`resend`; counted).
+    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        for _ in 0..Self::TRIES {
+            if self.try_snapshot(out, &mut read) {
+                return;
+            }
+            add(UPLOAD_RETRIED, 1);
+            // A landing is a short copy on another thread.
+            std::thread::yield_now();
+        }
+        add(UPLOAD_EXHAUSTED, 1);
+        once!("a readback object's upload met a landing at every try (counted in the frame-rate lines)");
+        for _ in 0..Self::YIELDS {
+            if self.seq.load(Ordering::Acquire).is_multiple_of(2) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if self.try_snapshot(out, &mut read) {
+            return;
+        }
+        add(UPLOAD_UNSETTLED, 1);
+        self.resend.store(true, Ordering::Release);
+        read(out);
+        self.finish_upload(*blake3::hash(out).as_bytes());
+    }
+
+    const TRIES: usize = 8;
+    const YIELDS: usize = 1000;
+
+    /// Evaluates `sample()` under the `seq` seqlock and compares it against
+    /// `self.hash` only if `seq` remained unchanged and even across both the
+    /// sample read and the `self.hash` lookup.
+    fn compare_seqlocked(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> Compared {
+        let seq = self.seq.load(Ordering::Acquire);
+        if !seq.is_multiple_of(2) {
+            return Compared::NotJudged;
+        }
+        let Some(now) = sample() else {
+            return Compared::NotJudged;
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return Compared::NotJudged;
+        }
+        match *slot {
+            Some(want) if want == now => Compared::Equal(now, seq),
+            Some(_) => Compared::Different { now, seq, had_hash: true },
+            None => Compared::Different { now, seq, had_hash: false },
+        }
+    }
+}
+
+/// Outcome of [`Readback::compare_seqlocked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compared {
+    /// A landing or upload ran concurrently, or title memory was unreadable.
+    NotJudged,
+    /// Sample matched `self.hash` at the observed even `seq`.
+    Equal([u8; 32], u64),
+    /// Sample differed from `self.hash` (or `self.hash` was `None`) at an
+    /// uncontested even `seq`.
+    Different {
+        #[allow(dead_code)]
+        now: [u8; 32],
+        #[allow(dead_code)]
+        seq: u64,
+        #[allow(dead_code)]
+        had_hash: bool,
+    },
+}
+
+/// `LARP_READBACK_SNAPSHOT` (on unless `0`): a readback object's upload
+/// reads title memory and publishes its hash as one snapshot under the
+/// `seq` count, a landing is bracketed with the hash under its lock, and a
+/// close compares under the count (DropItLikeItsHot's fix). `0`: as build
+/// 49. Read once; said once.
+pub(crate) fn snapshot_under_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_READBACK_SNAPSHOT").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "LARP_READBACK_SNAPSHOT: a readback object's upload is one snapshot under the landing count (0: as build \
+             49; ported from DropItLikeItsHot 1.4.2)"
+        );
+        on
+    })
 }
 
 /// By start; they do not overlap.
@@ -204,7 +356,21 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Uploads' snapshots (`LARP_READBACK_SNAPSHOT`): tries made again (a
+/// landing meanwhile); uploads whose every try met one; of them sent with
+/// no settled snapshot (the next close sends again); closes that sent
+/// again for it.
+const UPLOAD_RETRIED: usize = 41;
+const UPLOAD_EXHAUSTED: usize = 42;
+const UPLOAD_UNSETTLED: usize = 43;
+const UPLOAD_RESENT: usize = 44;
+const N: usize = 45;
+
+/// Since the start: [`UPLOAD_RETRIED`], [`UPLOAD_EXHAUSTED`],
+/// [`UPLOAD_UNSETTLED`], [`UPLOAD_RESENT`] (the frame-rate lines').
+pub(crate) fn upload_snapshots() -> [u64; 4] {
+    std::array::from_fn(|i| EVER[UPLOAD_RETRIED + i].load(Relaxed))
+}
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -236,6 +402,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -251,6 +418,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
     });
+    snapshot_under_count();
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
     // is then judged against it, not taken for a CPU write.
@@ -515,7 +683,12 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        rb.seq.fetch_add(1, Relaxed);
+        let under_count = snapshot_under_count();
+        if under_count {
+            rb.begin_land();
+        } else {
+            rb.seq.fetch_add(1, Relaxed);
+        }
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
@@ -528,8 +701,12 @@ pub(crate) fn land(backs: Vec<Back>) {
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
-        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
-        rb.seq.fetch_add(1, Relaxed);
+        if under_count {
+            rb.finish_land(title_hash(rb));
+        } else {
+            *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
+            rb.seq.fetch_add(1, Relaxed);
+        }
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -543,6 +720,18 @@ pub(crate) fn land(backs: Vec<Back>) {
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
     *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(*blake3::hash(bytes).as_bytes());
     rb.seq.fetch_add(2, Relaxed);
+}
+
+/// (`LARP_READBACK_SNAPSHOT`) The object's title memory goes up to its
+/// card copy (`crate::shadow`'s uploads): `out` (the object's length) is
+/// given the bytes to send, which are what the layer left on the card.
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) {
+    rb.snapshot_upload(out, |out| {
+        // A page not readable reads as zeros.
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    });
 }
 
 // ----- The title's locks -----
@@ -599,6 +788,9 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
+    if snapshot_under_count() {
+        return closing_under_count(rb);
+    }
     let seq = rb.seq.load(Relaxed);
     let now = if seq % 2 == 0 { title_hash(rb) } else { None };
     let Some(now) = now.filter(|_| rb.seq.load(Relaxed) == seq) else {
@@ -617,6 +809,36 @@ pub(crate) fn closing(rb: &Readback) {
         add(CPU_WRITES_IN_AIR, 1);
     }
     if !crate::shadow::readback_written(rb.start as u64) {
+        add(CPU_WRITES_NO_COPY, 1);
+    }
+}
+
+/// [`closing`] with `LARP_READBACK_SNAPSHOT`: the compare is made under the
+/// `seq` count, and an upload that went up unsettled is sent again.
+fn closing_under_count(rb: &Readback) {
+    // An upload that went up unsettled: sent again whatever is found.
+    let resend = rb.resend.swap(false, Ordering::AcqRel);
+    match rb.compare_seqlocked(|| title_hash(rb)) {
+        Compared::NotJudged if !resend => {
+            add(CLOSE_NOT_JUDGED, 1);
+            return;
+        }
+        Compared::Equal(_, _) if !resend => {
+            add(CLOSE_UNCHANGED, 1);
+            return;
+        }
+        Compared::Different { .. } => {
+            add(CPU_WRITES, 1);
+            add(CPU_WRITE_BYTES, rb.len as u64);
+            #[cfg(feature = "diagnostics")]
+            rb.cpu_writes.fetch_add(1, Relaxed);
+            if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                add(CPU_WRITES_IN_AIR, 1);
+            }
+        }
+        _ => add(UPLOAD_RESENT, 1),
+    }
+    if !crate::shadow::readback_written(rb.start as u64) && !resend {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }

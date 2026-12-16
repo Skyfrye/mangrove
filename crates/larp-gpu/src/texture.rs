@@ -321,10 +321,28 @@ fn alias_copy(list: &HostList, placed: This, source: This, from: &ID3D12Resource
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
     let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    // `LARP_ALIAS_WRITES=1`: and again when the source was written since
+    // the last copy, whatever read it in between, by the count of its
+    // writes in the list (`crate::aliasfresh`; ported from
+    // larp-more-better v0.5.1 `texture.rs`).
+    let counted = if crate::aliasfresh::writes_on() {
+        crate::resource::host_copy(placed).zip(crate::resource::host_side(source)).map(|(view, (copy, _))| {
+            let (stale, writes) = list.alias_write_count(&view, &copy);
+            (stale, writes, view, copy)
+        })
+    } else {
+        None
+    };
+    if !crate::aliasfresh::copies(first, written, counted.as_ref().map(|c| c.0)) {
         return true;
     }
+    if !first && !written {
+        crate::aliasfresh::by_count();
+    }
     crate::list::uses(list, placed, COPY_DEST);
+    if let Some((_, writes, view, copy)) = &counted {
+        list.alias_refreshed(view, copy, *writes);
+    }
     let through = match plan {
         AliasPlan::Direct => {
             crate::formatviews::add(crate::formatviews::N::Copies, 1);

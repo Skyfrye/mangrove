@@ -102,6 +102,9 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
+/// `LARP_HELPER_REDUCE`: a pixel helper lane's own value from a wave reduction.
+#[cfg(test)]
+mod helper_reduce_tests;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
@@ -109,9 +112,14 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+pub use lower::fma_split::fma_split;
+pub use bitcode::lane_loop::{Stages as LaneLoopStages, lane_loop, lane_loop_counts, lane_loop_key, lane_loop_rounds, with_lane_loop};
 mod made;
 mod own_bits;
 mod phase4;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+pub mod probe;
 mod rect;
 /// The stages before the lowering, made once for both translations of a pixel program.
 mod reuse;
@@ -120,6 +128,7 @@ mod sampler;
 mod shader;
 mod threading;
 pub mod validator;
+mod vertex_form;
 mod wave;
 
 use std::cell::OnceCell;
@@ -131,6 +140,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{mesh_own_counts, mesh_own_counts_report};
+pub use lower::helper_reduce;
 pub use lower::{heap_first_lane_enabled, host_is_amd, host_is_rdna2, no_live_quads_enabled, set_host_amd, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -139,6 +150,17 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::OutputKeep;
+
+/// How many programs `LARP_SHADER_EXACT_HEAVY=1` translates with every exact clean-up pass
+/// of [`phase4`] at its last level (the built-in list, or `LARP_SHADER_EXACT_HEAVY_LIST`'s);
+/// 0 with the switch off, the default. Each such program's levels are part of its rules
+/// ([`rules_for`]); no other program's translation or key reads the switch.
+pub fn exact_heavy_programs() -> usize {
+    phase4::exact_heavy_programs()
+}
+pub use bitcode::lanes::{LaneClass, LaneLevel, MeshCounts};
+pub use vertex_form::{Classes, FirstLane, GROUP_SEMANTIC, VertexForm, VertexOptions, translate_vertex_form};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -260,6 +282,8 @@ thread_local! {
     pub(crate) static RAW_LOAD_OPT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`rounded_point`] for the tests on this thread, in place of the environment's.
     pub(crate) static ROUNDED_POINT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`fast_flags`] for the tests on this thread, in place of the environment's.
+    pub(crate) static FAST_FLAGS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_RAW_OPT=0` disables raw buffer load optimizations (on by
@@ -316,6 +340,52 @@ pub fn rounded_point() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_SHADER_ROUNDED_POINT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_SHADER_FAST_FLAGS=1`: the heavy programs of `by_hash::FAST_FLAGS` get the `fast`
+/// flags on their floating-point add, subtract, multiply and divide that reach no decision
+/// (`bitcode::fast`: no compare, no condition, no kill, no position or depth, no conversion to
+/// an integer, no address or index; the multiply guards stay as they are), so the driver's
+/// compiler may reorder and merge them. Off by default: a flagged operation may differ in its
+/// last bit, so a picture pair on each host vendor comes first. Not one of
+/// [`crate::SWITCHES`]: the entry, in or out, is in the listed programs' own keys
+/// ([`rules_for`]), and no other program's translation reads it.
+pub fn fast_flags() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FAST_FLAGS_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_FAST_FLAGS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_SHADER_PLAIN_MUL=1`: the programs of `by_hash::PLAIN_MUL` multiply plainly where the
+/// console gives zero for a zero factor. Not bit-exact (see the list). Off unless set. Not one
+/// of [`crate::SWITCHES`]: the entry, in or out, is in the listed programs' own keys
+/// ([`rules_for`]), and no other program's translation reads it.
+pub fn plain_mul() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SHADER_PLAIN_MUL").is_ok_and(|v| v.trim() == "1"))
+    }
+}
+
+/// Whether a minimum or maximum is the plain FMin or FMax, without the patch that orders -0
+/// below +0 (`lower::Lower::max_min`): on with `LARP_SHADER_PLAIN_MINMAX=1`. Off unless set:
+/// DXIL leaves the order of the two zeros to the host. The RTX 5080's driver gives the
+/// console's order by itself in every case of a mesh-stage card test (2026-12-16); other
+/// cards are not tested.
+pub fn plain_minmax() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SHADER_PLAIN_MINMAX").ok().as_deref() == Some("1"))
+    }
 }
 
 /// `LARP_SHADER_PAGE_SPLIT=1`: a global or scalar access of two to four
@@ -484,6 +554,14 @@ pub fn parse_program_constants(value: &str) -> Vec<(u64, ProgramConstant)> {
             ))
         })
         .collect()
+}
+
+/// Whether constants are held for the program known by `hash`
+/// ([`program_constants_all`]). Only its translation takes them: a program's
+/// own code put in the translation's place (`larp_gpu::shader_replace`) reads
+/// the title's buffer as it is, so such a program is to run as translated.
+pub fn holds_constants(hash: u64) -> bool {
+    program_constants_of(hash).next().is_some()
 }
 
 /// The constants held for the program known by `hash`
@@ -700,6 +778,26 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_as(container, reuse::Variant::Normal, reuse::on())
 }
 
+/// What the lanes of `container`'s mesh program share, for drawing it as a vertex shader
+/// (`LARP_MESHVS`, count mode; [`bitcode::lanes`]): its class and its counts. The mesh form
+/// is translated as [`translate`] translates it, and its finished module is read; the
+/// translation itself is dropped, and none is changed by the asking. An error for a
+/// container whose program is no mesh program or does not translate; a mesh program that
+/// translates without a module of the lowering has no vertex form.
+///
+/// For the count tool and the count dump alone: nothing calls it with the switch off.
+pub fn mesh_lane_class(container: &[u8]) -> Result<(LaneClass, MeshCounts), ShaderError> {
+    let native = translated_program(&Container::parse(container)?)?;
+    if native.stage != HwStage::Ms {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a program that is no mesh program" });
+    }
+    let wave_bits = if native.wave64 { 6 } else { 5 };
+    // (without the memo of the quad mask variants: a mesh program has none)
+    let (made, found) = bitcode::lanes::capture(wave_bits, || translate_as(container, reuse::Variant::Normal, false));
+    made?;
+    Ok(found.unwrap_or((LaneClass::No("no module of the lowering"), MeshCounts::default())))
+}
+
 /// [`translate`] or [`translate_quad_masked`] (`variant`; its switch is on already). The
 /// stages before the lowering come from [`reuse`]'s memo if `reuse` and it holds them for the
 /// container: none of them reads the quad mask switch, which only the lowering does.
@@ -710,7 +808,8 @@ fn translate_as(container: &[u8], variant: reuse::Variant, reuse: bool) -> Resul
     // the program's hash from its decoding on: its held literals ([`held_literal`]) are read there
     let _hash = by_hash::enter_hash(facts.hash);
     // (a pixel program's analysis is kept for its other translation: no other program has one)
-    let held = reuse::take(&c, variant, reuse).hold(|| analyse(&c), |a| a.native.stage == HwStage::Ps);
+    // (a translation that leaves a screen effect out makes its own analysis: [`postfx::asked`])
+    let held = reuse::take(&c, variant, reuse && !postfx::asked()).hold(|| analyse(&c), |a| a.native.stage == HwStage::Ps);
     match held {
         reuse::Held::Owned(a) => {
             let mut a = a?;
@@ -761,7 +860,10 @@ fn translate_analysis<F: std::borrow::Borrow<Form>>(
 /// structurisations ([`reuse::Analysis`]; those are made in its [`Form`]s when asked for).
 /// The program's hash is entered ([`by_hash::enter_hash`]): its held literals are read here.
 fn analyse(c: &Container) -> Result<reuse::Analysis, ShaderError> {
-    let native = translated_program(c)?;
+    let mut native = translated_program(c)?;
+    // The screen effects [`with_postfx_strips`] leaves out, in the console code before anything
+    // reads it: every form and try below starts from this program. Nothing with none asked.
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     let (q, note) = sites::substituted_quiet(c, &native, &p);
     Ok(reuse::Analysis { native, plain: Form::new(p), sites: q.map(Form::new), note })
@@ -900,6 +1002,19 @@ impl Form {
 /// there ([`reuse`]): only the lowering may read the quad mask switch.
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate_as(container, reuse::Variant::Quad, reuse::on()))
+}
+
+/// [`translate`] of a mesh program's container, as the variant that keeps only the outputs
+/// `keep` names (`LARP_MESH_DEPTH_TRIM`: for a pipeline without a pixel stage,
+/// [`OutputKeep::RASTERIZER`]): the full translation is made and cleaned up as ever, then
+/// the writes of the other outputs leave it with the code that only they read, and the
+/// outputs leave its signatures. What stays is the full translation's code, instruction for
+/// instruction, and what the program binds is the full translation's. A program all of whose
+/// outputs are kept, and a program of another stage, translate as by [`translate`], to the
+/// same bytes.
+pub fn translate_mesh_trimmed(container: &[u8], keep: OutputKeep) -> Result<HostShader, ShaderError> {
+    // (not from the memo, nor into it: only pixel programs are kept there)
+    lower::with_output_keep(keep, || translate_as(container, reuse::Variant::Normal, false))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or

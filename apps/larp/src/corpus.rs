@@ -1317,8 +1317,10 @@ fn check_ab_report(dir: &Path, largest: usize) -> Result<()> {
 /// The settings of a run, as `config.txt` records them: a run resumes only
 /// with the same, and a comparison says when two runs' differ.
 fn config_line(host: HostKind) -> String {
+    // (and the switch in the mesh programs' own keys, `emit::mesh_own_counts`)
     let switches: Vec<String> = larp_shader::SWITCHES
         .iter()
+        .chain(&["LARP_MESH_OWN_COUNTS"])
         .filter_map(|s| std::env::var(s).ok().map(|v| format!("{s}={v}")))
         .collect();
     format!(
@@ -1770,6 +1772,10 @@ fn run(r: &Run) -> Result<()> {
         if stopped.load(Ordering::Relaxed) { " (stopped: budget or STOP; run again to go on)" } else { "" }
     );
     println!("{summary}");
+    if emit::mesh_own_counts() {
+        let (stated, kept) = emit::mesh_own_counts_report();
+        println!("LARP_MESH_OWN_COUNTS: {stated} mesh programs state their own output counts, {kept} keep the declared maxima");
+    }
     let reuse = emit::reuse_counts();
     println!(
         "quad variant memo: {} hits, {} misses, {} dropped; {} held now ({:.1} MB), at most {:.1} MB",

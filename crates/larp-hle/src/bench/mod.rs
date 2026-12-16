@@ -12,7 +12,9 @@
 //! captures (`bench-<stop>-<i>.png`, 3 consecutive presented frames after each hold, at half
 //! size) go (default `LARP_CAPTURE`); `LARP_BENCH_QUIT=0` keeps the title running at the end;
 //! `LARP_BENCH_CAM=<hash or name>` a camera type to try first; `LARP_BENCH_CAM_MODE=gameplay`
-//! steers the gameplay camera (through the mouse look) instead of a script camera.
+//! steers the gameplay camera (through the mouse look) instead of a script camera;
+//! `LARP_BENCH_ANGLES=degrees|radians` says how the title takes camera rotations (default: found
+//! from the gameplay camera, radians where that does not tell).
 //!
 //! Log lines (target `larp_hle::bench`): `stop <name> settle`, `stop <name> begin`, `stop <name>
 //! end: <frames> frames, median ... ms` (times between presents inside the hold), `flight <name>
@@ -62,6 +64,114 @@ pub fn on_tick(f: fn()) {
     TICK_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
+/// The speedometer's natives ([`natives::id::SPEEDO`]): id to handler, once the tick is in.
+static SPEEDO_TABLE: std::sync::OnceLock<HashMap<u64, usize>> = std::sync::OnceLock::new();
+
+/// Calls the speedometer's native `native` with `args` on the script thread (inside the tick
+/// only, see [`on_tick`]); `None` where this build has no such native.
+pub(crate) fn speedo_native(native: u64, args: &Args) -> Option<[u64; 4]> {
+    if !INSIDE.with(Cell::get) {
+        return None;
+    }
+    let &entry = SPEEDO_TABLE.get()?.get(&native)?;
+    // SAFETY: a handler from the scan of the mapped title, on the script thread inside a
+    // script's native call (the tick); the caller passes the cells its signature lists.
+    Some(unsafe { natives::invoke(entry, &args.0) })
+}
+
+/// The script reference of the live entity at `entity`, inside the tick only.
+pub(crate) fn script_reference(entity: usize) -> Option<[u64; 2]> {
+    if !INSIDE.with(Cell::get) {
+        return None;
+    }
+    pool::reference(IMAGE.load(Ordering::Acquire), entity)
+}
+
+/// The title image's base, for [`pool`].
+static IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's vehicles, read from its own entity pool: the way SixM's `pool.rs` reads it
+/// (traidy2222/sixm; a read-only copy, its addresses and pool layout). The three routines'
+/// first bytes are compared before anything is called.
+mod pool {
+    const LOCK: (usize, [u8; 8]) = (0x4B40, [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53]);
+    const UNLOCK: (usize, [u8; 8]) = (0x4D9_DAB0, [0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A]);
+    /// `(object, out reference, 2)`: the script reference of an entity.
+    const GUID_OF: (usize, [u8; 8]) = (0x1FB_BAC0, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC5]);
+    const NATIVE_LOCK: usize = 0xAAD_44E0;
+    /// Entity pools by kind; 2 holds the vehicles.
+    const POOLS: usize = 0xABB_E7C0;
+    const VEHICLES: usize = 2;
+    const MOST: usize = 4096;
+
+    /// The reference of the live entity at `entity`; none where the image is not the build.
+    pub fn reference(base: usize, entity: usize) -> Option<[u64; 2]> {
+        if base == 0 || entity == 0 {
+            return None;
+        }
+        // SAFETY: inside the mapped image (the natives were found in it).
+        let same = |f: (usize, [u8; 8])| unsafe { std::slice::from_raw_parts((base + f.0) as *const u8, 8) } == f.1;
+        if !(same(LOCK) && same(UNLOCK) && same(GUID_OF)) {
+            return None;
+        }
+        let mut guid = [0u64; 2];
+        // SAFETY: this build's routines (compared above), on the script thread, under the lock
+        // natives take; the caller's live entity.
+        unsafe {
+            let lock: extern "win64" fn(usize) = std::mem::transmute(base + LOCK.0);
+            let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+            let guid_of: extern "win64" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
+            lock(base + NATIVE_LOCK);
+            guid_of(entity, guid.as_mut_ptr(), 2);
+            unlock(base + NATIVE_LOCK);
+        }
+        (guid[0] | guid[1] != 0).then_some(guid)
+    }
+
+    /// Every vehicle's reference; none where the image is not the build these offsets are of.
+    pub fn vehicles(base: usize) -> Vec<[u64; 2]> {
+        let mut found = Vec::new();
+        if base == 0 {
+            return found;
+        }
+        // SAFETY: inside the mapped image (the bench's natives were found in it).
+        let same = |f: (usize, [u8; 8])| unsafe { std::slice::from_raw_parts((base + f.0) as *const u8, 8) } == f.1;
+        if !(same(LOCK) && same(UNLOCK) && same(GUID_OF)) {
+            return found;
+        }
+        // SAFETY: this build's routines (compared above), on the script thread; the pool is
+        // read under the lock natives take, its count bounded.
+        unsafe {
+            let lock: extern "win64" fn(usize) = std::mem::transmute(base + LOCK.0);
+            let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK.0);
+            let guid_of: extern "win64" fn(usize, *mut u64, u32) = std::mem::transmute(base + GUID_OF.0);
+            lock(base + NATIVE_LOCK);
+            let pool = *((base + POOLS + VEHICLES * 8) as *const usize);
+            if pool != 0 {
+                let items = *(pool as *const usize);
+                let size = *((pool + 8) as *const u32) as usize;
+                let capacity = (*((pool + 12) as *const u32) as usize).min(MOST);
+                let flags = *((pool + 40) as *const *const u32);
+                let mask = *((pool + 48) as *const u32);
+                if size > 0 && items != 0 && !flags.is_null() && mask != 0 {
+                    for i in 0..capacity {
+                        if *flags.add(i) & mask != mask {
+                            continue;
+                        }
+                        let mut guid = [0u64; 2];
+                        guid_of(items + i * size, guid.as_mut_ptr(), 2);
+                        if guid[0] | guid[1] != 0 {
+                            found.push(guid);
+                        }
+                    }
+                }
+            }
+            unlock(base + NATIVE_LOCK);
+        }
+        found
+    }
+}
+
 /// The game frame the bench last stepped on.
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -108,6 +218,7 @@ pub unsafe fn install(base: usize) {
     if scenario.is_none() && !light && !TICK_WANTED.load(Ordering::Relaxed) {
         return;
     }
+    IMAGE.store(base, Ordering::Relaxed);
     // SAFETY: the caller's promise.
     let Some(table) = (unsafe { tick_in(base, scenario.is_some()) }) else {
         if light {
@@ -115,6 +226,7 @@ pub unsafe fn install(base: usize) {
         }
         return;
     };
+    let _ = SPEEDO_TABLE.set(id::SPEEDO.iter().filter_map(|n| Some((n.1, *table.get(&n.1)?))).collect());
     if light {
         let missing: Vec<&str> =
             crate::light::NATIVES.iter().filter(|n| !table.contains_key(n)).map(|&n| id::name(n)).collect();
@@ -129,7 +241,8 @@ pub unsafe fn install(base: usize) {
         }
     }
     if let Some(scenario) = scenario {
-        let missing: Vec<&str> = id::ALL.iter().filter(|n| !table.contains_key(&n.1)).map(|n| n.0).collect();
+        let drive: &[(&str, u64)] = if scenario.drives() { id::DRIVE } else { &[] };
+        let missing: Vec<&str> = id::ALL.iter().chain(drive).filter(|n| !table.contains_key(&n.1)).map(|n| n.0).collect();
         if !missing.is_empty() {
             tracing::error!("bench: natives not in this build: {}; the bench is off", missing.join(", "));
             return;
@@ -170,6 +283,8 @@ unsafe fn tick_in(base: usize, bench: bool) -> Option<HashMap<u64, usize>> {
     };
     let table: HashMap<u64, usize> = id::ALL
         .iter()
+        .chain(id::DRIVE)
+        .chain(id::SPEEDO)
         .filter_map(|n| scan.handlers.get(&n.1).map(|&h| (n.1, base + h as usize)))
         .collect();
     tracing::info!(
@@ -376,6 +491,16 @@ struct Bench {
     last_check: Instant,
     started: Instant,
     lines: Vec<String>,
+    /// A drive's vehicle (zero: none yet), where it was a second ago, and the seconds it stood.
+    car: [u64; 2],
+    /// Where the current drive step wants the player (a kind of vehicle or `foot`), and the
+    /// vehicles the player has left.
+    place: Option<String>,
+    cars_left: Vec<[u64; 2]>,
+    left_at: Option<Instant>,
+    car_at: [f32; 3],
+    car_checked: Instant,
+    car_stood: u32,
 }
 
 fn wrap180(a: f32) -> f32 {
@@ -430,6 +555,13 @@ impl Bench {
             last_check: now,
             started: now,
             lines: Vec::new(),
+            car: [0; 2],
+            place: None,
+            cars_left: Vec::new(),
+            left_at: None,
+            car_at: [0.0; 3],
+            car_checked: now,
+            car_stood: 0,
         }
     }
 
@@ -520,6 +652,11 @@ impl Bench {
         }
         self.ped = [ped[0], ped[1]];
         self.setup();
+        if self.scen.drives() {
+            tracing::info!("bench: a drive: the gameplay camera as the title runs it, the player not frozen");
+            self.camera = Camera::Gameplay;
+            return self.begin_step(0, now);
+        }
         if std::env::var("LARP_BENCH_CAM_MODE").is_ok_and(|v| v.trim() == "gameplay") {
             self.use_gameplay_camera("LARP_BENCH_CAM_MODE=gameplay");
             return self.begin_step(0, now);
@@ -545,7 +682,14 @@ impl Bench {
         let dot = |f: [f32; 3]| f[0] * to[0] + f[1] * to[1] + f[2] * to[2];
         let as_deg = dot(forward(rot[0], rot[2]));
         let as_rad = dot(forward(rot[0].to_degrees(), rot[2].to_degrees()));
-        self.degrees = as_deg >= as_rad || (as_deg - as_rad).abs() < 0.2;
+        // The title takes radians. With the camera's rotation near 0 both readings look the same way,
+        // so a tie says nothing: degrees only where that reading is clearly the better one.
+        // `LARP_BENCH_ANGLES=degrees|radians` decides it outright.
+        self.degrees = match std::env::var("LARP_BENCH_ANGLES").ok().as_deref().map(str::trim) {
+            Some("degrees") => true,
+            Some("radians") => false,
+            _ => as_deg > as_rad + 0.2,
+        };
         tracing::info!(
             "bench: in the world after {:.1} s; the clock was {h:02}:{m:02}; player at {} heading {heading:.2}; \
              gameplay camera at {} rot {} (rotations read as {}: toward the player {as_deg:.2} as degrees, {as_rad:.2} as radians)",
@@ -565,7 +709,9 @@ impl Bench {
         self.call(id::SET_CREATE_RANDOM_COPS, Args::new().bool(false));
         self.call(id::SET_RANDOM_BOATS, Args::new().bool(false));
         self.call(id::SET_ENTITY_INVINCIBLE, Args::new().entity(ped).bool(true));
-        self.call(id::FREEZE_ENTITY_POSITION, Args::new().entity(ped).bool(true));
+        if !self.scen.drives() {
+            self.call(id::FREEZE_ENTITY_POSITION, Args::new().entity(ped).bool(true));
+        }
         let (h2, m2) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
         tracing::info!(
             "bench: conditions set: clock {ch:02}:{cm:02} paused (reads {h2:02}:{m2:02}), weather {} ({:#010x}), wind {}, \
@@ -584,6 +730,9 @@ impl Bench {
 
     /// Every frame once begun: no new peds or vehicles.
     fn hold_conditions(&mut self) {
+        if self.scen.traffic {
+            return;
+        }
         for n in [
             id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
             id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
@@ -601,6 +750,143 @@ impl Bench {
         match &self.scen.steps[0] {
             Step::Stop { view, .. } => view.at(self.origin),
             Step::Flight { points, .. } => points[0].at(self.origin),
+            Step::Drive { .. } => View { pos: self.origin, rel: false, pitch: 0.0, yaw: 0.0 },
+        }
+    }
+
+    /// The player at the wheel of the nearest vehicle, which is told to drive around; false
+    /// while there is none.
+    fn seat(&mut self) -> bool {
+        if self.car != [0; 2] || self.place.as_deref() == Some("foot") {
+            return true;
+        }
+        // Two seconds after leaving a vehicle: the leave is done before the next seat.
+        if self.left_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return false;
+        }
+        let ped = self.ped;
+        let want = self.place.clone();
+        let at = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(ped).bool(false));
+        // The nearest vehicle of the title's pool whose driver's seat is empty. (The title's own
+        // search by place, GET_CLOSEST_VEHICLE, read a missing seat record and faulted: run
+        // cam-explore-b2, title +0x4AAD563.)
+        let mut best: Option<([u64; 2], f32)> = None;
+        for car in pool::vehicles(IMAGE.load(Ordering::Relaxed)) {
+            let d = dist(at, self.vec(id::GET_ENTITY_COORDS, Args::new().entity(car).bool(false)));
+            if d > 400.0 || best.is_some_and(|b| b.1 <= d) || self.cars_left.contains(&car) {
+                continue;
+            }
+            if let Some(want) = &want
+                && self.kind_of(car) != *want
+            {
+                continue;
+            }
+            let driver = self.call(id::GET_PED_IN_VEHICLE_SEAT, Args::new().entity(car).int(-1));
+            if driver[0] | driver[1] == 0 {
+                best = Some((car, d));
+            }
+        }
+        let Some((car, _)) = best else {
+            tracing::info!(
+                "bench: drive: no {} with an empty driver's seat within 400 m of {}",
+                want.as_deref().unwrap_or("vehicle"),
+                show(at)
+            );
+            return false;
+        };
+        let kind = self.kind_of(car);
+        let model = self.call(id::GET_ENTITY_MODEL, Args::new().entity(car))[0];
+        self.car = car;
+        self.car_at = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(car).bool(false));
+        self.call(id::FREEZE_ENTITY_POSITION, Args::new().entity(ped).bool(false));
+        self.call(id::SET_ENTITY_VISIBLE, Args::new().entity(ped).bool(true));
+        self.call(id::SET_PED_INTO_VEHICLE, Args::new().entity(ped).entity(car).int(-1));
+        self.call(id::SET_VEHICLE_ENGINE_ON, Args::new().entity(car).bool(true).bool(true).bool(false));
+        self.call(id::TASK_VEHICLE_DRIVE_WANDER, Args::new().entity(ped).entity(car).float(12.0).int(786_603).int(0));
+        tracing::info!(
+            "bench: drive: vehicle {:#x}:{:#x} (a {kind}, model {model:#x}) at {} ({:.1} m from the player): the player put at its wheel, told to drive around",
+            car[0],
+            car[1],
+            show(self.car_at),
+            dist(at, self.car_at)
+        );
+        true
+    }
+
+    /// What kind of vehicle `car` is, by the title's own model tests: car, boat, heli, plane,
+    /// or other (none of the four: bikes among them).
+    fn kind_of(&mut self, car: [u64; 2]) -> String {
+        let model = self.call(id::GET_ENTITY_MODEL, Args::new().entity(car))[0];
+        if let Some(kind) = self.scen.kinds.iter().find(|k| k.1.contains(&model)) {
+            return kind.0.clone();
+        }
+        for (kind, native) in [
+            ("car", id::IS_THIS_MODEL_A_CAR),
+            ("boat", id::IS_THIS_MODEL_A_BOAT),
+            ("heli", id::IS_THIS_MODEL_A_HELI),
+            ("plane", id::IS_THIS_MODEL_A_PLANE),
+        ] {
+            if self.call(native, Args::new().u64(model))[0] & 0xFF != 0 {
+                return kind.to_owned();
+            }
+        }
+        "other".to_owned()
+    }
+
+    /// The player for a step that names a place: out of the vehicle for `foot`, into the
+    /// nearest vehicle of another kind for a kind the current one is not.
+    fn go_to(&mut self, place: &str) {
+        let (ped, car) = (self.ped, self.car);
+        let here = if car == [0; 2] { "foot".to_owned() } else { self.kind_of(car) };
+        self.place = Some(place.to_owned());
+        if here == place {
+            return;
+        }
+        if car != [0; 2] {
+            // 16: out at once, no animation (the vehicle is moving).
+            self.call(id::TASK_LEAVE_VEHICLE, Args::new().entity(ped).entity(car).int(16).entity([0; 2]).u64(0).int(0));
+            self.cars_left.push(car);
+            self.left_at = Some(Instant::now());
+            self.car = [0; 2];
+            tracing::info!("bench: drive: the player told to leave the {here} (for {place})");
+        }
+    }
+
+    /// Once a second in a drive: the vehicle found if there was none, where it and the player
+    /// are, and a push forward when it has stood for three seconds.
+    fn drive_tick(&mut self, now: Instant) {
+        if now.duration_since(self.car_checked) < Duration::from_secs(1) {
+            return;
+        }
+        self.car_checked = now;
+        if !self.seat() {
+            return;
+        }
+        let (ped, car) = (self.ped, self.car);
+        if car == [0; 2] {
+            let player = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(ped).bool(false));
+            let cam = self.vec(id::GET_FINAL_RENDERED_CAM_COORD, Args::new());
+            tracing::info!("bench: drive: on foot at {}; camera {:.2} m from the player", show(player), dist(cam, player));
+            return;
+        }
+        let at = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(car).bool(false));
+        let player = self.vec(id::GET_ENTITY_COORDS, Args::new().entity(ped).bool(false));
+        let moved = dist(at, self.car_at);
+        self.car_at = at;
+        self.car_stood = if moved < 1.0 { self.car_stood + 1 } else { 0 };
+        let cam = self.vec(id::GET_FINAL_RENDERED_CAM_COORD, Args::new());
+        tracing::info!(
+            "bench: drive: vehicle at {} moved {moved:.1} m in a second; player {:.1} m from it; camera {:.2} m from the player, {:+.2} m above",
+            show(at),
+            dist(at, player),
+            dist(cam, player),
+            cam[2] - player[2]
+        );
+        if self.car_stood >= 3 {
+            self.car_stood = 0;
+            tracing::info!("bench: drive: the vehicle stood for 3 s: pushed forward and told to drive around again");
+            self.call(id::SET_VEHICLE_FORWARD_SPEED, Args::new().entity(car).float(10.0).bool(false));
+            self.call(id::TASK_VEHICLE_DRIVE_WANDER, Args::new().entity(ped).entity(car).float(12.0).int(786_603).int(0));
         }
     }
 
@@ -731,9 +1017,29 @@ impl Bench {
         let Some(step) = self.scen.steps.get(index).cloned() else {
             return self.finish();
         };
+        if let Some(Some(probe)) = self.scen.probes.get(index) {
+            larp_gpu::perfprobe::set(probe);
+        }
+        // (nothing in a run without `LARP_MESHVS=1`)
+        if let Some(Some(words)) = self.scen.meshvs.get(index) {
+            larp_gpu::meshvs::set(words);
+        }
+        if let Step::Drive { name, place, cam } = &step {
+            if let Some(place) = place {
+                self.go_to(place);
+            }
+            self.seat();
+            match crate::settings::vehcam::parse(cam) {
+                Ok(command) => crate::settings::vehcam::bench(command),
+                Err(e) => tracing::warn!("bench: drive {name}: {e}"),
+            }
+            tracing::info!("bench: drive {name} settle ({:.1} s): camera command `{cam}`", self.scen.settle);
+            return Phase::Step { index, stage: Stage::Settle, since: now };
+        }
         let view = match &step {
             Step::Stop { view, .. } => view.at(self.origin),
             Step::Flight { points, .. } => points[0].at(self.origin),
+            Step::Drive { .. } => unreachable!(),
         };
         self.place_player(view, false);
         self.aim(view);
@@ -746,6 +1052,7 @@ impl Bench {
         let (kind, name) = match &step {
             Step::Stop { name, .. } => ("stop", name),
             Step::Flight { name, .. } => ("flight", name),
+            Step::Drive { .. } => unreachable!(),
         };
         tracing::info!(
             "bench: {kind} {name} settle ({:.1} s) at {} pitch {:.1} yaw {:.1}; clock {h:02}:{m:02}",
@@ -770,6 +1077,7 @@ impl Bench {
                 let v = points[0].at(self.origin);
                 self.aim(v);
             }
+            (Step::Drive { .. }, _) => self.drive_tick(now),
             _ => {}
         }
         self.phase_stage(index, &step, stage, since, frame, now, held)
@@ -778,7 +1086,7 @@ impl Bench {
     #[allow(clippy::too_many_arguments)]
     fn phase_stage(&mut self, index: usize, step: &Step, stage: Stage, since: Instant, frame: u64, now: Instant, held: f32) -> Phase {
         let name = match step {
-            Step::Stop { name, .. } | Step::Flight { name, .. } => name.clone(),
+            Step::Stop { name, .. } | Step::Flight { name, .. } | Step::Drive { name, .. } => name.clone(),
         };
         match stage {
             Stage::Settle => {
@@ -786,9 +1094,14 @@ impl Bench {
                     return Phase::Step { index, stage: Stage::Settle, since };
                 }
                 larp_gpu::bench::begin();
+                larp_gpu::perfprobe::census_reset();
+                larp_gpu::meshvs::reset();
                 let draws = larp_gpu::frame::draws();
                 match step {
-                    Step::Stop { .. } => {
+                    Step::Stop { .. } | Step::Drive { .. } => {
+                        if let Some(dir) = std::env::var_os("LARP_BENCH_DIR") {
+                            larp_loader::cpuwall_begin(&name, std::path::Path::new(&dir), larp_gpu::bench::since_present_us);
+                        }
                         tracing::info!("bench: stop {name} begin (hold {:.1} s)", self.scen.hold);
                         Phase::Step { index, stage: Stage::Hold { frame, draws }, since: now }
                     }
@@ -843,6 +1156,11 @@ impl Bench {
 
     fn end_window(&mut self, kind: &str, name: &str, f0: u64, d0: u64, frame: u64) {
         let times = larp_gpu::bench::end();
+        larp_loader::cpuwall_end();
+        if let Some(dir) = std::env::var_os("LARP_BENCH_DIR") {
+            larp_gpu::perfprobe::census_dump(std::path::Path::new(&dir), name, frame.saturating_sub(f0));
+            larp_gpu::meshvs::dump(std::path::Path::new(&dir), name, frame.saturating_sub(f0));
+        }
         let draws = (larp_gpu::frame::draws().saturating_sub(d0)) as f64 / frame.saturating_sub(f0).max(1) as f64;
         let line = match stats(&times) {
             Some(s) => format!(

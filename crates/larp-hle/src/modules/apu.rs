@@ -193,6 +193,8 @@ struct Job {
     wake_owed: bool,
     command: Command,
     slot: Arc<Slot>,
+    /// When it was queued (`LARP_AUDIO_TIMING=1`, `super::audiotime`).
+    sent: Option<std::time::Instant>,
 }
 
 // SAFETY: `Process` carries title addresses in the connection's memory,
@@ -223,7 +225,7 @@ pub(crate) fn threads_for(cpus: usize, per: usize, most: usize) -> usize {
 fn workers() -> &'static [Mutex<Sender<Job>>] {
     static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        let count = threads_for(larp_gpu::cpus::logical(), 4, 4);
+        let count = threads_for(super::audiotime::logical(), 4, 4);
         (0..count)
             .filter_map(|i| {
                 let (tx, rx) = channel::<Job>();
@@ -256,7 +258,8 @@ thread_local! {
 /// set for a signalling command (or, on a decoder thread, while signalled
 /// results are owed). A command that panics deactivates its stream.
 fn run(job: Job) {
-    let Job { shared, stream, signal, wake_owed, command, slot } = job;
+    let Job { shared, stream, signal, wake_owed, command, slot, sent } = job;
+    let start = std::time::Instant::now();
     let before = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&shared, stream, command, before)));
     let result = ran.unwrap_or_else(|_| {
@@ -274,6 +277,8 @@ fn run(job: Job) {
         unsafe { SetEvent(shared.event as HANDLE) };
     }
     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+    let path = if wake_owed { super::audiotime::Path::OpusThread } else { super::audiotime::Path::Opus };
+    super::audiotime::record(path, sent, start);
 }
 
 fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) -> ApuResult {
@@ -480,6 +485,7 @@ pub extern "system" fn XApuEnqueueCommand(
         wake_owed: connection.asynchronous,
         command: parsed,
         slot: Arc::clone(&slot),
+        sent: super::audiotime::stamp(),
     };
     let mut state = lock(connection);
     if state.queued[stream] >= connection.per_stream {

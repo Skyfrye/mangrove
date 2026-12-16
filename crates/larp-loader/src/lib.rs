@@ -55,6 +55,7 @@ macro_rules! eprint {
 
 pub mod callhook;
 mod console_insn;
+mod cpuwall;
 mod crash;
 mod detour;
 mod hooks;
@@ -75,12 +76,13 @@ pub use crash::{
     add_crash_lines, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, near_code, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use cpuwall::{cpuwall_begin, cpuwall_end};
 pub use stacks::{core_masks, dump_stacks, dump_stacks_on_schedule, pin_me, pin_others, profile_thread};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;

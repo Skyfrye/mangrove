@@ -186,26 +186,59 @@ fn look() -> (Option<Figures>, u64) {
     if let Some(f) = l.figures {
         reset_watch(f);
         give_back(f);
+        // (A frame reset's window holds the allocator's switch too, and lets it go when it
+        // ends: the spill trim leaves it alone for as long, and takes it again after.)
+        crate::spilltrim::look(f, GIVING_BACK.load(Relaxed) || reset_window());
         pressure(f);
+        no_room_look(f);
+        pressure_back_look(f);
     }
     (l.figures, l.heaps)
 }
 
-/// `LARP_RESET_ROOM` (on; `=0` off): the title's frame reset is watched
-/// ([`frame_reset`]).
+/// `LARP_RESET_ROOM` (on; `=0` off; `=hold`: on, and [`pressure`]'s steps
+/// wait for as long as the reset's window runs, [`reset_holds_steps`]): the
+/// title's frame reset is watched ([`frame_reset`]).
 fn reset_room_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         let on = std::env::var("LARP_RESET_ROOM").map_or(true, |v| v.trim() != "0");
         tracing::info!(
             on,
             "card memory: the title's frame reset watched: empty heaps let go as it begins, held small while the use \
-             is past the target in the {} s after it, and no texture level or frame generation step for its peak \
-             (LARP_RESET_ROOM=0: as any other moment)",
+             is past the target after it, and no texture level or frame generation step in the {} s after it began \
+             (LARP_RESET_ROOM=0: as any other moment; =hold: no step for as long as the use stays past the target \
+             after it, as from 12-14 to 12-15)",
             RESET_GRACE.as_secs()
         );
         on
     });
     *ON
+}
+
+/// `LARP_RESET_ROOM=hold`: [`pressure`]'s steps wait for as long as a frame
+/// reset's window runs, as they did from 12-14 to 12-15 ([`steps_wait`]).
+fn reset_holds_steps() -> bool {
+    static HOLD: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_RESET_ROOM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("hold")));
+    *HOLD
+}
+
+/// Whether [`pressure`]'s steps wait for a frame reset: while one began
+/// less than [`RESET_GRACE`] ago (`recent`), the time its old and new
+/// targets may be on the card at once.
+///
+/// Not for as long as its window runs (`window`): that stays open while the
+/// use is past the target ([`reset_watch`]), so on a card the new render
+/// size does not fit it never ends, and from 12-14 to 12-15 such a card got
+/// no texture level and no frame generation step for the rest of the run
+/// after any change of render size or upscaler in the menu, where
+/// [`frame_reset`] says "a scene that does not fit is answered then as
+/// before". On a card under [`SMALL_CARD`] the steps' limit is the target
+/// itself, so there what kept the window open was the steps' own reason:
+/// after a reset they could not run before the use had been at or under
+/// the target once. `hold`: as then ([`reset_holds_steps`]).
+fn steps_wait(hold: bool, window: bool, recent: bool) -> bool {
+    if hold { window } else { recent }
 }
 
 /// How long after the title's frame reset its peak is taken for the reset's
@@ -219,9 +252,11 @@ struct Reset {
     at: Option<Instant>,
     peak: u64,
     over_said: bool,
+    /// Said that the window stays open past [`RESET_GRACE`].
+    past_said: bool,
 }
 
-static RESET: Mutex<Reset> = Mutex::new(Reset { at: None, peak: 0, over_said: false });
+static RESET: Mutex<Reset> = Mutex::new(Reset { at: None, peak: 0, over_said: false, past_said: false });
 /// A frame reset's window runs.
 static RESET_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The window runs and the use is past the target: [`giving_back`] holds.
@@ -246,11 +281,14 @@ static RESET_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// - while the use is past the target, the layer holds what it can let go
 ///   at once ([`giving_back`]: kept textures small, no copy of title memory
 ///   made on the card, no spare heap kept);
-/// - [`pressure`] takes no step: the over-budget time starts again when the
-///   window ends, and a scene that does not fit is answered then as before.
+/// - [`pressure`] takes no step: the over-budget time starts again when
+///   those [`RESET_GRACE`] have passed, and a scene that does not fit is
+///   answered then as before ([`steps_wait`]).
 ///
-/// The window's most is said when it ends, and the budget passed when it
-/// is.
+/// The window itself stays open past them for as long as the use is past
+/// the target (the layer goes on holding what it can let go); that is said
+/// once, with the steps running again. The window's most is said when it
+/// ends, and the budget passed when it is.
 pub(crate) fn frame_reset() {
     if !reset_room_on() {
         return;
@@ -261,7 +299,9 @@ pub(crate) fn frame_reset() {
         r.at = Some(Instant::now());
         r.peak = 0;
         r.over_said = false;
+        r.past_said = false;
     }
+    RESET_AT.store(now_ms().max(1), Relaxed);
     RESET_WINDOW.store(true, Relaxed);
     crate::texheap::give_back(true);
     tracing::debug!("card memory: the title's frame reset begins: {} MB of empty placed-buffer heaps let go", spares >> 20);
@@ -275,6 +315,23 @@ fn let_go_spares() -> u64 {
 /// Whether a frame reset's window runs ([`frame_reset`]).
 fn reset_window() -> bool {
     RESET_WINDOW.load(Relaxed)
+}
+
+/// When the title's last frame reset began ([`frame_reset`]), by
+/// [`now_ms`]; 0: none yet.
+static RESET_AT: AtomicU64 = AtomicU64::new(0);
+/// Frame resets whose window stayed open past [`RESET_GRACE`] (the use
+/// still past the target), since the start.
+static RESET_HELD_PAST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a frame reset began less than [`RESET_GRACE`] before `now`
+/// ([`now_ms`]): the time its old and new targets may be on the card at
+/// once. Not [`reset_window`], which stays open for as long as the use is
+/// past the target after it ([`reset_watch`]), without an end on a card
+/// the new size does not fit.
+fn reset_recent(now: u64) -> bool {
+    let at = RESET_AT.load(Relaxed);
+    at != 0 && now.saturating_sub(at) < RESET_GRACE.as_millis() as u64
 }
 
 /// Each look while a frame reset's window runs ([`frame_reset`]).
@@ -307,7 +364,32 @@ fn reset_watch(f: Figures) {
             detail(&f)
         );
     }
-    if at.elapsed() < RESET_GRACE || tight {
+    if at.elapsed() < RESET_GRACE {
+        return;
+    }
+    if tight {
+        // The new size does not fit as it is: the window stays, the steps
+        // do not wait for it ([`steps_wait`]).
+        if !r.past_said {
+            r.past_said = true;
+            RESET_HELD_PAST.fetch_add(1, Relaxed);
+            tracing::warn!(
+                used_mb = mb(f.used),
+                budget_mb = mb(f.budget),
+                "card memory: the title's frame reset {} s ago and the use is still {} MB past the target: kept textures \
+                 stay held small and no copies of title memory are made on the card while that lasts; {} (said once a \
+                 reset); {}",
+                at.elapsed().as_secs(),
+                mb(f.used - f.target()),
+                if reset_holds_steps() {
+                    "no texture level or frame generation step is taken while it lasts (LARP_RESET_ROOM=hold)"
+                } else {
+                    "the texture level and frame generation steps for a card over its limit run again from now \
+                     (LARP_RESET_ROOM=hold: they wait for as long as this lasts, as from 12-14 to 12-15)"
+                },
+                detail(&f)
+            );
+        }
         return;
     }
     r.at = None;
@@ -652,7 +734,8 @@ static OVER_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 /// bus, and the title stays slow for the rest of the scene. A tester's
 /// 8 GB laptop went to 5 fps entering the club and stayed there (12-09).
 /// The streamed textures are asked a level lower, up to three in all;
-/// `LARP_PRESSURE_DROP=0` leaves them.
+/// `LARP_PRESSURE_DROP=0` leaves them. They stay lower to the end of the
+/// run unless `LARP_PRESSURE_BACK=1` ([`PressureBack`]).
 fn pressure(f: Figures) {
     static OFF: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("LARP_PRESSURE_DROP").is_ok_and(|v| v.trim() == "0"));
@@ -669,8 +752,9 @@ fn pressure(f: Figures) {
         if small { (f.target(), PRESSURE_AFTER_SMALL, "target") } else { (f.budget, PRESSURE_AFTER, "budget") };
     let mut since = OVER_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // A frame reset's peak is its old and new targets at once, not the
-    // scene's demand ([`frame_reset`]): the time over starts after it.
-    if f.used <= limit || reset_window() {
+    // scene's demand ([`frame_reset`]): the time over starts after it
+    // ([`steps_wait`]: after its first seconds, not after its window).
+    if f.used <= limit || steps_wait(reset_holds_steps(), reset_window(), reset_recent(now_ms())) {
         *since = None;
         return;
     }
@@ -678,6 +762,9 @@ fn pressure(f: Figures) {
     if at.elapsed() < after {
         return;
     }
+    // The card was over for a step's time, whatever the step is: a return
+    // of a level a moment ago did not hold ([`PressureBack`]).
+    PRESSURE_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).over(now_ms());
     // Frame generation's step (`LARP_PRESSURE_FG=0` keeps it as set): its
     // targets take 0.3-0.7 GB of the card outside the layer's pools (b28 at
     // 4x: 1,834 MB against 840-1,150 without). A tester's RTX 5050 laptop
@@ -744,9 +831,153 @@ fn pressure(f: Figures) {
     tracing::warn!(
         used_mb = f.used >> 20,
         budget_mb = f.budget >> 20,
-        "card memory: over the {over} for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them); {}",
+        "card memory: over the {over} for {} s; streamed textures {level} level(s) more below (LARP_PRESSURE_DROP=0 keeps them), \
+         {}; {}",
         after.as_secs(),
+        if pressure_back_on() {
+            "until the use stays under the target for a calm (LARP_PRESSURE_BACK=1)"
+        } else {
+            "to the end of the run (LARP_PRESSURE_BACK=1: until the use stays under the target for a calm)"
+        },
         detail(&f)
+    );
+}
+
+/// The return of the levels [`pressure`] took: `LARP_PRESSURE_BACK=1`, off
+/// by default.
+///
+/// [`pressure`] takes a level each time the card stays over its limit and
+/// none comes back: one bad moment (a load, a scene, another program on the
+/// card) leaves every streamed texture coarser for the rest of the run,
+/// however much room the card has after. It is the fault [`NoRoom`] had,
+/// with the same answer:
+/// - a level goes back when no step was due for a calm of
+///   [`PRESSURE_CALM_MS`] in which every look found the use
+///   [`PRESSURE_BACK_ROOM`] under the target ([`pressure_back_look`]), one
+///   level a calm;
+/// - the card over its limit for a step's time within
+///   [`PRESSURE_BOUNCE_MS`] of a return doubles the calm asked for, and
+///   after [`PRESSURE_MOST_BOUNCES`] such returns the levels stay for the
+///   run, as they do without the switch.
+///
+/// Off by default: a return is the picture's gain and may be the speed's
+/// loss (the card over its limit again is frames read over the bus until
+/// the next step), and no play has shown how often a card has the room.
+/// `crate::texwatch`'s line counts the seconds a return had room, with the
+/// switch off too. Frame generation's steps are not returned: its off gave
+/// its resources back, and asking for it again is the player's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressureBack {
+    /// The last time the card was over its limit for a step's time, in ms.
+    over: u64,
+    /// Every look since found room, in ms; none: the last did not.
+    room_since: Option<u64>,
+    /// The last return of a level not yet judged, in ms.
+    returned: Option<u64>,
+    /// Returns undone by the card over its limit soon after.
+    bounces: u32,
+    /// Levels given back since the start.
+    returns: u32,
+}
+
+/// The calm before a level goes back ([`PressureBack`]), doubled by each
+/// bounce: twice [`NoRoom`]'s, as what was measured here is the card over
+/// its limit for seconds, not a warning.
+const PRESSURE_CALM_MS: u64 = 60_000;
+/// The card over its limit this soon after a return is a bounce.
+const PRESSURE_BOUNCE_MS: u64 = 300_000;
+/// Past this many bounces the levels stay for the run.
+const PRESSURE_MOST_BOUNCES: u32 = 2;
+/// How far under the target the use is for a level to go back: a level of
+/// every streamed texture is the title's to stream again, 0.3 to 0.5 GB by
+/// the one play that shows it (the 16 GB card's [`NoRoom`] names, at 1440
+/// lines of output; not measured on a small card). A return that fills the
+/// card again is a bounce.
+pub(crate) const PRESSURE_BACK_ROOM: u64 = 512 << 20;
+
+impl PressureBack {
+    const NEW: PressureBack = PressureBack { over: 0, room_since: None, returned: None, bounces: 0, returns: 0 };
+
+    /// The card was over its limit for a step's time at `now` (ms).
+    pub(crate) fn over(&mut self, now: u64) {
+        self.over = now;
+        self.room_since = None;
+        // Once for a return: the card over for long is here at every look.
+        if self.returned.take().is_some_and(|at| now.saturating_sub(at) <= PRESSURE_BOUNCE_MS) {
+            self.bounces += 1;
+        }
+    }
+
+    /// A look at the card at `now` (ms) with `levels` taken by
+    /// [`pressure`]; `room`: the use is [`PRESSURE_BACK_ROOM`] under the
+    /// target. True: one level goes back now.
+    pub(crate) fn look(&mut self, now: u64, room: bool, levels: u32) -> bool {
+        if levels == 0 || self.for_the_run() {
+            return false;
+        }
+        if !room {
+            self.room_since = None;
+            return false;
+        }
+        let since = *self.room_since.get_or_insert(now);
+        let calm = PRESSURE_CALM_MS << self.bounces;
+        if now.saturating_sub(since) < calm || now.saturating_sub(self.over) < calm {
+            return false;
+        }
+        // The next level waits for a calm of its own, from here.
+        self.room_since = Some(now);
+        self.returned = Some(now);
+        self.returns += 1;
+        true
+    }
+
+    /// The returns were undone too often: the levels stay.
+    pub(crate) fn for_the_run(&self) -> bool {
+        self.bounces > PRESSURE_MOST_BOUNCES
+    }
+}
+
+static PRESSURE_BACK: Mutex<PressureBack> = Mutex::new(PressureBack::NEW);
+
+/// `LARP_PRESSURE_BACK=1` ([`PressureBack`]).
+fn pressure_back_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_PRESSURE_BACK").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Each look at the card: a level [`pressure`] took goes back when the card
+/// has had room for a calm ([`PressureBack`]).
+fn pressure_back_look(f: Figures) {
+    let levels = PRESSURE_DROP.load(Relaxed) as u32;
+    if levels == 0 || !pressure_back_on() {
+        return;
+    }
+    let room = f.used.saturating_add(PRESSURE_BACK_ROOM) <= f.target();
+    let (back, state) = {
+        let mut s = PRESSURE_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let back = s.look(now_ms(), room, levels);
+        if back {
+            // Under the lock: [`pressure`] takes its levels on this thread's
+            // looks too, but nothing says it always will.
+            let _ = PRESSURE_DROP.fetch_update(Relaxed, Relaxed, |v| v.checked_sub(1));
+        }
+        (back, *s)
+    };
+    if !back {
+        return;
+    }
+    tracing::info!(
+        "card memory: the card was not over its limit for {} s and the use stayed {} MB under the target: one of the {levels} \
+         texture level(s) taken for a card over its limit is back (LARP_PRESSURE_BACK=1; local {} MB of a budget of {} MB, \
+         target {}); the card over its limit within {} s takes a level again and asks for a longer calm{}",
+        (PRESSURE_CALM_MS << state.bounces) / 1000,
+        PRESSURE_BACK_ROOM >> 20,
+        f.used >> 20,
+        f.budget >> 20,
+        f.target() >> 20,
+        PRESSURE_BOUNCE_MS / 1000,
+        if state.bounces == PRESSURE_MOST_BOUNCES { ", and then the levels stay for the run" } else { "" },
     );
 }
 
@@ -800,8 +1031,12 @@ fn texture_drop_asked() -> u32 {
     // textures make room. A tester's RTX 5050 laptop (8 GB, a level down
     // already) at 95 % of its memory went from 30 to 16 fps with DLSS
     // frame generation on, with freezes of 1.7 and 6 s (12-08).
-    if asked < MOST_TEXTURE_DROP && crate::dlssfg::generated_each() > 0 && (SMALL.load(Relaxed) || NO_ROOM.load(Relaxed)) {
-        if !FG_DROP_SAID.swap(true, Relaxed) {
+    //
+    // On any card, the same level while Streamline says frame generation
+    // has no room ([`NoRoom`]: taken and given back there, with its lines).
+    let small = SMALL.load(Relaxed);
+    if level_for_generated(asked, crate::dlssfg::generated_each(), small, NO_ROOM.load(Relaxed)) {
+        if small && !FG_DROP_SAID.swap(true, Relaxed) {
             tracing::info!(
                 "card memory: streamed textures a level more below while frames are generated on a card under {} MB",
                 SMALL_CARD >> 20
@@ -810,6 +1045,100 @@ fn texture_drop_asked() -> u32 {
         return asked + 1;
     }
     asked
+}
+
+/// Whether frames generated take a level more ([`texture_drop_asked`]): with
+/// `asked` levels of the player's below the most, `generated` frames to
+/// each, on a `small` card or with Streamline's warning holding (`no_room`).
+fn level_for_generated(asked: u32, generated: u32, small: bool, no_room: bool) -> bool {
+    asked < MOST_TEXTURE_DROP && generated > 0 && (small || no_room)
+}
+
+/// The levels below the title's choice now, by what took them
+/// (`crate::texwatch`'s line).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Levels {
+    /// The player's texture detail ([`ask_texture_drop`]).
+    pub(crate) player: u32,
+    /// Frames generated on a card under [`SMALL_CARD`].
+    pub(crate) generated_small: u32,
+    /// Streamline's warning ([`NoRoom`]), on a card that is not small.
+    pub(crate) no_room: u32,
+    /// The card over its limit ([`pressure`]).
+    pub(crate) pressure: u32,
+    /// What every band loses ([`texture_drop`]): their sum, at most
+    /// [`MOST_PRESSURE_DROP`].
+    pub(crate) all: u32,
+    /// The streaming pressure by distance ([`pressure_level`]), which
+    /// thins far bands beside (`LARP_STREAM_PRESSURE=1`).
+    pub(crate) by_distance: u32,
+}
+
+/// [`Levels`] of these: the player's levels, frames generated to each,
+/// whether the card is small, whether Streamline's warning holds, the
+/// levels [`pressure`] took and the streaming pressure's level.
+fn levels_of(asked: u32, generated: u32, small: bool, no_room: bool, pressure: u32, by_distance: u32) -> Levels {
+    let extra = level_for_generated(asked, generated, small, no_room);
+    let generated_small = u32::from(extra && small);
+    let no_room = u32::from(extra && !small);
+    Levels {
+        player: asked,
+        generated_small,
+        no_room,
+        pressure,
+        all: (asked + generated_small + no_room + pressure).min(MOST_PRESSURE_DROP),
+        by_distance,
+    }
+}
+
+/// The levels below the title's choice now ([`Levels`]).
+pub(crate) fn levels() -> Levels {
+    levels_of(
+        TEXTURE_DROP.load(Relaxed) as u32,
+        crate::dlssfg::generated_each(),
+        SMALL.load(Relaxed),
+        NO_ROOM.load(Relaxed),
+        PRESSURE_DROP.load(Relaxed) as u32,
+        if stream_pressure_on() { pressure_level() } else { 0 },
+    )
+}
+
+/// For `crate::texwatch`'s line, since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WatchCounts {
+    /// Streamline's warnings of no room, every one ([`out_of_card_memory`]).
+    pub(crate) warnings: u64,
+    /// Those that took nothing, as at a moment that is not the scene's.
+    pub(crate) passed: u64,
+    /// The returns of the level taken for the warning that a warning undid
+    /// ([`NoRoom`]), and whether the level now stays for the run.
+    pub(crate) bounces: u32,
+    pub(crate) stays: bool,
+    /// The frame resets whose window stayed open past [`RESET_GRACE`].
+    pub(crate) resets_held: u64,
+    /// [`PressureBack`]: whether its switch is on, the levels given back,
+    /// the returns undone and whether the levels now stay for the run.
+    pub(crate) back_on: bool,
+    pub(crate) back: u32,
+    pub(crate) back_bounces: u32,
+    pub(crate) back_stays: bool,
+}
+
+/// [`WatchCounts`] now.
+pub(crate) fn watch_counts() -> WatchCounts {
+    let s = *NO_ROOM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let b = *PRESSURE_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    WatchCounts {
+        warnings: NO_ROOM_WARNINGS.load(Relaxed),
+        passed: NO_ROOM_PASSED.load(Relaxed),
+        bounces: s.bounces,
+        stays: s.for_the_run(),
+        resets_held: RESET_HELD_PAST.load(Relaxed),
+        back_on: pressure_back_on(),
+        back: b.returns,
+        back_bounces: b.bounces,
+        back_stays: b.for_the_run(),
+    }
 }
 
 /// `LARP_STREAM_PRESSURE=1` (off by default until a run on a small card checks
@@ -857,11 +1186,56 @@ thread_local! {
 /// it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
     let all = texture_drop();
-    if !stream_pressure_on() {
-        return all;
-    }
-    BAND_CALLS.fetch_add(1, Relaxed);
-    all.max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let drop = if stream_pressure_on() {
+        BAND_CALLS.fetch_add(1, Relaxed);
+        all.max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    } else {
+        all
+    };
+    count_band(band, drop);
+    drop
+}
+
+/// The bands the title chose since the start, 0 (the coarsest) to 3, and
+/// those of them the layer lowered ([`band_drop`]): for `crate::texwatch`'s
+/// line, which says what the title's streamer asks for at a render size
+/// and how much of it the layer took off.
+static BANDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// [`BANDS`]' place for the bands lowered.
+const BANDS_LOWERED: usize = 4;
+
+thread_local! {
+    /// [`BANDS`] of this thread not yet added to it, and how many.
+    static BANDS_HERE: std::cell::Cell<([u32; 5], u32)> = const { std::cell::Cell::new(([0; 5], 0)) };
+}
+
+/// How many bands a thread counts before it adds them to [`BANDS`]: the
+/// title chooses thousands a frame, on its streaming threads, and one
+/// shared counter written at each would be a cache line passed between
+/// them.
+const BANDS_BATCH: u32 = 64;
+
+/// Counts a band the title chose and whether `drop` lowered it.
+fn count_band(band: u32, drop: u32) {
+    BANDS_HERE.with(|here| {
+        let (mut bands, mut n) = here.get();
+        bands[band.min(3) as usize] += 1;
+        bands[BANDS_LOWERED] += u32::from(drop > 0 && band > 0);
+        n += 1;
+        if n >= BANDS_BATCH {
+            for (total, b) in BANDS.iter().zip(bands) {
+                total.fetch_add(u64::from(b), Relaxed);
+            }
+            (bands, n) = ([0; 5], 0);
+        }
+        here.set((bands, n));
+    });
+}
+
+/// [`BANDS`]: the bands chosen since the start (0 to 3) and those lowered.
+/// A thread's last few (under [`BANDS_BATCH`]) are not in it yet.
+pub(crate) fn bands() -> [u64; 5] {
+    std::array::from_fn(|i| BANDS[i].load(Relaxed))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -1078,13 +1452,273 @@ static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 pub(crate) fn small_now() -> bool {
     SMALL.load(Relaxed)
 }
-/// Whether Streamline said frame generation had no room on the card.
+/// Whether the texture level taken for Streamline's eWarnOutOfVRAM holds
+/// now ([`NoRoom`]).
 static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The texture level taken because Streamline said frame generation had no
+/// room on the card (eWarnOutOfVRAM, [`out_of_card_memory`]), while the
+/// reason lasts.
+///
+/// It was taken at the first such warning and kept for the run. A play on a
+/// 16 GB card (build 48, 12-15) got one warning 70 ms after the game came
+/// back in front, with the system's budget still the one of a window behind
+/// (13,387 MB against 13,761 MB before and 13,791 MB 1.6 s after; 13,053 MB
+/// in use), and every streamed texture stayed a level coarser for the 53
+/// minutes left, through 47 minutes with the use 0.7 to 1.8 GB under the
+/// budget (1.3 GB at the median). So:
+/// - a warning at a moment that is not the scene's demand takes nothing
+///   (`transient`: the game not in front or in front for less than
+///   [`FRONT_SETTLE`], the [`RESET_GRACE`] after a frame reset began):
+///   DLSS-G's state is asked every frame, so a shortage that lasts warns
+///   again;
+/// - the level goes back when no warning came for a calm of
+///   [`NO_ROOM_CALM_MS`] in which every look found the use
+///   [`NO_ROOM_BACK`] under the target ([`no_room_look`]);
+/// - a warning within [`NO_ROOM_BOUNCE_MS`] of a return doubles the calm
+///   asked for, and after [`NO_ROOM_MOST_BOUNCES`] such returns the level
+///   stays for the run, as it did: a card the level's return fills again
+///   is not flipped between sharp and coarse without end.
+///
+/// A card under [`SMALL_CARD`] has its level for generated frames whatever
+/// Streamline says ([`texture_drop_asked`]); nothing here changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoRoom {
+    /// The level is taken.
+    held: bool,
+    /// The last warning counted, in ms.
+    warned: u64,
+    /// Every look since found room, in ms; none: the last did not.
+    room_since: Option<u64>,
+    /// The last return of the level, in ms.
+    returned: Option<u64>,
+    /// Returns undone by a warning soon after.
+    bounces: u32,
+}
+
+/// The calm before the level goes back ([`NoRoom`]), doubled by each bounce.
+const NO_ROOM_CALM_MS: u64 = 30_000;
+/// A warning this soon after a return is a bounce.
+const NO_ROOM_BOUNCE_MS: u64 = 300_000;
+/// Past this many bounces the level stays for the run.
+const NO_ROOM_MOST_BOUNCES: u32 = 2;
+/// How far under the target the use is for the level to go back: the
+/// level's return is the title's to stream, bounded by its own stream
+/// budget, and a return that fills the card again is a bounce.
+const NO_ROOM_BACK: u64 = 256 << 20;
+/// How long after the game comes back in front a warning is the window
+/// change's: the system gave the budget back 1.6 s after the return in the
+/// play [`NoRoom`] names, and in 24 of its 25 returns the budget stood 45 to
+/// 890 MB under what it was when the game left the front.
+const FRONT_SETTLE: Duration = Duration::from_secs(5);
+
+impl NoRoom {
+    const NEW: NoRoom = NoRoom { held: false, warned: 0, room_since: None, returned: None, bounces: 0 };
+
+    /// A warning at `now` (ms); `transient`: at a moment that is not the
+    /// scene's demand. True: the level is taken by it.
+    pub(crate) fn warn(&mut self, now: u64, transient: bool) -> bool {
+        if transient {
+            return false;
+        }
+        self.warned = now;
+        self.room_since = None;
+        if self.held {
+            return false;
+        }
+        self.held = true;
+        if self.returned.is_some_and(|at| now.saturating_sub(at) <= NO_ROOM_BOUNCE_MS) {
+            self.bounces += 1;
+        }
+        true
+    }
+
+    /// A look at the card at `now` (ms), `room`: the use is
+    /// [`NO_ROOM_BACK`] under the target. True: the level goes back now.
+    pub(crate) fn look(&mut self, now: u64, room: bool) -> bool {
+        if !self.held || self.for_the_run() {
+            return false;
+        }
+        if !room {
+            self.room_since = None;
+            return false;
+        }
+        let since = *self.room_since.get_or_insert(now);
+        let calm = NO_ROOM_CALM_MS << self.bounces;
+        if now.saturating_sub(since) < calm || now.saturating_sub(self.warned) < calm {
+            return false;
+        }
+        self.held = false;
+        self.room_since = None;
+        self.returned = Some(now);
+        true
+    }
+
+    /// The level's returns were undone too often: it stays.
+    pub(crate) fn for_the_run(&self) -> bool {
+        self.bounces > NO_ROOM_MOST_BOUNCES
+    }
+}
+
+static NO_ROOM_STATE: Mutex<NoRoom> = Mutex::new(NoRoom::NEW);
+/// Warnings that took nothing, as at a moment that is not the scene's.
+static NO_ROOM_PASSED: AtomicU64 = AtomicU64::new(0);
+/// Every warning, whatever it did and whatever `LARP_NO_ROOM_LEVEL` says:
+/// the lines here are said once or at a level's change, so the log alone
+/// did not say whether one warning came or a thousand
+/// (`crate::texwatch`'s line).
+static NO_ROOM_WARNINGS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_NO_ROOM_LEVEL`: what Streamline's eWarnOutOfVRAM does to the
+/// streamed textures ([`NoRoom`]). Unset: a level more while the reason
+/// lasts. `run`: a level more from the first warning to the end of the run,
+/// as before 12-15. `0`: nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoRoomRule {
+    WhileItLasts,
+    ForTheRun,
+    Never,
+}
+
+fn no_room_rule() -> NoRoomRule {
+    static RULE: std::sync::LazyLock<NoRoomRule> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_NO_ROOM_LEVEL").as_deref().map(str::trim) {
+            Ok("0") => NoRoomRule::Never,
+            Ok("run") => NoRoomRule::ForTheRun,
+            _ => NoRoomRule::WhileItLasts,
+        });
+    *RULE
+}
+
+/// Milliseconds since the first call: the clock of [`NoRoom`] and of the
+/// kept textures' drops (`crate::mips`).
+pub(crate) fn now_ms() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
+
+/// When the shown window last became the active one or stopped being it
+/// ([`front`]), by [`now_ms`]; 0: never.
+static FRONT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this moment's card figures are not the scene's demand: another
+/// window is in front (the system cuts the budget), the game came back less
+/// than [`FRONT_SETTLE`] ago, or a frame reset began less than
+/// [`RESET_GRACE`] ago (its old and new targets on the card at once,
+/// [`frame_reset`]).
+///
+/// The reset's part ends with the time, not with [`reset_window`]: that
+/// stays open while the use is past the target, and [`pressure`] takes no
+/// step in it, so on a card the new render size does not fit (a 12 GB one
+/// past its target from the reset on) Streamline's warning is the one
+/// answer left, and it took a level there before 12-15.
+fn transient_now(now: u64) -> bool {
+    transient(now, FRONT.load(Relaxed), FRONT_AT.load(Relaxed), reset_recent(now))
+}
+
+/// [`transient_now`] of these: whether the game is in front, when that last
+/// changed (0: never), and whether a frame reset began a moment ago.
+fn transient(now: u64, front: bool, front_changed: u64, reset_recent: bool) -> bool {
+    !front || (front_changed != 0 && now.saturating_sub(front_changed) < FRONT_SETTLE.as_millis() as u64) || reset_recent
+}
+
 /// Streamline said frame generation had no room on the card
-/// (eWarnOutOfVRAM): it takes a texture level more from now on.
+/// (eWarnOutOfVRAM): the streamed textures take a level more while that
+/// lasts ([`NoRoom`]; `LARP_NO_ROOM_LEVEL`).
 pub(crate) fn out_of_card_memory() {
-    NO_ROOM.store(true, Relaxed);
+    NO_ROOM_WARNINGS.fetch_add(1, Relaxed);
+    let rule = no_room_rule();
+    if rule == NoRoomRule::Never {
+        return;
+    }
+    if rule == NoRoomRule::ForTheRun {
+        if !NO_ROOM.swap(true, Relaxed) {
+            tracing::warn!(
+                "card memory: Streamline said frame generation has no room on the card (eWarnOutOfVRAM): streamed \
+                 textures a level more below while frames are generated, to the end of the run (LARP_NO_ROOM_LEVEL=run)"
+            );
+        }
+        return;
+    }
+    let now = now_ms();
+    let transient = transient_now(now);
+    // The flag changes under the state's lock, here and in
+    // [`no_room_look`]: set after it, a look on another thread that gave
+    // the level back between the two cleared the flag of a level the state
+    // held again, and no later warning took it (the state held it already).
+    let (taken, stays) = {
+        let mut s = NO_ROOM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let taken = s.warn(now, transient);
+        if taken {
+            NO_ROOM.store(true, Relaxed);
+        }
+        (taken, s.for_the_run())
+    };
+    if transient {
+        if NO_ROOM_PASSED.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                "card memory: Streamline said frame generation has no room on the card (eWarnOutOfVRAM) while the \
+                 game is not in front, came back less than {} s ago or a frame reset began less than {} s ago: the \
+                 budget of that moment is not the scene's, so no texture level is taken for it (said once; \
+                 LARP_NO_ROOM_LEVEL=run: a level for the run at the first warning)",
+                FRONT_SETTLE.as_secs(),
+                RESET_GRACE.as_secs()
+            );
+        }
+        return;
+    }
+    if taken {
+        let f = figures();
+        let how_long = if stays {
+            format!(
+                "to the end of the run: its return was undone by a warning {} times",
+                NO_ROOM_MOST_BOUNCES + 1
+            )
+        } else {
+            format!("until no warning came for a calm with the use {} MB under the target", NO_ROOM_BACK >> 20)
+        };
+        tracing::warn!(
+            "card memory: Streamline said frame generation has no room on the card (eWarnOutOfVRAM): streamed textures \
+             a level more below while frames are generated, {how_long} (LARP_NO_ROOM_LEVEL=0: no level; =run: to the \
+             end of the run){}{}",
+            if small_now() { "; a card under 10 GB of budget has that level for generated frames whatever is said here" } else { "" },
+            f.map_or(String::new(), |f| format!("; {}", detail(&f)))
+        );
+    }
+}
+
+/// Each look at the card: the level taken for Streamline's warning goes
+/// back when its reason is gone ([`NoRoom`]).
+fn no_room_look(f: Figures) {
+    if !NO_ROOM.load(Relaxed) || no_room_rule() != NoRoomRule::WhileItLasts {
+        return;
+    }
+    let room = f.used.saturating_add(NO_ROOM_BACK) <= f.target();
+    let (back, state) = {
+        let mut s = NO_ROOM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let back = s.look(now_ms(), room);
+        if back {
+            // Under the lock, as where it is set ([`out_of_card_memory`]).
+            NO_ROOM.store(false, Relaxed);
+        }
+        (back, *s)
+    };
+    if !back {
+        return;
+    }
+    tracing::info!(
+        "card memory: no warning of Streamline's for {} s and the use {} MB under the target: the streamed textures' \
+         level taken for it is back (local {} MB of a budget of {} MB, target {}); a warning within {} s takes it \
+         again for a longer calm{}{}",
+        (NO_ROOM_CALM_MS << state.bounces) / 1000,
+        (f.target() - f.used) >> 20,
+        f.used >> 20,
+        f.budget >> 20,
+        f.target() >> 20,
+        NO_ROOM_BOUNCE_MS / 1000,
+        if state.bounces == NO_ROOM_MOST_BOUNCES { ", and then it stays for the run" } else { "" },
+        if small_now() { "; a card under 10 GB of budget keeps its level for generated frames all the same" } else { "" }
+    );
 }
 
 static FG_DROP_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1215,13 +1849,118 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Of [`KEPT_DROPPED`]: those dropped for the kept textures' own ceiling
+/// (`LARP_KEPT_MIPS_MB`), and those held small in a frame reset's window or
+/// give-back mode; the rest were dropped for the target (`crate::mips`
+/// `Store::trim`).
+pub(crate) const KEPT_DROPPED_CEILING: usize = 9;
+pub(crate) const KEPT_DROPPED_SMALL: usize = 10;
+/// Changes of a streamed texture's level set answered from a texture on the
+/// card (one shown, one kept), and those not found that bring levels, which
+/// the title reads (`crate::mips` `Store::find`; first loads are among
+/// them). [`NOT_FOUND_NO_READ`]: those not found that only let levels go,
+/// made by copies on the card.
+pub(crate) const FOUND_SHOWN: usize = 11;
+pub(crate) const FOUND_KEPT: usize = 12;
+pub(crate) const NOT_FOUND: usize = 13;
+/// Of [`NOT_FOUND`]: those of a texture dropped from the kept ones before
+/// ([`back_after_drop`]), the ms since their drops, and those within
+/// [`BACK_SOON_MS`] of it.
+const BACK: usize = 14;
+const BACK_MS: usize = 15;
+const BACK_SOON: usize = 16;
+/// Changes that read levels, complete ([`read_change_done`]): their count,
+/// the ms from their opening, and those over [`READ_SLOW_MS`] and
+/// [`READ_VERY_SLOW_MS`].
+const READ_DONE: usize = 17;
+const READ_DONE_MS: usize = 18;
+const READ_SLOW: usize = 19;
+const READ_VERY_SLOW: usize = 20;
+/// Changes not found on the card that bring no level (the title lets
+/// levels go): made by copies on the card with no read, so nothing shows
+/// late for them. A play's 400 new host textures a second (12-15) are of
+/// both kinds, and only [`NOT_FOUND`]'s can sharpen late.
+pub(crate) const NOT_FOUND_NO_READ: usize = 21;
+const COUNTS: usize = 22;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// [`COUNT`] since the start, never reset: `crate::texwatch` takes its own
+/// differences, at its own pace.
+static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// The longest of [`READ_DONE`] since the last line, in ms.
+static READ_MOST_MS: AtomicU64 = AtomicU64::new(0);
+/// The same since `crate::texwatch`'s last line.
+static READ_MOST_MS_WATCH: AtomicU64 = AtomicU64::new(0);
+
+/// What `crate::texwatch`'s line says of the counts, all since the start
+/// but the last: kept textures dropped (all, for the ceiling, held small),
+/// level-set changes found (shown, kept), not found and read, not found
+/// with no read, read ones of a texture dropped before (all, within
+/// [`BACK_SOON_MS`]), reading changes complete (their count, their ms, over
+/// [`READ_SLOW_MS`], over [`READ_VERY_SLOW_MS`]), looks (all, over the
+/// target), and the longest reading change since the last call, in ms.
+pub(crate) fn watch_totals() -> [u64; 16] {
+    let t = |i: usize| TOTAL[i].load(Relaxed);
+    [
+        t(KEPT_DROPPED),
+        t(KEPT_DROPPED_CEILING),
+        t(KEPT_DROPPED_SMALL),
+        t(FOUND_SHOWN),
+        t(FOUND_KEPT),
+        t(NOT_FOUND),
+        t(NOT_FOUND_NO_READ),
+        t(BACK),
+        t(BACK_SOON),
+        t(READ_DONE),
+        t(READ_DONE_MS),
+        t(READ_SLOW),
+        t(READ_VERY_SLOW),
+        t(LOOKS),
+        t(LOOKS_OVER),
+        READ_MOST_MS_WATCH.swap(0, Relaxed),
+    ]
+}
+
+/// A texture asked for again this soon after it was dropped from the kept
+/// ones would have been answered with no read by a larger cache.
+const BACK_SOON_MS: u64 = 10_000;
+/// A change that reads levels is slow past this: the handle shows its
+/// coarser texture meanwhile (15 frames at 60 a second).
+const READ_SLOW_MS: u64 = 250;
+const READ_VERY_SLOW_MS: u64 = 1000;
+
+/// A change of a streamed texture's level set that brings levels was not
+/// found on the card, `ms` after its texture was dropped from the kept ones
+/// (`crate::mips` `Store::find`): the title reads its levels again.
+pub(crate) fn back_after_drop(ms: u64) {
+    add(BACK, 1);
+    add(BACK_MS, ms);
+    if ms <= BACK_SOON_MS {
+        add(BACK_SOON, 1);
+    }
+}
+
+/// A change that read levels is complete, `took` after it was opened
+/// (`crate::mips` `complete`): for that long the handle showed the texture
+/// it had before, where it had one.
+pub(crate) fn read_change_done(took: Duration) {
+    let ms = took.as_millis() as u64;
+    add(READ_DONE, 1);
+    add(READ_DONE_MS, ms);
+    if ms > READ_SLOW_MS {
+        add(READ_SLOW, 1);
+    }
+    if ms > READ_VERY_SLOW_MS {
+        add(READ_VERY_SLOW, 1);
+    }
+    READ_MOST_MS.fetch_max(ms, Relaxed);
+    READ_MOST_MS_WATCH.fetch_max(ms, Relaxed);
+}
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+    TOTAL[what].fetch_add(n, Relaxed);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -1252,11 +1991,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let read_most = READ_MOST_MS.swap(0, Relaxed);
+    let per = |sum: u64, n: u64| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped \
+         ({} MB): {} for the kept textures' own ceiling (LARP_KEPT_MIPS_MB), {} for the target, {} held small in a frame \
+         reset or give-back mode; {} textures placed in a heap made past the target, {} given a heap of their own; of {} \
+         streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; level-set changes answered from a texture on \
+         the card {} ({} shown, {} kept), not found there and made by copies on the card with no read (levels let go) \
+         {}, not found and read {} (first loads too), of the read ones {} of a texture dropped from the kept ones \
+         before ({:.1} s after its drop on average, {} within {} s: a larger cache had answered those with no read); \
+         changes that read levels complete {}, {:.0} ms after their opening on average, the longest {} ms, {} over {} \
+         ms, {} over {} ms (the texture shows its coarser levels meanwhile)",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -1266,11 +2013,30 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_DROPPED_CEILING],
+        c[KEPT_DROPPED].saturating_sub(c[KEPT_DROPPED_CEILING] + c[KEPT_DROPPED_SMALL]),
+        c[KEPT_DROPPED_SMALL],
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[FOUND_SHOWN] + c[FOUND_KEPT],
+        c[FOUND_SHOWN],
+        c[FOUND_KEPT],
+        c[NOT_FOUND_NO_READ],
+        c[NOT_FOUND],
+        c[BACK],
+        per(c[BACK_MS], c[BACK]) / 1000.0,
+        c[BACK_SOON],
+        BACK_SOON_MS / 1000,
+        c[READ_DONE],
+        per(c[READ_DONE_MS], c[READ_DONE]),
+        read_most,
+        c[READ_SLOW],
+        READ_SLOW_MS,
+        c[READ_VERY_SLOW],
+        READ_VERY_SLOW_MS,
     )
 }
 
@@ -1290,6 +2056,7 @@ pub(crate) fn front(active: bool) {
     if FRONT.swap(active, Relaxed) == active {
         return;
     }
+    FRONT_AT.store(now_ms().max(1), Relaxed);
     LINE_ASKED.store(true, Relaxed);
     let state = if active { "in front again" } else { "no longer in front" };
     tracing::info!("window: the game is {state}; the front is held by {}", foreground_owner());
@@ -1602,6 +2369,228 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0), "use past the limit: nothing");
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX), "no overflow");
         assert_eq!(placed.load(Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod no_room_tests {
+    use super::{
+        NO_ROOM_BOUNCE_MS, NO_ROOM_CALM_MS, NO_ROOM_MOST_BOUNCES, NoRoom, PRESSURE_BOUNCE_MS, PRESSURE_CALM_MS,
+        PRESSURE_MOST_BOUNCES, PressureBack,
+    };
+
+    const S: u64 = 1000;
+
+    /// The level is given back at the first look of `looks` (ms, with
+    /// room) that gives it back.
+    fn back_at(n: &mut NoRoom, looks: impl Iterator<Item = u64>) -> Option<u64> {
+        looks.into_iter().find(|&at| n.look(at, true))
+    }
+
+    /// The play of 12-15 on a 16 GB card: one warning as the game comes
+    /// back in front takes nothing, and nothing is given back later.
+    #[test]
+    fn a_warning_of_a_window_change_takes_no_level() {
+        let mut n = NoRoom::NEW;
+        assert!(!n.warn(1_048 * S, true));
+        assert_eq!(n, NoRoom::NEW);
+        assert!(!n.look(1_100 * S, true));
+        assert!(!n.look(5_000 * S, true));
+    }
+
+    /// A warning in play takes the level once; it holds while warnings
+    /// come or the card has no room, and goes back after a calm with room.
+    #[test]
+    fn the_level_lasts_as_long_as_its_reason() {
+        let mut n = NoRoom::NEW;
+        assert!(n.warn(100 * S, false));
+        assert!(!n.warn(101 * S, false), "taken once");
+        // Room, but a warning every second: held.
+        for at in 102..400 {
+            assert!(!n.look(at * S, true));
+            assert!(!n.warn(at * S, false));
+        }
+        // No warning, no room: held.
+        assert!((400..1000).all(|at| !n.look(at * S, false)), "no room: held");
+        // Room from 1000 s on: back one calm later, not before.
+        assert_eq!(back_at(&mut n, (1000..2000).map(|at| at * S)), Some(1000 * S + NO_ROOM_CALM_MS));
+        assert!(!n.look(3000 * S, true), "nothing more to give back");
+        // A look without room starts the calm again.
+        let mut n = NoRoom::NEW;
+        assert!(n.warn(0, false));
+        assert!(!n.look(10 * S, true));
+        assert!(!n.look(25 * S, false));
+        assert!(!n.look(26 * S, true));
+        assert!(!n.look(26 * S + NO_ROOM_CALM_MS - 1, true));
+        assert!(n.look(26 * S + NO_ROOM_CALM_MS, true));
+    }
+
+    /// A warning soon after a return doubles the calm; after the most
+    /// bounces the level stays for the run. A warning long after a return
+    /// is no bounce.
+    #[test]
+    fn returns_undone_soon_ask_for_longer_and_then_stay() {
+        let mut n = NoRoom::NEW;
+        let mut now = 0;
+        assert!(n.warn(now, false));
+        for bounce in 0..=NO_ROOM_MOST_BOUNCES {
+            let calm = NO_ROOM_CALM_MS << bounce;
+            assert!(!n.look(now + 1, true));
+            assert!(!n.look(now + calm, true), "the calm counts from the first look with room");
+            assert!(n.look(now + 1 + calm, true), "bounce {bounce}");
+            now += 1 + calm + 10 * S;
+            assert!(n.warn(now, false), "taken again");
+        }
+        assert!(n.for_the_run());
+        assert!((1..10_000).all(|s| !n.look(now + s * S, true)));
+        // Long after a return: the first calm again.
+        let mut n = NoRoom::NEW;
+        assert!(n.warn(0, false));
+        assert!(!n.look(1, true));
+        assert!(n.look(1 + NO_ROOM_CALM_MS, true));
+        let later = 1 + NO_ROOM_CALM_MS + NO_ROOM_BOUNCE_MS + 1;
+        assert!(n.warn(later, false));
+        assert!(!n.look(later + 1, true));
+        assert!(n.look(later + 1 + NO_ROOM_CALM_MS, true));
+        assert!(!n.for_the_run());
+    }
+
+    /// The moments that are not the scene's demand: another window in
+    /// front, the 5 s after the game came back, and the 20 s after a frame
+    /// reset began. A reset's window that stays open past those 20 s (the
+    /// use still past the target) is the scene's demand again.
+    #[test]
+    fn a_moment_is_transient_for_a_bounded_time() {
+        use super::{FRONT_SETTLE, transient};
+        let settle = FRONT_SETTLE.as_millis() as u64;
+        // In front since the start, no reset: the scene's.
+        assert!(!transient(1_000, true, 0, false));
+        // Another window in front, for however long.
+        assert!(transient(1_000, false, 500, false));
+        assert!(transient(900_000, false, 500, false));
+        // Back in front: transient for the settle time only.
+        assert!(transient(10_000 + settle - 1, true, 10_000, false));
+        assert!(!transient(10_000 + settle, true, 10_000, false));
+        // A frame reset a moment ago; not one long ago.
+        assert!(transient(50_000, true, 10_000, true));
+        assert!(!transient(50_000, true, 10_000, false));
+    }
+
+    /// The levels below the title's choice by what took them: frames
+    /// generated take one on a small card whatever Streamline says, on
+    /// another card only while its warning holds, and none past the
+    /// player's own two.
+    #[test]
+    fn the_levels_are_told_apart_by_what_took_them() {
+        use super::{Levels, levels_of};
+        let none = Levels::default();
+        assert_eq!(levels_of(0, 0, false, false, 0, 0), none);
+        // No frames generated: a warning held takes nothing.
+        assert_eq!(levels_of(0, 0, false, true, 0, 0), none);
+        assert_eq!(levels_of(0, 1, false, true, 0, 0), Levels { no_room: 1, all: 1, ..none });
+        assert_eq!(levels_of(0, 1, true, true, 0, 0), Levels { generated_small: 1, all: 1, ..none });
+        assert_eq!(levels_of(1, 3, true, false, 1, 0), Levels { player: 1, generated_small: 1, pressure: 1, all: 3, ..none });
+        // The player's two already: none more for generated frames.
+        assert_eq!(levels_of(2, 1, true, true, 0, 0), Levels { player: 2, all: 2, ..none });
+        // Never more than three in all.
+        assert_eq!(levels_of(2, 1, false, false, 3, 2).all, 3);
+    }
+
+    /// A level [`pressure`] took goes back after a calm with room, one a
+    /// calm, and not while the card was over its limit a moment ago.
+    #[test]
+    fn a_level_taken_for_the_limit_goes_back_after_a_calm_with_room() {
+        let mut b = PressureBack::NEW;
+        // Nothing taken: nothing to give back, however calm.
+        assert!(!b.look(0, true, 0));
+        assert!(!b.look(10 * PRESSURE_CALM_MS, true, 0));
+        b.over(1_000_000);
+        // Room from the step on, but the calm is counted from the step.
+        assert!(!b.look(1_000_000, true, 2));
+        assert!(!b.look(1_000_000 + PRESSURE_CALM_MS - 1, true, 2));
+        assert!(b.look(1_000_000 + PRESSURE_CALM_MS, true, 2));
+        assert_eq!(b.returns, 1);
+        // The second level has a calm of its own.
+        assert!(!b.look(1_000_000 + PRESSURE_CALM_MS + 1, true, 1));
+        assert!(!b.look(1_000_000 + 2 * PRESSURE_CALM_MS - 1, true, 1));
+        assert!(b.look(1_000_000 + 2 * PRESSURE_CALM_MS, true, 1));
+        assert_eq!(b.returns, 2);
+        assert_eq!(b.bounces, 0);
+    }
+
+    /// A look without room starts the calm again.
+    #[test]
+    fn the_calm_of_a_return_starts_again_when_the_room_is_gone() {
+        let mut b = PressureBack::NEW;
+        b.over(0);
+        assert!(!b.look(0, true, 1));
+        assert!(!b.look(PRESSURE_CALM_MS - 5, false, 1));
+        assert!(!b.look(PRESSURE_CALM_MS, true, 1));
+        assert!(!b.look(2 * PRESSURE_CALM_MS - 1, true, 1));
+        assert!(b.look(2 * PRESSURE_CALM_MS, true, 1));
+    }
+
+    /// The card over its limit soon after a return doubles the calm, once a
+    /// return however many looks find it over, and after the third the
+    /// levels stay; over its limit long after a return is no bounce.
+    #[test]
+    fn returns_the_card_did_not_hold_end_the_returns() {
+        let mut b = PressureBack::NEW;
+        let mut now = 0;
+        b.over(now);
+        for bounce in 0..=PRESSURE_MOST_BOUNCES {
+            let calm = PRESSURE_CALM_MS << bounce;
+            assert!(!b.look(now, true, 1), "bounce {bounce}");
+            assert!(!b.look(now + calm - 1, true, 1), "bounce {bounce}");
+            now += calm;
+            assert!(b.look(now, true, 1), "bounce {bounce}");
+            assert!(!b.for_the_run());
+            // Over the limit 10 s after: every look of it, one bounce.
+            b.over(now + 10_000);
+            b.over(now + 10_016);
+            now += 10_032;
+            b.over(now);
+            assert_eq!(b.bounces, bounce + 1);
+        }
+        assert!(b.for_the_run());
+        assert!(!b.look(now + 100 * PRESSURE_CALM_MS, true, 1));
+
+        let mut b = PressureBack::NEW;
+        b.over(0);
+        assert!(!b.look(0, true, 1));
+        assert!(b.look(PRESSURE_CALM_MS, true, 1));
+        b.over(PRESSURE_CALM_MS + PRESSURE_BOUNCE_MS + 1);
+        assert_eq!(b.bounces, 0);
+    }
+
+    /// The steps for a card over its limit wait for a frame reset's first
+    /// seconds, not for its window: a window that stays open (the use past
+    /// the target from the reset on) does not hold them. `hold` is the
+    /// behaviour from 12-14 to 12-15.
+    #[test]
+    fn the_steps_wait_for_a_reset_s_first_seconds_only() {
+        use super::steps_wait;
+        // In the first seconds: the window runs and the reset is recent.
+        assert!(steps_wait(false, true, true));
+        // Past them with the window still open (a card the new size does
+        // not fit): the steps run.
+        assert!(!steps_wait(false, true, false));
+        // No reset, or one whose window ended.
+        assert!(!steps_wait(false, false, false));
+        // `LARP_RESET_ROOM=hold`: for as long as the window runs.
+        assert!(steps_wait(true, true, false));
+        assert!(!steps_wait(true, false, false));
+    }
+
+    /// A warning at a transient moment does not hold a level that is
+    /// taken, nor take it.
+    #[test]
+    fn transient_warnings_change_nothing() {
+        let mut n = NoRoom::NEW;
+        assert!(n.warn(0, false));
+        assert!(!n.look(1, true));
+        assert!(!n.warn(NO_ROOM_CALM_MS, true));
+        assert!(n.look(1 + NO_ROOM_CALM_MS, true));
     }
 }
 

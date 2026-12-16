@@ -274,6 +274,17 @@ reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
+## The sun's leaf alpha test: `LARP_SUN_LEAF_ALPHA`
+
+The twenty sun shadow programs (RTShadowTrace32HQ, RTShadowTrace32TemporalHQ: the sources that include
+`sun_leaf_alpha.hlsli`) are compiled twice: as they are, and with `-DLARP_SUN_LEAF_ALPHA` into `leaf/` of the
+output folder under the same names. With the define a see-through candidate's own texture decides whether it
+shadows (the include's header says what is read, and what it adds that the console does not cast). A run uses
+the leaf variants only with `LARP_SUN_LEAF_ALPHA=1`; unset, the set, its digest and the picture are those of a
+tree without them. The log says which at the start ("sun leaf alpha test: on" or "off"). Ported from
+zeldapkmn/larp (branch v1.3.0-patched, 7ca92c63), GPL-3.0-or-later; the programs reach the test through the
+`SUN_LEAF_*` words, which are empty without the define.
+
 ## What the log says
 
 - `shader replacements: <n> files read from <source>` (the program's own set, built in, or the folder and

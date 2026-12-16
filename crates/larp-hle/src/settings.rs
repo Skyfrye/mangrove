@@ -30,6 +30,7 @@ pub mod gfxtext;
 pub mod steppers;
 pub mod titlemenu;
 pub mod firstperson;
+pub mod vehcam;
 pub mod hidden;
 pub(crate) mod sweep;
 mod reads;
@@ -364,11 +365,25 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             },
         },
         // On or off, or 1 / 0.
-        Target::DepthOfField => match text.trim() {
+        Target::DepthOfField | Target::TestFixes => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // off, on or auto, or 0 / 1.
+        Target::Ultrawide => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // 0 leaves it out; anything else keeps it.
+        Target::HeatHaze => Some(if text.trim() == "0" { 0.0 } else { 1.0 }),
+        // 1 or on: on; anything else off.
+        Target::VehicleViews => Some(if matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "on") { 1.0 } else { 0.0 }),
+        // off (or 0), mph (or 2), else km/h.
+        Target::Speedometer => Some(f64::from(crate::speedo::Unit::parse(&text) as u8)),
+        // F9 (default), F8, F11, F12, Insert, End, Pause, Scroll Lock, or off.
+        Target::PerfKey => crate::modules::gameinput::parse_perf_key(&text).map(f64::from),
         // default (or 0), or horizontal degrees 70 to 120.
         Target::FirstPersonFov => match text.trim() {
             t if t.eq_ignore_ascii_case("default") || t == "0" => Some(0.0),
@@ -431,7 +446,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationTarget => larp_gpu::dlssfg::ask_target(value.unwrap_or(0.0) as u32),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::DepthOfField => larp_gpu::pipeline::set_depth_of_field(value == Some(1.0)),
+        // Kept at default; read at the first translation, so this run's later asks wait for the next start.
+        Target::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(value != Some(0.0)),
+        // Read when the process started (`larp_game::testfixes`): nothing to give while it runs.
+        Target::TestFixes => {}
+        // Read before the title started (`apps/larp` `ultrawide`): nothing to give while it runs.
+        Target::Ultrawide => {}
         Target::FirstPersonFov => firstperson::set_fov(value.unwrap_or(0.0) as u32),
+        Target::VehicleViews => vehcam::set_on(value == Some(1.0)),
+        Target::Speedometer => crate::speedo::set(value),
+        Target::PerfKey => crate::modules::gameinput::set_perf_key(value.map(|v| v as u8)),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::RefreshRate => crate::refresh::ask(value.unwrap_or(0.0) as u32),
         Target::LightMode => crate::light::set(value == Some(1.0)),
@@ -453,7 +477,16 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator | Target::FrameGenerationTarget => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DepthOfField => larp_gpu::pipeline::depth_of_field_status(),
+        Target::HeatHaze => larp_gpu::shader_cache::heat_haze_status(),
+        Target::TestFixes => larp_game::testfixes::status(),
+        Target::Ultrawide => match FORCED_OUTPUT.get() {
+            Some((w, h)) => format!("on this run: picture {w}x{h}"),
+            None => "not patched in this run".to_owned(),
+        },
         Target::FirstPersonFov => firstperson::fov_status(),
+        Target::VehicleViews => vehcam::status(),
+        Target::Speedometer => crate::speedo::status(),
+        Target::PerfKey => crate::modules::gameinput::perf_key_status(),
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::RefreshRate => crate::refresh::status(),
         Target::LightMode => crate::light::status(),
@@ -724,6 +757,11 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        // The tester profile's list of fixes left off: read when the process started
+        // (`larp_game::testfixes`), not an option of the menu.
+        if e.key.eq_ignore_ascii_case(larp_game::testfixes::SKIP_KEY) {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -854,6 +892,40 @@ pub fn output_size() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
     o.env.as_ref().map(|(_, v)| size_of(*v))
+}
+
+/// The Ultrawide option as the settings file has it at this start (`off`, `on`, `auto`); `None`
+/// at default. The environment's `LARP_ULTRAWIDE` is the caller's to read. Known from [`load`] on.
+pub fn ultrawide_saved() -> Option<&'static str> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.target == Target::Ultrawide)?;
+    o.running.map(|i| o.def.choices[i].text)
+}
+
+/// The output size the player picked: `LARP_RESOLUTION` naming one of the option's sizes, else
+/// the settings file's; `None` while it is left to the screen or the title. Known from [`load`] on.
+pub fn output_pick() -> Option<(u32, u32)> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    let named = |text: &str| o.def.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| size_of(c.value));
+    let fixed = o.def.env.and_then(|var| std::env::var(var).ok()).and_then(|t| named(&t));
+    fixed.or_else(|| o.running.map(|i| size_of(o.def.choices[i].value)))
+}
+
+/// The primary screen's mode in its own pixels.
+pub fn screen_mode() -> Option<(u32, u32)> {
+    screen_size()
+}
+
+/// The output size the title is patched for this run (`apps/larp` `ultrawide`), which its own
+/// list does not have: [`ui_layout`] keeps it in the settings block at every apply, with the UI
+/// plane on.
+static FORCED_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// The title is patched for a `width` x `height` picture: that is the run's output size from its
+/// first settings apply on, whatever the Resolution option says. Call before the title runs.
+pub fn force_output(width: u32, height: u32) {
+    let _ = FORCED_OUTPUT.set((width, height));
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -1016,11 +1088,17 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::TestFixes
             | Target::FirstPersonFov
+            | Target::VehicleViews
+            | Target::Speedometer
+            | Target::PerfKey
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
-            | Target::RenderFloor => None,
+            | Target::RenderFloor
+            | Target::Ultrawide => None,
         }
     }
 }
@@ -1057,11 +1135,17 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::TestFixes
             | Target::FirstPersonFov
+            | Target::VehicleViews
+            | Target::Speedometer
+            | Target::PerfKey
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
-            | Target::RenderFloor => {}
+            | Target::RenderFloor
+            | Target::Ultrawide => {}
         }
     }
 }
@@ -1450,6 +1534,10 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     unsafe {
         if first {
             *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            if let Some(&forced) = FORCED_OUTPUT.get() {
+                println!("ui layout      ultrawide: output {}x{} in place of the settings' {}x{}", forced.0, forced.1, run.0, run.1);
+                *run = forced;
+            }
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
                 run.0,
@@ -1464,6 +1552,10 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             // The swap chain keeps this size: the 4K UI plane turned on
             // below is drawn into it, not made the window's size.
             larp_gpu::set_present_size(run.0, run.1);
+        }
+        if let Some(&(w, h)) = FORCED_OUTPUT.get() {
+            write(block, width_at, Kind::U32, f64::from(w));
+            write(block, height_at, Kind::U32, f64::from(h));
         }
         match *run {
             (0, _) | (_, 0) => {}
@@ -1510,6 +1602,8 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     // The world LOD scale the title's LOD start-up writes over (before any return).
     crate::light::hold_lod_scale();
+    // The ray-traced reflections' guards (`crate::rtguard`), once a frame.
+    crate::rtguard::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     MANAGER_AT.store(manager, Ordering::Release);
@@ -1769,7 +1863,15 @@ fn x_look(key: &str) -> Option<f64> {
         }
         on
     });
-    if on { x_look_floor(key) } else { s_water(key) }
+    // `LARP_X_LOOK=water` or `=fog`: one of its two parts alone (for measuring each).
+    static PART: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let part = *PART.get_or_init(|| match std::env::var("LARP_X_LOOK").ok().as_deref().map(str::trim) {
+        Some("water") => Some(true),
+        Some("fog") => Some(false),
+        _ => None,
+    });
+    let water = key.starts_with("water_");
+    if on && part.is_none_or(|p| p == water) { x_look_floor(key) } else { s_water(key) }
 }
 
 /// The Series S's water reflection above the console's 512x256 (`LARP_S_WATER=WxH`, the

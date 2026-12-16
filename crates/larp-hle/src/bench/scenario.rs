@@ -16,6 +16,16 @@
 //! flight sweep 450 100 250 400    # name, frames, then the frames a 3-frame capture starts at
 //! point 0 0 10 -5 0               # the flight's path: two or more points (`rel` allowed),
 //! point rel 50 0 10 -5 90         # walked at an even speed, one step per game frame
+//! traffic 1                       # peds and traffic left as the title makes them (0: none, the default)
+//! drive near view 1               # name, then a camera command (`settings::vehcam::parse`): the
+//!                                 # player is put at the wheel of the nearest vehicle, which drives
+//!                                 # by itself; the gameplay camera, settle, hold and a capture.
+//!                                 # A scenario with drive steps has no stops or flights.
+//! drive bike other view 0         # a word before the command says where the player is for the step:
+//!                                 # car, boat, heli, plane, other (none of the four: bikes) puts the
+//!                                 # player in the nearest such vehicle; foot takes the player out
+//! kind motorbike 0x1234 0x5678    # a kind of the scenario's own: vehicles of these 64-bit models
+//!                                 # (GET_ENTITY_MODEL's value), usable as a place after this line
 //! ```
 
 /// A camera placement: position and (pitch, yaw) in degrees.
@@ -42,10 +52,15 @@ impl View {
     }
 }
 
+/// Where a drive step can put the player.
+pub const PLACES: [&str; 6] = ["car", "boat", "heli", "plane", "other", "foot"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Stop { name: String, view: View },
     Flight { name: String, frames: u32, captures: Vec<u32>, points: Vec<View> },
+    /// The player driven around in a vehicle, with a camera command at its start.
+    Drive { name: String, place: Option<String>, cam: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +74,18 @@ pub struct Scenario {
     pub settle: f32,
     pub hold: f32,
     pub clear: f32,
+    /// Peds and traffic left to the title.
+    pub traffic: bool,
+    /// Kinds of the scenario's own: name and the 64-bit models of it.
+    pub kinds: Vec<(String, Vec<u64>)>,
     pub steps: Vec<Step>,
+    /// Per step: the limit-study probe set when it begins (`probe <text>` lines, each for the
+    /// steps after it; `probe` alone: none; `larp_gpu::perfprobe`). `None`: left as it is.
+    pub probes: Vec<Option<String>>,
+    /// Per step: the filter of the vertex forms set when it begins (`meshvs <words>` lines,
+    /// each for the steps after it; `meshvs` alone: the run's own; `larp_gpu::meshvs::set`).
+    /// `None`: left as it is.
+    pub meshvs: Vec<Option<String>>,
 }
 
 impl Scenario {
@@ -74,8 +100,14 @@ impl Scenario {
             settle: 6.0,
             hold: 10.0,
             clear: 0.0,
+            traffic: false,
+            kinds: Vec::new(),
             steps: Vec::new(),
+            probes: Vec::new(),
+            meshvs: Vec::new(),
         };
+        let mut probe: Option<String> = None;
+        let mut meshvs: Option<String> = None;
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -102,15 +134,39 @@ impl Scenario {
                 "settle" => s.settle = num(1)?,
                 "hold" => s.hold = num(1)?,
                 "clear" => s.clear = num(1)?,
+                "traffic" => s.traffic = num(1)? != 0.0,
+                "kind" => {
+                    let name = words.get(1).ok_or_else(|| bad("a kind needs a name"))?.to_string();
+                    let models = words[2..]
+                        .iter()
+                        .map(|w| u64::from_str_radix(w.trim_start_matches("0x"), 16).map_err(|_| bad("a model is a hex number")))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    s.kinds.push((name, models));
+                }
+                "drive" => {
+                    let name = words.get(1).ok_or_else(|| bad("a drive needs a name"))?.to_string();
+                    let place = words.get(2).filter(|w| PLACES.contains(w) || s.kinds.iter().any(|k| k.0 == **w)).map(|w| w.to_string());
+                    let cam = words[2 + usize::from(place.is_some()).min(words.len().saturating_sub(2))..].join(" ");
+                    crate::settings::vehcam::parse(&cam).map_err(|e| bad(&e))?;
+                    s.steps.push(Step::Drive { name, place, cam });
+                    s.probes.push(probe.clone());
+                    s.meshvs.push(meshvs.clone());
+                }
+                "probe" => probe = Some(words.get(1).copied().unwrap_or("").to_owned()),
+                "meshvs" => meshvs = Some(words.get(1).copied().unwrap_or("").to_owned()),
                 "stop" => {
                     let name = words.get(1).ok_or_else(|| bad("a stop needs a name"))?.to_string();
                     s.steps.push(Step::Stop { name, view: view(2)? });
+                    s.probes.push(probe.clone());
+                    s.meshvs.push(meshvs.clone());
                 }
                 "flight" => {
                     let name = words.get(1).ok_or_else(|| bad("a flight needs a name"))?.to_string();
                     let frames = num(2)? as u32;
                     let captures = (3..words.len()).map(|i| num(i).map(|f| f as u32)).collect::<Result<Vec<_>, _>>()?;
                     s.steps.push(Step::Flight { name, frames: frames.max(2), captures, points: Vec::new() });
+                    s.probes.push(probe.clone());
+                    s.meshvs.push(meshvs.clone());
                 }
                 "point" => match s.steps.last_mut() {
                     Some(Step::Flight { points, .. }) => points.push(view(1)?),
@@ -126,10 +182,18 @@ impl Scenario {
                 return Err(format!("flight {name} has fewer than two points"));
             }
         }
+        if s.drives() && s.steps.iter().any(|x| !matches!(x, Step::Drive { .. })) {
+            return Err("a scenario with drive steps has no stops or flights".into());
+        }
         if s.steps.is_empty() {
             return Err("no stops".into());
         }
         Ok(s)
+    }
+
+    /// Whether the scenario is a drive (the player in a vehicle, the gameplay camera).
+    pub fn drives(&self) -> bool {
+        self.steps.iter().any(|x| matches!(x, Step::Drive { .. }))
     }
 
     /// `LARP_BENCH`'s value: a built-in scenario's name, or a scenario file.
@@ -205,6 +269,40 @@ mod tests {
         }
         assert!(Scenario::parse("t", "point 1 2 3 4 5\n").is_err());
         assert!(Scenario::parse("t", "flight f 10\npoint 0 0 0 0 0\n").is_err());
+    }
+
+    /// A `meshvs` line is for the steps after it, as a `probe` line; alone, the run's own filter.
+    #[test]
+    fn a_meshvs_line_is_for_the_steps_after_it() {
+        let s = Scenario::parse(
+            "t",
+            "stop a 1 2 3 -5 90\nmeshvs off\nstop b 1 2 3 -5 90\nprobe drop=mesh\nstop c 1 2 3 -5 90\n\
+             meshvs on;class=a;only=Deferred\nstop d 1 2 3 -5 90\nmeshvs\nstop e 1 2 3 -5 90\n",
+        )
+        .unwrap();
+        let word = |w: &str| Some(w.to_owned());
+        assert_eq!(s.meshvs, [None, word("off"), word("off"), word("on;class=a;only=Deferred"), word("")]);
+        assert_eq!(s.probes, [None, None, word("drop=mesh"), word("drop=mesh"), word("drop=mesh")]);
+    }
+
+    #[test]
+    fn drive_steps_parse_and_stand_alone() {
+        let s = Scenario::parse("t", "traffic 1\ndrive a asis\ndrive b view 0\ndrive c key\n").unwrap();
+        assert!(s.traffic && s.drives());
+        assert_eq!(s.steps[1], Step::Drive { name: "b".into(), place: None, cam: "view 0".into() });
+        let s2 = Scenario::parse("t", "drive a other key\ndrive b foot asis\n").unwrap();
+        assert_eq!(s2.steps[0], Step::Drive { name: "a".into(), place: Some("other".into()), cam: "key".into() });
+        assert_eq!(s2.steps[1], Step::Drive { name: "b".into(), place: Some("foot".into()), cam: "asis".into() });
+        assert!(Scenario::parse("t", "drive a foot\n").is_err());
+        let s3 = Scenario::parse("t", "kind motorbike 0x1f 0xA0\ndrive a motorbike key\n").unwrap();
+        assert_eq!(s3.kinds, [("motorbike".to_string(), vec![0x1f, 0xA0])]);
+        assert_eq!(s3.steps[0], Step::Drive { name: "a".into(), place: Some("motorbike".into()), cam: "key".into() });
+        assert!(Scenario::parse("t", "drive a motorbike key\n").is_err());
+        assert!(Scenario::parse("t", "drive a view 9\n").is_err());
+        assert!(Scenario::parse("t", "drive a\n").is_err());
+        assert!(Scenario::parse("t", "stop a 1 2 3 -5 90\ndrive b asis\n").is_err());
+        let s = Scenario::parse("t", "stop a 1 2 3 -5 90\n").unwrap();
+        assert!(!s.traffic && !s.drives());
     }
 
     #[test]

@@ -136,6 +136,9 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
     /// Its calls kept for a recording by other threads ([`defer`]).
     defer: defer::Slot,
+    /// The drain diet's tracker of the list (`crate::draindiet`): none with
+    /// `LARP_DRAINDIET` unset.
+    dd: Option<Box<crate::draindiet::Slot>>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -148,6 +151,499 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// What a method of the title's list is to the drain diet's tracker
+/// (`crate::draindiet`, [`CLASSES`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// It sets state the title's commands use, or records nothing: the
+    /// tracker is not told.
+    State,
+    /// A command: it reads and writes memory.
+    Work(crate::draindiet::Kind),
+    /// The title's barrier groups: classed by their entries
+    /// (`crate::barriers::classify`).
+    Groups,
+    /// A barrier call that goes to the host where the title made it.
+    Now(crate::draindiet::NowWhy),
+    /// It records something that is no command, or ends a host list: what
+    /// is owed is sent, and all before is history.
+    Cut(crate::draindiet::CutKind),
+    /// The list's reset and its close.
+    Reset,
+    Close,
+}
+
+/// The class of every method of the title's list, by its slot as
+/// [`METHODS`], [`MORE_METHODS`] and [`NEWER_METHODS`] number it. A method
+/// without a class does not compile ([`class`]) or fails a test; a new
+/// method that records must be classed here before it is written.
+const CLASSES: [(usize, Class); 64] = {
+    use crate::draindiet::{CutKind, Kind, NowWhy};
+    [
+        (0, Class::State), // query, release, the device, the type: no recording
+        (2, Class::State),
+        (7, Class::State),
+        (8, Class::State),
+        (9, Class::Close),
+        (10, Class::Reset),
+        (12, Class::Work(Kind::Draw)),
+        (13, Class::Work(Kind::Draw)),
+        (14, Class::Work(Kind::Compute)),
+        (15, Class::Work(Kind::Copy)),
+        (16, Class::Work(Kind::Copy)),
+        (17, Class::Work(Kind::Copy)),
+        (19, Class::Work(Kind::Other)), // resolve
+        (20, Class::State),
+        (21, Class::State),
+        (22, Class::State),
+        (23, Class::State),
+        (24, Class::State),
+        (25, Class::State),
+        (26, Class::Now(NowWhy::Legacy)),
+        (28, Class::Cut(CutKind::Query)),
+        (29, Class::Cut(CutKind::Query)),
+        (30, Class::Cut(CutKind::Query)),
+        (32, Class::State),
+        (33, Class::State),
+        (34, Class::State),
+        (35, Class::State),
+        (36, Class::State),
+        (37, Class::State),
+        (38, Class::State),
+        (39, Class::State),
+        (40, Class::State),
+        (41, Class::State),
+        (42, Class::State),
+        (43, Class::State),
+        (44, Class::State),
+        (45, Class::State),
+        (46, Class::State),
+        (47, Class::State),
+        (48, Class::State),
+        (50, Class::State),
+        (51, Class::Work(Kind::Clear)),
+        (52, Class::Work(Kind::Clear)),
+        (59, Class::Work(Kind::Indirect)),
+        (60, Class::Work(Kind::Copy)), // memory to memory
+        (68, Class::State),
+        (69, Class::Cut(CutKind::Write)),
+        (70, Class::Cut(CutKind::Write)),
+        (71, Class::Cut(CutKind::Wait)),
+        (72, Class::Cut(CutKind::Wait)),
+        (73, Class::State),
+        (78, Class::Work(Kind::Compute)),
+        (83, Class::Work(Kind::Copy)),
+        (84, Class::Work(Kind::Copy)),
+        (98, Class::Work(Kind::Mesh)),
+        (99, Class::State), // driver hint: nothing
+        (124, Class::State),
+        (127, Class::Work(Kind::Mesh)),
+        (129, Class::State), // the cache action records nothing
+        (130, Class::Now(NowWhy::Sync)),
+        (137, Class::Reset),
+        (142, Class::State),
+        (146, Class::Groups),
+        (148, Class::State),
+    ]
+};
+
+/// The class of the method at `slot` ([`CLASSES`]). In a `const` block: a
+/// slot without a class does not compile.
+const fn class(slot: usize) -> Class {
+    let mut i = 0;
+    while i < CLASSES.len() {
+        if CLASSES[i].0 == slot {
+            return CLASSES[i].1;
+        }
+        i += 1;
+    }
+    panic!("a method of the title's list without a class for the drain diet")
+}
+
+/// An entry point of the title's on the stack that announced itself to
+/// the drain diet ([`announce`]); nothing with the switch unset.
+struct Announced(This);
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the list the entry point was called on; a list is
+            // recorded by one thread at a time.
+            if let Some(dd) = unsafe { &mut *self.0.cast_mut().cast::<List>() }.dd.as_deref_mut() {
+                dd.leave();
+                if dd.is_due() {
+                    // A command that did not say what it touches was
+                    // counted as blind only now, behind its recording
+                    // (`crate::draindiet::Slot::leave`): the calls held
+                    // go behind it too. Its entry point lacks its hook.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::error!(
+                            "drain diet: a command of the title's did not say what it touches; barrier calls held back \
+                             were recorded behind it (said once; the coverage line counts them)"
+                        )
+                    });
+                    dd_flush(self.0);
+                }
+            }
+        }
+    }
+}
+
+/// The barrier calls the drain diet held back on list `this` that its
+/// tracker has sent are recorded, here, before whatever comes next:
+/// called behind every hook that tells the tracker something. Nothing
+/// unless `LARP_DRAINDIET=1` and calls are due.
+#[inline]
+fn dd_flush(this: This) {
+    // SAFETY: as in [`announce_on`].
+    let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() else {
+        return;
+    };
+    if dd.is_due() {
+        for call in dd.due() {
+            dd_record(this, call);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests of [`dd_tests`]: the title's barrier calls as they
+    /// are recorded on this thread (`Ok`), in place of their recording,
+    /// with what the test marks between them.
+    static DD_HOST: std::cell::RefCell<Option<Vec<Result<crate::barriers::OwnedGroups, &'static str>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A barrier call of the title's the drain diet held back, or several as
+/// one, is recorded on list `this` as [`barrier_groups`] records a call:
+/// kept in its place while the list's calls are kept ([`defer`]), else
+/// into the host list.
+fn dd_record(this: This, call: crate::barriers::OwnedGroups) {
+    #[cfg(test)]
+    let call = match DD_HOST.with_borrow_mut(|seen| match seen {
+        Some(seen) => {
+            seen.push(Ok(call));
+            None
+        }
+        None => Some(call),
+    }) {
+        Some(call) => call,
+        None => return,
+    };
+    let Err(call) = defer::barrier_groups_owned(this, call) else {
+        return;
+    };
+    // (Nothing is kept, so there is nothing to record first: the list's
+    // host list as `host_list` gives it.)
+    // SAFETY: the title passes one of our lists.
+    if let Some(list) = unsafe { (*this.cast::<List>()).host.as_ref() } {
+        let _orders = crate::barriers::title_groups_owned(list, &call);
+        #[cfg(feature = "diagnostics")]
+        if _orders {
+            crate::barriers::title_ordered_indirect(list);
+        }
+    }
+}
+
+/// The drain diet's hook of every entry point of the title's that may
+/// reach the list's host list: the entry point announces itself, as
+/// `class`, for as long as what comes back lives. The tracker is told what
+/// the class says (not by an entry point another one called). With
+/// `LARP_DRAINDIET` unset: one read of a static.
+#[inline]
+fn announce(this: This, class: Class) -> Announced {
+    if !crate::draindiet::on() || this.is_null() {
+        return Announced(std::ptr::null());
+    }
+    announce_on(this, class)
+}
+
+fn announce_on(this: This, class: Class) -> Announced {
+    use crate::draindiet::{CallClass, NowWhy, Tuple};
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time.
+    let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() else {
+        return Announced(std::ptr::null());
+    };
+    if dd.enter() {
+        let began = dd.clock.start();
+        match class {
+            Class::State | Class::Groups => {}
+            // (With what the title set on the list: `fed`.)
+            Class::Work(crate::draindiet::Kind::Compute) => {
+                dd.compute();
+            }
+            // (With what the title set on the list: `fed`, `targets_seen`.)
+            Class::Work(kind @ (crate::draindiet::Kind::Draw | crate::draindiet::Kind::Mesh)) => {
+                dd.draw(kind);
+            }
+            // (Its entry point says what it touches: `indirect_seen`,
+            // `copy_seen`, `texture_copy_seen`, `clear_seen`.)
+            Class::Work(kind) => dd.expect(kind),
+            // (Recorded by other means than a call of barrier groups: the
+            // calls owed go before it, not in it.)
+            Class::Now(NowWhy::Sync) => {
+                dd.barrier_apart(CallClass::Now(NowWhy::Sync), &[Tuple::FULL]);
+            }
+            Class::Now(why) => {
+                dd.barrier_apart(CallClass::Now(why), &[]);
+            }
+            Class::Cut(kind) => {
+                dd.cut(kind);
+            }
+            Class::Reset => dd.reset(),
+            Class::Close => {
+                dd.close();
+            }
+        }
+        dd.clock.stop(began);
+        dd_flush(this);
+    }
+    Announced(this)
+}
+
+/// The drain diet's shadow of what the title set on list `this` is told
+/// `set` (with the switch set: every caller asks `crate::draindiet::on`
+/// first). The title's entry points for the pipeline, the tables, the root
+/// views, the targets and the reset call it, before anything is kept for a
+/// later recording: both recording ways feed it alike.
+fn fed(this: This, set: impl FnOnce(&mut crate::draindiet::glue::Shadow)) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: as in [`announce_on`].
+    if let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() {
+        let began = dd.clock.start();
+        set(&mut dd.shadow);
+        dd.clock.stop(began);
+    }
+}
+
+/// The drain diet's tracker of list `this` is told something by an entry
+/// point's second hook (with the switch set: every caller asks
+/// `crate::draindiet::on` first).
+fn told(this: This, tell: impl FnOnce(&mut crate::draindiet::Slot)) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: as in [`announce_on`].
+    if let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() {
+        let began = dd.clock.start();
+        tell(dd);
+        dd.clock.stop(began);
+        dd_flush(this);
+    }
+}
+
+/// The drain diet's shadow is told the targets the title sets on list
+/// `this`: the title textures of the views recorded at the colour
+/// `handles` and at the `depth` handle (0: none), as the draw state reads
+/// them (`crate::draw::State::set_targets`). A handle with no view
+/// recorded behind it: what is drawn into is not known.
+fn targets_seen(this: This, handles: &[u64], depth: u64) {
+    let mut textures = [0usize; 9];
+    let (mut n, mut unknown) = (0, handles.len() > 8);
+    let colours = handles.iter().take(8).map(|&h| (h, crate::descriptor::rtv_record(h)));
+    for (handle, record) in colours.chain([(depth, crate::descriptor::dsv_record(depth))]) {
+        match record {
+            Some(record) => {
+                textures[n] = record.resource as usize;
+                n += 1;
+            }
+            None => unknown |= handle != 0,
+        }
+    }
+    fed(this, |shadow| shadow.set_targets(&textures[..n], unknown));
+}
+
+/// One side of a copy of the title's for the drain diet: `part` (offset
+/// and length) of the title buffer `resource`, the whole buffer when no
+/// part is given or the part is not inside it; a texture by its object.
+fn copy_side(resource: This, part: Option<(u64, u64)>) -> crate::draindiet::glue::Side {
+    use crate::draindiet::glue::{Side, buffer_side};
+    if resource.is_null() {
+        return Side::Unknown;
+    }
+    match crate::resource::buffer_bytes(resource) {
+        Some((base, size)) => buffer_side(base as u64, size, part),
+        None => Side::Texture(resource as usize),
+    }
+}
+
+/// Whether [`copy_owned`] would make the title's copy of `len` bytes from
+/// `src` to `dst` on the card, said without recording or changing
+/// anything (its first test), and then how many waits of the layer's own
+/// it records around the copy: before and after, and between when both
+/// sides lie in one title buffer.
+fn card_copy(dst: u64, src: u64, len: u64) -> Option<u32> {
+    let n = len as usize;
+    let card = len != 0
+        && (crate::regions::owned(dst as usize, n)
+            || crate::regions::owned(src as usize, n)
+            || crate::heapfeed::holds(dst, len)
+            || crate::heapfeed::holds(src, len)
+            || crate::pieces::holds(dst, len)
+            || crate::pieces::holds(src, len)
+            || crate::bufobj::in_one(src as usize, n));
+    card.then(|| 2 + u32::from(crate::shadow::extent(dst).is_some_and(|e| Some(e) == crate::shadow::extent(src))))
+}
+
+/// The drain diet is told what the copy (or, as `Other`, the resolve) on
+/// list `this` copies (with the switch set): the destination written and
+/// the source read, exact. A copy between title memory that the layer
+/// makes on the card ([`card_copy`]) is followed by the layer's own work.
+fn copy_seen(this: This, kind: crate::draindiet::Kind, dst: crate::draindiet::glue::Side, src: crate::draindiet::glue::Side) {
+    use crate::draindiet::glue::Side;
+    let card = match (dst, src) {
+        (Side::Range(to, end), Side::Range(from, from_end)) => card_copy(to, from, (end - to).min(from_end - from)),
+        _ => None,
+    };
+    told(this, |dd| {
+        dd.copy(kind, dst, src, card);
+    });
+}
+
+/// The drain diet is told what the texture region copy on list `this`
+/// copies (with the switch set), from the locations of
+/// [`copy_texture_region`]: a texture by its object, a placed footprint as
+/// its bytes of its buffer. A read back (the destination is a buffer) and
+/// a copy out of memory the GPU owns are made with copies and waits of the
+/// layer's own: own work behind the copy.
+fn texture_copy_seen(this: This, dst: *const CopyLocation, src: *const CopyLocation) {
+    use crate::draindiet::glue::Side;
+    const FOOTPRINT: u32 = 1;
+    // SAFETY: the title passes both locations (null is tolerated).
+    let side = |location: *const CopyLocation| match unsafe { location.as_ref() } {
+        None => Side::Unknown,
+        Some(l) if l.kind == FOOTPRINT => copy_side(l.resource, l.footprint.bytes().map(|bytes| (l.footprint.offset, bytes))),
+        Some(l) => copy_side(l.resource, None),
+    };
+    let (dst, src) = (side(dst), side(src));
+    let card = match (dst, src) {
+        (Side::Range(..), _) => Some(2),
+        (_, Side::Range(from, end)) if crate::regions::owned(from as usize, (end - from) as usize) => Some(1),
+        _ => None,
+    };
+    told(this, |dd| {
+        dd.copy(crate::draindiet::Kind::Copy, dst, src, card);
+    });
+}
+
+/// The drain diet is told what the clear on list `this` clears (with the
+/// switch set): the title texture of the view recorded at its handle
+/// (none: nothing is cleared).
+fn clear_seen(this: This, record: Option<crate::descriptor::RtvRecord>) {
+    told(this, |dd| {
+        dd.clear(record.map(|r| r.resource as usize));
+    });
+}
+
+/// The drain diet is told what the indirect execution on list `this`
+/// executes (with the switch set), from the arguments of
+/// [`execute_indirect`]: through a signature of one argument with its
+/// record in a buffer, a dispatch has its pipeline's accesses and draws
+/// (plain, indexed, mesh) a draw's, and both read the record and the
+/// counter; anything else is blind.
+fn indirect_seen(this: This, signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) {
+    const DISPATCH_SINGLE: u32 = 105;
+    const DRAW: u32 = 0;
+    const INDEXED: u32 = 1;
+    const MESH: u32 = 10;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: as in [`announce_on`].
+    let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() else {
+        return;
+    };
+    let began = dd.clock.start();
+    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let record = match (crate::signature::layout(signature), address) {
+        (Some((stride, [[kind, ..]])), Some(address))
+            if matches!(*kind, DISPATCH | DISPATCH_SINGLE | DRAW | INDEXED | MESH) && (count.is_null() || counter.is_some()) =>
+        {
+            let record = crate::draindiet::glue::Record { address, bytes: u64::from(stride) * u64::from(max), counter };
+            Some((record, !matches!(*kind, DISPATCH | DISPATCH_SINGLE)))
+        }
+        _ => None,
+    };
+    dd.indirect(record);
+    dd.clock.stop(began);
+    dd_flush(this);
+}
+
+/// The drain diet is told the title's barrier groups `(count, groups)` on
+/// list `this` (with the switch set). True: the drain diet has taken the
+/// call (`LARP_DRAINDIET=1`), and the entry point records nothing: it is
+/// held back, or it was recorded here in one call with the calls held.
+fn groups_seen(this: This, count: u32, groups: *const u8) -> bool {
+    use crate::draindiet::Decision;
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: as in [`announce_on`].
+    if let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() {
+        let began = dd.clock.start();
+        let class = crate::barriers::classify(count, groups, &mut dd.tuples, &mut dd.textures);
+        if dd.tracing() {
+            crate::barriers::named_buffers(count, groups, &mut dd.named, |resource, part| {
+                match copy_side(resource as This, Some(part)) {
+                    crate::draindiet::glue::Side::Range(from, to) => (from, to),
+                    _ => (0, u64::MAX),
+                }
+            });
+        }
+        // (The host records an entry of a texture it has made and that is
+        // not the layer's own: `crate::barriers` `Read::texture`.)
+        let decision = dd.groups_with(
+            class,
+            |resource| crate::resource::host_copy_made(resource as This).is_some_and(|copy| copy.rest().is_none()),
+            |entry| entry.taken.is_some_and(|(layout, flags)| crate::barriers::zeros_at(entry.resource, layout, flags)),
+        );
+        dd.clock.stop(began);
+        if !dd.regroups() {
+            return false;
+        }
+        // What is recorded now, and whether that is all of the call.
+        let (first, taken) = match decision {
+            // (The entry point records nothing of an empty call, as ever.)
+            Decision::Nothing => (Vec::new(), false),
+            Decision::Owe => {
+                dd.hold(crate::barriers::own_groups(count, groups));
+                (Vec::new(), true)
+            }
+            Decision::SendNow { .. } if !dd.holds() => (Vec::new(), false),
+            // The calls held were sent before this one, alone (the
+            // layer's own work ahead of it: a twin copied out).
+            Decision::SendNow { with_owed: 0 } => (dd.due(), false),
+            Decision::SendNow { .. } => match dd.join_with(crate::barriers::own_groups(count, groups)) {
+                Ok(one) => (vec![one], true),
+                Err(held) => (held, false),
+            },
+        };
+        for call in first {
+            dd_record(this, call);
+        }
+        return taken;
+    }
+    false
+}
+
+/// The host list of title list `this` is reached by `at` (with the drain
+/// diet's switch set): from an entry point that announced itself that is
+/// nothing; otherwise it is work of the layer's own on the title's list,
+/// which cuts (`crate::draindiet::Slot::reached`).
+fn reached(this: This, at: &'static std::panic::Location<'static>) {
+    // SAFETY: as in [`announce_on`].
+    if let Some(dd) = unsafe { &mut *this.cast_mut().cast::<List>() }.dd.as_deref_mut() {
+        dd.reached(at);
+        dd_flush(this);
+    }
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -209,6 +705,9 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
+    }
+    if crate::draindiet::on() {
+        reached(this, std::panic::Location::caller());
     }
     defer::drain(this, defer::Why::Other);
     // SAFETY: the title passes one of our lists.
@@ -276,6 +775,9 @@ pub(crate) fn with_recording<R>(
     let table = unsafe { this.cast::<*const ()>().read() };
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
+    }
+    if crate::draindiet::on() {
+        reached(this, std::panic::Location::caller());
     }
     defer::drain(this, defer::Why::Other);
     // SAFETY: one of our lists, by its table.
@@ -881,6 +1383,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         defer: defer::Slot::default(),
+        dd: crate::draindiet::Slot::for_list(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -908,6 +1411,7 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    let _dd = announce(this, const { class(9) });
     let _slow = crate::submitzones::slow("list close");
     let _zone = larp_tracy::zone!("list: close");
     defer::drain(this, defer::Why::Close);
@@ -923,9 +1427,13 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _dd = announce(this, const { class(10) });
     let _slow = crate::submitzones::slow("list reset");
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    if crate::draindiet::on() {
+        fed(this, |shadow| shadow.reset(pipeline as usize));
     }
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
@@ -1163,6 +1671,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _dd = announce(this, const { class(26) });
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if barriers.is_null() || !has_host(this) {
         return 0;
@@ -1339,6 +1848,10 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _dd = announce(this, const { class(15) });
+    if crate::draindiet::on() {
+        copy_seen(this, crate::draindiet::Kind::Copy, copy_side(dst, Some((dst_offset, len))), copy_side(src, Some((src_offset, len))));
+    }
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if has_host(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1368,8 +1881,15 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _dd = announce(this, const { class(17) });
+    if crate::draindiet::on() {
+        copy_seen(this, crate::draindiet::Kind::Copy, copy_side(dst, None), copy_side(src, None));
+    }
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    if !has_host(this) {
+    // A resource copied onto itself: D3D12 refuses it (the debug layer calls it an
+    // error, a driver may fault); there is nothing to copy.
+    // (Ported from ka1qux/clancy-larp d82cc405.)
+    if dst == src || !has_host(this) {
         return;
     }
     let both = Carried((dst, src));
@@ -1385,7 +1905,7 @@ fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1405,13 +1925,15 @@ fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+    ) && to != from
+        && !copy_owned(list, to as u64, from as u64, a.min(b))
     {
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    let _dd = announce(this, const { class(84) });
     copy_resource(this, dst, src);
 }
 
@@ -1423,6 +1945,39 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// The subresource a location names by index (type 0), whose index is the first
+/// four bytes of the union the footprint fills otherwise.
+fn location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether a copy within one texture, from `from` (with `source_box`, the whole
+/// subresource if `None`) to `to` at `at`, must not be recorded: D3D12 lets a
+/// texture copy to itself only between different subresources or between regions
+/// of one subresource that do not overlap. An empty box copies nothing and is
+/// dropped as well.
+///
+/// Ported from ka1qux/clancy-larp d82cc405.
+fn overlapping_self_copy(to: u32, from: u32, at: [u32; 3], source_box: Option<[u32; 6]>) -> bool {
+    if to != from {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        // The whole subresource onto itself.
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    // The source span [min, max) and the destination span of the same length from
+    // `start` meet; widened so a start near the top cannot wrap.
+    let meet = |min: u32, max: u32, start: u32| {
+        let end = u64::from(start) + u64::from(max - min);
+        u64::from(min) < end && u64::from(start) < u64::from(max)
+    };
+    meet(left, right, at[0]) && meet(top, bottom, at[1]) && meet(front, back, at[2])
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1437,6 +1992,10 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _dd = announce(this, const { class(16) });
+    if crate::draindiet::on() {
+        texture_copy_seen(this, dst, src);
+    }
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1521,6 +2080,17 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(to_sub), Some(from_sub)) = (location_subresource(&dst), location_subresource(&src))
+        {
+            // SAFETY: a null box or the title's `D3D12_BOX` (six u32s).
+            let source_box = unsafe { source_box.as_ref() }.copied();
+            if overlapping_self_copy(to_sub, from_sub, [x, y, z], source_box) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::debug!("copies: a texture region copied onto itself skipped (said once)"));
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1555,7 +2125,13 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        // The subresource index read through the footprint's offset.
+        assert!(std::mem::offset_of!(CopyLocation, footprint) == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous));
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+    };
     crate::cardzones::title_op(list, || format!("title copy texture region to {}", crate::cardzones::texture_words(to)));
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
@@ -1821,7 +2397,75 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    let _dd = announce(this, const { class(83) });
     copy_texture_region(this, dst, x, y, z, src, source_box);
+}
+
+/// The extent of subresource `sub` of a texture of `shape` (mips, slices, planes): the
+/// base size cut by its mip, at least 1, in the range of a `RECT`.
+///
+/// Ported from larpcity/larp cbd731a5 (#6862).
+fn resolve_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    shape: [u32; 3],
+    sub: u32,
+) -> Result<[i32; 2], &'static str> {
+    if !crate::barriers::subresource_in_range(shape, crate::barriers::WHOLE, sub) {
+        return Err("subresource index out of range");
+    }
+    // Each array slice and depth/stencil plane repeats the same mip chain.
+    let mip = sub % shape[0];
+    const OVERFLOW: &str = "resolve extent overflow";
+    let width = desc.Width.checked_shr(mip).ok_or(OVERFLOW)?;
+    let height = desc.Height.checked_shr(mip).ok_or(OVERFLOW)?;
+    Ok([i32::try_from(width.max(1)).map_err(|_| OVERFLOW)?, i32::try_from(height.max(1)).map_err(|_| OVERFLOW)?])
+}
+
+/// How a resolve is recorded: the whole subresource, or a region cut to both selected
+/// mips (the console clips a larger source to the destination).
+#[derive(Debug, PartialEq)]
+enum ResolveDispatch {
+    Full,
+    Region(windows::Win32::Foundation::RECT),
+}
+
+/// Checks a resolve of MSAA `src` into single-sampled `dst` (both Texture2D, subresources
+/// in range, extents in the range of a `RECT`) and says how to record it; `Err` names why
+/// it must be skipped (a refused resolve may lose the device).
+///
+/// Ported from larpcity/larp cbd731a5 (#6862).
+fn resolve_dispatch(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_shape: [u32; 3],
+    dst_sub: u32,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_shape: [u32; 3],
+    src_sub: u32,
+) -> Result<ResolveDispatch, &'static str> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err("non-Texture2D resource");
+    }
+    if src.SampleDesc.Count <= 1 || dst.SampleDesc.Count != 1 {
+        return Err("invalid MSAA sample counts");
+    }
+    let dst_extent = resolve_extent(dst, dst_shape, dst_sub)?;
+    let src_extent = resolve_extent(src, src_shape, src_sub)?;
+    // ResolveSubresource requires matching base dimensions as well as matching mip extents.
+    if dst.Width == src.Width
+        && dst.Height == src.Height
+        && dst.DepthOrArraySize == src.DepthOrArraySize
+        && dst_extent == src_extent
+    {
+        return Ok(ResolveDispatch::Full);
+    }
+    Ok(ResolveDispatch::Region(windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: dst_extent[0].min(src_extent[0]),
+        bottom: dst_extent[1].min(src_extent[1]),
+    }))
 }
 
 extern "system" fn resolve(
@@ -1832,14 +2476,14 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _dd = announce(this, const { class(19) });
+    if crate::draindiet::on() {
+        copy_seen(this, crate::draindiet::Kind::Other, copy_side(dst, None), copy_side(src, None));
+    }
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        )
+        && let (Some(to_copy), Some(from_copy)) = (crate::resource::host_copy(dst), crate::resource::host_copy(src))
     {
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
@@ -1847,31 +2491,34 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        let (to, from) = (&to_copy.texture, &from_copy.texture);
+        // SAFETY: both host copies own their live textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        let dispatch = match resolve_dispatch(&a, to_copy.shape(), dst_sub, &b, from_copy.shape(), src_sub) {
+            Ok(dispatch) => dispatch,
+            Err(reason) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(?dst, dst_sub, ?src, src_sub, "resolve: skipped due to {reason} (said once)");
+                });
+                return;
+            }
+        };
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         crate::cardzones::title_op(list, || format!("title resolve to {}", crate::cardzones::texture_words(to)));
-        // SAFETY: an open list and live textures; the region is inside both.
+        let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+        // SAFETY: an open list and live textures; resolve_dispatch checked the
+        // subresources and bounded any region by both selected mips.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
+            match dispatch {
+                ResolveDispatch::Full => list.list.ResolveSubresource(to, dst_sub, from, src_sub, format),
                 // `list7`, cast once when the list was made, is a CommandList1 too (larpcity
                 // larp 62cdad99).
-                let list1 = &list.list7;
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
+                ResolveDispatch::Region(rect) => list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -1881,7 +2528,7 @@ extern "system" fn resolve(
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                ),
             }
         }
     }
@@ -1903,6 +2550,10 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _dd = announce(this, const { class(52) });
+    if crate::draindiet::on() {
+        clear_seen(this, crate::descriptor::rtv_record(handle));
+    }
     let _zone = larp_tracy::zone_fine!("list: clear");
     // The view's record, the colour and the rectangles as they are now.
     // SAFETY: the title passes four floats (null is tolerated).
@@ -1964,7 +2615,16 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _dd = announce(this, const { class(51) });
+    if crate::draindiet::on() {
+        clear_seen(this, crate::descriptor::dsv_record(handle));
+    }
     let _zone = larp_tracy::zone_fine!("list: clear");
+    // A clear that names no plane: D3D12 rejects it, and it clears nothing
+    // (ported from ka1qux/clancy-larp d82cc405).
+    if depth_clear_planes(flags).is_none() {
+        return;
+    }
     // The view's record and the rectangles as they are now.
     let (true, Some(record)) = (has_host(this), crate::descriptor::dsv_record(handle)) else {
         return;
@@ -1975,6 +2635,12 @@ extern "system" fn clear_dsv(
     });
     let record = Carried(record);
     recorded(this, move |list| clear_dsv_on(list, record.get(), flags, depth, stencil, rects.as_deref()));
+}
+
+/// The planes a depth-stencil clear's flags name (1 depth, 2 stencil); `None` when
+/// they name neither: D3D12 rejects a clear of no plane.
+fn depth_clear_planes(flags: u32) -> Option<i32> {
+    Some((flags & 3) as i32).filter(|&planes| planes != 0)
 }
 
 /// [`clear_dsv`] into host list `list`.
@@ -2021,13 +2687,19 @@ fn clear_dsv_on(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(depth_clear_planes(flags).unwrap_or(0)), depth, stencil, rects)
     };
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _dd = announce(this, const { class(60) });
+    if crate::draindiet::on() {
+        use crate::draindiet::glue::Side;
+        let side = |at: u64| Side::Range(at, at.saturating_add(len));
+        copy_seen(this, crate::draindiet::Kind::Copy, side(dst), side(src));
+    }
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2096,6 +2768,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _dd = announce(this, const { class(78) });
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
@@ -2107,6 +2780,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _dd = announce(this, const { class(28) });
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2114,6 +2788,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _dd = announce(this, const { class(29) });
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2140,13 +2815,14 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _dd = announce(this, const { class(30) });
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !results_fit(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2166,7 +2842,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !results_fit(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2178,6 +2854,18 @@ extern "system" fn resolve_queries(
             defer_write(this, at as u64, what, 8);
         }
     }
+}
+
+/// Whether `count` results of `each` bytes from `offset` fit in a buffer of `size`
+/// bytes, the offset 8-byte aligned, without the sum wrapping (ported from
+/// ka1qux/clancy-larp d82cc405: a count or offset that wrapped the end past zero
+/// was written outside the buffer).
+fn results_fit(offset: u64, count: u64, each: u64, size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && count
+            .checked_mul(each)
+            .and_then(|bytes| bytes.checked_add(offset))
+            .is_some_and(|end| end <= size)
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2192,7 +2880,11 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let _dd = announce(this, const { class(25) });
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
+    if crate::draindiet::on() {
+        fed(this, |shadow| shadow.set_pipeline(pipeline as usize));
+    }
     crate::pipeline::bound(pipeline);
     if defer::pipeline(this, pipeline) {
         return;
@@ -2208,6 +2900,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _dd = announce(this, const { class(129) });
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2218,6 +2911,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _dd = announce(this, const { class(130) });
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2238,6 +2932,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    let _dd = announce(this, const { class(137) });
     let _slow = crate::submitzones::slow("list reset");
     reset(this, allocator, pipeline)
 }
@@ -2251,6 +2946,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let _dd = announce(this, const { class(148) });
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2295,6 +2991,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _dd = super::announce(this, const { super::class(20) });
         if super::defer::topology(this, topology) {
             return;
         }
@@ -2305,6 +3002,7 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        let _dd = super::announce(this, const { super::class(21) });
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         if super::defer::viewports(this, items(viewports, count)) {
@@ -2313,12 +3011,14 @@ mod state {
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _dd = super::announce(this, const { super::class(22) });
         if super::defer::scissors(this, items(rects, count)) {
             return;
         }
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _dd = super::announce(this, const { super::class(23) });
         // SAFETY: the title passes four floats or null.
         if super::defer::blend_factor(this, unsafe { factor.as_ref() }) {
             return;
@@ -2329,44 +3029,57 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _dd = super::announce(this, const { super::class(24) });
         if super::defer::stencil_ref(this, reference) {
             return;
         }
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        let _dd = super::announce(this, const { super::class(68) });
         if super::defer::depth_bounds(this, min, max) {
             return;
         }
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        let _dd = super::announce(this, const { super::class(142) });
         if super::defer::quad_mask(this, mask) {
             return;
         }
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _dd = super::announce(this, const { super::class(32) });
         if super::defer::heaps(this, items(heaps, count)) {
             return;
         }
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        let _dd = super::announce(this, const { super::class(35) });
         let _zone = larp_tracy::zone_fine!("list: table");
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_table(slot, handle));
+        }
         if super::defer::table(this, true, slot, handle) {
             return;
         }
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        let _dd = super::announce(this, const { super::class(36) });
         let _zone = larp_tracy::zone_fine!("list: table");
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_graphics_table(slot, handle));
+        }
         if super::defer::table(this, false, slot, handle) {
             return;
         }
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _dd = super::announce(this, const { super::class(37) });
         if super::defer::constants(this, true, slot, &[value], offset) {
             return;
         }
@@ -2378,6 +3091,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _dd = super::announce(this, const { super::class(38) });
         if super::defer::constants(this, false, slot, &[value], offset) {
             return;
         }
@@ -2390,6 +3104,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _dd = super::announce(this, const { super::class(39) });
         let _zone = larp_tracy::zone_fine!("list: constants");
         if super::defer::constants(this, true, slot, items(values, count), offset) {
             return;
@@ -2405,6 +3120,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _dd = super::announce(this, const { super::class(40) });
         let _zone = larp_tracy::zone_fine!("list: constants");
         if super::defer::constants(this, false, slot, items(values, count), offset) {
             return;
@@ -2415,7 +3131,11 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(41) });
         let _zone = larp_tracy::zone_fine!("list: root view");
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_view(slot, address, 0));
+        }
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         if super::defer::view(this, true, slot, address, 0) {
@@ -2424,7 +3144,11 @@ mod state {
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(42) });
         let _zone = larp_tracy::zone_fine!("list: root view");
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_graphics_view(slot, address, 0));
+        }
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
         if super::defer::view(this, false, slot, address, 0) {
@@ -2451,38 +3175,55 @@ mod state {
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(43) });
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_view(slot, address, size));
+        }
         if super::defer::view(this, true, slot, address, size) {
             return;
         }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(44) });
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_graphics_view(slot, address, size));
+        }
         if super::defer::view(this, false, slot, address, size) {
             return;
         }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(45) });
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_view(slot, address, size));
+        }
         if super::defer::view(this, true, slot, address, size) {
             return;
         }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        let _dd = super::announce(this, const { super::class(46) });
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
+        if crate::draindiet::on() {
+            super::fed(this, |shadow| shadow.set_graphics_view(slot, address, size));
+        }
         if super::defer::view(this, false, slot, address, size) {
             return;
         }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        let _dd = super::announce(this, const { super::class(47) });
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         if super::defer::index_buffer(this, unsafe { view.as_ref() }) {
@@ -2497,6 +3238,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        let _dd = super::announce(this, const { super::class(48) });
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
         let kept = if views.is_null() {
             super::defer::clear_vertex_buffers(this, start, count)
@@ -2523,6 +3265,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        let _dd = super::announce(this, const { super::class(50) });
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2558,6 +3301,9 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if crate::draindiet::on() {
+            super::targets_seen(this, handles, depth);
+        }
         if super::defer::targets(this, handles, depth) {
             return;
         }
@@ -2570,6 +3316,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _dd = super::announce(this, const { super::class(12) });
         let _zone = larp_tracy::zone_fine!("list: draw");
         let _rec = crate::submitzones::recording();
         super::count_draw();
@@ -2582,6 +3329,7 @@ mod state {
         super::defer::drawn(this);
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _dd = super::announce(this, const { super::class(14) });
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         let _rec = crate::submitzones::recording();
         super::count_dispatch();
@@ -2604,6 +3352,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _dd = super::announce(this, const { super::class(127) });
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         let _rec = crate::submitzones::recording();
         super::count_draw();
@@ -2627,6 +3376,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _dd = super::announce(this, const { super::class(98) });
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         let _rec = crate::submitzones::recording();
         super::count_draw();
@@ -2649,6 +3399,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _dd = super::announce(this, const { super::class(13) });
         let _zone = larp_tracy::zone_fine!("list: draw");
         let _rec = crate::submitzones::recording();
         super::count_draw();
@@ -2684,6 +3435,39 @@ fn draw_delay() {
     }
 }
 
+/// The bytes from the arguments offset that `max` records `stride` apart of a
+/// one-argument signature span, up to the end of the last record's argument;
+/// `None` for a stride too short for the argument or not 4-byte aligned, an
+/// argument kind the layer does not run, or no record at all.
+///
+/// Ported from ka1qux/clancy-larp d82cc405.
+fn indirect_span(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let argument: u32 = match *kind {
+        0 => 16,            // draw
+        1 => 20,            // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh dispatch, single-pass dispatch
+        _ => return None,
+    };
+    if max == 0 || stride < argument || !stride.is_multiple_of(4) {
+        return None;
+    }
+    Some(u64::from(stride) * u64::from(max - 1) + u64::from(argument))
+}
+
+/// The title address `offset` bytes into a buffer at `base` of `width` bytes, if
+/// `bytes` from there lie inside it, the offset 4-byte aligned and nothing wraps.
+fn indirect_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2702,14 +3486,28 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _dd = announce(this, const { class(59) });
+    if crate::draindiet::on() {
+        indirect_seen(this, signature, max, arguments, offset, count, count_offset);
+    }
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     let _rec = crate::submitzones::recording();
+    // No record to run: D3D12 does nothing.
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    // The records and the count must lie inside their own buffers: an offset past
+    // the end (or one that wraps the address) made the host read memory the buffer
+    // does not own (ported from ka1qux/clancy-larp d82cc405).
+    let address = indirect_span(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments).and_then(|(p, width)| indirect_address(p as u64, width, offset, bytes))
+    });
+    let counter =
+        crate::resource::buffer_bytes(count).and_then(|(p, width)| indirect_address(p as u64, width, count_offset, 4));
     let outcome = if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2929,6 +3727,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    let _dd = announce(this, const { class(71) });
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2938,6 +3737,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    let _dd = announce(this, const { class(72) });
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2947,6 +3747,14 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _dd = announce(this, const { class(146) });
+    if count > 0 && crate::draindiet::on() && groups_seen(this, count, groups) {
+        return;
+    }
+    #[cfg(test)]
+    if count > 0 && DD_HOST.with_borrow_mut(|seen| seen.as_mut().map(|seen| seen.push(Ok(crate::barriers::own_groups(count, groups)))).is_some()) {
+        return;
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2980,11 +3788,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _dd = announce(this, const { class(69) });
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _dd = announce(this, const { class(70) });
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -3193,6 +4003,8 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+#[cfg(test)]
+mod dd_tests;
 
 /// For the memory report (`crate::memreport`): the lengths of the tables.
 pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
@@ -3200,4 +4012,181 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     push(out, "list_idle", IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
     push(out, "list_spare_states", SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).len());
     push(out, "list_waited", WAITED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len()));
+}
+
+/// The guards of ka1qux/clancy-larp d82cc405: a copy onto itself, a clear of no plane,
+/// results past a buffer, indirect records past theirs.
+#[cfg(test)]
+mod guard_tests {
+    use super::{depth_clear_planes, indirect_address, indirect_span, overlapping_self_copy, results_fit};
+
+    #[test]
+    fn a_texture_copy_onto_itself_is_dropped_only_where_it_overlaps() {
+        // Another subresource of the same texture: always fine.
+        assert!(!overlapping_self_copy(1, 0, [0; 3], None));
+        assert!(!overlapping_self_copy(1, 0, [0; 3], Some([0, 0, 0, 64, 64, 1])));
+        // The whole subresource onto itself, or an empty box.
+        assert!(overlapping_self_copy(0, 0, [64, 0, 0], None));
+        assert!(overlapping_self_copy(0, 0, [64, 0, 0], Some([0, 0, 0, 0, 16, 1])));
+        assert!(overlapping_self_copy(0, 0, [64, 0, 0], Some([8, 0, 0, 4, 16, 1])));
+        assert!(overlapping_self_copy(0, 0, [0, 0, 1], Some([0, 0, 2, 16, 16, 1])));
+        // Side by side along each axis, and backwards: no overlap.
+        assert!(!overlapping_self_copy(0, 0, [64, 0, 0], Some([0, 0, 0, 64, 64, 1])));
+        assert!(!overlapping_self_copy(0, 0, [0, 64, 0], Some([0, 0, 0, 64, 64, 1])));
+        assert!(!overlapping_self_copy(0, 0, [0, 0, 1], Some([0, 0, 0, 64, 64, 1])));
+        assert!(!overlapping_self_copy(0, 0, [0, 0, 0], Some([64, 0, 0, 128, 64, 1])));
+        // Overlapping on all three axes.
+        assert!(overlapping_self_copy(0, 0, [0, 0, 0], Some([0, 0, 0, 64, 64, 1])));
+        assert!(overlapping_self_copy(0, 0, [32, 32, 0], Some([0, 0, 0, 64, 64, 1])));
+        assert!(overlapping_self_copy(0, 0, [0, 0, 0], Some([32, 32, 0, 96, 96, 1])));
+        // A destination near the top of the range does not wrap.
+        assert!(!overlapping_self_copy(0, 0, [u32::MAX - 2, 0, 0], Some([0, 0, 0, 8, 1, 1])));
+        assert!(overlapping_self_copy(0, 0, [u32::MAX - 4, 0, 0], Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1])));
+    }
+
+    #[test]
+    fn a_depth_clear_of_no_plane_clears_nothing() {
+        assert_eq!(depth_clear_planes(0), None);
+        assert_eq!(depth_clear_planes(0x8000_0000), None);
+        assert_eq!(depth_clear_planes(0xffff_fffc), None);
+        assert_eq!(depth_clear_planes(1), Some(1));
+        assert_eq!(depth_clear_planes(2), Some(2));
+        assert_eq!(depth_clear_planes(3), Some(3));
+        assert_eq!(depth_clear_planes(u32::MAX), Some(3));
+    }
+
+    #[test]
+    fn resolved_results_must_fit_aligned_without_wrapping() {
+        assert!(results_fit(0, 4, 8, 32));
+        assert!(results_fit(16, 2, 8, 32));
+        assert!(results_fit(0, 1, 88, 88));
+        assert!(results_fit(8, 0, 8, 8));
+        assert!(!results_fit(4, 1, 8, 32));
+        assert!(!results_fit(7, 1, 8, 32));
+        assert!(!results_fit(24, 2, 8, 32));
+        assert!(!results_fit(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!results_fit(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_records_need_a_fitting_stride_and_a_record() {
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 24, 2), Some(40));
+        assert_eq!(indirect_span(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_span(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_span(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_span(&[[105, 0, 0, 0]], 16, 1), Some(12));
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_span(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_span(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_span(&[], 16, 1), None);
+        assert_eq!(indirect_span(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_span(&[[99, 0, 0, 0]], 16, 1), None);
+        // The largest record count does not overflow.
+        assert_eq!(indirect_span(&[[0, 0, 0, 0]], u32::MAX - 3, u32::MAX).map(|b| b > 0), Some(true));
+    }
+
+    #[test]
+    fn indirect_buffers_are_read_inside_their_width() {
+        assert_eq!(indirect_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}
+
+/// The resolve check of larpcity/larp cbd731a5 (#6862).
+#[cfg(test)]
+mod resolve_dispatch_tests {
+    use super::{ResolveDispatch, resolve_dispatch};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn texture(width: u64, height: u32, mips: u16, slices: u16, samples: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn region(right: i32, bottom: i32) -> Result<ResolveDispatch, &'static str> {
+        Ok(ResolveDispatch::Region(RECT { left: 0, top: 0, right, bottom }))
+    }
+
+    #[test]
+    fn resolve_clips_equal_bases_to_the_selected_mip() {
+        let dst = texture(257, 3, 4, 3, 1);
+        let src = texture(257, 3, 1, 3, 4);
+        // Four mips per slice, three slices per plane: plane 1, slice 2, mip 2.
+        assert_eq!(resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 5), region(64, 1));
+        assert_eq!(resolve_dispatch(&dst, [4, 3, 2], 24, &src, [1, 3, 2], 5), Err("subresource index out of range"));
+        assert_eq!(resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 6), Err("subresource index out of range"));
+    }
+
+    #[test]
+    fn resolve_uses_region_for_matching_mips_of_different_bases() {
+        let dst = texture(512, 256, 3, 2, 1);
+        let src = texture(256, 128, 1, 2, 4);
+        // Slice 1, mip 1 of the destination matches slice 1 of the MSAA source.
+        assert_eq!(resolve_dispatch(&dst, [3, 2, 1], 4, &src, [1, 2, 1], 1), region(256, 128));
+    }
+
+    #[test]
+    fn resolve_uses_full_for_matching_bases_and_selected_slices() {
+        let dst = texture(512, 256, 3, 3, 1);
+        let src = texture(512, 256, 1, 3, 4);
+        assert_eq!(resolve_dispatch(&dst, [3, 3, 1], 6, &src, [1, 3, 1], 1), Ok(ResolveDispatch::Full));
+    }
+
+    #[test]
+    fn resolve_uses_region_for_different_array_sizes() {
+        let dst = texture(128, 64, 1, 1, 1);
+        let src = texture(128, 64, 1, 2, 4);
+        assert_eq!(resolve_dispatch(&dst, [1, 1, 1], 0, &src, [1, 2, 1], 1), region(128, 64));
+    }
+
+    #[test]
+    fn resolve_clips_each_axis_to_the_smaller_extent() {
+        let dst = texture(256, 64, 1, 1, 1);
+        let src = texture(128, 128, 1, 1, 4);
+        assert_eq!(resolve_dispatch(&dst, [1; 3], 0, &src, [1; 3], 0), region(128, 64));
+    }
+
+    #[test]
+    fn resolve_requires_msaa_to_single_sample_2d_textures() {
+        let dst = texture(128, 64, 1, 1, 1);
+        let src = texture(128, 64, 1, 1, 4);
+        let volume_dst = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..dst };
+        let volume_src = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..src };
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&volume_dst, &src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &volume_src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &dst), Err("invalid MSAA sample counts"));
+        assert_eq!(dispatch(&src, &src), Err("invalid MSAA sample counts"));
+    }
+
+    #[test]
+    fn resolve_rejects_extents_outside_rect_range_before_clipping() {
+        let dst = texture(128, 64, 1, 1, 1);
+        let src = texture(128, 64, 1, 1, 4);
+        let wide = texture(i32::MAX as u64 + 1, 64, 1, 1, 1);
+        let tall = texture(128, i32::MAX as u32 + 1, 1, 1, 4);
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&wide, &src), Err("resolve extent overflow"));
+        assert_eq!(dispatch(&dst, &tall), Err("resolve extent overflow"));
+    }
 }

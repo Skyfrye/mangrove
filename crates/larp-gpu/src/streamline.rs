@@ -376,6 +376,22 @@ pub(crate) fn init(device: &ID3D12Device) {
         Ok(_) => {
             tracing::info!("Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy");
             keep_generating_unfocused();
+            // The driver's own settings for DLSS frame generation: with a
+            // count there Streamline generates that many whatever it is
+            // asked for (`crate::nvprofile::frame_generation_override`).
+            match crate::nvprofile::frame_generation_override() {
+                Some(driver) if driver.any() => tracing::warn!(
+                    "DLSS frame generation: the NVIDIA driver has settings of its own for this program: {}. With a \
+                     count there Streamline generates that many to each frame whatever is chosen in the layer's \
+                     menu or settings.ini; with a mode there it is on, off or dynamic by the driver. To have the \
+                     layer's setting count: NVIDIA app, Graphics, this program or Global Settings, DLSS Override - \
+                     Frame Generation: use the application's setting (or NVIDIA Profile Inspector: the DLSSG \
+                     overrides off)",
+                    driver.said()
+                ),
+                Some(_) => tracing::info!("DLSS frame generation: the NVIDIA driver has no settings of its own for this program (its DLSS-FG overrides are off)"),
+                None => {}
+            }
         }
         Err(why) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
@@ -840,21 +856,81 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
+/// `ReflexOptions::useMarkersToOptimize`: false, the SDK's own value
+/// (`sl_reflex.h`: "This should only be enabled in specific scenarios with
+/// subtle caveats. Most integrations should leave unset unless advised
+/// otherwise by the Reflex team"). Until 12-15 the layer gave true: the
+/// driver then times its sleep by the markers, which here are not an
+/// engine's own but stand where the layer finds the title's tick, its
+/// submit thread's frame start and its present (`crate::reflex`), a tick or
+/// two apart on three threads. `LARP_REFLEX_MARKERS_OPTIMIZE=1`: true, as
+/// before.
+pub(crate) fn reflex_markers_optimize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REFLEX_MARKERS_OPTIMIZE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_REFLEX_LIMIT=1` (off by default): the frame-rate cap is held by
+/// Reflex's own limiter (`ReflexOptions::frameLimitUs`, the cap's interval)
+/// while its mode is on through Streamline, and the layer's wait before the
+/// game tick (`crate::frame::pace_tick`) stands aside. NVIDIA's DLSS-G guide
+/// has a program cap its rate this way ("the application should use
+/// slReflexSleep or frameLimitUs"), since Reflex and DLSS-G's pacer know of
+/// each other where a wait of our own before the sleep does not. Not the
+/// default: the guide does not say whether the limit counts the program's
+/// frames or the shown ones while DLSS-G generates, and with the wrong one
+/// a cap of 60 at 3x would hold the title to 20. One run with the switch
+/// tells (the title's rate in a light scene, cap 60).
+pub(crate) fn reflex_limit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REFLEX_LIMIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The limit last given with Reflex's mode, microseconds a frame (0: none),
+/// and one more than the mode it went with (0: none given yet).
+static LIMIT_GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIMIT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The limit last tried with Reflex's mode, taken or refused: one Streamline
+/// refused is not given again until the cap changes once more.
+static LIMIT_TRIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The limit Reflex holds now, microseconds a frame; 0: none, the layer's
+/// own wait paces.
+pub(crate) fn reflex_limit_given() -> u32 {
+    LIMIT_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the cap changed since a limit was last tried (the options are
+/// then given again). Against the limit tried, not the one taken: after a
+/// refusal the limit taken stays the old one, and the options went to
+/// Streamline again at every sleep and marker, each with its warning in the
+/// log. False without the switch.
+pub(crate) fn reflex_limit_stale() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    reflex_limit() && LIMIT_MODE.load(Relaxed) > 1 && LIMIT_TRIED.load(Relaxed) != crate::frame::budget_us()
+}
+
 /// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
 /// False if Streamline refused it.
 pub(crate) fn reflex_mode(mode: u32) -> bool {
     let Some(api) = api() else { return false };
+    let limit = if reflex_limit() && mode != 0 { crate::frame::budget_us() } else { 0 };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
-        use_markers_to_optimize: true,
+        frame_limit_us: limit,
+        use_markers_to_optimize: reflex_markers_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
+    LIMIT_TRIED.store(limit, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
     said("slReflexSetOptions", result);
+    if result == 0 {
+        LIMIT_GIVEN.store(limit, std::sync::atomic::Ordering::Relaxed);
+        LIMIT_MODE.store(mode + 1, std::sync::atomic::Ordering::Relaxed);
+    }
     result == 0
 }
 

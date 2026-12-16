@@ -69,8 +69,15 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame: counted once the submission has run ([`ran`]). Both
+/// ends live until then: the buffer and the host texture the copy reads (a
+/// title texture released between the recording and the run was retired
+/// against an earlier submission, and the card read freed memory). The frame
+/// is set by `buffers::sent` once the copy is recorded.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
+
+/// [`Back`]'s frame before `buffers::sent` sets it (frame 0 is a frame too).
+const UNSENT: u64 = 0;
 
 // ----- Counts -----
 
@@ -227,7 +234,7 @@ pub(crate) fn behind(
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
@@ -236,7 +243,7 @@ pub(crate) fn behind(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for Back(_, copy, _) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -267,17 +274,18 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and their holds on the source texture and
+/// the readback buffer let go.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

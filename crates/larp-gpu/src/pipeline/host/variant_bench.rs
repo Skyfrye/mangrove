@@ -495,7 +495,7 @@ fn create(device: &ID3D12Device, item: &Item, seq: usize, caps: &Caps, args: &Ar
         run(
             &name,
             // SAFETY: the description points at live data.
-            &|| blobs::pipeline(&name, "compute", |cached| unsafe {
+            &|| blobs::pipeline(device, &name, "compute", |cached| unsafe {
                 device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
             }),
             &mut row,
@@ -555,7 +555,7 @@ fn create(device: &ID3D12Device, item: &Item, seq: usize, caps: &Caps, args: &Ar
                         return graphics_depth_bounds_pipeline(device, &root, &desc, g.depth1(), &name);
                     }
                     // SAFETY: the description points at live data.
-                    blobs::pipeline(&name, "graphics", |cached| unsafe {
+                    blobs::pipeline(device, &name, "graphics", |cached| unsafe {
                         device.CreateGraphicsPipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                     })
                 },

@@ -9,8 +9,15 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod fast;
+pub mod lane_loop;
+pub mod lanes;
 pub mod opt;
 mod pairs;
+pub(crate) mod probe;
+// (called by the vertex form's lowering, a later part of `LARP_MESHVS`; by its tests until then)
+#[allow(dead_code)]
+pub(crate) mod twice;
 
 /// A map that is only looked up, never iterated, so its order reaches
 /// nothing written: hashed with FxHash's multiply-rotate step, as SipHash
@@ -274,6 +281,10 @@ pub(crate) struct Module {
     /// the loop goes on, at it the program is left (`lower.rs`
     /// `abort_block`; [`Module::one_loop_exit`]).
     limited: Vec<usize>,
+    /// Per instruction: a floating-point operation written with the `fast`
+    /// flags ([`Module::mark_fast`]; empty: none, as without
+    /// `LARP_SHADER_FAST_FLAGS`).
+    fast: Vec<bool>,
 }
 
 impl Module {
@@ -1132,6 +1143,10 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // (`LARP_SHADER_FAST_FLAGS`: the flags, a fourth operand)
+                    Op::Bin(op, a, b) if self.fast.get(i as usize).is_some_and(|&f| f) => {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, fast::FAST]);
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

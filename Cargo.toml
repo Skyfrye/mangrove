@@ -24,6 +24,7 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-pc-icons = { path = "crates/larp-pc-icons" }
 larp-protagonist-swap = { path = "crates/larp-protagonist-swap" }
 larp-money = { path = "crates/larp-money" }
+larp-ultrawide = { path = "crates/larp-ultrawide" }
 # The C-ABI table of the mod switches (the game's program and its Menyoo plugin's Mods submenu).
 mangrove-mods-api = { path = "crates/mangrove-mods-api" }
 # Menyoo DX12's plugin SDK (joeplenty, MIT), vendored: the Story characters plugin is built against it.

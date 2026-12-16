@@ -1717,9 +1717,15 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 }
 
 /// Which of the title's FidelityFX masks DLSS takes as its bias-current-colour mask
-/// (`LARP_DLSS_BIAS_MASK`: `reactive` or `composition`; unset, none): where it is set, DLSS leans on
-/// the frame's own colour over its history, as FSR does with the title's reactive mask. Off by
-/// default until a picture A/B (12-08: moving shadows said to ghost under DLSS).
+/// (`LARP_DLSS_BIAS_MASK`: `reactive`, the default, or `composition`; `none`, `0` or `off`, none):
+/// where it is set, DLSS leans on the frame's own colour over its history, as the console's
+/// FidelityFX does with the title's reactive mask. The reactive mask is the default since 12-15:
+/// it is the one of the two that lowers the history's weight in FidelityFX, and DLSS's one input
+/// of that kind takes the same 0-1 meaning; the transparency-and-composition mask mostly steers
+/// FidelityFX's locks, which DLSS has none of. (No A/B ever recorded a reason against; 12-08's
+/// "moving shadows ghost at times" was the reason to try it.) In every logged run (17, 12-09 and
+/// 12-10) the title passed neither mask, so this changes nothing there: a mask the title names is
+/// given, none is not made up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BiasMask {
     Reactive,
@@ -1729,9 +1735,9 @@ enum BiasMask {
 fn bias_mask() -> Option<BiasMask> {
     static ON: std::sync::OnceLock<Option<BiasMask>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_DLSS_BIAS_MASK").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "reactive" | "1" => Some(BiasMask::Reactive),
+        "none" | "0" | "off" => None,
         "composition" => Some(BiasMask::Composition),
-        _ => None,
+        _ => Some(BiasMask::Reactive),
     })
 }
 
@@ -1770,7 +1776,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 reactive = !reactive.is_null(),
                 composition = !composition.is_null(),
                 bias_mask = ?bias_mask(),
-                "upscaler: the title's FidelityFX masks at its first dispatch (DLSS reads one as its bias-current-colour                  mask only with LARP_DLSS_BIAS_MASK=reactive or composition)"
+                "upscaler: the title's FidelityFX masks at its first dispatch (under DLSS the one named by bias_mask is its \
+                 bias-current-colour mask; Reactive by default, as the console's FidelityFX reads it; \
+                 LARP_DLSS_BIAS_MASK=none for none)"
             );
         }
     }
@@ -1872,7 +1880,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // dispatch is ~30 us in Nsight.
         crate::cardzones::mark(list, 0x4e47_5845_0000_0003, || std::borrow::Cow::Borrowed("layer: DLSS (NGX) evaluation"));
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         // Ray Reconstruction where the context was made for it, until it is
         // given up for the run (super resolution then).
         let wants_rr = ctx.rr && crate::rr::available();
@@ -1945,12 +1953,35 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
+        // The colour before transparency, where taken (`crate::rr`).
+        let before = if guides.is_some() { crate::rr::before_transparency_for(color) } else { None };
+        // Ray Reconstruction's colour with the gaps in foliage held, and in a
+        // range that ends at 1, where asked (`crate::rr::tone_in`): ours to
+        // give it, and maybe its output.
+        let toned = if feature.rr {
+            // SAFETY: the host textures of the title's colour, output and
+            // depth, alive while the title's resources are, through this call.
+            let (c, o, d) = unsafe {
+                (
+                    ID3D12Resource::from_raw_borrowed(&color),
+                    ID3D12Resource::from_raw_borrowed(&out),
+                    ID3D12Resource::from_raw_borrowed(&depth),
+                )
+            };
+            c.zip(o).and_then(|(c, o)| {
+                crate::rr::tone_in(list, state, c, o, d, depth_inverted, render, upscale, reset)
+            })
+        } else {
+            None
+        };
+        let given_color = toned.as_ref().and_then(|t| t.colour.as_ref()).map_or(color, |c| c.as_raw());
+        let given_out = toned.as_ref().and_then(|t| t.output.as_ref()).map_or(out, |o| o.as_raw());
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
             let mut matrices = feature.matrices.lock().unwrap_or_else(|e| e.into_inner());
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Color", given_color);
+            map.set_resource(c"Output", given_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias.unwrap_or(std::ptr::null_mut()));
@@ -1966,8 +1997,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"GBuffer.Normals", g.normals.as_raw());
                 map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
                 map.set_resource(c"DLSSD.SpecularHitDistance", g.hit.as_ref().map_or(std::ptr::null_mut(), |h| h.as_raw()));
-                // The colour before transparency, where taken (`crate::rr`).
-                let before = crate::rr::before_transparency_for(color);
                 map.set_resource(c"DLSSD.ColorBeforeTransparency", before.as_ref().map_or(std::ptr::null_mut(), |b| b.as_raw()));
                 map.set_resource(c"DLSSD.ColorAfterTransparency", if before.is_some() { color } else { std::ptr::null_mut() });
                 if let Some(b) = &before {
@@ -2015,7 +2044,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map; the
             // matrices it points at are held through the call.
-            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            // (The limit-study probe's `flag=nodlss`: the evaluation left out, its output as it was.)
+            let result = if crate::perfprobe::nodlss() {
+                1
+            } else {
+                unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            };
             drop(matrices);
             result
         };
@@ -2024,12 +2058,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr = feature.rr;
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
+        // The output given its range back, and the tone passes' turn, whatever
+        // the evaluation did (`crate::rr::tone_out`).
+        if let Some(t) = &toned
+            // SAFETY: the host texture of the title's output, alive while the
+            // title's resource is, through this call.
+            && let Some(output) = unsafe { ID3D12Resource::from_raw_borrowed(&out) }
+        {
+            crate::rr::tone_out(list, state, t, output, upscale, succeeded(result));
+        }
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             if rr {
                 RR_EVALUATED.fetch_add(1, Relaxed);
+                crate::rr::evaluated(pre_exposure);
             }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             if rr
@@ -2037,7 +2081,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // the title's resource is, through this call.
                 && let Some(output) = unsafe { ID3D12Resource::from_raw_borrowed(&out) }
             {
-                crate::rr::show_over(list, state, output, render, upscale);
+                // SAFETY: as the output: the host texture of the title's colour.
+                let given = unsafe { ID3D12Resource::from_raw_borrowed(&color) };
+                crate::rr::show_over(list, state, output, given, render, upscale);
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -2081,6 +2127,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 unsafe impl Send for Feature {}
 // SAFETY: as above.
 unsafe impl Sync for Feature {}
+
+/// The render size a DLSS feature is made for: the context's largest
+/// render size, held to the output (an upscaler never renders more than it
+/// shows, and NGX refuses a feature whose render size is larger than its
+/// output), and never smaller than this dispatch's render size.
+///
+/// Ported from larpcity/larp ed28be4c (#6894).
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
+#[cfg(test)]
+#[test]
+fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+    // The usual case: the context's largest render size, under the output.
+    assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+    // A context declared larger than its output: held to the output.
+    assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+    // A dispatch past the context's largest: the dispatch's size.
+    assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+    // Native: the output.
+    assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+}
 
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
@@ -2172,6 +2241,27 @@ fn streamer_scales() -> String {
             format!("{} {}", (at as *const f32).read_volatile(), (at as *const f32).add(1).read_volatile())
         },
     }
+}
+
+/// For `crate::texwatch`'s line: the last dispatch's render and output size
+/// (zeros before the first on the path DLSS or FSR answers), and what the
+/// title's texture streamer scales its bands by, as the title holds them
+/// now: the projected scale at 3840x2160, the streaming viewport's, s and s
+/// squared (`larp_game::hooks` `MipCounts::scales`: s and s squared are at
+/// [`STREAM_SCALES`], the two before them the eight bytes below). The
+/// viewport's over the one at 3840x2160 says what picture size the title
+/// streams for; s is 1 unless the streamer is aimed at the output
+/// ([`set_stream_scale`]). `None`: not followed on this build.
+pub(crate) fn watch() -> ([u32; 4], Option<[f32; 4]>) {
+    let sizes = std::array::from_fn(|i| SIZES[i].load(Relaxed));
+    let scales = match STREAM_SCALES.load(Relaxed) {
+        0 => None,
+        // SAFETY: four floats of the title's mapped image (`stream_scale_at`
+        // names the third), written by its streaming tick and read here as
+        // figures for a log line.
+        at => Some(unsafe { ((at - 8) as *const [f32; 4]).read_volatile() }),
+    };
+    (sizes, scales)
 }
 
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.

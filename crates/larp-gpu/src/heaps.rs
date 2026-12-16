@@ -88,8 +88,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
-    /// Free pieces: offset to length, none touching another.
-    free: BTreeMap<u64, u64>,
+    /// Free pieces, none touching another.
+    free: Free,
     /// Their bytes.
     free_bytes: u64,
 }
@@ -97,6 +97,223 @@ struct Heap {
 impl Heap {
     fn empty(&self) -> bool {
         self.free_bytes == HEAP
+    }
+}
+
+/// Whether a heap made from now on keeps its free pieces as a bitmap of
+/// pages ([`PageBits`]) and not as a map (`LARP_HEAP_FREE_BITMAP=1`, read
+/// once, off by default). Either form gives every piece the same offset.
+fn free_bitmap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_FREE_BITMAP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("placed-buffer heaps: free pieces kept as a bitmap of pages (LARP_HEAP_FREE_BITMAP=1)");
+        }
+        on
+    })
+}
+
+/// A heap's free pieces, in one of two forms that answer alike: for the same
+/// pieces taken and given back, [`Free::fit`] names the same offset.
+enum Free {
+    /// Offset to length, none touching another (the form of every build so
+    /// far).
+    Map(BTreeMap<u64, u64>),
+    /// A bit a page (`LARP_HEAP_FREE_BITMAP=1`).
+    Bits(Box<PageBits>),
+}
+
+impl Free {
+    /// A new heap's, all free but its first `len` bytes.
+    fn whole_but(bits: bool, len: u64) -> Self {
+        if bits {
+            let mut pages = Box::new(PageBits::whole());
+            pages.set(0, PageBits::pages(len), false);
+            return Self::Bits(pages);
+        }
+        let mut free = BTreeMap::new();
+        if HEAP > len {
+            free.insert(len, HEAP - len);
+        }
+        Self::Map(free)
+    }
+
+    /// Where the lowest free piece of at least `len` bytes starts.
+    fn fit(&self, len: u64) -> Option<u64> {
+        match self {
+            Self::Map(free) => free.iter().find(|&(_, &n)| n >= len).map(|(&at, _)| at),
+            Self::Bits(pages) => pages.fit(PageBits::pages(len)).map(|page| page as u64 * STEP),
+        }
+    }
+
+    /// Takes `len` bytes at `at`, the start of a free piece that long
+    /// ([`Free::fit`]'s answer).
+    fn cut(&mut self, at: u64, len: u64) {
+        match self {
+            Self::Map(free) => {
+                if let Some(n) = free.remove(&at)
+                    && n > len
+                {
+                    free.insert(at + len, n - len);
+                }
+            }
+            Self::Bits(pages) => pages.set((at / STEP) as usize, PageBits::pages(len), false),
+        }
+    }
+
+    /// `len` bytes at `at` free again, joined with the free pieces beside
+    /// them.
+    fn put(&mut self, mut at: u64, mut len: u64) {
+        match self {
+            Self::Map(free) => {
+                if let Some((&before, &n)) = free.range(..at).next_back()
+                    && before + n == at
+                {
+                    free.remove(&before);
+                    at = before;
+                    len += n;
+                }
+                if let Some(&n) = free.get(&(at + len)) {
+                    free.remove(&(at + len));
+                    len += n;
+                }
+                free.insert(at, len);
+            }
+            Self::Bits(pages) => pages.set((at / STEP) as usize, PageBits::pages(len), true),
+        }
+    }
+}
+
+/// Pages of [`STEP`] bytes in a heap (every piece is whole pages and starts
+/// on one: [`buffer`] and [`tiles`] hand out nothing finer), and the words
+/// their bits fill.
+const PAGES: usize = (HEAP / STEP) as usize;
+const WORDS: usize = PAGES / 64;
+const _: () = assert!(HEAP.is_multiple_of(STEP) && PAGES.is_multiple_of(64) && WORDS <= 32);
+
+/// A heap's free pages as bits (set: free), with two summaries a word wide:
+/// the words with a free page and the words all free. Finding room is a few
+/// word operations per word of 64 pages whatever the number of free pieces;
+/// freeing sets bits, and pieces beside each other are joined by that alone.
+struct PageBits {
+    words: [u64; WORDS],
+    /// Bit `i`: `words[i]` has a free page.
+    any: u32,
+    /// Bit `i`: `words[i]` is all free.
+    all: u32,
+}
+
+impl PageBits {
+    fn whole() -> Self {
+        Self { words: [!0; WORDS], any: Self::EVERY as u32, all: Self::EVERY as u32 }
+    }
+
+    /// A summary with a bit for every word.
+    const EVERY: u64 = (1 << WORDS) - 1;
+
+    /// The pages `len` bytes take.
+    fn pages(len: u64) -> usize {
+        len.div_ceil(STEP) as usize
+    }
+
+    /// The first page of the lowest run of `n` free pages.
+    fn fit(&self, n: usize) -> Option<usize> {
+        if n > PAGES {
+            return None;
+        }
+        if n <= 64 {
+            // A run this short that starts in a word ends in it or in the
+            // next: both as one number, whose bit `b` is left set where
+            // pages `b .. b + n` are free (a run of `run` and one `k <= run`
+            // further on make a run of `run + k`).
+            let mut left = self.any;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let next = if i + 1 < WORDS { self.words[i + 1] } else { 0 };
+                let mut starts = u128::from(self.words[i]) | u128::from(next) << 64;
+                let mut run = 1;
+                while run < n {
+                    let k = run.min(n - run);
+                    starts &= starts >> k;
+                    run += k;
+                }
+                let starts = starts as u64;
+                if starts != 0 {
+                    return Some(i * 64 + starts.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        // Longer: run by run, the summaries stepping over words with no free
+        // page and words all free.
+        let mut at = 0;
+        while let Some(start) = self.next_free(at) {
+            let end = self.next_taken(start);
+            if end - start >= n {
+                return Some(start);
+            }
+            at = end;
+        }
+        None
+    }
+
+    /// The first free page at or after `at`.
+    fn next_free(&self, at: usize) -> Option<usize> {
+        if at >= PAGES {
+            return None;
+        }
+        let i = at / 64;
+        let here = self.words[i] & (!0 << (at % 64));
+        if here != 0 {
+            return Some(i * 64 + here.trailing_zeros() as usize);
+        }
+        let later = u64::from(self.any) >> (i + 1) << (i + 1);
+        if later == 0 {
+            return None;
+        }
+        let j = later.trailing_zeros() as usize;
+        Some(j * 64 + self.words[j].trailing_zeros() as usize)
+    }
+
+    /// The first taken page at or after `at`, or [`PAGES`].
+    fn next_taken(&self, at: usize) -> usize {
+        if at >= PAGES {
+            return PAGES;
+        }
+        let i = at / 64;
+        let here = !self.words[i] & (!0 << (at % 64));
+        if here != 0 {
+            return i * 64 + here.trailing_zeros() as usize;
+        }
+        let later = (!u64::from(self.all) & Self::EVERY) >> (i + 1) << (i + 1);
+        if later == 0 {
+            return PAGES;
+        }
+        let j = later.trailing_zeros() as usize;
+        j * 64 + (!self.words[j]).trailing_zeros() as usize
+    }
+
+    /// Marks `n` pages from `at` free or taken.
+    fn set(&mut self, at: usize, n: usize, free: bool) {
+        let end = (at + n).min(PAGES);
+        let mut page = at;
+        while page < end {
+            let i = page / 64;
+            let upto = end.min((i + 1) * 64);
+            let mask = (!0u64 >> (64 - (upto - page))) << (page % 64);
+            debug_assert!(if free { self.words[i] & mask == 0 } else { self.words[i] & mask == mask });
+            if free {
+                self.words[i] |= mask;
+            } else {
+                self.words[i] &= !mask;
+            }
+            let bit = 1u32 << i;
+            self.any = if self.words[i] != 0 { self.any | bit } else { self.any & !bit };
+            self.all = if self.words[i] == !0 { self.all | bit } else { self.all & !bit };
+            page = upto;
+        }
     }
 }
 
@@ -213,17 +430,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let at = h.free.fit(len)?;
+                Some((h.free_bytes, i, at))
             })
             .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((_, i, at)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
+            h.free.cut(at, len);
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
@@ -274,11 +488,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free: Free::whole_but(free_bitmap(), len), free_bytes: HEAP - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -336,24 +546,13 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.free.put(at, len);
         // Empty heaps kept besides this one: one of each kind, more upload ones
         // with `LARP_UPLOAD_SPARE_HEAPS=n` (a load's mip landings let 128 MiB
         // upload heaps go and make them again by the dozen, each creation
@@ -588,6 +787,106 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// `LARP_HEAP_FILL_LOG` as set: on with `1` only.
+fn fill_log_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `LARP_HEAP_FILL_LOG=1` (off by default): [`fill_line`] is said with the
+/// memory account's line (`crate::hostmem`). Read once.
+fn fill_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fill_log_from(std::env::var("LARP_HEAP_FILL_LOG").ok().as_deref()))
+}
+
+/// The heaps of `free` (each heap's free bytes) by how full they are: under
+/// a quarter, a quarter to a half, a half to three quarters, three quarters
+/// and over; of each its heaps and their free bytes.
+fn fill_buckets(free: &[u64]) -> [(u64, u64); 4] {
+    let mut by = [(0u64, 0u64); 4];
+    for &f in free {
+        let taken = HEAP.saturating_sub(f);
+        let b = (taken * 4 / HEAP).min(3) as usize;
+        by[b].0 += 1;
+        by[b].1 += f;
+    }
+    by
+}
+
+/// [`fill_line`]'s words for the card's heaps of `free` free bytes each.
+fn fill_words(free: &[u64]) -> String {
+    let mb = |b: u64| b >> 20;
+    let by = fill_buckets(free);
+    format!(
+        "placed-buffer heaps on the card (LARP_HEAP_FILL_LOG=1): {} heaps of {} MB, {} MB free in them: under a quarter \
+         full {} heaps ({} MB free), a quarter to a half {} ({}), a half to three quarters {} ({}), three quarters and \
+         over {} ({}); a heap goes back to the system only when it is empty",
+        free.len(),
+        mb(HEAP),
+        mb(free.iter().sum()),
+        by[0].0,
+        mb(by[0].1),
+        by[1].0,
+        mb(by[1].1),
+        by[2].0,
+        mb(by[2].1),
+        by[3].0,
+        mb(by[3].1),
+    )
+}
+
+/// With `LARP_HEAP_FILL_LOG=1`: how full the card's heaps of placed buffers
+/// are, for a line beside the memory account's (once a minute). The free
+/// space of these heaps is card memory the system counts as in use, and it
+/// stays until a heap is empty: a tester's 16 GB card (build 49, 12-15) held
+/// 500 to 1,180 MB so. Few heaps nearly empty are pieces to move or to keep
+/// apart by lifetime; free space spread over full heaps is not to be had.
+pub(crate) fn fill_line() -> Option<String> {
+    if !fill_log() {
+        return None;
+    }
+    let free: Vec<u64> = pools()[Kind::Card as usize].heaps.iter().flatten().map(|h| h.free_bytes).collect();
+    Some(fill_words(&free))
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::{HEAP, fill_buckets, fill_log_from, fill_words};
+
+    #[test]
+    fn off_unless_asked_for() {
+        assert!(!fill_log_from(None));
+        assert!(!fill_log_from(Some("0")));
+        assert!(!fill_log_from(Some("")));
+        assert!(fill_log_from(Some(" 1 ")));
+    }
+
+    /// A heap is counted by what is taken of it, with its free bytes.
+    #[test]
+    fn heaps_are_counted_by_how_full_they_are() {
+        let q = HEAP / 4;
+        // Empty, a piece taken, just under a quarter, a quarter, a half,
+        // three quarters, full.
+        let free = [HEAP, HEAP - 65_536, HEAP - q + 1, HEAP - q, HEAP / 2, q, 0];
+        let by = fill_buckets(&free);
+        assert_eq!(by[0], (3, HEAP + HEAP - 65_536 + HEAP - q + 1));
+        assert_eq!(by[1], (1, HEAP - q));
+        assert_eq!(by[2], (1, HEAP / 2));
+        assert_eq!(by[3], (2, q));
+        assert_eq!(by.iter().map(|b| b.0).sum::<u64>(), free.len() as u64);
+        assert_eq!(by.iter().map(|b| b.1).sum::<u64>(), free.iter().sum::<u64>());
+        assert_eq!(fill_buckets(&[]), [(0, 0); 4]);
+    }
+
+    #[test]
+    fn the_line_says_the_heaps_and_their_free_space() {
+        let line = fill_words(&[HEAP / 2, HEAP / 8]);
+        assert!(line.contains("2 heaps of 128 MB, 80 MB free in them"));
+        assert!(line.contains("a half to three quarters 1 (64)"));
+        assert!(line.contains("three quarters and over 1 (16)"));
+    }
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
@@ -703,5 +1002,342 @@ mod creation_retry_tests {
         let attempt = creation.begin(unexpected_clock).unwrap();
         assert_eq!(creation.failed(attempt, invalid, unexpected_clock), Some(CreationNotice::Refused));
         assert_eq!(creation.begin(unexpected_clock), None);
+    }
+}
+
+/// The two forms of a heap's free pieces (`LARP_HEAP_FREE_BITMAP`) answer
+/// alike, and the map form is what it was before the switch.
+#[cfg(test)]
+mod free_form_tests {
+    use super::*;
+
+    /// The free pieces as build 49 kept them, word for word: what both
+    /// forms are held to.
+    #[derive(Default)]
+    struct Before(BTreeMap<u64, u64>);
+
+    impl Before {
+        fn whole_but(len: u64) -> Self {
+            let mut free = BTreeMap::new();
+            if HEAP > len {
+                free.insert(len, HEAP - len);
+            }
+            Self(free)
+        }
+
+        fn fit(&self, len: u64) -> Option<(u64, u64)> {
+            self.0.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+        }
+
+        fn cut(&mut self, at: u64, n: u64, len: u64) {
+            self.0.remove(&at);
+            if n > len {
+                self.0.insert(at + len, n - len);
+            }
+        }
+
+        fn put(&mut self, mut at: u64, mut len: u64) {
+            if let Some((&before, &n)) = self.0.range(..at).next_back()
+                && before + n == at
+            {
+                self.0.remove(&before);
+                at = before;
+                len += n;
+            }
+            if let Some(&n) = self.0.get(&(at + len)) {
+                self.0.remove(&(at + len));
+                len += n;
+            }
+            self.0.insert(at, len);
+        }
+    }
+
+    /// A bitmap's free runs as the map would hold them.
+    fn runs(pages: &PageBits) -> BTreeMap<u64, u64> {
+        let mut out = BTreeMap::new();
+        let mut at = 0;
+        while let Some(start) = pages.next_free(at) {
+            let end = pages.next_taken(start);
+            out.insert(start as u64 * STEP, (end - start) as u64 * STEP);
+            at = end;
+        }
+        // The summaries say what the words say.
+        for (i, &w) in pages.words.iter().enumerate() {
+            assert_eq!(pages.any >> i & 1 == 1, w != 0);
+            assert_eq!(pages.all >> i & 1 == 1, w == !0);
+        }
+        out
+    }
+
+    fn pieces(free: &Free) -> BTreeMap<u64, u64> {
+        match free {
+            Free::Map(map) => map.clone(),
+            Free::Bits(pages) => runs(pages),
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A piece's length: mostly a page or a few, some up to the
+        /// largest piece a buffer is cut from.
+        fn len(&mut self) -> u64 {
+            let pages = match self.next() % 16 {
+                0..=7 => 1,
+                8..=11 => 2 + self.next() % 7,
+                12..=13 => 9 + self.next() % 56,
+                14 => 65 + self.next() % 128,
+                _ => 1 + self.next() % (MOST / STEP),
+            };
+            pages * STEP
+        }
+    }
+
+    /// One heap in the three forms, with the bytes `take` and `put_back`
+    /// count free.
+    struct Three {
+        before: Before,
+        map: Free,
+        bits: Free,
+        free_bytes: u64,
+    }
+
+    /// `take`'s choice among heaps (the fullest with room, the first of
+    /// equals) and its cut, in the three forms; a heap is made when none
+    /// has room. The heap and offset each form gave.
+    fn take_from(heaps: &mut Vec<Option<Three>>, len: u64) -> (usize, u64) {
+        let before = heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                let (at, n) = h.before.fit(len)?;
+                Some((h.free_bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free);
+        for form in [0, 1] {
+            let chosen = heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    let h = h.as_ref()?;
+                    let at = if form == 0 { h.map.fit(len)? } else { h.bits.fit(len)? };
+                    Some((h.free_bytes, i, at))
+                })
+                .min_by_key(|&(free, ..)| free);
+            assert_eq!(chosen, before.map(|(free, i, at, _)| (free, i, at)), "form {form}, {len} bytes");
+        }
+        if let Some((_, i, at, n)) = before {
+            let h = heaps[i].as_mut().unwrap();
+            h.before.cut(at, n, len);
+            h.map.cut(at, len);
+            h.bits.cut(at, len);
+            h.free_bytes -= len;
+            return (i, at);
+        }
+        let made = Three {
+            before: Before::whole_but(len),
+            map: Free::whole_but(false, len),
+            bits: Free::whole_but(true, len),
+            free_bytes: HEAP - len,
+        };
+        match heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                heaps[i] = Some(made);
+                (i, 0)
+            }
+            None => {
+                heaps.push(Some(made));
+                (heaps.len() - 1, 0)
+            }
+        }
+    }
+
+    fn same(h: &Three) {
+        assert_eq!(pieces(&h.map), h.before.0);
+        assert_eq!(pieces(&h.bits), h.before.0);
+        assert_eq!(h.before.0.values().sum::<u64>(), h.free_bytes);
+        if let Free::Bits(pages) = &h.bits {
+            let free: u64 = pages.words.iter().map(|w| u64::from(w.count_ones())).sum();
+            assert_eq!(free * STEP, h.free_bytes);
+            assert_eq!(pages.all == PageBits::EVERY as u32, h.free_bytes == HEAP);
+        }
+    }
+
+    /// 100,000 takes and gives of mixed lengths over several heaps: both
+    /// forms give the heap and offset build 49's map gave, hold the same
+    /// free pieces and count the same free bytes; a heap is empty in one
+    /// when it is in the other, and is released then, its number taken by
+    /// the next made. (Every piece is on 64 KiB: the file hands out no
+    /// other alignment.)
+    #[test]
+    fn both_forms_follow_the_map_of_before_through_a_random_history() {
+        assert!(matches!(Free::whole_but(false, STEP), Free::Map(_)));
+        assert!(matches!(Free::whole_but(true, STEP), Free::Bits(_)));
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut heaps: Vec<Option<Three>> = Vec::new();
+        let mut held: Vec<(usize, u64, u64)> = Vec::new();
+        let (mut takes, mut released, mut most_pieces) = (0u32, 0u32, 0usize);
+        for step in 0..100_000u32 {
+            // Phases that fill and phases that drain, so that heaps fill
+            // up, break into many pieces, empty and are released.
+            let filling = (step / 5_000).is_multiple_of(2);
+            let take = held.is_empty() || rng.next() % 100 < if filling { 58 } else { 42 };
+            if take {
+                let len = rng.len();
+                let (i, at) = take_from(&mut heaps, len);
+                held.push((i, at, len));
+                takes += 1;
+            } else {
+                let (i, at, len) = held.swap_remove((rng.next() % held.len() as u64) as usize);
+                let h = heaps[i].as_mut().unwrap();
+                h.before.put(at, len);
+                h.map.put(at, len);
+                h.bits.put(at, len);
+                h.free_bytes += len;
+                most_pieces = most_pieces.max(h.before.0.len());
+                if h.free_bytes == HEAP {
+                    same(h);
+                    heaps[i] = None;
+                    released += 1;
+                }
+            }
+            if step.is_multiple_of(64) {
+                heaps.iter().flatten().for_each(same);
+            }
+        }
+        heaps.iter().flatten().for_each(same);
+        // The history did what it is for.
+        assert!(takes > 40_000 && released > 10 && most_pieces > 50, "{takes} takes, {released} released, {most_pieces} pieces");
+        // Everything given back: every heap is empty, one whole piece.
+        for (i, at, len) in held.drain(..) {
+            let h = heaps[i].as_mut().unwrap();
+            h.before.put(at, len);
+            h.map.put(at, len);
+            h.bits.put(at, len);
+            h.free_bytes += len;
+        }
+        for h in heaps.iter().flatten() {
+            same(h);
+            assert_eq!(h.free_bytes, HEAP);
+            assert_eq!(pieces(&h.bits), BTreeMap::from([(0, HEAP)]));
+        }
+    }
+
+    /// A full heap has room for nothing, in either form; a run that would
+    /// pass the heap's end is no room; the last page is found.
+    #[test]
+    fn a_full_heap_refuses_and_an_emptied_one_is_whole() {
+        for bits in [false, true] {
+            let mut free = Free::whole_but(bits, MOST);
+            let mut taken = vec![(0, MOST)];
+            while let Some(at) = free.fit(MOST) {
+                free.cut(at, MOST);
+                taken.push((at, MOST));
+            }
+            assert_eq!(taken.len() as u64, HEAP / MOST);
+            for len in [STEP, 2 * STEP, 65 * STEP, MOST] {
+                assert_eq!(free.fit(len), None);
+            }
+            assert!(pieces(&free).is_empty());
+            // The last page alone, then the last two.
+            free.put(HEAP - STEP, STEP);
+            assert_eq!(free.fit(STEP), Some(HEAP - STEP));
+            assert_eq!(free.fit(2 * STEP), None);
+            free.put(HEAP - 2 * STEP, STEP);
+            assert_eq!(free.fit(2 * STEP), Some(HEAP - 2 * STEP));
+            assert_eq!(free.fit(3 * STEP), None);
+            free.cut(HEAP - 2 * STEP, 2 * STEP);
+            for (at, len) in taken {
+                free.put(at, len);
+            }
+            assert_eq!(pieces(&free), BTreeMap::from([(0, HEAP)]));
+            assert_eq!(free.fit(MOST), Some(0));
+        }
+    }
+
+    /// Runs that cross words, of every length up to the largest piece: the
+    /// lowest run long enough is the one found, not a shorter one before it.
+    #[test]
+    fn the_lowest_run_long_enough_is_found_across_words() {
+        for n in (1..=130).chain([191, 192, 193, 255, 256, 257, 511, 512]) {
+            for start in [1usize, 62, 63, 64, 65, 127, 700] {
+                let mut pages = PageBits::whole();
+                pages.set(0, PAGES, false);
+                if start + 2 * n >= 1400 {
+                    continue;
+                }
+                // A run one page short, lower; then the run; then a longer one.
+                if n > 1 {
+                    pages.set(start, n - 1, true);
+                }
+                let at = start + n;
+                pages.set(at, n, true);
+                pages.set(1400, 600, true);
+                assert_eq!(pages.fit(n), Some(at), "{n} pages from {start}");
+                assert_eq!(pages.fit(601), None);
+                assert_eq!(pages.fit(600), Some(1400));
+            }
+        }
+    }
+
+    /// Timing on a heap in many pieces (every other page free, one longer
+    /// run at its end): printed, not asserted. `--nocapture` shows it.
+    #[test]
+    fn timing_on_a_heap_in_many_pieces() {
+        let build = |bits: bool| {
+            let mut free = Free::whole_but(bits, HEAP - 16 * STEP);
+            for page in (0..PAGES as u64 - 18).step_by(2) {
+                free.put(page * STEP, STEP);
+            }
+            free
+        };
+        let mut line = String::new();
+        for bits in [false, true] {
+            let mut free = build(bits);
+            assert_eq!(pieces(&free).len(), (PAGES - 18) / 2 + 1);
+            const ROUNDS: u32 = 30_000;
+            let mut sum = 0u64;
+            // A search that finds nothing.
+            let t = Instant::now();
+            for _ in 0..ROUNDS {
+                sum += std::hint::black_box(&free).fit(std::hint::black_box(17 * STEP)).unwrap_or(1);
+            }
+            let fails = t.elapsed();
+            // A piece of two pages taken past every single page, and given back.
+            let t = Instant::now();
+            for _ in 0..ROUNDS {
+                let at = std::hint::black_box(&free).fit(std::hint::black_box(2 * STEP)).unwrap();
+                free.cut(at, 2 * STEP);
+                free.put(at, 2 * STEP);
+                sum += at;
+            }
+            let far = t.elapsed();
+            // A single page taken and given back in the middle of the pieces.
+            let t = Instant::now();
+            for i in 0..ROUNDS {
+                let at = u64::from(i % 1000) * 2 * STEP;
+                free.cut(at, STEP);
+                free.put(at, STEP);
+                sum += at;
+            }
+            let single = t.elapsed();
+            std::hint::black_box(sum);
+            line += &format!(
+                "\n  {}: failed search {:.1} ns, far fit with take and give {:.1} ns, one page taken and given {:.1} ns",
+                if bits { "bitmap" } else { "map   " },
+                fails.as_nanos() as f64 / f64::from(ROUNDS),
+                far.as_nanos() as f64 / f64::from(ROUNDS),
+                single.as_nanos() as f64 / f64::from(ROUNDS),
+            );
+        }
+        println!("free pieces of a heap in 1,016 pieces, per operation over 30,000:{line}");
     }
 }

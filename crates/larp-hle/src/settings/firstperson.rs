@@ -456,6 +456,24 @@ mod view {
         if unsafe { (c as *const usize).read() } != base + VTABLE {
             return;
         }
+        // SAFETY: the component, checked above, inside its update.
+        if unsafe { super::super::vehcam::at_switch(c, base) } {
+            // The vehicle views are in charge while the player drives: this key's request
+            // stands back (given to the title again as it was) and returns on foot.
+            let mut s = state();
+            if s.component == c && s.applied {
+                s.applied = false;
+                // SAFETY: the component's request field.
+                unsafe {
+                    let at = (c + REQUEST) as *mut i32;
+                    if at.read_volatile() == FIRST {
+                        at.write_volatile(-1);
+                    }
+                }
+            }
+            s.restore_by = None;
+            return;
+        }
         // SAFETY: the component's fields (0x100 bytes).
         let read = |at: usize| unsafe { ((c + at) as *const i32).read_volatile() };
         let write = |at: usize, v: i32| unsafe { ((c + at) as *mut i32).write_volatile(v) };

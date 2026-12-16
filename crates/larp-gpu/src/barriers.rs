@@ -220,7 +220,9 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    // (26 and 29, the compute queue's, with `LARP_COMPUTE_WRITTEN`: ported from
+    // larp-more-better crates/larp-gpu/src/barriers.rs (v0.5.2), GPL-3.0-or-later.)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23) || crate::pixguards::compute_written(layout)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -228,6 +230,19 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let on = crate::aliasfresh::layouts_on();
+    if on && crate::aliasfresh::widened(layout, on) != layout {
+        crate::aliasfresh::note_widened(layout);
+    }
+    side_with(layout, access, sync, depth_unordered, on)
+}
+
+/// [`side`] with the switch `LARP_ALIAS_LAYOUTS` as `widen`: the queues'
+/// own shader-read layouts (21, 27) as their generic read (19, 25), with a
+/// copy's read beside a shader's as for the plain ones (`crate::aliasfresh`;
+/// ported from larp-more-better v0.5.1 `barriers.rs`).
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, widen: bool) -> (u32, u32, u32) {
+    let layout = crate::aliasfresh::widened(layout, widen);
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -248,6 +263,9 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (layout, access, sync)
             }
         }
+        crate::aliasfresh::COMPUTE_GENERIC_READ if widen && access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 => {
+            (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+        }
         _ => (layout, access, sync),
     };
     // Direct3D 12 takes a sync of NONE with NO_ACCESS alone, and any sync
@@ -258,6 +276,64 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // No run has shown the title to state such a pair: `NONE_WITH_ACCESS`
     // counts them.
     (layout, access, if sync == SYNC_NONE && access != ACCESS_NO_ACCESS { SYNC_ALL } else { sync })
+}
+
+#[cfg(test)]
+mod alias_layout_tests {
+    use super::*;
+
+    const SHADER: u32 = ACCESS_SHADER_RESOURCE;
+    const PIXEL_SHADING: u32 = 0x10;
+    const DIRECT_SHADER_RESOURCE: u32 = 21;
+    const COMPUTE_GENERIC_READ: u32 = 25;
+    const COMPUTE_SHADER_RESOURCE: u32 = 27;
+
+    // (The source's test, larp-more-better v0.5.1 `barriers.rs`, less its
+    // SPLIT case, a sync the layer does not name.)
+    #[test]
+    fn queue_shader_resource_layouts_widen_to_queue_generic_read_with_copy_source() {
+        let on = |layout, access, sync| side_with(layout, access, sync, false, true);
+        assert_eq!(
+            on(DIRECT_SHADER_RESOURCE, SHADER, PIXEL_SHADING),
+            (LAYOUT_DIRECT_GENERIC_READ, SHADER | ACCESS_COPY_SOURCE, PIXEL_SHADING | SYNC_COPY),
+        );
+        assert_eq!(on(DIRECT_SHADER_RESOURCE, SHADER, SYNC_ALL), (LAYOUT_DIRECT_GENERIC_READ, SHADER | ACCESS_COPY_SOURCE, SYNC_ALL));
+        assert_eq!(on(DIRECT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE), (LAYOUT_DIRECT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert_eq!(
+            on(COMPUTE_SHADER_RESOURCE, SHADER, SYNC_COMPUTE_SHADING),
+            (COMPUTE_GENERIC_READ, SHADER | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            on(COMPUTE_GENERIC_READ, SHADER, SYNC_COMPUTE_SHADING),
+            (COMPUTE_GENERIC_READ, SHADER | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+        );
+        assert_eq!(on(COMPUTE_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE), (COMPUTE_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE));
+        // What the widening is for: the layout the source is left in holds
+        // the copy's read.
+        assert!(!holds(DIRECT_SHADER_RESOURCE, ACCESS_COPY_SOURCE));
+        assert!(holds(on(DIRECT_SHADER_RESOURCE, SHADER, SYNC_ALL).0, ACCESS_COPY_SOURCE));
+    }
+
+    #[test]
+    fn with_the_switch_off_every_side_goes_as_it_did() {
+        // The three layouts the switch touches go as the title states them.
+        for (layout, sync) in [(DIRECT_SHADER_RESOURCE, PIXEL_SHADING), (COMPUTE_SHADER_RESOURCE, SYNC_COMPUTE_SHADING), (COMPUTE_GENERIC_READ, SYNC_COMPUTE_SHADING)] {
+            assert_eq!(side_with(layout, SHADER, sync, false, false), (layout, SHADER, sync));
+            assert_eq!(side_with(layout, ACCESS_NO_ACCESS, SYNC_NONE, false, false), (layout, ACCESS_NO_ACCESS, SYNC_NONE));
+        }
+        // And the switch changes no other layout's side.
+        for layout in (0..=31).filter(|l| ![21, 25, 27].contains(l)).chain([LAYOUT_UNDEFINED]) {
+            for (access, sync) in [(SHADER, PIXEL_SHADING), (ACCESS_COMMON, SYNC_ALL), (ACCESS_NO_ACCESS, SYNC_NONE), (SHADER, SYNC_NONE)] {
+                for depth_unordered in [false, true] {
+                    assert_eq!(
+                        side_with(layout, access, sync, depth_unordered, true),
+                        side_with(layout, access, sync, depth_unordered, false),
+                        "layout {layout}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Sides of title texture entries that named an access with a sync of
@@ -1276,7 +1352,8 @@ fn taken(
     if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
         return None;
     }
-    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS)
+        || (layout[1] == crate::pixguards::LAYOUT_COMPUTE_UNORDERED_ACCESS && crate::pixguards::get().compute_written);
     let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     Some(if flags & 1 == 0 {
         Taken::Kept
@@ -1438,9 +1515,11 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
         let Some(last) = chain_end(textures, i) else { continue };
         scratch.cleared.push(i);
         let fin = textures[last];
+        // (`LARP_ZERO_SYNC`: ported from larp-more-better crates/larp-gpu/src/barriers.rs (v0.5.2).)
+        let (after_sync, after_access) = crate::pixguards::post_zero_after(fin.sync[1], fin.access[1]);
         scratch.then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
-            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            sync: [SYNC_RENDER_TARGET, after_sync],
+            access: [ACCESS_RENDER_TARGET, after_access],
             layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
             resource: t.resource,
             sub: t.sub,
@@ -1509,6 +1588,11 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
         return None;
     }
+    // No zeros across a split barrier (`LARP_ZERO_SPLIT`: ported from
+    // larp-more-better crates/larp-gpu/src/barriers.rs (v0.5.2), GPL-3.0-or-later).
+    if textures.iter().any(|e| of(e) && e.sub == t.sub && crate::pixguards::split_entry(e.sync)) {
+        return None;
+    }
     let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
     (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
 }
@@ -1535,9 +1619,10 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             flags: 0,
             ..t
         });
+        let (after_sync, after_access) = crate::pixguards::post_zero_after(t.sync[1], t.access[1]);
         back.push(Texture {
-            sync: [SYNC_COPY, t.sync[1]],
-            access: [ACCESS_COPY_DEST, t.access[1]],
+            sync: [SYNC_COPY, after_sync],
+            access: [ACCESS_COPY_DEST, after_access],
             layout: [LAYOUT_COPY_DEST, t.layout[1]],
             flags: 0,
             ..t
@@ -2209,6 +2294,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// A barrier call of the title's copied whole when it was made, for a
 /// recording later on another thread (`crate::list` `defer`): the title
 /// builds its groups in memory of its own that it reuses.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct OwnedGroups {
     /// The call's group count, and whether its groups were unreadable (null
     /// or too many: read as a full barrier, as [`read`] reads them).
@@ -2266,6 +2352,262 @@ pub(crate) fn title_groups_owned(list: &HostList, owned: &OwnedGroups) -> bool {
         })
         .collect();
     title_groups(list, groups.len() as u32, groups.as_ptr().cast())
+}
+
+/// One kept entry of a title call as the host is given it: what
+/// [`Read::widen`] and then [`Read::host_access`] make of it.
+fn host_global(mut g: Global) -> Global {
+    if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+        g.sync[1] |= SYNC_COMPUTE_SHADING;
+    }
+    if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+        g.access[1] |= ACCESS_SHADER_RESOURCE;
+    }
+    if !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    g
+}
+
+impl From<Global> for crate::draindiet::Tuple {
+    fn from(g: Global) -> Self {
+        crate::draindiet::Tuple { sync: g.sync, access: g.access }
+    }
+}
+
+/// The drain diet's reading of a title call `(count, groups)`
+/// (`crate::draindiet`): what the call is to the tracker, and into `tuples`
+/// (emptied first) its buffer entries as the host would get them as global
+/// barriers, in the title's order. The steps are [`read`]'s, [`Read::take`]'s,
+/// [`Read::widen`]'s and [`Read::host_access`]'s; nothing is recorded,
+/// counted or changed, and no host texture is made or looked up.
+///
+/// - A group that cannot be read or an entry with a value outside the
+///   title's mappings: the host is given a full barrier, the call goes now
+///   (`Unknown`).
+/// - Any texture group: the call goes now. `SameLayoutTexture` when every
+///   texture entry has one host layout on both sides ([`side`]), not
+///   UNDEFINED, and neither side is an unordered-access layout or names
+///   unordered access; else `Layout`. (Twin copies and zero fills need the
+///   host texture: they are among `Layout` here. So are the texture entries
+///   the host drops, of a texture of the layer's own or one the host
+///   refused. The global barrier a depth texture's twin adds is not in
+///   `tuples`.)
+/// - Buffer groups only: `BufferOnly`, or `Empty` when no entry is kept.
+///
+/// Into `textures` (emptied first) go the texture entries of the groups
+/// that can be read, in the title's order: the texture, whether the layout
+/// after is an unordered-access one, whether the entry changes the host
+/// layout of a texture in use, whether a depth texture's twin would be
+/// copied at it, and whether it takes the texture into use out of the
+/// undefined layout ([`crate::draindiet::TextureEntry`], [`zeros_at`]).
+pub(crate) fn classify(
+    count: u32,
+    groups: *const u8,
+    tuples: &mut Vec<crate::draindiet::Tuple>,
+    textures: &mut Vec<crate::draindiet::TextureEntry>,
+) -> crate::draindiet::CallClass {
+    classify_with(count, groups, tuples, textures, |resource| {
+        crate::resource::depth_and_unordered(resource as crate::object::This)
+    })
+}
+
+/// [`classify`], with `depth_unordered` saying whether a title texture is a
+/// depth texture the title also asks unordered access for.
+fn classify_with(
+    count: u32,
+    groups: *const u8,
+    tuples: &mut Vec<crate::draindiet::Tuple>,
+    textures_seen: &mut Vec<crate::draindiet::TextureEntry>,
+    depth_unordered: impl Fn(usize) -> bool,
+) -> crate::draindiet::CallClass {
+    use crate::draindiet::{CallClass, NowWhy};
+    tuples.clear();
+    textures_seen.clear();
+    if groups.is_null() || count > MOST_GROUPS {
+        tuples.push(FULL.into());
+        return CallClass::Now(NowWhy::Unknown);
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let (mut unknown, mut textures, mut layout) = (false, false, false);
+    for group in groups {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            unknown = true;
+            tuples.push(FULL.into());
+            continue;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                for r in records {
+                    let g = Global { sync: r.sync, access: r.access };
+                    if !g.known() {
+                        unknown = true;
+                        tuples.push(FULL.into());
+                    } else if g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE {
+                        tuples.push(host_global(g).into());
+                    }
+                }
+            }
+            GROUP_TEXTURE => {
+                textures = true;
+                // SAFETY: the group holds `count` texture barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+                for r in records {
+                    let depth_unordered = depth_unordered(r.resource);
+                    let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+                    let unordered = (0..2).any(|i| {
+                        matches!(r.layout[i], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS)
+                            || (r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0)
+                    });
+                    layout |= before.0 != after.0 || before.0 == LAYOUT_UNDEFINED || unordered;
+                    textures_seen.push(crate::draindiet::TextureEntry {
+                        resource: r.resource,
+                        unordered: matches!(r.layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS),
+                        // (A depth texture's unordered access is its
+                        // twin's, which the entry does not move.)
+                        changed: before.0 != after.0 && r.sync[0] != SYNC_NONE && !depth_unordered,
+                        moved: before.0 != after.0,
+                        // (As `Read::texture` copies the twin of a depth
+                        // texture that has one.)
+                        twin: match r.layout {
+                            _ if !depth_unordered => None,
+                            [from, LAYOUT_UNORDERED_ACCESS] if !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) => {
+                                Some(true)
+                            }
+                            [LAYOUT_UNORDERED_ACCESS, to] if !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) => {
+                                Some(false)
+                            }
+                            _ => None,
+                        },
+                        taken: (r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED)
+                            .then_some((r.layout, r.flags)),
+                    });
+                }
+            }
+            _ => {
+                unknown = true;
+                tuples.push(FULL.into());
+            }
+        }
+    }
+    if unknown {
+        CallClass::Now(NowWhy::Unknown)
+    } else if textures {
+        CallClass::Now(if layout { NowWhy::Layout } else { NowWhy::SameLayoutTexture })
+    } else if tuples.is_empty() {
+        CallClass::Empty
+    } else {
+        CallClass::BufferOnly
+    }
+}
+
+/// The title memory the kept buffer entries of a title call
+/// `(count, groups)` name, into `named` (emptied first), one for each
+/// tuple [`classify`] gives for a buffer entry, in the title's order:
+/// `range` of the entry's buffer and its part (offset and size). An entry
+/// or a group that cannot be read: `(0, u64::MAX)`, everything. For the
+/// drain diet's trace only; nothing is recorded, counted or changed.
+pub(crate) fn named_buffers(
+    count: u32,
+    groups: *const u8,
+    named: &mut Vec<(u64, u64)>,
+    range: impl Fn(usize, (u64, u64)) -> (u64, u64),
+) {
+    named.clear();
+    if groups.is_null() || count > MOST_GROUPS {
+        named.push((0, u64::MAX));
+        return;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for group in groups {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            named.push((0, u64::MAX));
+            continue;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                for r in records {
+                    let g = Global { sync: r.sync, access: r.access };
+                    if !g.known() {
+                        named.push((0, u64::MAX));
+                    } else if g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE {
+                        named.push(range(r.resource, (r.offset, r.size)));
+                    }
+                }
+            }
+            GROUP_TEXTURE => {}
+            _ => named.push((0, u64::MAX)),
+        }
+    }
+}
+
+/// The calls `calls` of the title's, in the title's order, as one call:
+/// every group of each, in order, none changed. None when one of them was
+/// unreadable or the groups are more than a call may hold: those are sent
+/// each by itself. (The drain diet sends the calls it owes so.)
+pub(crate) fn join_groups(calls: &[&OwnedGroups]) -> Option<OwnedGroups> {
+    let mut joined = OwnedGroups { count: 0, unreadable: false, groups: Vec::new(), words: Vec::new() };
+    for call in calls {
+        if call.unreadable {
+            return None;
+        }
+        let base = joined.words.len();
+        joined.words.extend_from_slice(&call.words);
+        joined.groups.extend(call.groups.iter().map(|&(kind, count, at)| (kind, count, at.map(|at| at + base))));
+    }
+    joined.count = u32::try_from(joined.groups.len()).ok().filter(|&n| n <= MOST_GROUPS)?;
+    Some(joined)
+}
+
+/// Whether a title entry that takes title texture `resource` into use out
+/// of the undefined layout (`layout` before and after, `flags`) has the
+/// texture given zeros at its call, as [`Read::texture`] decides it
+/// ([`taken`]): for the drain diet, which takes that as work of the
+/// layer's own. Nothing is made: a texture the host has not made yet may
+/// be given zeros (the careful answer); one of the layer's own, or one
+/// outside the alias pool, is not. (A list that is not a direct one gives
+/// none either; that is not looked at.)
+pub(crate) fn zeros_at(resource: usize, layout: [u32; 2], flags: u32) -> bool {
+    let Some(copy) = crate::resource::host_copy_made(resource as crate::object::This) else {
+        return true;
+    };
+    if copy.rest().is_some() || !copy.pooled() {
+        return false;
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { copy.texture.GetDesc() };
+    matches!(
+        taken(layout, flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count),
+        Some(Taken::Cleared | Taken::Copied)
+    )
+}
+
+/// [`classify`] of a copied call.
+#[cfg_attr(not(test), allow(dead_code))] // (the tests read copied calls with it)
+pub(crate) fn classify_owned(owned: &OwnedGroups, tuples: &mut Vec<crate::draindiet::Tuple>) -> crate::draindiet::CallClass {
+    let mut textures = Vec::new();
+    if owned.unreadable {
+        return classify(owned.count, std::ptr::null(), tuples, &mut textures);
+    }
+    let groups: Vec<Group> = owned
+        .groups
+        .iter()
+        .map(|&(kind, count, at)| Group {
+            kind,
+            count,
+            records: at.map_or(std::ptr::null(), |at| owned.words[at..].as_ptr().cast()),
+        })
+        .collect();
+    classify(groups.len() as u32, groups.as_ptr().cast(), tuples, &mut textures)
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -2995,6 +3337,526 @@ mod same_tests {
 }
 
 #[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use crate::draindiet::{CallClass, NowWhy, TextureEntry, Tuple};
+
+    const SHADING: u32 = SYNC_ALL_SHADING;
+    const READ: u32 = ACCESS_SHADER_RESOURCE;
+    const WRITTEN: u32 = ACCESS_UNORDERED_ACCESS;
+
+    fn buffer(sync: [u32; 2], access: [u32; 2]) -> BufferRecord {
+        BufferRecord { sync, access, resource: 0x1000, offset: 0, size: u64::MAX }
+    }
+
+    fn texture(resource: usize, layout: [u32; 2], access: [u32; 2]) -> TextureRecord {
+        TextureRecord { sync: [SHADING, SHADING], access, layout, resource, sub: WHOLE, flags: 0, _pad: 0 }
+    }
+
+    fn buffers(records: &[BufferRecord]) -> Group {
+        Group { kind: GROUP_BUFFER, count: records.len() as u32, records: records.as_ptr().cast() }
+    }
+
+    fn textures(records: &[TextureRecord]) -> Group {
+        Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() }
+    }
+
+    /// The call's class and tuples; no texture is depth and unordered but
+    /// 0xD000.
+    fn class(groups: &[Group]) -> (CallClass, Vec<Tuple>) {
+        let mut tuples = vec![Tuple::FULL; 3];
+        let class =
+            classify_with(groups.len() as u32, groups.as_ptr().cast(), &mut tuples, &mut Vec::new(), |r| r == 0xD000);
+        (class, tuples)
+    }
+
+    /// The call's texture entries as the glue is given them.
+    fn seen(groups: &[Group]) -> Vec<TextureEntry> {
+        let entry = TextureEntry { resource: 1, unordered: true, changed: true, ..Default::default() };
+        let (mut tuples, mut seen) = (Vec::new(), vec![entry; 2]);
+        classify_with(groups.len() as u32, groups.as_ptr().cast(), &mut tuples, &mut seen, |r| r == 0xD000);
+        seen
+    }
+
+    #[test]
+    fn the_texture_entries_are_handed_back_with_their_layout_after() {
+        // (`moved`: the host layouts differ, whether or not the texture
+        // was in use before.)
+        let entry = |resource, unordered, changed| TextureEntry { resource, unordered, changed, moved: changed, ..Default::default() };
+        let none = TextureRecord {
+            sync: [SYNC_NONE, SHADING],
+            ..texture(0x7003, [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS], [ACCESS_NO_ACCESS, WRITTEN])
+        };
+        let records = [
+            // Into unordered access, and out of it: a change either way.
+            texture(0x7000, [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS], [READ, WRITTEN]),
+            texture(0x7001, [LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE], [WRITTEN, READ]),
+            // The direct queue's unordered layout is one too.
+            texture(0x7002, [LAYOUT_COMMON, LAYOUT_DIRECT_UNORDERED_ACCESS], [ACCESS_COMMON, WRITTEN]),
+            // Not in use before (sync none): nothing to finish.
+            none,
+            // Unordered to unordered, and two title layouts that are one
+            // on the host: no change.
+            texture(0x7004, [LAYOUT_UNORDERED_ACCESS; 2], [WRITTEN; 2]),
+            texture(0x7005, [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ], [READ, READ]),
+            // A depth texture with unordered access: its twin is what
+            // shaders write, and the entry does not move the twin.
+            texture(0xD000, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS], [ACCESS_DEPTH_STENCIL_WRITE, WRITTEN]),
+            // The same texture again: the entries stay in the title's order.
+            texture(0x7000, [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE], [WRITTEN, READ]),
+        ];
+        let more = [buffer([SHADING, SHADING], [WRITTEN, READ])];
+        assert_eq!(
+            seen(&[textures(&records[..4]), buffers(&more), textures(&records[4..])]),
+            [
+                entry(0x7000, true, true),
+                entry(0x7001, false, true),
+                entry(0x7002, true, true),
+                TextureEntry { moved: true, ..entry(0x7003, true, false) },
+                entry(0x7004, true, false),
+                entry(0x7005, false, false),
+                // (Its twin is copied behind the call: it enters.)
+                TextureEntry { moved: true, twin: Some(true), ..entry(0xD000, true, false) },
+                entry(0x7000, false, true),
+            ]
+        );
+        // What rides on a call: a depth texture's twin copied behind the
+        // call (the entry enters unordered access) or ahead of it (it
+        // leaves), never for another texture or between two unordered
+        // layouts; a texture taken into use out of the undefined layout.
+        let depth = |layout| texture(0xD000, layout, [ACCESS_COMMON; 2]);
+        let records = [
+            depth([LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS]),
+            depth([LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE]),
+            depth([LAYOUT_UNORDERED_ACCESS; 2]),
+            depth([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS]),
+            depth([LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED]),
+            depth([LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE]),
+            texture(0x7000, [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE], [WRITTEN, READ]),
+            TextureRecord { flags: 1, ..texture(0x7001, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], [ACCESS_NO_ACCESS, ACCESS_COMMON]) },
+            texture(0x7002, [LAYOUT_UNDEFINED; 2], [ACCESS_NO_ACCESS; 2]),
+        ];
+        let seen_here = seen(&[textures(&records)]);
+        assert_eq!(
+            seen_here.iter().map(|e| e.twin).collect::<Vec<_>>(),
+            [Some(true), Some(false), None, None, None, None, None, None, None]
+        );
+        assert_eq!(
+            seen_here.iter().map(|e| e.taken).collect::<Vec<_>>(),
+            [
+                None,
+                None,
+                None,
+                Some(([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 0)),
+                None,
+                None,
+                None,
+                Some(([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 1)),
+                None
+            ]
+        );
+        // A call of buffer entries, and one that cannot be read: none
+        // (and what was there is gone).
+        assert_eq!(seen(&[buffers(&more)]), []);
+        let mut seen = vec![entry(1, true, true)];
+        classify_with(3, std::ptr::null(), &mut Vec::new(), &mut seen, |_| false);
+        assert_eq!(seen, []);
+    }
+
+    /// What the host is given of the call's buffer entries today.
+    fn base(groups: &[Group]) -> Vec<Tuple> {
+        let mut call = Read::default();
+        read(groups.len() as u32, groups.as_ptr().cast(), &mut call);
+        call.widen();
+        call.host_access();
+        call.kept.iter().map(|&g| g.into()).collect()
+    }
+
+    #[test]
+    fn the_full_barrier_is_the_same_on_both_sides() {
+        assert_eq!(Tuple::from(FULL), Tuple::FULL);
+    }
+
+    #[test]
+    fn a_call_of_buffer_entries_is_buffer_only_with_the_hosts_values() {
+        let records = [
+            buffer([SHADING, SHADING], [WRITTEN, READ]),
+            buffer([SHADING, SYNC_EXECUTE_INDIRECT], [WRITTEN, ACCESS_INDIRECT_ARGUMENT]),
+            // Dropped: a sync of NONE before, and after.
+            buffer([SYNC_NONE, SHADING], [ACCESS_NO_ACCESS, WRITTEN]),
+            buffer([SHADING, SYNC_NONE], [WRITTEN, ACCESS_NO_ACCESS]),
+            // A pair D3D12 refuses in a global barrier: any access.
+            buffer([SHADING, SHADING], [ACCESS_DEPTH_STENCIL_WRITE, READ]),
+        ];
+        let groups = [buffers(&records[..2]), buffers(&records[2..])];
+        let (class, tuples) = class(&groups);
+        assert_eq!(class, CallClass::BufferOnly);
+        assert_eq!(
+            tuples,
+            [
+                Tuple { sync: [SHADING, SHADING], access: [WRITTEN, READ] },
+                Tuple {
+                    sync: [SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+                    access: [WRITTEN, ACCESS_INDIRECT_ARGUMENT | READ]
+                },
+                Tuple { sync: [SHADING, SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            ]
+        );
+        assert_eq!(tuples, base(&groups));
+    }
+
+    #[test]
+    fn the_tuples_are_what_the_host_is_given_for_any_buffer_entries() {
+        // Every pair of a few syncs and accesses, also ones outside the
+        // title's mappings, in calls of one and of three groups.
+        let syncs = [SYNC_NONE, SYNC_ALL, SHADING, SYNC_EXECUTE_INDIRECT, SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_DEPTH_STENCIL, 0x4000_0000];
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_NO_ACCESS,
+            WRITTEN,
+            READ,
+            ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
+            0x4000_0000,
+        ];
+        let mut records = Vec::new();
+        for (i, &before) in syncs.iter().enumerate() {
+            for (j, &after) in syncs.iter().enumerate() {
+                for k in 0..accesses.len() {
+                    records.push(buffer([before, after], [accesses[(i + k) % accesses.len()], accesses[(j * 3 + k) % accesses.len()]]));
+                }
+            }
+        }
+        let mut classes = [0; 3];
+        for chunk in records.chunks(3) {
+            for groups in [vec![buffers(chunk)], chunk.iter().map(|r| buffers(std::slice::from_ref(r))).collect()] {
+                let (class, tuples) = class(&groups);
+                assert_eq!(tuples, base(&groups));
+                let unknown = chunk.iter().any(|r| !Global { sync: r.sync, access: r.access }.known());
+                let expected = if unknown {
+                    CallClass::Now(NowWhy::Unknown)
+                } else if tuples.is_empty() {
+                    CallClass::Empty
+                } else {
+                    CallClass::BufferOnly
+                };
+                assert_eq!(class, expected);
+                classes[match class {
+                    CallClass::BufferOnly => 0,
+                    CallClass::Empty => 1,
+                    CallClass::Now(_) => 2,
+                }] += 1;
+            }
+        }
+        assert!(classes.iter().all(|&n| n > 10), "{classes:?}");
+    }
+
+    #[test]
+    fn a_call_with_nothing_kept_is_empty() {
+        let records = [
+            buffer([SYNC_NONE, SHADING], [ACCESS_NO_ACCESS, WRITTEN]),
+            buffer([SHADING, SYNC_NONE], [WRITTEN, ACCESS_NO_ACCESS]),
+        ];
+        assert_eq!(class(&[buffers(&records)]), (CallClass::Empty, vec![]));
+        assert_eq!(class(&[]), (CallClass::Empty, vec![]));
+    }
+
+    #[test]
+    fn a_layout_change_goes_now() {
+        let records = [texture(0x7000, [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET], [READ, ACCESS_RENDER_TARGET])];
+        assert_eq!(class(&[textures(&records)]), (CallClass::Now(NowWhy::Layout), vec![]));
+        // With buffer entries: theirs are the tuples.
+        let more = [buffer([SHADING, SHADING], [WRITTEN, READ])];
+        let groups = [buffers(&more), textures(&records)];
+        let (class, tuples) = class(&groups);
+        assert_eq!(class, CallClass::Now(NowWhy::Layout));
+        assert_eq!(tuples, [Tuple { sync: [SHADING, SHADING], access: [WRITTEN, READ] }]);
+        assert_eq!(tuples.len(), 1);
+    }
+
+    #[test]
+    fn texture_entries_between_equal_layouts_are_told_apart() {
+        let same = |records: &[TextureRecord]| class(&[textures(records)]).0 == CallClass::Now(NowWhy::SameLayoutTexture);
+        let depth = [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE];
+        let write = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE];
+        assert!(same(&[texture(0x7000, depth, write)]));
+        // Two title layouts that are one on the host.
+        assert!(same(&[texture(0x7000, [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ], [READ, READ])]));
+        // One entry that changes a layout among them: the call does.
+        assert!(!same(&[
+            texture(0x7000, depth, write),
+            texture(0x7001, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ], [ACCESS_DEPTH_STENCIL_WRITE, READ]),
+        ]));
+        // UNDEFINED on either side is a discard, not a wait.
+        assert!(!same(&[texture(0x7000, [LAYOUT_UNDEFINED, LAYOUT_UNDEFINED], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS])]));
+        // Unordered access on a side, by layout or by access.
+        let unordered = [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS];
+        assert!(!same(&[texture(0x7000, unordered, [WRITTEN, WRITTEN])]));
+        assert!(!same(&[texture(0x7000, [LAYOUT_COMMON, LAYOUT_COMMON], [READ, WRITTEN])]));
+        // A depth texture with unordered access: its unordered layout is
+        // the common one on the host, and still it is not the same layout
+        // (its twin is copied there).
+        assert!(!same(&[texture(0xD000, [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS], [ACCESS_COMMON, WRITTEN])]));
+        assert!(!same(&[texture(0xD000, unordered, [WRITTEN, WRITTEN])]));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_unknown_and_a_full_barrier() {
+        let full = (CallClass::Now(NowWhy::Unknown), vec![Tuple::FULL]);
+        // No groups, or too many.
+        let mut tuples = Vec::new();
+        assert_eq!(classify_with(3, std::ptr::null(), &mut tuples, &mut Vec::new(), |_| false), full.0);
+        assert_eq!(tuples, full.1);
+        let records = [buffer([SHADING, SHADING], [WRITTEN, READ])];
+        let group = buffers(&records);
+        assert_eq!(
+            classify_with(MOST_GROUPS + 1, std::ptr::from_ref(&group).cast(), &mut tuples, &mut Vec::new(), |_| false),
+            full.0
+        );
+        assert_eq!(tuples, full.1);
+        // A group of an unknown type, of no records, of too many.
+        assert_eq!(class(&[Group { kind: 7, ..buffers(&records) }]), full);
+        assert_eq!(class(&[Group { count: 0, ..buffers(&records) }]), full);
+        assert_eq!(class(&[Group { count: MOST_RECORDS + 1, ..buffers(&records) }]), full);
+        assert_eq!(class(&[Group { records: std::ptr::null(), ..buffers(&records) }]), full);
+        // A value outside the title's mappings, next to a good entry and
+        // to a texture group.
+        let odd = [buffer([SHADING, SHADING], [WRITTEN, READ]), buffer([0x4000_0000, SHADING], [WRITTEN, READ])];
+        let texture = [texture(0x7000, [LAYOUT_DEPTH_STENCIL_WRITE; 2], [ACCESS_DEPTH_STENCIL_WRITE; 2])];
+        let groups = [buffers(&odd), textures(&texture)];
+        let (class, tuples) = class(&groups);
+        assert_eq!(class, CallClass::Now(NowWhy::Unknown));
+        assert_eq!(tuples, [Tuple { sync: [SHADING, SHADING], access: [WRITTEN, READ] }, Tuple::FULL]);
+    }
+
+    #[test]
+    fn a_copied_call_is_classed_as_the_call_it_copies() {
+        let records = [buffer([SHADING, SHADING], [WRITTEN, READ]), buffer([SHADING, SYNC_NONE], [WRITTEN, ACCESS_NO_ACCESS])];
+        let groups = [buffers(&records), Group { kind: 7, ..buffers(&records) }, buffers(&records[1..])];
+        let mut tuples = Vec::new();
+        for groups in [&groups[..1], &groups[..2], &groups[2..], &groups[..0]] {
+            let (class, live) = class(groups);
+            let owned = own_groups(groups.len() as u32, groups.as_ptr().cast());
+            assert_eq!(classify_owned(&owned, &mut tuples), class);
+            assert_eq!(tuples, live);
+        }
+        let owned = own_groups(2, std::ptr::null());
+        assert_eq!(classify_owned(&owned, &mut tuples), CallClass::Now(NowWhy::Unknown));
+        assert_eq!(tuples, [Tuple::FULL]);
+    }
+
+    #[test]
+    fn each_kept_buffer_entry_names_its_part_of_its_buffer() {
+        let at = |resource: usize, offset: u64, size: u64| BufferRecord { resource, offset, size, ..buffer([SHADING, SHADING], [WRITTEN, READ]) };
+        let records = [
+            at(0x1000, 0, u64::MAX),
+            // Not kept: it names nothing.
+            BufferRecord { resource: 0x2000, ..buffer([SHADING, SYNC_NONE], [WRITTEN, ACCESS_NO_ACCESS]) },
+            at(0x3000, 16, 32),
+            // A value outside the title's mappings: everything.
+            BufferRecord { resource: 0x4000, ..buffer([SHADING, 0x4000_0000], [WRITTEN, READ]) },
+        ];
+        let layouts = [texture(0x7000, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE], [ACCESS_COMMON, READ])];
+        let groups = [buffers(&records), textures(&layouts), Group { kind: 7, ..buffers(&records) }, buffers(&records[..0])];
+        let range = |resource: usize, (offset, size): (u64, u64)| (resource as u64 + offset, size);
+        let mut named = vec![(1, 1)];
+        named_buffers(groups.len() as u32, groups.as_ptr().cast(), &mut named, range);
+        assert_eq!(named, [(0x1000, u64::MAX), (0x3010, 32), (0, u64::MAX), (0, u64::MAX), (0, u64::MAX)]);
+        // One for each tuple of the call, whatever the call.
+        for groups in [&groups[..], &groups[..1], &groups[1..2], &groups[2..], &groups[..0]] {
+            named_buffers(groups.len() as u32, groups.as_ptr().cast(), &mut named, range);
+            assert_eq!(named.len(), class(groups).1.len());
+        }
+        named_buffers(2, std::ptr::null(), &mut named, range);
+        assert_eq!(named, [(0, u64::MAX)]);
+        named_buffers(MOST_GROUPS + 1, groups.as_ptr().cast(), &mut named, range);
+        assert_eq!(named, [(0, u64::MAX)]);
+    }
+
+    /// The joined call holds each call's entries, in the title's order, as
+    /// the host would get them: the tuples of the joined call are the
+    /// calls' tuples one after the other, and its texture entries theirs.
+    #[test]
+    fn calls_joined_are_one_call_of_all_their_groups_in_order() {
+        let a = [buffer([SHADING, SHADING], [WRITTEN, READ]), buffer([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [WRITTEN, ACCESS_INDIRECT_ARGUMENT])];
+        let b = [buffer([SYNC_COPY, SHADING], [ACCESS_COPY_DEST, READ])];
+        let c = [buffer([SHADING, SYNC_NONE], [WRITTEN, ACCESS_NO_ACCESS])];
+        let layouts = [texture(0x7000, [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE], [ACCESS_COMMON, READ])];
+        let calls: [Vec<Group>; 5] = [
+            vec![buffers(&a)],
+            vec![buffers(&b), buffers(&a[1..])],
+            // An empty call, one with an unknown group, one with a layout change.
+            vec![buffers(&c)],
+            vec![Group { kind: 7, ..buffers(&a) }, buffers(&b)],
+            vec![buffers(&b), textures(&layouts), buffers(&a)],
+        ];
+        let owned: Vec<OwnedGroups> = calls.iter().map(|g| own_groups(g.len() as u32, g.as_ptr().cast())).collect();
+        // (As `classify_owned`, without asking a made-up texture what it is.)
+        let read = |owned: &OwnedGroups| {
+            let groups: Vec<Group> = owned
+                .groups
+                .iter()
+                .map(|&(kind, count, at)| Group { kind, count, records: at.map_or(std::ptr::null(), |at| owned.words[at..].as_ptr().cast()) })
+                .collect();
+            let (mut tuples, mut seen) = (Vec::new(), Vec::new());
+            let class = classify_with(groups.len() as u32, groups.as_ptr().cast(), &mut tuples, &mut seen, |_| false);
+            (class, tuples, seen)
+        };
+        let tuples_of = |owned: &OwnedGroups| {
+            let (class, tuples, _) = read(owned);
+            (class, tuples)
+        };
+        for n in 0..=calls.len() {
+            let joined = join_groups(&owned[..n].iter().collect::<Vec<_>>()).expect("readable calls");
+            let each: Vec<Tuple> = owned[..n].iter().flat_map(|o| tuples_of(o).1).collect();
+            let (class, tuples) = tuples_of(&joined);
+            assert_eq!(tuples, each, "{n} calls");
+            assert_eq!(joined.count as usize, calls[..n].iter().map(Vec::len).sum::<usize>());
+            // The joined call is of the most urgent class among them.
+            let expected = match n {
+                0 => CallClass::Empty,
+                1..=3 => CallClass::BufferOnly,
+                _ => CallClass::Now(NowWhy::Unknown),
+            };
+            assert_eq!(class, expected, "{n} calls");
+            // Its records are copies: the same bytes, group by group.
+            let mut at = 0;
+            for call in &owned[..n] {
+                for (i, &(kind, count, words)) in call.groups.iter().enumerate() {
+                    let (k, c, w) = joined.groups[at + i];
+                    assert_eq!((k, c, w.is_some()), (kind, count, words.is_some()));
+                    if let (Some(from), Some(to)) = (words, w) {
+                        let len = (count as usize * if kind == GROUP_BUFFER { 40 } else { 64 }).div_ceil(8);
+                        assert_eq!(call.words[from..from + len], joined.words[to..to + len]);
+                    }
+                }
+                at += call.groups.len();
+            }
+        }
+        // Buffer-only calls with a layout call behind them: a layout call.
+        let joined = join_groups(&[&owned[0], &owned[1], &owned[4]]).unwrap();
+        assert_eq!(tuples_of(&joined).0, CallClass::Now(NowWhy::Layout));
+        assert_eq!(read(&joined).2.iter().map(|e| e.resource).collect::<Vec<_>>(), [0x7000]);
+        // A call that could not be read is joined with nothing, and no
+        // call holds more groups than the title may pass.
+        let unreadable = own_groups(2, std::ptr::null());
+        assert!(join_groups(&[&owned[0], &unreadable]).is_none());
+        let many: Vec<&OwnedGroups> = std::iter::repeat_n(&owned[1], MOST_GROUPS as usize / 2 + 1).collect();
+        assert!(join_groups(&many).is_none());
+        assert!(join_groups(&many[1..]).is_some());
+    }
+
+    /// D3D12 takes the joined call: sixteen calls of four global barriers
+    /// each and a seventeenth, recorded one by one as today and then as
+    /// one `Barrier` call of all sixty-eight, between dispatches' places
+    /// on a list of the software adapter (or, where that has no enhanced
+    /// barriers, the default one) with the debug layer on. It says
+    /// nothing of either, the list closes and runs.
+    ///
+    /// The debug layer is the system's (Graphics Tools) or, where that is
+    /// not installed, the one of the Agility runtime in `D3D12\` beside
+    /// the test program (the two files `apps/larp` `agility.rs` names;
+    /// Windows takes it only in developer mode).
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools) and enhanced barriers"]
+    fn the_host_takes_owed_calls_joined_into_one_call() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        // The values a title's buffer entries become (`host_global`).
+        let values: Vec<Global> = [
+            Global { sync: [SHADING, SHADING], access: [WRITTEN, READ] },
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [WRITTEN, ACCESS_INDIRECT_ARGUMENT] },
+            Global { sync: [SYNC_COPY, SHADING], access: [ACCESS_COPY_DEST, READ] },
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [READ, WRITTEN] },
+            Global { sync: [SHADING, SYNC_COPY], access: [WRITTEN, ACCESS_COPY_SOURCE] },
+            Global { sync: [SYNC_DEPTH_STENCIL, SHADING], access: [ACCESS_DEPTH_STENCIL_WRITE, READ] },
+        ]
+        .into_iter()
+        .map(host_global)
+        .collect();
+        let calls: Vec<Vec<Global>> = (0..17).map(|c| (0..4).map(|e| values[(c * 3 + e) % values.len()]).collect()).collect();
+        let joined: Vec<Global> = calls.iter().flatten().copied().collect();
+        assert_eq!(joined.len(), 68);
+        // SAFETY: plain DXGI and D3D12 calls on objects made here.
+        unsafe {
+            // The debug layer and the devices' maker: the system's, or
+            // those of the Agility runtime beside the test program.
+            let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("D3D12").join("d3d12SDKLayers.dll")));
+            let agility: Option<ID3D12DeviceFactory> = if beside.is_some_and(|layers| layers.exists()) {
+                let mut sdk: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut sdk).expect("the runtime's configuration");
+                let factory: ID3D12DeviceFactory = sdk
+                    .expect("the runtime's configuration")
+                    .CreateDeviceFactory(620, windows::core::s!(".\\D3D12\\"))
+                    .expect("the Agility runtime in D3D12\\ beside the test program");
+                let debug: ID3D12Debug = factory.GetConfigurationInterface(&CLSID_D3D12Debug).expect("the debug layer");
+                debug.EnableDebugLayer();
+                Some(factory)
+            } else {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+                debug.expect("the debug layer").EnableDebugLayer();
+                None
+            };
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let enhanced = |adapter: Option<&windows::core::IUnknown>| -> Option<ID3D12Device> {
+                let mut device: Option<ID3D12Device> = None;
+                match &agility {
+                    Some(agility) => agility.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
+                    None => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
+                }
+                let device = device?;
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+                device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
+                    .ok()?;
+                options.EnhancedBarriersSupported.as_bool().then_some(device)
+            };
+            let warp: Option<windows::core::IUnknown> = factory.EnumWarpAdapter::<IDXGIAdapter>().ok().and_then(|w| w.cast().ok());
+            let (device, adapter) = match warp.as_ref().and_then(|w| enhanced(Some(w))) {
+                Some(device) => (device, "the software adapter"),
+                None => (enhanced(None).expect("an adapter with enhanced barriers"), "the default adapter"),
+            };
+            let info: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("a queue");
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            let said = |what: &str| {
+                let n = info.GetNumStoredMessages();
+                assert!(n == 0 && device.GetDeviceRemovedReason().is_ok(), "{what} on {adapter}: {n} messages");
+            };
+            info.ClearStoredMessages();
+            // Today: each call where the title made it.
+            for call in &calls {
+                record(&list, call, &[]);
+            }
+            said("the calls one by one");
+            // Regrouped: all of them as one call.
+            record(&list, &joined, &[]);
+            said("the calls as one");
+            list.Close().expect("the list closes");
+            said("the close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("a signal");
+            let event = CreateEventW(None, false, false, None).expect("an event");
+            fence.SetEventOnCompletion(1, event).expect("an event on the fence");
+            assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0, "the list did not run on {adapter}");
+            let _ = CloseHandle(event);
+            said("the run");
+            println!("the joined call of {} global barriers is taken on {adapter}", joined.len());
+        }
+    }
+}
+
+#[cfg(test)]
 mod copy_source_layout_tests {
     use super::*;
 
@@ -3521,6 +4383,82 @@ mod zero_tests {
             wait_for_the_memory(&mut entry);
             assert_eq!((entry.sync, entry.access[0]), ([waits, SYNC_COMPUTE_SHADING], ACCESS_NO_ACCESS));
         }
+    }
+
+    /// `LARP_ZERO_SYNC`: where the title's chain ends waiting for nothing
+    /// after, the barrier behind the layer's zeros waits for everything; with
+    /// the switch off it is build 49's.
+    #[test]
+    fn the_restore_behind_zeros_waits_for_everything_with_its_switch() {
+        use crate::pixguards::{Guards, with};
+        let mut entry = tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1);
+        entry.sync = [SYNC_NONE, SYNC_NONE];
+        entry.access = [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS];
+        let stated = [entry, tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1)];
+        let (_, then, _) = batch(&stated, &[0, 1]);
+        assert_eq!(then[0].sync, [SYNC_RENDER_TARGET, SYNC_NONE]);
+        let (_, back) = copied_batch(&stated, &[0, 1]);
+        assert_eq!(back[0].sync, [SYNC_COPY, SYNC_NONE]);
+        with(Guards { zero_sync: true, ..Guards::DEFAULT }, || {
+            let (first, then, cleared) = batch(&stated, &[0, 1]);
+            assert_eq!(cleared, [0, 1]);
+            assert_eq!((then[0].sync, then[0].access), ([SYNC_RENDER_TARGET, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS]));
+            assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ]);
+            // A wait the title states, and the title's own batch, stay.
+            assert_eq!(then[1].sync, [SYNC_RENDER_TARGET, stated[1].sync[1]]);
+            assert_eq!(first[0].sync[0], SYNC_NONE);
+            let (there, back) = copied_batch(&stated, &[0, 1]);
+            assert_eq!((back[0].sync, back[0].access), ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_NO_ACCESS]));
+            assert_eq!(there[0].sync, [SYNC_ALL, SYNC_COPY]);
+            assert_eq!(back[1].sync, [SYNC_COPY, stated[1].sync[1]]);
+        });
+    }
+
+    /// `LARP_ZERO_SPLIT`: a texture whose entries are part of a split
+    /// barrier is given no zeros and its entries stand as stated; another
+    /// texture of the call still is.
+    #[test]
+    fn no_zeros_across_a_split_barrier_with_its_switch() {
+        use crate::pixguards::{Guards, SYNC_SPLIT, with};
+        let mut split = tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1);
+        split.sync[1] = SYNC_SPLIT;
+        let stated = [split, tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1)];
+        // Build 49: both picked.
+        assert_eq!(batch(&stated, &[0, 1]).2, [0, 1]);
+        assert_eq!(copied_batch(&stated, &[0, 1]).0.len(), 2);
+        with(Guards { zero_split: true, ..Guards::DEFAULT }, || {
+            let (first, then, cleared) = batch(&stated, &[0, 1]);
+            assert_eq!(cleared, [1]);
+            assert_eq!((first[0].layout, first[0].sync), (stated[0].layout, stated[0].sync));
+            assert_eq!(then.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
+            let (there, back) = copied_batch(&stated, &[0, 1]);
+            assert_eq!(there.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
+            assert_eq!(back.len(), 1);
+        });
+    }
+
+    /// `LARP_COMPUTE_WRITTEN`: the compute queue's unordered access (26)
+    /// and copy destination (29) are layouts the title writes in. A pooled
+    /// texture discarded into 29 is left as it is, as one discarded into
+    /// the direct queue's (23) is; one into 26 gets zeros either way, as
+    /// its shaders may read what they did not write.
+    #[test]
+    fn compute_queue_write_layouts_count_as_written_with_their_switch() {
+        use crate::pixguards::{Guards, with};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        let (target, shaders) = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // DXGI_FORMAT_R11G11B10_FLOAT.
+        let format = 26;
+        assert!(!written_layout(26) && !written_layout(29));
+        assert_eq!(taken([LAYOUT_UNDEFINED, 29], 1, target, format, 1), Some(Taken::Cleared));
+        with(Guards { compute_written: true, ..Guards::DEFAULT }, || {
+            assert!(written_layout(26) && written_layout(29) && written_layout(23));
+            assert!(!written_layout(25) && !written_layout(27) && !written_layout(28));
+            assert_eq!(taken([LAYOUT_UNDEFINED, 29], 1, target, format, 1), Some(Taken::Written));
+            assert_eq!(taken([LAYOUT_UNDEFINED, 23], 1, target, format, 1), Some(Taken::Written));
+            assert_eq!(taken([LAYOUT_UNDEFINED, 26], 1, target, format, 1), Some(Taken::Cleared));
+            assert_eq!(taken([LAYOUT_UNDEFINED, 26], 1, shaders, format, 1), Some(Taken::Copied));
+        });
     }
 
     /// The boxes of a subresource cover each row of each slice once, none

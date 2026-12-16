@@ -696,6 +696,127 @@ pub(crate) fn heap_state() -> String {
     format!("shader heap: {}", HEAP_STATE.get().map_or("not looked at yet", String::as_str))
 }
 
+/// The driver's own settings for DLSS frame generation (NVAPI's
+/// `NvApiDriverSettings.h`; in the NVIDIA app "DLSS Override - Frame
+/// Generation", per program or for all): "Enable DLSS-FG override",
+/// "Override DLSSG mode" (0 none, 1 off, 2 on, 3 auto, 4 dynamic), "Override
+/// DLSSG multi-frame count" (0 none, else the frames generated to each of
+/// the program's), "Override maximum DLSSG dynamic multi frame count" and
+/// "Override DLSSG Target Frame Rate".
+const FG_OVERRIDE: u32 = 0x10E4_1E03;
+const FG_MODE: u32 = 0x1030_8298;
+const FG_COUNT: u32 = 0x104D_6667;
+const FG_DYNAMIC_MOST: u32 = 0x1056_2D0F;
+const FG_DYNAMIC_TARGET: u32 = 0x10CF_4125;
+
+/// What the driver's settings make of DLSS frame generation for this
+/// program, whatever the program asks Streamline for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameGenerationOverride {
+    /// "Enable DLSS-FG override".
+    pub enabled: bool,
+    /// "Override DLSSG mode": 0 none.
+    pub mode: u32,
+    /// The frames generated to each of the program's: 0 none set.
+    pub count: u32,
+    pub dynamic_most: u32,
+    pub dynamic_target: u32,
+    /// Where the count is from: 0 this program's profile, 1 the global
+    /// profile, 2 the base profile, 3 the driver's default.
+    pub count_from: u32,
+}
+
+impl FrameGenerationOverride {
+    /// Whether the driver sets anything of its own.
+    pub(crate) fn any(&self) -> bool {
+        self.enabled || self.mode != 0 || self.count != 0 || self.dynamic_most != 0 || self.dynamic_target != 0
+    }
+
+    /// As the log and the menu say it.
+    pub(crate) fn said(&self) -> String {
+        let mode = ["not set", "off", "on", "auto", "dynamic"].get(self.mode as usize).copied().unwrap_or("?");
+        let from = ["this program's driver profile", "the driver's global profile", "the driver's base profile", "the driver's default"]
+            .get(self.count_from as usize)
+            .copied()
+            .unwrap_or("?");
+        let count = match self.count {
+            0 => "no count".to_owned(),
+            n => format!("{n} generated to each frame ({}x), from {from}", n + 1),
+        };
+        format!(
+            "DLSS-FG override {}, mode {mode}, {count}, dynamic most {}, dynamic target {}",
+            if self.enabled { "on" } else { "off" },
+            self.dynamic_most,
+            self.dynamic_target
+        )
+    }
+}
+
+/// The driver's settings for DLSS frame generation as it gives them to this
+/// program (its profile's, else the global profile's), read once and only
+/// read; `None` where there is no settings database, a step failed or
+/// `LARP_NV_FG_OVERRIDE=0`. A user's play of build 48 (12-15): the layer
+/// asked Streamline for one frame to each of the title's, Streamline said
+/// its most was 2 and showed 3 to each, with "Override DLSSG multi-frame
+/// count" 2 in the driver's global profile.
+pub(crate) fn frame_generation_override() -> Option<FrameGenerationOverride> {
+    static READ: std::sync::OnceLock<Option<FrameGenerationOverride>> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| {
+        if crate::host::on_wine() || std::env::var("LARP_NV_FG_OVERRIDE").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        match read_frame_generation_override() {
+            Ok(found) => Some(found),
+            Err(r) => {
+                tracing::debug!(why = r.why, status = r.status, "NVIDIA driver profile: its DLSS frame generation settings were not read");
+                None
+            }
+        }
+    })
+}
+
+fn read_frame_generation_override() -> Result<FrameGenerationOverride, Refused> {
+    let api = load()?;
+    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let key = lookup_name(path.to_str().ok_or("the program's path is not text")?)?;
+    let mut full = text(&key).ok_or("the program's path does not fit an NVAPI string")?;
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: an out pointer for the session's handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api: &api, handle };
+    // SAFETY: the session.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+    let mut global: Handle = std::ptr::null_mut();
+    // SAFETY: the session and an out pointer.
+    ok(unsafe { (api.get_current_global_profile)(session.handle, &mut global) }, "NvAPI_DRS_GetCurrentGlobalProfile")?;
+    let mut profile: Handle = std::ptr::null_mut();
+    let mut application = zeroed::<Application>();
+    application.version = crate::reflex::version::<Application>();
+    // SAFETY: the session, a terminated string and out pointers.
+    let found =
+        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+    // A program in no profile gets the global profile's values.
+    let (at, in_profile) = if found == 0 { (profile, true) } else { (global, false) };
+    let read = |id: u32| {
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        // SAFETY: the session, a profile and an out structure.
+        let status = unsafe { (api.get_setting)(session.handle, at, id, &mut *setting) };
+        // Not set anywhere, or not a setting of this driver: none.
+        (status == 0).then(|| (setting.current.dword, if in_profile { setting.location } else { 1 }))
+    };
+    let value = |id: u32| read(id).map_or(0, |(v, _)| v);
+    let (count, count_from) = read(FG_COUNT).unwrap_or((0, 3));
+    Ok(FrameGenerationOverride {
+        enabled: value(FG_OVERRIDE) != 0,
+        mode: value(FG_MODE),
+        count,
+        dynamic_most: value(FG_DYNAMIC_MOST),
+        dynamic_target: value(FG_DYNAMIC_TARGET),
+        count_from,
+    })
+}
+
 /// `LARP_NV_READ=<id>,<id>,...` (hex): the settings' values as the driver
 /// gives them to this program (its profile's, else the global profile's),
 /// with where each value is from; nothing is written. One line per setting.

@@ -76,6 +76,9 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod meet;
+mod snap;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -305,13 +308,310 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+/// The feed's lock as every section but a parallel announcement takes it:
+/// with `LARP_FEED_PARALLEL` the gate first, for writing, so no
+/// announcement's copy is under way inside the section and every one begun
+/// before it is whole ([`written_parallel`]); without the switch the
+/// feed's lock alone, as ever.
+///
+/// With `LARP_FEED_SNAPSHOT` as well, what announcements read with no lock
+/// is taken away for the section's length, after the gate and the lock are
+/// held, and the section begins only when no announcement reads by it any
+/// more ([`snap::Board::close`]); as the section ends, before the lock and
+/// the gate are let go, the feed's facts as they are then are shown
+/// ([`Feed::shown`]).
+struct FeedGuard {
+    feed: std::sync::MutexGuard<'static, Feed>,
+    _gate: Option<std::sync::RwLockWriteGuard<'static, ()>>,
+    /// With `LARP_FEED_SNAPSHOT`: what was shown before this section.
+    closed: Option<Option<Box<snap::Snap>>>,
+}
+
+impl Drop for FeedGuard {
+    fn drop(&mut self) {
+        if let Some(before) = self.closed.take() {
+            // The same facts are shown again as they were; changed ones anew.
+            let again = before.filter(|b| self.feed.shows(b));
+            SHOWN.show(again.or_else(|| self.feed.shown().map(Box::new)));
+        }
+    }
+}
+
+impl std::ops::Deref for FeedGuard {
+    type Target = Feed;
+    fn deref(&self) -> &Feed {
+        &self.feed
+    }
+}
+
+impl std::ops::DerefMut for FeedGuard {
+    fn deref_mut(&mut self) -> &mut Feed {
+        &mut self.feed
+    }
+}
+
+fn feed() -> FeedGuard {
+    let gate = parallel_on().then(|| GATE.write().unwrap_or_else(|e| e.into_inner()));
+    let feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    let closed = snap::on().then(|| {
+        SHOWN_LINE[1].fetch_add(1, Ordering::Relaxed);
+        SHOWN.close()
+    });
+    FeedGuard { feed, _gate: gate, closed }
+}
+
+/// `LARP_FEED_SNAPSHOT=1` (off by default; only with `LARP_FEED_PARALLEL=1`):
+/// what an announcement reads of the feed, shown for reading with no lock
+/// ([`snap`], [`written_shown`]), and each announcing thread's counts.
+static SHOWN: snap::Board<TALLIES> = snap::Board::new();
+
+/// An announcing thread's counts with `LARP_FEED_SNAPSHOT`: [`COUNTS`] up
+/// to the refused ranges and their bytes, then the ranges written straight
+/// into the card buffer and their bytes (`crate::host::fed_written_direct`),
+/// then its announcements that read the shown value and those that found
+/// nothing shown and went the gate's way ([`shown_line`]).
+const TALLIES: usize = 2 * EVENTS + 6;
+const TALLY_DIRECT: usize = 2 * EVENTS + 2;
+const TALLY_READ: usize = 2 * EVENTS + 4;
+const TALLY_MISSED: usize = 2 * EVENTS + 5;
+
+/// For [`shown_line`]: the frame of the last line, the sections of the
+/// feed's lock since (each takes the shown value away while it runs), and
+/// the announcements since of threads with no slot.
+static SHOWN_LINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Behind the frame line with `LARP_FEED_SNAPSHOT`, every 600 frames: how
+/// the announcements read the feed's facts.
+fn shown_line() {
+    let frame = crate::frame::current();
+    let last = SHOWN_LINE[0].load(Ordering::Relaxed);
+    let frames = frame.saturating_sub(last);
+    if frames < 600 || SHOWN_LINE[0].compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let per = |v: u64| v as f64 / frames as f64;
+    tracing::info!(
+        "the fed graphics heap's shown facts (LARP_FEED_SNAPSHOT=1), per frame over the last {frames} frames: {:.1} \
+         announcements read them with no lock, {:.2} found nothing shown and went the gate's way, {:.2} came from threads \
+         with no slot (the gate's way too); {:.2} sections of the feed's lock took them away",
+        per(SHOWN.taken(TALLY_READ)),
+        per(SHOWN.taken(TALLY_MISSED)),
+        per(SHOWN_LINE[2].swap(0, Ordering::Relaxed)),
+        per(SHOWN_LINE[1].swap(0, Ordering::Relaxed)),
+    );
+}
+
+impl Feed {
+    /// What an announcement may read with no lock, as the feed is now:
+    /// nothing unless the heap is made and fed directly (and, with the
+    /// check, no model is kept), as [`written_parallel`] asks.
+    fn shown(&self) -> Option<snap::Snap> {
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return None;
+        }
+        let (Some(heap), Some(direct)) = (&self.heap, &self.direct) else { return None };
+        Some(snap::Snap {
+            start: heap.start,
+            end: heap.end,
+            direct: direct.at as usize,
+            bytes: direct.bytes,
+            cards_own: self.cards_own.clone(),
+        })
+    }
+
+    /// Whether `shown` is what [`Feed::shown`] would make now.
+    fn shows(&self, shown: &snap::Snap) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return false;
+        }
+        let (Some(heap), Some(direct)) = (&self.heap, &self.direct) else { return false };
+        (heap.start, heap.end, direct.at as usize, direct.bytes) == (shown.start, shown.end, shown.direct, shown.bytes)
+            && self.cards_own == shown.cards_own
+    }
+}
+
+/// `LARP_FEED_PARALLEL=1` (off by default; the CPU wall study, 12-15): with
+/// the heap fed directly ([`direct_wanted`]), announcements copy their bytes
+/// into the mapped card buffer side by side instead of one at a time under
+/// the feed's lock. Measured before it (run w3, night street, every draw
+/// dropped, 20.75 ms a frame): the title's job threads and recording
+/// threads stood 55 thread-ms a frame waiting for the feed's lock inside
+/// their write-backs and draw-packet builds, and the jobs the recording
+/// threads' gate waits for ran one at a time from 6 to 13 ms of the frame.
+///
+/// What the one lock gave is kept by two others. The gate ([`GATE`]): an
+/// announcement holds it for reading from before it reads the feed's state
+/// (the heap, the mapping, the card's own ranges) until its bytes are in the
+/// card buffer; every other section of the feed's lock holds it for
+/// writing ([`feed`]), so a submission, a flip's change of the card's own
+/// ranges and the first fill still find every announcement begun before
+/// them whole and none under way. The stripes ([`STRIPES`]): the bytes of
+/// one 64 KiB stripe of the heap are copied under that stripe's lock, each
+/// read from title memory inside it, so of two announcements of the same
+/// bytes the later copy holds the later bytes, as under the one lock.
+fn parallel_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FEED_PARALLEL").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "the fed graphics heap: announcements copy side by side when it is fed directly (LARP_FEED_PARALLEL=1; \
+                 off by default: one at a time under the feed's lock)"
+            );
+            meet::init();
+            snap::init();
+        }
+        on
+    })
+}
+
+/// See [`parallel_on`].
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A stripe of the heap, in bytes (a power of two), and the stripes' locks:
+/// more than the largest heap's stripes (174 MB: 2,656), so no two stripes
+/// of it share one.
+const STRIPE: usize = 1 << 16;
+const STRIPE_LOCKS: usize = 4096;
+static STRIPES: [Mutex<()>; STRIPE_LOCKS] = [const { Mutex::new(()) }; STRIPE_LOCKS];
+
+/// [`written`] with `LARP_FEED_PARALLEL` for the heap fed directly: the
+/// announcement's bytes `[at, end)` into the mapped card buffer, stripe by
+/// stripe, with the feed's lock held only to read its state. False, with
+/// nothing done, where the heap is not fed directly (or not yet made, or
+/// the check keeps its model): the caller goes on under the lock.
+fn written_parallel(at: usize, end: usize, event: Event) -> bool {
+    let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+    let (start, from, to, pieces, direct, bytes) = {
+        let feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        if feed.model.is_some() {
+            return false;
+        }
+        let (Some(heap), Some(Direct { at: direct, bytes })) = (&feed.heap, &feed.direct) else { return false };
+        let (from, to) = (at.max(heap.start), end.min(heap.end));
+        if from >= to {
+            return true;
+        }
+        (heap.start, from, to, outside(from, to, &feed.cards_own), *direct as usize, *bytes)
+    };
+    copy_side_by_side(start, from, to, pieces, direct, bytes, event, None);
+    true
+}
+
+/// [`written`] with `LARP_FEED_SNAPSHOT` as well: as [`written_parallel`],
+/// by the feed's facts as they are shown, with no lock but the stripes'
+/// and no word written that another announcing thread writes. The shown
+/// value is held until the bytes are in the card buffer, as the gate is.
+/// False, with nothing done, where nothing is shown (a section of the
+/// feed's lock runs, or the heap is not fed directly) or this thread has
+/// no slot: the caller goes the gate's way.
+fn written_shown(at: usize, end: usize, event: Event) -> bool {
+    let Some(slot) = snap::slot(&SHOWN) else {
+        SHOWN_LINE[2].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let Some(shown) = SHOWN.enter(slot) else {
+        SHOWN.tally(slot, TALLY_MISSED, 1);
+        return false;
+    };
+    SHOWN.tally(slot, TALLY_READ, 1);
+    let (from, to) = (at.max(shown.start), end.min(shown.end));
+    if from < to {
+        let pieces = outside(from, to, &shown.cards_own);
+        copy_side_by_side(shown.start, from, to, pieces, shown.direct, shown.bytes, event, Some(slot));
+    }
+    true
+}
+
+/// The pieces `pieces` of the announcement `[from, to)` (what of it the
+/// card does not own) into the card buffer mapped at `direct` (`bytes`
+/// long, from the heap's title start `start`), stripe by stripe, and
+/// counted: in the feed's counts, or with `slot` in that thread's tally
+/// ([`SHOWN`]). Its caller keeps the feed's sections out meanwhile (the
+/// gate held for reading, or the shown value held).
+#[allow(clippy::too_many_arguments)]
+fn copy_side_by_side(
+    start: usize,
+    from: usize,
+    to: usize,
+    pieces: Vec<(usize, usize)>,
+    direct: usize,
+    bytes: u64,
+    event: Event,
+    slot: Option<usize>,
+) {
+    let add = |at: usize, n: u64| match slot {
+        Some(slot) => SHOWN.tally(slot, at, n),
+        None => count(at, n),
+    };
+    // `LARP_FEED_MEET=1`: the announcements that meet are counted ([`meet`]).
+    let meeting = meet::on();
+    let mut kept = 0;
+    for (a, b) in pieces {
+        let (offset, len) = (a - start, b - a);
+        if (offset + len) as u64 > bytes {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the fed graphics heap: a range {offset:#x}+{len:#x} past its mapped card buffer of {bytes:#x} bytes was \
+                     not written (said once)"
+                )
+            });
+        } else {
+            if meeting {
+                meet::announced(start, a, b, event);
+            }
+            let mut done = a;
+            while done < b {
+                let stripe = (done - start) / STRIPE;
+                let upto = b.min(start + (stripe + 1) * STRIPE);
+                let slot = stripe % STRIPES.len();
+                let _stripe = if meeting {
+                    meet::lock(&STRIPES[slot], slot, offset, offset + len)
+                } else {
+                    STRIPES[slot].lock().unwrap_or_else(|e| e.into_inner())
+                };
+                // (Dropped before the stripe's lock is let go.)
+                let _held = meeting.then(|| meet::Held::copying(slot, offset, offset + len));
+                // `[done, upto)` lies in the mapped buffer (checked above),
+                // which the feed holds for the run; written under its
+                // stripe's lock, and never read.
+                take(done, (direct + (done - start)) as *mut u8, upto - done);
+                done = upto;
+            }
+            match slot {
+                Some(slot) => {
+                    SHOWN.tally(slot, TALLY_DIRECT, 1);
+                    SHOWN.tally(slot, TALLY_DIRECT + 1, len as u64);
+                }
+                None => crate::host::fed_written_direct(len as u64),
+            }
+        }
+        kept += len;
+        add(2 * event as usize, 1);
+        add(2 * event as usize + 1, len as u64);
+    }
+    if kept < to - from {
+        add(REFUSED, 1);
+        add(REFUSED + 1, (to - from - kept) as u64);
+    }
 }
 
 /// With `crate::staging::trim_on`, once a second: the fed heap's idle spare upload arenas
 /// go back (not waited for: skipped while the feed's lock is held), freed after it.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    // With `LARP_FEED_PARALLEL` the gate as well, for writing, as [`feed`] takes it.
+    let _gate = if parallel_on() {
+        match GATE.try_write() {
+            Ok(gate) => Some(gate),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
@@ -596,6 +896,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    if parallel_on()
+        && !crate::perfprobe::feedserial()
+        && ((snap::on() && written_shown(address, end, event)) || written_parallel(address, end, event))
+    {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -1582,7 +1888,17 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    // With `LARP_FEED_SNAPSHOT`: what the announcing threads counted for
+    // themselves ([`TALLIES`]).
+    if snap::on() {
+        for (at, c) in c.iter_mut().enumerate().take(TALLY_DIRECT) {
+            *c += SHOWN.taken(at);
+        }
+        crate::host::fed_written_direct_sum(SHOWN.taken(TALLY_DIRECT), SHOWN.taken(TALLY_DIRECT + 1));
+        shown_line();
+    }
+    meet::line();
     if !made() {
         return;
     }
@@ -1705,6 +2021,12 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// At the end of a run (`crate::pipeline::save_pipeline_cache`): with
+/// `LARP_FEED_MEET=1`, the count's last line.
+pub(crate) fn end() {
+    meet::end();
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -1748,6 +2070,66 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outside_leaves_the_skipped_ranges_out() {
+        let skip = [(10, 20), (30, 40)];
+        assert_eq!(outside(0, 50, &skip), [(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(outside(12, 18, &skip), []);
+        assert_eq!(outside(15, 35, &skip), [(20, 30)]);
+        assert_eq!(outside(40, 45, &skip), [(40, 45)]);
+        assert_eq!(outside(0, 5, &[]), [(0, 5)]);
+    }
+
+    /// Announcements copied side by side from many threads, over ranges
+    /// that overlap and span stripes, counted both ways (the feed's counts,
+    /// a thread's tally): every byte outside the card's own ranges ends as
+    /// title memory has it, and the card's own bytes are never written.
+    #[test]
+    fn side_by_side_copies_land_whole_and_leave_the_cards_own() {
+        const BYTES: usize = 5 * STRIPE + 1234;
+        const THREADS: usize = 8;
+        let title: Vec<u8> = (0..BYTES).map(|i| 1 + (i % 251) as u8).collect();
+        let mut card = vec![0u8; BYTES];
+        let (start, direct) = (title.as_ptr() as usize, card.as_mut_ptr() as usize);
+        let own = [(start + STRIPE - 100, start + STRIPE + 300), (start + 3 * STRIPE, start + 3 * STRIPE + 5)];
+        let announce = |from: usize, to: usize, slot: Option<usize>| {
+            let (from, to) = (start + from, start + to);
+            copy_side_by_side(start, from, to, outside(from, to, &own), direct, BYTES as u64, Event::Layer, slot);
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let announce = &announce;
+                scope.spawn(move || {
+                    let slot = if thread % 2 == 0 { SHOWN.claim() } else { None };
+                    let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ thread as u64;
+                    let mut next = |below: usize| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) as usize % below
+                    };
+                    for _ in 0..300 {
+                        let from = next(BYTES);
+                        let most = if next(8) == 0 { BYTES } else { 4096 };
+                        let to = (from + 1 + next(most)).min(BYTES);
+                        announce(from, to, slot);
+                    }
+                    // Its own eighth, so every byte is announced at least once.
+                    announce(thread * BYTES / THREADS, (thread + 1) * BYTES / THREADS, slot);
+                });
+            }
+        });
+        // A range past the mapped bytes is not written.
+        copy_side_by_side(start, start, start + 64, vec![(start, start + 64)], direct, 63, Event::Layer, None);
+        for (at, (&went, &is)) in card.iter().zip(&title).enumerate() {
+            let owned = own.iter().any(|&(a, b)| (a..b).contains(&(start + at)));
+            assert_eq!(went, if owned { 0 } else { is }, "byte {at:#x} (the card's own: {owned})");
         }
     }
 }

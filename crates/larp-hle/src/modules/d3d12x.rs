@@ -52,6 +52,12 @@ pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
+/// `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands;
+/// `title` the BLAKE3 of the exe (hex) mapped at `base`.
+pub fn chunks_install(base: usize, title: &str) {
+    larp_gpu::pipeline::chunks_install(base, title);
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

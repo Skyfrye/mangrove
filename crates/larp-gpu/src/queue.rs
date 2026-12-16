@@ -699,6 +699,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // (`LARP_HEAP_PASS_HELPER`: no submission begins before a heap pass
+    // handed over has recorded its refreshes; off, one load)
+    crate::heappasshelp::wait_all();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

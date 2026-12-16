@@ -783,7 +783,14 @@ fn backbuffer_budget_target(
 fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let console = larp_hle::console::current();
-    let Some(size) = backbuffer_budget_target(console, sites, w, h) else {
+    // Ultrawide: the picture's two buffers and the UI plane's at its own size (the title's
+    // 2 MiB check of the block is patched out with it).
+    let wide = crate::ultrawide::target().filter(|t| t.output == (w, h));
+    let wanted = match wide {
+        Some(t) => larp_ultrawide::backbuffer_bytes(t.output, t.ui),
+        None => backbuffer_budget_target(console, sites, w, h),
+    };
+    let Some(size) = wanted else {
         if let Some(stock) = backbuffer_budget_for(w, h) {
             tracing::info!(
                 "hook: back-buffer block kept at stock {stock:#x} bytes for a {w}x{h} output ({})",
@@ -815,7 +822,11 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    let ui = if (w, h) == (3840, 2160) { "UI plane off" } else { "the UI plane at 4K" };
+    let ui = match wide {
+        Some(t) => format!("ultrawide, the UI plane at {}x{}", t.ui.0, t.ui.1),
+        None if (w, h) == (3840, 2160) => "UI plane off".to_owned(),
+        None => "the UI plane at 4K".to_owned(),
+    };
     tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output ({ui}), {patched} of {needed} budgets patched");
 }
 
@@ -3683,6 +3694,9 @@ pub fn settings(blake3_hex: &str, base: usize) {
     }
     larp_hle::settings::hooked(m, live);
     lod_scale(blake3_hex, base, live);
+    // The reflections' guards (`larp_hle::rtguard`): their offsets are for this table's image.
+    // SAFETY: the image the table is for, mapped at `base`, before the title runs.
+    unsafe { larp_hle::rtguard::install(base, live) };
 }
 
 /// Where the title keeps its world LOD scale (`larp_game::hooks::LodScale`), for the hold of

@@ -42,9 +42,11 @@ pub mod bench;
 pub mod light;
 mod registry;
 pub mod rainrange;
+pub mod rtguard;
 pub mod refresh;
 pub mod runtime;
 pub mod settings;
+pub mod speedo;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

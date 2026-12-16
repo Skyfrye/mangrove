@@ -393,6 +393,16 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// `LARP_MESHVS=1` (all four stay as made with the switch off). Set by a mesh call that
+    /// can be drawn in vertex form (a direct one, an indirect one of one record without a
+    /// count buffer) before it prepares, and taken by [`State::prepare_for`].
+    meshvs_convertible: bool,
+    /// The form the mesh call being prepared takes ([`State::meshvs_form`]): the address of
+    /// its variant's `VertexDraw` (0: the mesh form), and the form for the counts.
+    meshvs_draw: usize,
+    meshvs_taken: Option<(crate::meshvs::Form, bool)>,
+    /// Whether the host list's topology and vertex buffer 0 are the vertex form's.
+    meshvs_input: crate::meshvs::Input,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -1153,6 +1163,21 @@ fn table_lazy() -> bool {
         // Off by default since 12-10: with DLSS frame generation the user saw blinking textures and shadows and
         // a black bar for a second (fg60); off (fglazy0) cleared them, 26.9 ms against 27.0 ms. =1 turns it on.
         let on = std::env::var("LARP_TABLE_LAZY").map_or(false, |v| v.trim() == "1");
+        // `LARP_TABLE_LAZY_NOFG=1`: on too where no frame can be generated in this run. Unset: nothing is asked.
+        // (`=2`: the same, and frame generation that is off at the start stays off for the run.)
+        let nofg = std::env::var("LARP_TABLE_LAZY_NOFG").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=2).contains(n));
+        let (on, said) = lazy_by(on, nofg.is_some(), || crate::dlssfg::settle_for_run(nofg == Some(2)));
+        match said {
+            Some(Ok(())) => tracing::info!(
+                "LARP_TABLE_LAZY_NOFG: no frame generation in this run (neither generator is there or both are given up), so table lists are \
+                 built lazily (as LARP_TABLE_LAZY=1)"
+            ),
+            Some(Err(name)) => tracing::info!(
+                "LARP_TABLE_LAZY_NOFG: left off, frame generation by {name} can run in this run (on now or turned on \
+                 in the menu later): table lists are built whole"
+            ),
+            None => {}
+        }
         if on {
             tracing::info!(
                 "LARP_TABLE_LAZY=1: a table list's build leaves the entries its stage does not read for their first read \
@@ -1161,6 +1186,89 @@ fn table_lazy() -> bool {
         }
         on
     })
+}
+
+/// Whether table lists are built lazily, and what `LARP_TABLE_LAZY_NOFG`
+/// has to say: `lazy` is `LARP_TABLE_LAZY=1`, `nofg` is
+/// `LARP_TABLE_LAZY_NOFG=1`, and `fg` says which generator could generate
+/// frames in this run (asked only where `nofg` decides: not with the switch
+/// unset, nor where `LARP_TABLE_LAZY=1` has it on already). The lazy build
+/// was switched off for a fault seen only with frame generation (9f1d4fa).
+fn lazy_by(
+    lazy: bool,
+    nofg: bool,
+    fg: impl FnOnce() -> Option<crate::dlssfg::Generator>,
+) -> (bool, Option<Result<(), &'static str>>) {
+    if lazy || !nofg {
+        return (lazy, None);
+    }
+    match fg() {
+        None => (true, Some(Ok(()))),
+        Some(generator) => (false, Some(Err(generator.name()))),
+    }
+}
+
+/// Whether a build leaves an entry for its first read ([`UNBUILT`]): never
+/// one the build's stage reads, nor one kept from the list before, and none
+/// unless lists are built lazily.
+fn left_unread(lazy: bool, kept: bool, read: bool) -> bool {
+    lazy && !kept && !read
+}
+
+#[cfg(test)]
+mod lazy_by_tests {
+    use super::{lazy_by, left_unread};
+    use crate::dlssfg::Generator;
+
+    fn never() -> Option<Generator> {
+        panic!("frame generation is not asked about")
+    }
+
+    /// Without the new switch nothing changes, and nothing is asked (asking
+    /// settles the generators for the run).
+    #[test]
+    fn unset_it_is_larp_table_lazy_alone() {
+        assert_eq!(lazy_by(false, false, never), (false, None));
+        assert_eq!(lazy_by(true, false, never), (true, None));
+        // LARP_TABLE_LAZY=1 keeps its meaning with the new switch beside it.
+        assert_eq!(lazy_by(true, true, never), (true, None));
+    }
+
+    #[test]
+    fn set_it_is_on_only_where_no_frame_can_be_generated() {
+        assert_eq!(lazy_by(false, true, || None), (true, Some(Ok(()))));
+        assert_eq!(lazy_by(false, true, || Some(Generator::Dlss)), (false, Some(Err("DLSS"))));
+        assert_eq!(lazy_by(false, true, || Some(Generator::Fsr)), (false, Some(Err("FSR"))));
+    }
+
+    /// The gate over the generators' state: on only with neither there.
+    #[test]
+    fn the_gate_follows_the_generators_state() {
+        use crate::dlssfg::could_generate;
+        for dlss in [None, Some(false), Some(true)] {
+            for fsr in [None, Some(false), Some(true)] {
+                for gave_up in [[false, false], [true, false], [false, true], [true, true]] {
+                    let can = [dlss, fsr].iter().zip(gave_up).any(|(o, g)| !g && *o != Some(false));
+                    let (on, _) = lazy_by(false, true, || could_generate([dlss, fsr], gave_up));
+                    assert_eq!(on, !can, "{dlss:?} {fsr:?} {gave_up:?}");
+                }
+            }
+        }
+    }
+
+    /// An entry the stage reads is built by the build, lazy or not: its
+    /// word is the same either way. Lazy off leaves nothing.
+    #[test]
+    fn an_entry_the_stage_reads_is_never_left() {
+        for lazy in [false, true] {
+            for kept in [false, true] {
+                assert!(!left_unread(lazy, kept, true));
+                assert!(!left_unread(false, kept, lazy));
+            }
+        }
+        assert!(left_unread(true, false, false));
+        assert!(!left_unread(true, true, false));
+    }
 }
 
 /// `LARP_TABLE_LAZY_BYTES` (on unless `0`, with [`table_lazy`]; on by default
@@ -2913,6 +3021,30 @@ impl HeapPassGate {
     }
 }
 
+/// What a heap pass handed to the helper works on (`LARP_HEAP_PASS_HELPER`,
+/// `crate::heappasshelp`): the list it asks its refreshes of, the title's
+/// heap and its host heap.
+struct HandedPass(*const HostList, *const crate::descriptor::Heap, *const crate::descriptor::host::HostHeap);
+
+// SAFETY: the three are shared between threads already (a list's deferred
+// work is behind its lock, the heap and its host heap are what the passes
+// ahead read from their own thread); who hands them over keeps them alive
+// ([`HandedPass::run`]).
+unsafe impl Send for HandedPass {}
+
+impl HandedPass {
+    /// Runs the pass.
+    ///
+    /// # Safety
+    /// The list, the heap and the host heap are alive and where they were
+    /// until this returns.
+    unsafe fn run(self, gpu: u64, frame: u64, pass: Option<HeapPassRun<'static>>) {
+        // SAFETY: the caller's.
+        let (list, heap, host) = unsafe { (&*self.0, &*self.1, &*self.2) };
+        State::heap_pass_run(list, heap, host, gpu, frame, pass);
+    }
+}
+
 /// A heap pass under way ([`HeapPassGate::begin`]): its frame is published
 /// done when this is dropped.
 struct HeapPassRun<'a> {
@@ -3075,6 +3207,144 @@ mod heap_pass_gate_tests {
         assert!(!pass31.overtaken());
         pass31.finish();
         assert_eq!(gate.completed.load(Ordering::Acquire), 32);
+    }
+
+    fn nothing() {}
+
+    /// `LARP_HEAP_PASS_HELPER`: over 20 frames of eight lists that come at
+    /// once, the pass runs once a frame, on the helper or (helper busy) on
+    /// the winner's thread; the winner's list does not close, and no
+    /// submission begins, before the pass recorded its refreshes.
+    #[test]
+    fn helper_one_pass_a_frame_recorded_before_the_close_and_the_submission() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        static GATE: HeapPassGate = HeapPassGate::new();
+        let helper = crate::heappasshelp::Helper::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(AtomicU64::new(0));
+        let winners = AtomicUsize::new(0);
+        for frame in 0..20u64 {
+            let start = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for i in 0..THREADS {
+                    let (helper, ran, recorded, start, winners) = (&helper, &ran, &recorded, &start, &winners);
+                    s.spawn(move || {
+                        let list = frame as usize * THREADS + i + 1;
+                        start.wait();
+                        if let Some(pass) = GATE.begin(frame, true) {
+                            winners.fetch_add(1, Ordering::Relaxed);
+                            let (ran, recorded) = (ran.clone(), recorded.clone());
+                            let job = move || {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                ran.fetch_add(1, Ordering::Relaxed);
+                                recorded.fetch_max(frame + 1, Ordering::AcqRel);
+                                pass.finish();
+                            };
+                            if let Err(job) = helper.hand(list, job, nothing) {
+                                job();
+                            }
+                        }
+                        // The list's close.
+                        helper.wait_list(list);
+                    });
+                }
+            });
+            // The frame's submission.
+            helper.wait_all();
+            assert_eq!(recorded.load(Ordering::Acquire), frame + 1, "a submission went before the pass recorded");
+            assert_eq!(GATE.completed.load(Ordering::Acquire), frame + 1);
+            assert_eq!(GATE.done.load(Ordering::Acquire), frame + 1);
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 20);
+        assert_eq!(ran.load(Ordering::Relaxed), 20, "a frame's pass ran twice or not at all");
+    }
+
+    /// `LARP_HEAP_PASS_HELPER`: a slow pass on the helper (100 ms and more)
+    /// holds neither the thread that handed it over nor the frame's other
+    /// lists: it ends only once they are all through (were one held, the
+    /// test would never end). The winner's list waits at its close.
+    #[test]
+    fn helper_a_slow_pass_holds_no_recording_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        static GATE: HeapPassGate = HeapPassGate::new();
+        let helper = crate::heappasshelp::Helper::new();
+        let release = Arc::new(AtomicBool::new(false));
+        let r = release.clone();
+        let pass = GATE.begin(3, true).expect("the frame's first list has the pass");
+        let handed = helper.hand(
+            1,
+            move || {
+                while !r.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                pass.finish();
+            },
+            nothing,
+        );
+        assert!(handed.is_ok());
+        std::thread::scope(|s| {
+            for list in 2..9usize {
+                let helper = &helper;
+                s.spawn(move || {
+                    assert!(GATE.begin(3, true).is_none());
+                    // (its own close: no pass of its own to wait for)
+                    helper.wait_list(list);
+                });
+            }
+        });
+        // The winner and the seven others went on; the pass has not ended.
+        assert_eq!(GATE.completed.load(Ordering::Acquire), 0);
+        assert_eq!(GATE.done.load(Ordering::Acquire), 0);
+        let released = Instant::now();
+        release.store(true, Ordering::Release);
+        helper.wait_list(1);
+        assert!(released.elapsed() >= Duration::from_millis(100), "the list closed before its pass ended");
+        assert_eq!(GATE.completed.load(Ordering::Acquire), 4);
+        assert_eq!(GATE.done.load(Ordering::Acquire), 4);
+    }
+
+    /// `LARP_HEAP_PASS_HELPER`: the overtaken rule goes with the pass. An
+    /// older frame's pass that reaches the helper after a newer frame's
+    /// pass recorded its refreshes does not run, and its gate is still
+    /// published.
+    #[test]
+    fn helper_an_overtaken_pass_does_not_run() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        static GATE: HeapPassGate = HeapPassGate::new();
+        let helper = crate::heappasshelp::Helper::new();
+        let pass10 = GATE.begin(10, true).expect("runs");
+        let pass11 = GATE.begin(11, true).expect("runs");
+        pass11.finish();
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let c = counts.clone();
+        let handed = helper.hand(
+            1,
+            move || {
+                // (as `State::heap_pass_run` asks before its work)
+                if pass10.overtaken() {
+                    c[1].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                c[0].fetch_add(1, Ordering::Relaxed);
+                pass10.finish();
+            },
+            nothing,
+        );
+        assert!(handed.is_ok());
+        helper.wait_list(1);
+        assert_eq!(counts[0].load(Ordering::Relaxed), 0, "an overtaken pass ran");
+        assert_eq!(counts[1].load(Ordering::Relaxed), 1);
+        assert_eq!(GATE.completed.load(Ordering::Acquire), 12);
+        assert_eq!(GATE.done.load(Ordering::Acquire), 12);
     }
 }
 
@@ -3614,6 +3884,14 @@ fn heap_refresh(
     // (they only hold their copy: nothing is pushed for them that the
     // others' order could change).
     let mut later: Vec<&HeapSpan> = Vec::new();
+    // On the helper (`LARP_HEAP_PASS_HELPER`) the list's own thread records
+    // meanwhile and takes the same lock at every ask: the copies' lines are
+    // read before the lock is taken, not under it. Nothing is decided here.
+    if crate::heappasshelp::on_helper() && bundle.is_none() {
+        for (shadow, _, _) in spans {
+            std::hint::black_box(shadow.unwatched());
+        }
+    }
     list.refresh_batch(|batch| {
         batch.reserve(spans.len());
         // Bulk (`LARP_HEAP_BULK_REFRESH`): one step for the copies that push
@@ -4163,6 +4441,10 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            meshvs_convertible,
+            meshvs_draw,
+            meshvs_taken,
+            meshvs_input,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -4224,6 +4506,10 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *meshvs_convertible = false;
+        *meshvs_draw = 0;
+        *meshvs_taken = None;
+        meshvs_input.forget();
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -4303,6 +4589,8 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        // (`LARP_MESHVS=1`: the list's topology is the title's from here, not a vertex form's)
+        self.meshvs_input.forget();
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -4395,6 +4683,12 @@ impl State {
         }
         let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
+    }
+
+    /// Whether quad sample mask `mask` leaves a draw with `p` as the
+    /// pipeline's own sample mask has it (no variant, nothing left out).
+    pub(crate) fn quad_whole(mask: u64, p: &HostPipeline) -> bool {
+        matches!(Self::quad_class_of(mask, p), Quad::Whole)
     }
 
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
@@ -4875,6 +5169,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.meshvs_input.forget();
         // Nothing of what the list had is known (`crate::samestate`): each
         // set below is passed, and what the list has from here.
         self.fixed.forget();
@@ -5063,6 +5358,36 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// The limit-study probe's bits (`crate::perfprobe`) for a host draw or dispatch call of the
+    /// bound pipeline that is about to be made, counted under the census.
+    #[inline]
+    fn probe_call(&self, kind: u8, work: u64) -> u8 {
+        if crate::perfprobe::census() {
+            crate::pipeline::census(self.pipeline as This, kind, work);
+        }
+        if crate::perfprobe::active() { crate::pipeline::probe(self.pipeline as This, kind) } else { 0 }
+    }
+
+    /// Makes a host draw call as the probe's `bits` say: not at all (`idle`), under an empty
+    /// scissor rectangle (`cut`), twice (`twice`). With no bits: the call.
+    #[inline]
+    fn probed(&self, list: &HostList, bits: u8, call: impl Fn()) {
+        use crate::perfprobe::{CUT, IDLE, TWICE};
+        if bits & IDLE != 0 {
+            return;
+        }
+        if bits & CUT != 0 {
+            scissors(list, &[RECT::default()]);
+        }
+        call();
+        if bits & TWICE != 0 {
+            call();
+        }
+        if bits & CUT != 0 {
+            scissors(list, &self.scissors);
+        }
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -5072,6 +5397,11 @@ impl State {
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         if probe_no_draws() || crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        if crate::perfprobe::active()
+            && crate::pipeline::probe(self.pipeline as This, u8::from(mesh)) & crate::perfprobe::DROP != 0
+        {
             return false;
         }
         let Some(p) = ({ let _s = crate::submitzones::slow("prepare: host_pipeline"); crate::pipeline::host_pipeline(self.pipeline as This) }) else {
@@ -5085,7 +5415,14 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        let own = p;
         let p = { let _s = crate::submitzones::slow("prepare: quad_pipeline"); self.quad_pipeline(p) };
+        // (`LARP_MESHVS=1`: a mesh call's vertex-form variant in place of its mesh pipeline)
+        let p = if mesh && crate::meshvs::on() { self.meshvs_form(own, p) } else { p };
+        // (never true with the switch off: the title's topology back before its draw)
+        if !mesh && self.meshvs_input.give_back() && self.topology_set {
+            self.set_topology(list, self.topology);
+        }
         if !{ let _s = crate::submitzones::slow("prepare: bind"); self.bind(list, p, false) } {
             return false;
         }
@@ -5336,6 +5673,7 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            crate::pipeline::dedup::set_seen(true, self.host_roots[usize::from(compute)], root);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -5354,6 +5692,7 @@ impl State {
         // `bias_bind`.
         let step = crate::pipeline::host::bias_bind(self.host_pipeline == p.pso.as_raw() as usize, self.host_bias, p.bias);
         if step.set_pipeline {
+            crate::pipeline::dedup::set_seen(false, self.host_pipeline, p.pso.as_raw() as usize);
             note_bind(list, p, compute);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
@@ -5945,6 +6284,38 @@ impl State {
             }
             None
         };
+        // `LARP_HEAP_PASS_HELPER=1`: the pass goes to a thread of its own with
+        // its gate, and this list goes on as the frame's other lists do; the
+        // list waits for it at its close, a submission at its start
+        // (`crate::heappasshelp`). With the helper busy (a camera cut's long
+        // pass) the pass runs here, as with the switch off.
+        if crate::heappasshelp::on() {
+            let handed = HandedPass(list, heap, host);
+            // SAFETY: the list is neither closed, emptied nor moved, and no
+            // submission begins, before the pass has ended
+            // (`heappasshelp::wait_list`, `wait_all`); the heap is bound in
+            // an open list, which the title keeps alive until the list has
+            // run.
+            let job = move || unsafe { handed.run(gpu, frame, pass) };
+            if let Err(job) = crate::heappasshelp::hand(std::ptr::from_ref(list) as usize, job) {
+                job();
+            }
+            return Some(gpu);
+        }
+        Self::heap_pass_run(list, heap, host, gpu, frame, pass)
+    }
+
+    /// The frame's heap pass itself ([`State::heap_buffers`], which took its
+    /// gate): on the thread that records `list`, or with
+    /// `LARP_HEAP_PASS_HELPER` on the helper's (`crate::heappasshelp`).
+    fn heap_pass_run(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        gpu: u64,
+        frame: u64,
+        pass: Option<HeapPassRun<'static>>,
+    ) -> Option<u64> {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -6318,6 +6689,12 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if crate::perfprobe::active()
+            && crate::pipeline::probe(self.pipeline as This, crate::perfprobe::COMPUTE) & crate::perfprobe::DROP != 0
+        {
+            list.draw_counts.dropped();
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
@@ -6362,8 +6739,27 @@ impl State {
         if crate::pipeline::is_idle(self.pipeline as This) {
             return;
         }
+        if self.probe_call(crate::perfprobe::COMPUTE, u64::from(x) * u64::from(y) * u64::from(z)) & crate::perfprobe::IDLE != 0 {
+            return;
+        }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        // Direct3D 12 takes 65,535 groups a dimension (`LARP_DISPATCH_CLAMP`: ported from
+        // larp-more-better crates/larp-gpu/src/draw.rs (v0.5.2), GPL-3.0-or-later).
+        // (The look for a group base only for a count over the limit.)
+        let ([x, y, z], clamped) = if groups.iter().any(|n| *n > crate::indirect::PART) {
+            crate::pixguards::clamp_direct_dispatch(groups, group_base(p).is_some())
+        } else {
+            (groups, false)
+        };
+        if clamped {
+            once!(
+                requested = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
+                clamped = format_args!("{x}x{y}x{z}"),
+                pipeline = %p.name,
+                "dispatch: more than 65535 thread groups in a dimension the layer does not split, clamped (said once)"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7230,6 +7626,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        self.meshvs_convertible = true;
         let ran = if self.prepare_for(list, false, true) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7242,7 +7639,20 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            let bits = self.probe_call(crate::perfprobe::MESH, u64::from(x));
+            // (`LARP_MESHVS`, count mode: counted, and on a sampled frame inside a statistics query)
+            let sampled = if crate::meshvs::counting() { self.meshvs_call(list, crate::meshvs::Call::Direct(x)) } else { None };
+            if self.meshvs_draw != 0 {
+                // (`LARP_MESHVS=1`: the bound pipeline is a vertex-form variant; group i is instance i)
+                let vertices = self.meshvs_begin(list).vertices;
+                // SAFETY: an open list with the variant, the triangle list and the group stream set.
+                self.probed(list, bits, || unsafe { crate::meshvs::Fixed::draw(&list.list, vertices, x) });
+            } else {
+                self.probed(list, bits, || unsafe { list.list7.DispatchMesh(x, 1, 1) });
+            }
+            if let Some(open) = sampled {
+                crate::meshvs::end(&list.list, open);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7256,10 +7666,101 @@ impl State {
         };
         self.queried(list, ran);
         if !ran {
+            if crate::meshvs::counting() {
+                self.meshvs_missed();
+            }
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// `LARP_MESHVS`, count mode: a mesh call of the bound pipeline is about to be drawn.
+    /// Counted by its kind and by whether the quad mask variant draws it; on a sampled frame
+    /// a statistics query is begun around it, for the caller to end behind the call.
+    #[cold]
+    fn meshvs_call(&self, list: &HostList, call: crate::meshvs::Call) -> Option<crate::meshvs::Open> {
+        let counts = crate::pipeline::meshvs_counts(self.pipeline as This)?;
+        if let Some((form, quad)) = self.meshvs_taken {
+            // (`LARP_MESHVS=1`: the form was chosen where the pipeline was, `State::meshvs_form`)
+            counts.call(call, quad);
+            counts.form(form, call);
+            return crate::meshvs::begin(&list.list, counts, call, form == crate::meshvs::Form::Vertex);
+        }
+        // (the pipeline just bound is the title pipeline's own, or its quad mask variant)
+        let own = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.pso.as_raw() as usize);
+        counts.call(call, own.is_some_and(|own| own != self.host_pipeline));
+        crate::meshvs::begin(&list.list, counts, call, false)
+    }
+
+    /// `LARP_MESHVS=1`: the host pipeline of the mesh call being prepared. `own` is the
+    /// title pipeline's mesh pipeline and `p` what the call would be drawn with (`own`, or
+    /// its quad mask variant): `p`'s vertex-form variant if the call can be converted, the
+    /// variant is made and the filter passes the program (`crate::meshvs::take`), else `p`.
+    /// What was chosen is kept for the call and for the counts.
+    fn meshvs_form<'p>(&mut self, own: &'p HostPipeline, p: &'p HostPipeline) -> &'p HostPipeline {
+        use crate::pipeline::vertex::State as Made;
+        let this = self.pipeline as This;
+        let quad = !std::ptr::eq(own, p);
+        let convertible = std::mem::take(&mut self.meshvs_convertible);
+        let mut variant = None;
+        let form = crate::meshvs::take(
+            convertible,
+            || match crate::pipeline::vertex_pipeline(this, quad) {
+                Made::Ready(v) => match &v.vertex_form {
+                    Some(draw) => {
+                        variant = Some((v, draw));
+                        crate::meshvs::Variant::Ready(draw.class)
+                    }
+                    None => crate::meshvs::Variant::Refused,
+                },
+                Made::Making => crate::meshvs::Variant::Making,
+                Made::Refused => crate::meshvs::Variant::Refused,
+            },
+            |class| crate::pipeline::meshvs_passes(this, class),
+        );
+        self.meshvs_taken = Some((form, quad));
+        match (form, variant) {
+            (crate::meshvs::Form::Vertex, Some((v, draw))) => {
+                self.meshvs_draw = std::ptr::from_ref(draw) as usize;
+                v
+            }
+            _ => {
+                self.meshvs_draw = 0;
+                p
+            }
+        }
+    }
+
+    /// `LARP_MESHVS=1`, before a call in vertex form is recorded: the triangle list and the
+    /// group stream on the host list unless the call before left them there, and what the
+    /// call needs of the variant [`State::meshvs_form`] chose.
+    fn meshvs_begin<'p>(&mut self, list: &HostList) -> &'p crate::pipeline::host::VertexDraw {
+        // SAFETY: the address of a made variant's own field, set by `meshvs_form` for this
+        // call; a variant made is never let go (`crate::pipeline::vertex`).
+        let draw = unsafe { &*(self.meshvs_draw as *const crate::pipeline::host::VertexDraw) };
+        if self.meshvs_input.take() {
+            // The title's vertex buffers are set again by its next draw that reads them.
+            self.input_vertex = None;
+            if !self.same_state(list, crate::samestate::Set::Topology(4)) {
+                // SAFETY: an open list.
+                unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+            }
+            if let Some(fixed) = crate::meshvs::fixed() {
+                // SAFETY: an open list.
+                unsafe { fixed.bind_groups(&list.list) };
+            }
+        }
+        draw
+    }
+
+    /// `LARP_MESHVS`, count mode: a mesh call of the bound pipeline was not drawn.
+    #[cold]
+    fn meshvs_missed(&self) {
+        let Some(counts) = crate::pipeline::meshvs_counts(self.pipeline as This) else { return };
+        let probe = crate::perfprobe::active()
+            && crate::pipeline::probe(self.pipeline as This, crate::perfprobe::MESH) & crate::perfprobe::DROP != 0;
+        counts.missed(if probe { crate::meshvs::Missed::Probe } else { crate::meshvs::Missed::Other });
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -7819,7 +8320,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let unread = lazy && kept.is_none() && !reads.has(k);
+                let unread = left_unread(lazy, kept.is_some(), reads.has(k));
                 // (`LARP_TABLE_LAZY_BYTES`: an unread entry's bytes are
                 // looked for at its first read.)
                 let bytes = if unread && lazy_bytes {
@@ -8190,7 +8691,11 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            if host.raw_at(view, &buffer, 0, width).is_none() {
+                // Refused: the slot is given back, and the stage's lists are not read through it.
+                self.singles.1.push(view);
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -8437,10 +8942,7 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let index = self.constant_slot(heap_key, host, &buffer, offset, size)?;
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -8556,6 +9058,31 @@ impl State {
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
         }
+    }
+
+    /// A raw view of a table's constants, or (the host refused it) the list's null
+    /// constants: a refused view reads zeros for this entry and does not drop the
+    /// draw. The rest of the table is still usable, unlike a refused view of the
+    /// list itself.
+    ///
+    /// Ported from larpcity/larp 93e415ba (#6858).
+    fn constant_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<u32> {
+        let index = self.single(heap_key, host)?;
+        // (With the room a constant buffer view of them had: each source holds
+        // them on 256 bytes.)
+        if host.raw_at(index, buffer, offset, u64::from(size).next_multiple_of(256)).is_none() {
+            // The unpublished slot goes back first, even if it was the last one.
+            self.singles.1.push(index);
+            return self.null_constants(heap_key, host);
+        }
+        Some(index)
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
@@ -8718,10 +9245,11 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             // SAFETY: an open list with everything set.
-            unsafe {
+            let bits = self.probe_call(crate::perfprobe::DRAW, u64::from(count) * u64::from(instances));
+            self.probed(list, bits, || unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
-            };
+            });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8857,10 +9385,11 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             // SAFETY: an open list with everything set.
-            unsafe {
+            let bits = self.probe_call(crate::perfprobe::DRAW, u64::from(indices) * u64::from(instances));
+            self.probed(list, bits, || unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8912,6 +9441,19 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         if kind != 2 && probe_no_draws() {
             return IndirectOutcome::Skipped("LARP_PROBE_NO_DRAWS");
+        }
+        let probe_kind = match kind {
+            2 => crate::perfprobe::COMPUTE,
+            10 => crate::perfprobe::MESH,
+            _ => crate::perfprobe::DRAW,
+        };
+        if crate::perfprobe::active()
+            && crate::pipeline::probe(self.pipeline as This, probe_kind) & crate::perfprobe::DROP != 0
+        {
+            if kind == 10 && crate::meshvs::counting() {
+                self.meshvs_missed();
+            }
+            return IndirectOutcome::Skipped("the limit-study probe drops it (LARP_PERF_PROBE)");
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -9074,6 +9616,8 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // (`LARP_MESHVS=1`: one record, no count buffer of the title's, not in parts)
+        self.meshvs_convertible = kind == MESH && max == 1 && counter.is_none() && parts.is_none();
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -9081,6 +9625,9 @@ impl State {
             _ => false,
         };
         if !ran {
+            if kind == MESH && crate::meshvs::counting() {
+                self.meshvs_missed();
+            }
             return drop_with("prepare failed".to_owned());
         }
         // Bound, and nothing run (`LARP_IDLE_PIPELINES`): it ran as far as
@@ -9118,9 +9665,22 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         let _s_ei = crate::submitzones::slow("indirect: d3d ExecuteIndirect");
+        let probe_bits = self.probe_call(probe_kind, 0);
+        // (`LARP_MESHVS`, count mode: counted, and on a sampled frame inside a statistics query)
+        let sampled = if kind == MESH && crate::meshvs::counting() {
+            let one = max == 1 && counter.is_none();
+            self.meshvs_call(list, if one { crate::meshvs::Call::IndirectOne } else { crate::meshvs::Call::IndirectMany })
+        } else {
+            None
+        };
+        // (`LARP_MESHVS=1`: the bound pipeline is a vertex-form variant: as many of our draw
+        // records as the title's record names groups, which the card reads where it lies)
+        let vertex_form = (kind == MESH && self.meshvs_draw != 0).then(|| self.meshvs_begin(list));
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+            if let (Some(draw), Some(fixed)) = (vertex_form, vertex_form.and_then(|_| crate::meshvs::fixed())) {
+                self.probed(list, probe_bits, || fixed.execute(&list.list, &draw.records, &bounded, at));
+            } else if let Some(((param, dword), signature)) = &parts {
+                for part in 0..crate::indirect::SPLIT * u32::from(probe_bits & crate::perfprobe::IDLE == 0) {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -9128,16 +9688,21 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                self.probed(list, probe_bits, || {
+                    list.list.ExecuteIndirect(
+                        signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                })
             }
         };
+        if let Some(open) = sampled {
+            crate::meshvs::end(&list.list, open);
+        }
         drop(_s_ei);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

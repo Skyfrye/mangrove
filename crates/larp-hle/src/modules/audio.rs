@@ -404,6 +404,70 @@ struct Taken {
     blocks: usize,
     takes: u32,
     partial_takes: u32,
+    /// Since when the ring stands empty with input left, after a read of the title's
+    /// that took its last block (`late`).
+    empty_at: Option<Instant>,
+}
+
+/// Rings the decoder filled too late, in every build: a ring the title read empty while
+/// its context had input left, and that got its next block later than one block lasts
+/// (2.7 ms at 48 kHz mono). The title asks for no count, so this is the nearest to an
+/// underrun the commands show: its mixer came for a block of that voice and none was
+/// there. One line at info level per span (`LARP_AUDIO_LATE_SECS`, 60 without it), only
+/// when there was one.
+mod late {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+    static SUM_US: AtomicU64 = AtomicU64::new(0);
+    static READS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn read() {
+        READS.fetch_add(1, Relaxed);
+    }
+
+    /// A block written `empty` after the ring ran empty; `block` is what one block lasts.
+    pub(super) fn filled(empty: Duration, block: Duration) {
+        let Some(over) = over(empty, block) else {
+            return;
+        };
+        COUNT.fetch_add(1, Relaxed);
+        SUM_US.fetch_add(over, Relaxed);
+        LONGEST_US.fetch_max(over, Relaxed);
+    }
+
+    /// How many microseconds past one block's length a ring stood empty; `None` when the
+    /// next block came inside it (the mixer's next tick found it).
+    pub(super) fn over(empty: Duration, block: Duration) -> Option<u64> {
+        empty.checked_sub(block).filter(|d| !d.is_zero()).map(|d| d.as_micros() as u64)
+    }
+
+    /// The span between two lines.
+    pub(super) fn span() -> Duration {
+        let secs = std::env::var("LARP_AUDIO_LATE_SECS").ok().and_then(|v| v.parse().ok()).filter(|&s| s > 0);
+        Duration::from_secs(secs.unwrap_or(60))
+    }
+
+    /// Called by the decoder after each pass: the line, when the span is over.
+    pub(super) fn tick(last: &mut Instant, span: Duration) {
+        if last.elapsed() < span {
+            return;
+        }
+        let secs = last.elapsed().as_secs_f32();
+        *last = Instant::now();
+        let [count, longest, sum, reads] = [&COUNT, &LONGEST_US, &SUM_US, &READS].map(|n| n.swap(0, Relaxed));
+        if count == 0 {
+            return;
+        }
+        tracing::info!(
+            "audio decoder late: {count} times in {secs:.0} s a voice's ring stood empty longer than one block lasts \
+             (input left); the longest {:.1} ms past the block, {:.1} ms on average; the title's reads in the span: {reads}",
+            longest as f32 / 1000.0,
+            sum as f32 / 1000.0 / count as f32,
+        );
+    }
 }
 
 /// A context's state on our side, under its two locks (the text above).
@@ -622,6 +686,17 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        late::read();
+        // Empty (writable, the write block at the read block) with input left, after the
+        // title has had a block of this voice: the decoder owes the next one.
+        if taken.blocks > 0
+            && taken.empty_at.is_none()
+            && context.field(1, 31, 1) == 1
+            && context.field(0, 27, 5) == read
+            && context.field(2, 31, 1) == 0
+        {
+            taken.empty_at = Some(Instant::now());
+        }
         #[cfg(feature = "diagnostics")]
         {
             count::READS.fetch_add(1, Ordering::Relaxed);
@@ -743,7 +818,12 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     }
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
-    let _ring = lock(ring);
+    let mut ring = lock(ring);
+    if let Some(at) = ring.empty_at.take() {
+        let rate = [24_000u64, 32_000, 44_100, 48_000][context.field(1, 27, 2) as usize];
+        let block = std::time::Duration::from_micros((SAMPLES_PER_BLOCK / context.channels()) as u64 * 1_000_000 / rate);
+        late::filled(at.elapsed(), block);
+    }
     context.set_field(0, 27, 5, write);
     if write == context.field(9, 0, 5) {
         // Full: nothing more until the title advances its read block.
@@ -863,7 +943,22 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
-                    if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
+                    // `LARP_AUDIO_DECODER_PRIORITY=2` (or 15, time critical): the decoder at the
+                    // step of the title's recording threads, or over them; unset: one step
+                    // over normal as before. On few processors the recorders keep it off a
+                    // core longer than a block lasts (the `late` line).
+                    let asked = std::env::var("LARP_AUDIO_DECODER_PRIORITY")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        .filter(|n| [2, 15].contains(n));
+                    if let Some(step) = asked {
+                        // SAFETY: plain current-thread scheduling hint.
+                        let set = unsafe {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            SetThreadPriority(GetCurrentThread(), step) != 0
+                        };
+                        tracing::info!(set, "audio: decoder thread priority (LARP_AUDIO_DECODER_PRIORITY={step})");
+                    } else if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
                         // SAFETY: plain current-thread scheduling hint; keep XMA audio
                         // decoding responsive above normal priority (#2733 pair).
                         unsafe {
@@ -879,8 +974,10 @@ fn wake_decoder() {
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();
+                    let (mut said, span) = (Instant::now(), late::span());
                     loop {
                         let _active = xma().pump(&mut busy);
+                        late::tick(&mut said, span);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1153,6 +1250,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod heap_range_tests {
+    #[test]
+    fn a_ring_is_late_only_past_one_block() {
+        use std::time::Duration as D;
+        // 128 samples at 48 kHz mono: 2666 us.
+        let block = D::from_micros(2666);
+        assert_eq!(super::late::over(D::from_micros(900), block), None);
+        assert_eq!(super::late::over(block, block), None);
+        assert_eq!(super::late::over(D::from_micros(20_666), block), Some(18_000));
+    }
+
     use super::heap_range_fits;
 
     #[test]

@@ -2,7 +2,8 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and a place in the middle of the top
 //! (the pipelines' progress was shown there), each shown and hidden on its
-//! own.
+//! own; and the speedometer ([`gauge`], [`show_gauge`]) in the lower right
+//! corner, see-through, which is blended over the frame, not copied.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer. Also the loading screen's progress
 //! ([`indicator`], drawn by `crate::loading`), which, unlike a panel, has
@@ -16,11 +17,15 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod blend;
+mod canvas;
 mod font;
+pub mod gauge;
 pub mod perf;
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,9 +155,12 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The lower right corner: the speedometer ([`show_gauge`]).
+    Speed = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// The speedometer first: a panel that meets it is drawn over it.
+const PLACES: [Place; 4] = [Place::Speed, Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -161,7 +169,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -219,6 +227,87 @@ pub(crate) fn show_at_top(panel: Panel) {
 #[allow(dead_code)]
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// The speedometer to show: its number (from the panels' count), the reading, and when a reading
+/// last came ([`GAUGE_STALE`]).
+static SPEED: Mutex<Option<(u64, gauge::Gauge, Instant)>> = Mutex::new(None);
+/// The speedometer drawn by its thread: its number, the output height it was drawn for, the
+/// picture. Cleared when it hides, so that one vehicle's gauge never shows for the next.
+static SPEED_DRAWN: Mutex<Option<(u64, u32, Arc<gauge::Rgba>)>> = Mutex::new(None);
+/// The output height the present last asked the speedometer at (0: not yet).
+static SPEED_OUT_H: AtomicU32 = AtomicU32::new(0);
+/// Wakes the speedometer's drawing thread.
+static GAUGE_DRAWER: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+/// A gauge whose last reading is older is not shown: the title's scripts, which the reading
+/// comes from, stand still (a menu, a loading screen).
+const GAUGE_STALE: Duration = Duration::from_millis(700);
+
+/// Shows the speedometer `g` in the lower right corner from the next present on. Call it at each
+/// reading, also when nothing changed. Drawn on a thread of its own, at most once for each
+/// changed reading.
+pub fn show_gauge(g: gauge::Gauge) {
+    let now = Instant::now();
+    {
+        let mut speed = SPEED.lock().unwrap_or_else(|e| e.into_inner());
+        match speed.as_mut() {
+            Some((_, kept, at)) if *kept == g => *at = now,
+            _ => *speed = Some((NUMBER.fetch_add(1, Ordering::Relaxed) + 1, g, now)),
+        }
+    }
+    let drawer = GAUGE_DRAWER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new().name("speedometer".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                while rx.try_recv().is_ok() {}
+                draw_newest_gauge();
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("overlay: no thread for the speedometer: {e}");
+        }
+        tx
+    });
+    let _ = drawer.send(());
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    SLOTS[Place::Speed as usize].shown.store(true, Ordering::Release);
+    SHOWN.store(true, Ordering::Release);
+}
+
+/// Shows no speedometer from the next present on.
+pub fn hide_gauge() {
+    if !SLOTS[Place::Speed as usize].shown.load(Ordering::Acquire) {
+        return;
+    }
+    take_away(Place::Speed);
+    *SPEED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Draws the newest gauge, unless it is drawn already at this height; kept only if it is still
+/// shown when done.
+fn draw_newest_gauge() {
+    let out_h = SPEED_OUT_H.load(Ordering::Relaxed);
+    if out_h == 0 {
+        return;
+    }
+    let Some((number, g, _)) = SPEED.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    if SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(n, h, _)| *n == number && *h == out_h) {
+        return;
+    }
+    let Some(picture) = gauge::render(&g, out_h) else { return };
+    // Under the reading's lock, which hiding takes first: a gauge hidden meanwhile is not kept.
+    let speed = SPEED.lock().unwrap_or_else(|e| e.into_inner());
+    if speed.is_some() {
+        *SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, out_h, Arc::new(picture)));
+    }
+}
+
+/// Where the speedometer of `size` goes on an output `width` x `height`: the lower right corner,
+/// as far from the edges as the minimap is from the lower left (44 and 40 pixels at 1440p).
+fn gauge_at((width, height): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
+    let k = height as f32 / 1440.0;
+    (width.saturating_sub(w + (44.0 * k).round() as u32), height.saturating_sub(h + (40.0 * k).round() as u32))
 }
 
 /// Whether a panel is to be drawn.
@@ -679,7 +768,11 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        GAUGE_STALE, Look, PLACES, Panel, Place, SLOTS, SPEED, SPEED_DRAWN, SPEED_OUT_H, Texel, encode, gauge_at, picture, scale, size,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -710,7 +803,44 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+
+    /// The speedometer's picture in an upload buffer (RGBA rows, for the blend pass), its size,
+    /// and its number.
+    static GAUGE: Mutex<Option<(u64, ID3D12Resource, (u32, u32))>> = Mutex::new(None);
+
+    /// [`record`] for the speedometer: drawn on its own thread at the output's height, blended
+    /// over the frame. Nothing where the back buffer's format has no blend pass.
+    fn record_gauge(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+    ) -> Option<ID3D12Resource> {
+        // Asked at this height from the next reading on.
+        SPEED_OUT_H.store(height, Ordering::Relaxed);
+        let fresh = SPEED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.2.elapsed() <= GAUGE_STALE);
+        if !fresh {
+            return None;
+        }
+        let (number, drawn_h, picture) = SPEED_DRAWN.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        if drawn_h != height || picture.width > width || picture.height > height {
+            return None;
+        }
+        let mut kept = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|k| k.0 != number) {
+            let bytes = picture.pixels.len() * 4;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes as u64)?;
+            // SAFETY: the new mapped buffer holds the picture's rows, which nothing reads yet.
+            unsafe { std::ptr::copy_nonoverlapping(picture.pixels.as_ptr().cast::<u8>(), data, bytes) };
+            // The one before lives on with the lists that read it.
+            *kept = Some((number, buffer, (picture.width, picture.height)));
+        }
+        let (_, buffer, size) = kept.as_ref()?;
+        let at = gauge_at((width, height), *size);
+        super::blend::draw(host, list, back, format, (width, height), buffer, size.0 * 4, at, *size).then(|| buffer.clone())
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -756,6 +886,9 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<ID3D12Resource> {
+        if place == Place::Speed {
+            return record_gauge(host, list, back, format, (width, height));
+        }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -772,6 +905,7 @@ mod copy {
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
+            Place::Speed => None,
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -804,6 +938,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Speed => return None,
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -890,5 +1025,21 @@ mod fit_tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+}
+
+#[cfg(test)]
+mod gauge_place_tests {
+    use super::gauge_at;
+
+    #[test]
+    fn the_gauge_stands_in_the_lower_right_corner_on_every_screen() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 1440)] {
+            let k = h as f32 / 1440.0;
+            let size = ((300.0 * k) as u32, (244.0 * k) as u32);
+            let (x, y) = gauge_at((w, h), size);
+            assert!(x + size.0 < w && y + size.1 < h, "{w}x{h}");
+            assert!(x > w / 2 && y > h / 2, "{w}x{h}");
+        }
     }
 }

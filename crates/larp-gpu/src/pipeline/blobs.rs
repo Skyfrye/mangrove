@@ -46,6 +46,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -391,10 +395,21 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    /// Leaves the thread not warming however `make` ends: one left warming by a
+    /// panic would pass over the next pipeline it makes for a draw. (Ported from
+    /// ka1qux/clancy-larp 13ba01b8.)
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            WARMING.set((false, false));
+        }
+    }
     WARMING.set((warming, false));
     reset_outcome();
+    let done = Done;
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.get();
+    drop(done);
     (made, passed)
 }
 
@@ -831,14 +846,60 @@ impl Drop for Compiling {
     }
 }
 
+/// Errors that make further creation attempts on the same device futile.
+///
+/// Ported from larpcity/larp 8ab031e0 (#4682).
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// D3D12 can return a generic error from creation after removing its device: when
+/// the device says why it is gone, that reason is the error.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: unrecognized GetDeviceRemovedReason result, keeping creation error"
+            );
+            error
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
+/// its blob then queued for the writer. Returned at once in every case. A
+/// creation that fails because the device is lost is not tried again without the
+/// blob, and the blob's entry is left as it is.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_in(name, kind, |blob| {
+        // SAFETY: this reads the status of the device that just rejected creation.
+        create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+    })
+}
+
+/// [`pipeline`] with its `create` already reporting a lost device as such.
+fn pipeline_in(
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    super::dedup::begin();
     // Made only for its blob, which is there or will be.
     let for_its_blob = WARMING.get().0 && kind != "compute";
     if for_its_blob && on_disk(name) {
@@ -846,6 +907,14 @@ pub(crate) fn pipeline(
         PASSED_OVER.fetch_add(1, Relaxed);
         noted(HOW_PASSED, Some(name));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
+    // `LARP_PSO_DEDUP=1` (off by default): one alive under this name is
+    // given in place of a creation. Its entry is on disk or queued where
+    // the first got a blob.
+    if let Some(pso) = super::dedup::shared(name) {
+        MADE_NOTE.set((0, false));
+        noted(HOW_LOADED, on_disk(name).then_some(name));
+        return Ok(pso);
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
@@ -873,8 +942,9 @@ pub(crate) fn pipeline(
                             began.elapsed().as_secs_f64() * 1e3
                         )
                     });
-                    return Ok(pso);
+                    return Ok(super::dedup::made(name, pso));
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -945,7 +1015,7 @@ pub(crate) fn pipeline(
         )
     });
     if DIR.get().is_none() {
-        return Ok(pso);
+        return Ok(super::dedup::made(name, pso));
     }
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
@@ -972,7 +1042,7 @@ pub(crate) fn pipeline(
             }
         }
     }
-    Ok(pso)
+    Ok(super::dedup::made(name, pso))
 }
 
 /// What the writer is given.
@@ -1271,6 +1341,40 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (ported from larpcity/larp 8ab031e0, #4682)
+    #[test]
+    fn a_panic_while_making_leaves_the_thread_not_warming() {
+        let unwound = std::panic::catch_unwind(|| unless_on_disk(true, || -> () { panic!("a translator bug") }));
+        assert!(unwound.is_err());
+        assert_eq!(WARMING.get(), (false, false));
+        assert_eq!(unless_on_disk(true, || 5), (5, false));
+        assert_eq!(WARMING.get(), (false, false));
+    }
+
+    #[test]
+    fn creation_failure_preserves_healthy_errors_and_recognizes_confirmed_removal() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+        let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+        assert_eq!(healthy.code(), E_INVALIDARG);
+        assert!(!device_lost(healthy.code()));
+
+        let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+        assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+
+        let generic = creation_failure(E_INVALIDARG.into(), || Err(E_FAIL.into()));
+        assert_eq!(generic.code(), E_INVALIDARG);
+        assert!(!device_lost(generic.code()));
+
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+            panic!("explicit device removal needs no follow-up query")
+        });
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+        for code in [DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR] {
+            assert!(device_lost(code));
+        }
+    }
 
     #[test]
     fn a_name_is_compiled_by_one_thread_at_a_time() {

@@ -1,0 +1,298 @@
+Cars|buccaneer|'65 Albany Buccaneer
+Cars|cavalcadexl|Albany Cavalcade XL
+Cars|devanity|'59 Albany Devanity
+Cars|albanyemperor|'85 Albany Emperor
+Cars|hermes|'50 Albany Hermes
+Cars|manana|'77 Albany Manana
+Cars|primo|Albany Primo
+Cars|vstr|Albany V-STR
+Cars|elegy|'90 Annis Elegy
+Cars|hellion|'95 Annis Hellion
+Cars|paragon|Ascot Paragon
+Cars|dubsta|Benefactor Dubsta
+Cars|schafters|Benefactor Schafter S
+Cars|schafterv12|Benefactor Schafter V12
+Cars|schutzen|Benefactor Schutzen
+Cars|xls|Benefactor XLS
+Cars|bandito|'77 BF Bandito
+Cars|greta|BF Greta
+Cars|injection|'73 BF Injection
+Cars|banshee|Bravado Banshee
+Cars|bison|Bravado Bison
+Cars|bison1800|Bravado Bison 1800
+Cars|bison3800|Bravado Bison 3800
+Cars|bison900|'95 Bravado Bison 900
+Cars|bogan|Bravado Bogan
+Cars|buffalo|'07 Bravado Buffalo
+Cars|dorado|Bravado Dorado
+Cars|gauntletcustom|'69 Bravado Gauntlet Custom
+Cars|gauntlethellfire|Bravado Gauntlet Hellfire
+Cars|gresleyxt|Bravado Gresley XT
+Cars|jubilee|Buckingham Jubilee
+Cars|windsordrop|Buckingham Windsor Drop
+Cars|crawler|'82 Canis Crawler
+Cars|kamacho|Canis Kamacho
+Cars|mesa|Canis Mesa
+Cars|stallion|'68 Classique Stallion
+Cars|raiden|Coil Raiden
+Cars|akane|Declasse Akane
+Cars|bobcat500|'55 Declasse Bobcat 500
+Cars|bobcatxl|'84 Declasse Bobcat XL
+Cars|granger|Declasse Granger
+Cars|granger3600lx|Declasse Granger 3600LX
+Cars|impaler|'20 Declasse Impaler
+Cars|impalersz|'95 Declasse Impaler SZ
+Cars|mambagt|'64 Declasse Mamba GT
+Cars|parkland|'71 Declasse Parkland
+Cars|picador|'72 Declasse Picador
+Cars|rancher|'86 Declasse Rancher
+Cars|tulip|'72 Declasse Tulip
+Cars|tulipm100|'78 Declasse Tulip M-100
+Cars|vamos|'74 Declasse Vamos
+Cars|vigerozxconvertible|Declasse Vigero ZX Convertible
+Cars|walton|'81 Declasse Walton
+Cars|yosemite|'67 Declasse Yosemite
+Cars|yosemite1500|Declasse Yosemite 1500
+Cars|blista|Dinka Blista
+Cars|chavosxs|Dinka Chavos XS
+Cars|sugoi|Dinka Sugoi
+Cars|arcturus|'93 Dundreary Arcturus
+Cars|chino|'65 Dundreary Chino
+Cars|landstalkerxl|Dundreary Landstalker XL
+Cars|sultan|Emperor Sultan
+Cars|vectre|Emperor Vectre
+Cars|fr36|Fathom FR36
+Cars|baller|Gallivanter Baller
+Cars|ballerst|Gallivanter Baller ST
+Cars|ballerstd|Gallivanter Baller ST-D
+Cars|zorrusso|Granforma Zorrusso
+Cars|carbonizzare|Grotti Carbonizzare
+Cars|cheetah|'95 Grotti Cheetah
+Cars|italirsx|Grotti Itali RSX
+Cars|wastelander|HVY Wastelander
+Cars|phoenix|'77 Imponte Phoenix
+Cars|ruiner|'82 Imponte Ruiner
+Cars|coquette|Invetero Coquette
+Cars|coquetted10|Invetero Coquette D10
+Cars|allander|Karin Allander
+Cars|asteropegz|Karin Asterope GZ
+Cars|contender|Karin Contender
+Cars|feroci|'98 Karin Feroci
+Cars|futo|'85 Karin Futo
+Cars|intruder|Karin Intruder
+Cars|rebel|'84 Karin Rebel
+Cars|penumbra|Maibatsu Penumbra
+Cars|penumbraff|'97 Maibatsu Penumbra FF
+Cars|mercanoutlaw|Mer-Can Outlaw
+Cars|8fdrafter|Obey 8F Drafter
+Cars|animus|Obey Animus
+Cars|tailgaters|Obey Tailgater S
+Cars|jugular|Ocelot Jugular
+Cars|infernus|'96 Pegassi Infernus
+Cars|tempesta|Pegassi Tempesta
+Cars|toros|Pegassi Toros
+Cars|vitello|Pegassi Vitello
+Cars|astron|Pfister Astron
+Cars|comet|'88 Pfister Comet
+Cars|comets2|Pfister Comet S2
+Cars|growler|Pfister Growler
+Cars|neon|Pfister Neon
+Cars|furia|Piccia Furia
+Cars|emerus|Progen Emerus
+Cars|kitcar|Reynolds Kit Car
+Cars|deviant|'72 Schyster Deviant
+Cars|pmp700|Schyster PMP 700
+Cars|woodland|'85 Schyster Woodland
+Cars|sungrazer|'61 Sirius Sungrazer
+Cars|thrax|Truffade Thrax
+Cars|aleutian|Vapid Aleutian
+Cars|caracara4x4|Vapid Caracara 4x4
+Cars|'65 Vapid Dominator|Vapid Dominator
+Cars|dominatorasp|Vapid Dominator ASP
+Cars|dominatorbuggy|'67 Vapid Dominator Buggy
+Cars|dominatorgt|Vapid Dominator GT
+Cars|ganado|'70 Vapid Ganado
+Cars|hustler|'32 Vapid Hustler
+Cars|lowline|Vapid Lowline
+Cars|marshall|Vapid Marshall
+Cars|montagne|Vapid Montagne
+Cars|montagnepickup|Vapid Montagne Pickup
+Cars|montagnexl|Vapid Montagne XL
+Cars|reclaimer|'70 Vapid Reclaimer
+Cars|riata|'70 Vapid Riata
+Cars|sandkingxl|Vapid Sandking XL
+Cars|sandkingxt|Vapid Sandking XT
+Cars|slamvan|'56 Vapid Slamvan
+Cars|stanier|'55 Vapid Stanier
+Cars|stanierg2|Vapid Stanier G2
+Cars|stanierg2taxi|Vapid Stanier G2 Taxi
+Cars|grouse|'92 Willard Grouse
+Cars|lasso|'90 Willard Lasso
+Cars|apoc|Übermacht APOC
+Cars|cypher|Übermacht Cypher
+Cars|reblagts|Übermacht Rebla GTS
+Cars|sentinel|'85 Übermacht Sentinel
+Motorcycles & bicycles|blazer|Blazer
+Motorcycles & bicycles|blazerlifeguard|Blazer Lifeguard
+Motorcycles & bicycles|aphid|Bravado Aphid
+Motorcycles & bicycles|erode|Del Perro Erode
+Motorcycles & bicycles|scorcher|Del Perro Scorcher
+Motorcycles & bicycles|doublet|Dinka Double-T
+Motorcycles & bicycles|enduro|'72 Dinka Enduro
+Motorcycles & bicycles|verus|Dinka Verus
+Motorcycles & bicycles|aerobike|Endurex Aerobike
+Motorcycles & bicycles|avarus|LCC Avarus
+Motorcycles & bicycles|manchez|Maibatsu Manchez
+Motorcycles & bicycles|sanchez|Maibatsu Sanchez
+Motorcycles & bicycles|mercanblast|Mer-Can Blast
+Motorcycles & bicycles|mercanlifeguardblast|Mer-Can Lifeguard Blast
+Motorcycles & bicycles|carbonrs|Nagasaki Carbon RS
+Motorcycles & bicycles|nimbe|Nagasaki Nimbe
+Motorcycles & bicycles|sfb1000|Nagasaki SFB 1000
+Motorcycles & bicycles|streetblazer|Nagasaki Street Blazer
+Motorcycles & bicycles|alvinov1|Principe Alvino V1
+Motorcycles & bicycles|esskey|Principe Esskey
+Motorcycles & bicycles|lectro|Principe Lectro
+Motorcycles & bicycles|pulsebike|Pulsebike
+Motorcycles & bicycles|shiftefane|Shift-E FAN-E
+Motorcycles & bicycles|ragno|Taci Ragno
+Motorcycles & bicycles|tuff|Tuff BMX
+Motorcycles & bicycles|cruiser|Walter Cruiser
+Motorcycles & bicycles|crusher|Walter Crusher
+Motorcycles & bicycles|lombike|Walter Lombike
+Motorcycles & bicycles|cliffhanger|'72 Western Cliffhanger
+Motorcycles & bicycles|nightblade|Western Nightblade
+Motorcycles & bicycles|sovereign107|Western Sovereign 107
+Motorcycles & bicycles|zombiebobber|Western Zombie Bobber
+Motorcycles & bicycles|fcr1000|Übermacht FCR 1000
+Boats|500|500
+Boats|airboat09|Airgator Airboat 09
+Boats|cutterpredator|Albany Cutter Predator
+Boats|azure|Azure
+Boats|blade|Blade
+Boats|bombora|Bombora
+Boats|dibnah|Calder Dibnah
+Boats|marquis|Calder Marquis
+Boats|shasa|Calder Shasa
+Boats|torlan|Calder Torlan
+Boats|yakuruna|Calder Yakuruna
+Boats|clarion|Clarion
+Boats|kayak|Crest Kayak
+Boats|como|Dingus Como
+Boats|garda|Dingus Garda
+Boats|nepa|Dingus Nepa
+Boats|flatdeck|Hulls Flatdeck
+Boats|pontoon|Hulls Pontoon
+Boats|seaenchantress|Hulls Sea Enchantress
+Boats|seacab|Hulls Seacab
+Boats|flamingo|Inflatable Flamingo
+Boats|predatorl20s|Lure Predator L20S
+Boats|predatorl35p|Lure Predator L35P
+Boats|tao|Nagasaki Tao
+Boats|cretacean|Rugger Cretacean
+Boats|fortune|Rugger Fortune
+Boats|hemming|Rugger Hemming
+Boats|rhode|Rugger Rhode
+Boats|seashark|Seashark
+Boats|sedna|Sedna
+Boats|squalo|Shitzu Squalo
+Boats|speeder700gt|Speeder 700 GT
+Aircraft|015a|Bottcher 015A
+Aircraft|020|Bottcher 020
+Aircraft|buzzard|Bottcher Buzzard
+Aircraft|duster|Bottcher Duster
+Aircraft|maverick|Buckingham Maverick
+Aircraft|shamal|Buckingham Shamal
+Aircraft|supervolito|Buckingham SuperVolito
+Aircraft|swift|Buckingham Swift
+Aircraft|volatus|Buckingham Volatus
+Aircraft|300h|Lapwing 300-H
+Aircraft|mallard|Lapwing Mallard
+Aircraft|mammatus|Lapwing Mammatus
+Aircraft|nimbus|Lapwing Nimbus
+Aircraft|dodo|Mammoth Dodo
+Aircraft|seasparrow|Nagasaki Sea Sparrow
+Trucks, vans & utility|baletrailer|Bale Trailer
+Trucks, vans & utility|spritz|Benefactor Spritz
+Trucks, vans & utility|sojourn|Bravado Sojourn
+Trucks, vans & utility|youga|'74 Bravado Youga
+Trucks, vans & utility|yougaxl|'79 Bravado Youga XL
+Trucks, vans & utility|boxville|Brute Boxville
+Trucks, vans & utility|rentalbus|Brute Rental Bus
+Trucks, vans & utility|ripley|Brute Ripley
+Trucks, vans & utility|tacovan|Brute Taco Van
+Trucks, vans & utility|biff|Cartright Biff
+Trucks, vans & utility|hauler|Cartright Hauler
+Trucks, vans & utility|burrito|'98 Declasse Burrito
+Trucks, vans & utility|d7700|Declasse D7700
+Trucks, vans & utility|dump|Dump
+Trucks, vans & utility|airtug|HVY Airtug
+Trucks, vans & utility|bulldozer|HVY Bulldozer
+Trucks, vans & utility|benson|'97 Interstate Benson
+Trucks, vans & utility|yankee|'80 Interstate Yankee
+Trucks, vans & utility|fieldmaster|'99 Jack Sheepe Fieldmaster
+Trucks, vans & utility|mb210|JoBuilt MB2-10
+Trucks, vans & utility|phantomcustom|'81 JoBuilt Phantom Custom
+Trucks, vans & utility|rubble|JoBuilt Rubble
+Trucks, vans & utility|vivanite|Karin Vivanite
+Trucks, vans & utility|vivanitetaxi|Karin Vivanite Taxi
+Trucks, vans & utility|lifta|Lifta
+Trucks, vans & utility|caddy|Maibatsu Caddy
+Trucks, vans & utility|iota|Maibatsu Iota
+Trucks, vans & utility|mule|Maibatsu Mule
+Trucks, vans & utility|cr5013|MTL CR5013
+Trucks, vans & utility|packer|MTL Packer
+Trucks, vans & utility|journey|'78 Osprey Journey
+Trucks, vans & utility|furrowtc2350|Stanley Furrow TC 2350
+Trucks, vans & utility|telehandler|TH42 Telehandler
+Trucks, vans & utility|towtruck|Tow Truck
+Trucks, vans & utility|golfer|'32 Vapid Golfer
+Trucks, vans & utility|guardiantx2|Vapid Guardian TX2
+Trucks, vans & utility|rumpo|Vapid Rumpo
+Trucks, vans & utility|shifter|Vapid Shifter
+Trucks, vans & utility|shuttle|Vapid Shuttle
+Trucks, vans & utility|speedo|Vapid Speedo
+Trucks, vans & utility|voyager|Voyager
+Trucks, vans & utility|airportbus|Whiffler Airport Bus
+Trucks, vans & utility|bus|Whiffler Bus
+Trucks, vans & utility|dashound|Whiffler Dashound
+Trucks, vans & utility|moocher|'83 Willard Moocher
+Trucks, vans & utility|trotter|'95 Willard Trotter
+Emergency & military|policebuffalo|Bravado Police Buffalo
+Emergency & military|policeriot|Brute Police Riot
+Emergency & military|policemaverick|Buckingham Police Maverick
+Emergency & military|valkyrie|Buckingham Valkyrie
+Emergency & military|crake|Decker Crake
+Emergency & military|policecomo|Dingus Police Como
+Emergency & military|policegarda|Dingus Police Garda
+Emergency & military|policeverus|Dinka Police Verus
+Emergency & military|firetruck|Fire Truck
+Emergency & military|apc|Hauners APC
+Emergency & military|brigade|Hauners Brigade
+Emergency & military|cargobob|Hauners Cargobob
+Emergency & military|lazer|Hauners P-996 LAZER
+Emergency & military|ridgway|Hauners Ridgway
+Emergency & military|rhino|Hauners Rhino Tank
+Emergency & military|ambulance|Interstate Ambulance
+Emergency & military|stockade|'99 Interstate Stockade
+Emergency & military|patriot|'92 Mammoth Patriot
+Emergency & military|mercanpoliceblast|Mer-Can Police Blast
+Emergency & military|pumper|MTL Pumper
+Emergency & military|policecruiser|Police Cruiser
+Emergency & military|policegranger|Police Granger
+Emergency & military|policegranger3600lx|Police Granger 3600LX
+Emergency & military|policerancher|Police Rancher
+Emergency & military|policesandkingxt|Police Sandking XT
+Emergency & military|policerhode|Rugger Police Rhode
+Emergency & military|unmarkedcruiser|Unmarked Cruiser
+Emergency & military|policelowline|Vapid Police Lowline
+Emergency & military|policemontagne|Vapid Police Montagne
+Emergency & military|policestanierg2|Vapid Police Stanier G2
+Emergency & military|policesovereign107|Western Police Sovereign 107
+Other|swampblaster|Bravado Swamp Blaster
+Other|cb69|Calder CB69
+Other|streamer216c|Lapwing Streamer 216-C
+Other|boomazoom|Maibatsu Boomazoom
+Other|chimpanzee|Western Chimpanzee
+Other|westernosprey|Western Osprey
+Other|transient|Willard Transient

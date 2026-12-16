@@ -54,6 +54,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Per slot, the raw pointer of what `kept` holds (0: nothing), written
+    /// under the slot's lock with every write of `kept`
+    /// (`crate::keptfast`, `LARP_KEPT_FAST`). Empty with the switch unset.
+    shown: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -89,6 +93,12 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// `LARP_BUFFER_INDEX_ATOMIC=1`, a view heap: the two sets above as
+    /// bitmaps (`super::bufindex`), which every path below uses in their
+    /// place (the locked sets then stay empty). None otherwise.
+    buffer_bits: Option<super::bufindex::Bits>,
+    /// `LARP_BUFFER_INDEX_ATOMIC`, as read once.
+    buffer_index: super::bufindex::Mode,
     /// View heaps: 1 bit per title slot, set while a buffer view slot the
     /// title freed is held back from its pool (`crate::slotfree`): lists in
     /// flight may still pick it by an index from before the free, so no
@@ -135,6 +145,30 @@ pub(crate) enum By {
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+}
+
+/// A slot (`kept`, its word `word`: `crate::keptfast`) now keeps the object
+/// at `raw`, which `new` gives a reference to ([`HostHeap::keep_shown`]):
+/// the object it kept before, to be retired, if that was another. A slot
+/// that keeps the object already is left as it is; under `LARP_KEPT_FAST=1`
+/// its word says so before the lock is taken.
+fn keep_same<T>(
+    kept: &Mutex<Option<T>>,
+    word: Option<&std::sync::atomic::AtomicUsize>,
+    mode: crate::diet::Mode,
+    raw: usize,
+    raw_of: impl Fn(&T) -> usize,
+    new: impl FnOnce() -> T,
+) -> Option<T> {
+    if crate::keptfast::answers(mode, word, raw) {
+        return None;
+    }
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_some_and(|k| raw_of(k) == raw) {
+        return None;
+    }
+    crate::keptfast::note(word, raw);
+    kept.replace(new())
 }
 
 /// Whether a slot that keeps `kept` and is made of `made` keeps the same
@@ -278,6 +312,64 @@ fn slot_null_say(
 /// Buffer views left null because the host would refuse them
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`REFUSED_VIEWS`] by the view's kind (shader, unordered access) and the
+/// refusal ([`refusal`], in [`REFUSED_WORDS`]' order), since the start. A
+/// play of 70 minutes (build 48, 12-15) left 798,092 null, three or four a
+/// frame, and its log had one of them: an unordered raw view of no
+/// elements. A view of no elements, or one that begins past its memory's
+/// end, reads nothing on the console either; a raw, typeless or other view
+/// the host refuses had content there.
+static REFUSED_WHY: [[std::sync::atomic::AtomicU64; 5]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+
+const REFUSED_WORDS: [&str; 5] = [
+    "of no elements",
+    "beginning past their memory's end",
+    "raw ones the host refuses",
+    "typeless ones of channels under 32 bits",
+    "others the host refuses (format, stride)",
+];
+
+/// The place of refusal `why` ([`refusal`]) in [`REFUSED_WHY`].
+fn refused_place(why: u8) -> usize {
+    use buffer_null as w;
+    match why {
+        w::NO_ELEMENTS => 0,
+        w::PAST_END => 1,
+        w::RAW_REFUSED => 2,
+        w::TYPELESS => 3,
+        _ => 4,
+    }
+}
+
+/// A buffer view (`unordered`: an unordered access view) is left null for
+/// refusal `why` ([`refusal`]): counted. True the first time for this kind
+/// and refusal: the caller says the view.
+fn refused_view(unordered: bool, why: u8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    REFUSED_VIEWS.fetch_add(1, Relaxed);
+    REFUSED_WHY[usize::from(unordered)][refused_place(why)].fetch_add(1, Relaxed) == 0
+}
+
+/// [`REFUSED_WHY`] in words, for the line of the views picked by index
+/// (`crate::host`); empty with none refused.
+pub(crate) fn refused_views_said() -> String {
+    refused_said(&REFUSED_WHY.each_ref().map(|kind| kind.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))))
+}
+
+/// [`refused_views_said`] of these counts.
+fn refused_said(counts: &[[u64; 5]; 2]) -> String {
+    let mut said = Vec::new();
+    for (kind, counts) in ["shader views", "unordered access views"].iter().zip(counts) {
+        let parts: Vec<String> =
+            counts.iter().zip(REFUSED_WORDS).filter(|(n, _)| **n > 0).map(|(n, words)| format!("{n} {words}")).collect();
+        if !parts.is_empty() {
+            said.push(format!("{kind}: {}", parts.join(", ")));
+        }
+    }
+    if said.is_empty() { String::new() } else { format!(" ({})", said.join("; ")) }
+}
 
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
@@ -676,6 +768,7 @@ impl HostHeap {
             made: Mutex::new(vec![0; count as usize]),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            shown: crate::keptfast::words(crate::keptfast::mode(), slots_end as usize),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -686,6 +779,8 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             changed: Mutex::default(),
+            buffer_bits: (!sampler && super::bufindex::mode().atomic()).then(|| super::bufindex::Bits::new(count)),
+            buffer_index: super::bufindex::mode(),
             buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1293,7 +1388,11 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if self.raw_at(self.dynamic_base, &buffer, 0, len).is_none() {
+            // Pairs with the Acquire load of start above. No range was published.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1504,6 +1603,9 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
+        if let Some(bits) = &self.buffer_bits {
+            return bits.buffers.slots();
+        }
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         buffers.iter().copied().collect()
     }
@@ -1512,6 +1614,9 @@ impl HostHeap {
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
+        if let Some(bits) = &self.buffer_bits {
+            return bits.buffers.slots_from(from, most);
+        }
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         buffers.range(from..).take(most).copied().collect()
     }
@@ -1519,12 +1624,18 @@ impl HostHeap {
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
+        if let Some(bits) = &self.buffer_bits {
+            return bits.buffers.len();
+        }
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+        if let Some(bits) = &self.buffer_bits {
+            return bits.changed.take();
+        }
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *changed).into_iter().collect()
     }
@@ -1533,6 +1644,9 @@ impl HostHeap {
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
+        if let Some(bits) = &self.buffer_bits {
+            return bits.changed.contains(index);
+        }
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
     }
 
@@ -1545,6 +1659,15 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if let Some(bits) = &self.buffer_bits {
+            if bits.buffers.contains(index) {
+                FREED_SLOTS[1].fetch_add(1, Relaxed);
+                if !self.buffer_slot_held(index) {
+                    bits.changed.insert(index);
+                }
+            }
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             if !self.buffer_slot_held(index) {
@@ -1594,6 +1717,12 @@ impl HostHeap {
             return;
         }
         let _made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bits) = &self.buffer_bits {
+            if bits.buffers.contains(index) {
+                self.set_buffer_held(index, true);
+            }
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             self.set_buffer_held(index, true);
         }
@@ -1605,6 +1734,12 @@ impl HostHeap {
     /// whose look at it finds no view there and makes it null.
     pub(crate) fn buffer_slot_returning(&self, index: u32) {
         let was_held = self.set_buffer_held(index, false);
+        if let Some(bits) = &self.buffer_bits {
+            if was_held || bits.buffers.contains(index) {
+                bits.changed.insert(index);
+            }
+            return;
+        }
         if was_held || self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
@@ -1641,7 +1776,22 @@ impl HostHeap {
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        // (`LARP_BUFFER_INDEX_ATOMIC=count`, `count1`: the write counted and timed.)
+        let _counted = super::bufindex::Write::begin(self.buffer_index);
+        if let Some(bits) = &self.buffer_bits {
+            let was = if stride.is_some() {
+                bits.buffers.insert(index);
+                true
+            } else {
+                bits.buffers.remove(index)
+            };
+            // (As below.)
+            if was && !in_heap_pass() {
+                bits.changed.insert(index);
+            }
+            return;
+        }
+        let mut buffers = super::bufindex::lock(&self.buffers, super::bufindex::Which::Buffers);
         let was = if stride.is_some() {
             buffers.insert(index);
             true
@@ -1664,7 +1814,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+        let old = give_back(&self.next, &self.kept, &self.shown, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1762,6 +1912,10 @@ impl HostHeap {
             if same_resource(kept.as_ref(), resource.as_ref()) {
                 return;
             }
+            {
+                use windows::core::Interface;
+                crate::keptfast::note(self.shown.get(index as usize), resource.as_ref().map_or(0, |r| r.as_raw() as usize));
+            }
             let old = std::mem::replace(&mut *kept, resource);
             drop(kept);
             // A running submission may still read the old resource through
@@ -1783,12 +1937,14 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
+            let old = keep_same(
+                slot,
+                self.shown.get(index as usize),
+                crate::keptfast::mode(),
+                resource.as_raw() as usize,
+                |k| k.as_raw() as usize,
+                || resource.clone(),
+            );
             // As in `keep`.
             if let Some(old) = old {
                 after_lock(move || crate::host::retire(old));
@@ -1799,9 +1955,16 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    /// the host placed after the buffer. Only a successful view may be named by a
+    /// list or by the heap's range (`None`: the slot reads zeros).
+    ///
+    /// Ported from larpcity/larp 93e415ba (#6858).
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        self.set_shift(index, 0);
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return None;
+        };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1816,9 +1979,13 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
+        let Some(buffer) = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
+            return None;
+        };
         self.keep_shown(index, buffer);
+        Some(())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1879,9 +2046,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
         self.set_shift(index, 0);
-        let Some(host) = host() else { return };
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1903,6 +2072,9 @@ impl HostHeap {
             )
         };
         crate::shows::wrote(self.cpu(index), None, "null");
+        // Last: a submission that starts before the view is written may read what it showed
+        // (ported from ka1qux/clancy-larp 0c811d17).
+        self.keep(index, None);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -2090,7 +2262,10 @@ impl HostHeap {
             if made[index as usize] != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = match &self.buffer_bits {
+                        Some(bits) => bits.buffers.contains(index),
+                        None => self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index),
+                    };
                     let was = made[index as usize];
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -3157,19 +3332,23 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        let first_such = refused_view(false, why);
         left_null(why, false, address, len, element, first);
         null_buffer(why);
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "buffer view: the host would refuse it, left null"
-        );
+        if first_such {
+            tracing::warn!(
+                format = desc.Format.0,
+                first,
+                count,
+                stride,
+                raw,
+                width,
+                address = format_args!("{address:#x}"),
+                "buffer view: the host would refuse it, left null: {} (the first of this kind said)",
+                REFUSED_WORDS[refused_place(why)]
+            );
+        }
         return None;
     }
     // The console has no component mapping; one the host does not know is the default's.
@@ -3184,7 +3363,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at).is_none() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3270,19 +3455,23 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        let first_such = refused_view(true, why);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "unordered buffer view: the host would refuse it, left null"
-        );
+        if first_such {
+            tracing::warn!(
+                format = desc.Format.0,
+                first,
+                count,
+                stride,
+                raw,
+                width,
+                address = format_args!("{address:#x}"),
+                "unordered buffer view: the host would refuse it, left null: {} (the first of this kind said)",
+                REFUSED_WORDS[refused_place(why)]
+            );
+        }
         return None;
     }
     let host = host()?;
@@ -4289,7 +4478,7 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+pub(crate) fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = null_buffer_view_desc();
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
@@ -4382,6 +4571,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
+    shown: &[std::sync::atomic::AtomicUsize],
     base: u32,
     dynamic: u32,
     at: u32,
@@ -4399,10 +4589,14 @@ fn give_back<T>(
             }
             count += 1;
             let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                old.push(resource);
+            if let Some(slot) = kept.get(index) {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                // The slot's word goes with what it kept, under its lock
+                // (`crate::keptfast`).
+                crate::keptfast::note(shown.get(index), 0);
+                if let Some(resource) = slot.take() {
+                    old.push(resource);
+                }
             }
             *taken = false;
         }
@@ -4475,6 +4669,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// The one refused view a play's log named (build 48, 12-15: an
+    /// unordered raw view of no elements, 42 MB into a copy of 182 MB) is
+    /// counted as one of no elements, and the counts are said by kind.
+    #[test]
+    fn refused_views_are_counted_by_their_reason() {
+        let (first, count, width) = (10_669_312u64, 0u32, 182_452_224u64);
+        assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, width));
+        assert_eq!(refused_place(refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, width)), 0);
+        // The same view with elements is taken; one beginning past the end is its own kind.
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, 16, 0, true, width));
+        assert_eq!(refused_place(refusal(DXGI_FORMAT_R32_TYPELESS, width / 4, 16, true, 4, width)), 1);
+        assert_eq!(refused_place(refusal(DXGI_FORMAT_R32_TYPELESS, 2, 16, true, 4, width)), 2);
+        assert_eq!(refused_place(refusal(DXGI_FORMAT_R8G8B8A8_TYPELESS, 0, 16, false, 4, width)), 3);
+        assert_eq!(refused_place(refusal(DXGI_FORMAT_UNKNOWN, 0, 16, false, 6, width)), 4);
+        assert_eq!(refused_said(&[[0; 5]; 2]), "");
+        assert_eq!(
+            refused_said(&[[0, 2, 0, 0, 1], [798_092, 0, 0, 0, 0]]),
+            " (shader views: 2 beginning past their memory's end, 1 others the host refuses (format, stride); unordered \
+             access views: 798092 of no elements)"
+        );
+    }
 
     /// The copy made ahead for a buffer view the title wrote is asked for by
     /// the range its making will look the copy up by: a placed buffer
@@ -4894,6 +5110,164 @@ mod tests {
         }
     }
 
+    /// What `keep_shown` did before `LARP_KEPT_FAST`: the model the tests
+    /// below hold [`keep_same`] to.
+    fn keep_locked(kept: &Mutex<Option<(usize, u32)>>, raw: usize, new: impl FnOnce() -> (usize, u32)) -> Option<(usize, u32)> {
+        let mut kept = kept.lock().unwrap();
+        if kept.as_ref().is_some_and(|k| k.0 == raw) {
+            return None;
+        }
+        kept.replace(new())
+    }
+
+    /// One slot through a fixed pseudo-random sequence of the three writers
+    /// (a view of an object kept, the slot given back, the slot made null),
+    /// in mode `mode`: after each step what the slot keeps, what was
+    /// retired, how many references were taken, and the slot's word.
+    fn kept_trace(mode: Option<crate::diet::Mode>) -> Vec<(Option<(usize, u32)>, Option<(usize, u32)>, u32, usize)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let next = Mutex::new((0u32, vec![true]));
+        let kept = vec![Mutex::new(None::<(usize, u32)>)];
+        let shown = crate::keptfast::words(mode.unwrap_or(crate::diet::Mode::Passed), 1);
+        let (mut seed, mut taken, mut trace) = (0x2545_F491u32, 0u32, Vec::new());
+        for _ in 0..4000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let retired = match seed % 16 {
+                0 => {
+                    next.lock().unwrap().1[0] = true;
+                    give_back(&next, &kept, &shown, 0, 1, 0, 1, |_| {}).pop()
+                }
+                1 => {
+                    // As `HostHeap::keep` with nothing.
+                    let mut slot = kept[0].lock().unwrap();
+                    crate::keptfast::note(shown.first(), 0);
+                    slot.take()
+                }
+                n => {
+                    // Mostly one object, as the fed heap's buffer is.
+                    let raw = if n < 13 { 0x1000 } else { 0x1000 + 0x10 * (n as usize - 12) };
+                    let new = || {
+                        taken += 1;
+                        (raw, taken)
+                    };
+                    match mode {
+                        None => keep_locked(&kept[0], raw, new),
+                        Some(mode) => keep_same(&kept[0], shown.first(), mode, raw, |k| k.0, new),
+                    }
+                }
+            };
+            let now = *kept[0].lock().unwrap();
+            let word = shown.first().map_or(now.map_or(0, |k| k.0), |w| w.load(Relaxed));
+            trace.push((now, retired, taken, word));
+        }
+        trace
+    }
+
+    /// `LARP_KEPT_FAST`: unset, `count` and `1` keep, retire and take a
+    /// reference exactly as the locked path did, step for step; and under
+    /// the switch the slot's word is always the kept object's pointer.
+    #[test]
+    fn kept_fast_keeps_what_the_locked_path_keeps() {
+        use crate::diet::Mode;
+        let base = kept_trace(None);
+        assert!(base.iter().filter(|s| s.1.is_some()).count() > 100, "the sequence replaces objects");
+        for mode in [Mode::Passed, Mode::Counted, Mode::Once] {
+            let trace = kept_trace(Some(mode));
+            assert_eq!(trace, base, "{mode:?}");
+            for (now, _, _, word) in &trace {
+                assert_eq!(*word, now.map_or(0, |k| k.0), "{mode:?}: the word names what is kept");
+            }
+        }
+    }
+
+    /// Under `1` a slot that keeps the object is answered with no lock taken
+    /// (the lock is held by this thread: a second taking would not return)
+    /// and no reference taken; unset and `count` go to the lock.
+    #[test]
+    fn kept_fast_answers_without_the_lock() {
+        use crate::diet::Mode;
+        let kept = Mutex::new(None::<(usize, u32)>);
+        let shown = crate::keptfast::words(Mode::Once, 1);
+        assert_eq!(keep_same(&kept, shown.first(), Mode::Once, 0x40, |k| k.0, || (0x40, 1)), None);
+        assert_eq!(*kept.lock().unwrap(), Some((0x40, 1)));
+        let held = kept.lock().unwrap();
+        assert_eq!(keep_same(&kept, shown.first(), Mode::Once, 0x40, |k| k.0, || panic!("no reference is taken")), None);
+        for mode in [Mode::Passed, Mode::Counted] {
+            assert!(!crate::keptfast::answers(mode, shown.first(), 0x40), "{mode:?} takes the lock");
+        }
+        drop(held);
+        // Another object is not answered by the word.
+        assert_eq!(keep_same(&kept, shown.first(), Mode::Once, 0x50, |k| k.0, || (0x50, 2)), Some((0x40, 1)));
+    }
+
+    /// The word is cleared when the slot is given back, so the next taker's
+    /// view of the same object is kept again (not answered by a stale word).
+    #[test]
+    fn kept_fast_word_is_cleared_when_the_slot_is_freed() {
+        use crate::diet::Mode;
+        use std::sync::atomic::Ordering::Relaxed;
+        let next = Mutex::new((0u32, vec![true, true]));
+        let kept = vec![Mutex::new(None::<(usize, u32)>), Mutex::new(None)];
+        let shown = crate::keptfast::words(Mode::Once, 2);
+        for (i, slot) in kept.iter().enumerate() {
+            assert_eq!(keep_same(slot, shown.get(i), Mode::Once, 0x40, |k| k.0, || (0x40, 1)), None);
+        }
+        assert_eq!(shown[0].load(Relaxed), 0x40);
+        let old = give_back(&next, &kept, &shown, 0, 2, 0, 1, |_| {});
+        assert_eq!(old, [(0x40, 1)]);
+        assert_eq!((shown[0].load(Relaxed), shown[1].load(Relaxed)), (0, 0x40), "only the freed slot's word");
+        assert_eq!(*kept[0].lock().unwrap(), None);
+        assert_eq!(keep_same(&kept[0], shown.first(), Mode::Once, 0x40, |k| k.0, || (0x40, 2)), None);
+        assert_eq!(*kept[0].lock().unwrap(), Some((0x40, 2)), "kept anew after the free");
+    }
+
+    /// Eight threads give one slot two objects, many times each, under `1`:
+    /// one of the two is kept at the end, the word names it, and every
+    /// reference taken is either the one kept or was retired exactly once.
+    #[test]
+    fn kept_fast_eight_threads_retire_each_replaced_object_once() {
+        use crate::diet::Mode;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 50_000;
+        let kept = Arc::new(Mutex::new(None::<(usize, u32)>));
+        let shown = Arc::new(crate::keptfast::words(Mode::Once, 1));
+        let taken = Arc::new(AtomicU32::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8usize)
+            .map(|t| {
+                let (kept, shown, taken, barrier) =
+                    (Arc::clone(&kept), Arc::clone(&shown), Arc::clone(&taken), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let mut retired = Vec::new();
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        // Runs of one object, then the other.
+                        let raw = if (round / (3 + t)) % 2 == 0 { 0xA0 } else { 0xB0 };
+                        let old =
+                            keep_same(&kept, shown.first(), Mode::Once, raw, |k| k.0, || (raw, taken.fetch_add(1, Relaxed)));
+                        if let Some(old) = old {
+                            assert_ne!(old.0, raw, "an object is not replaced by itself");
+                            retired.push(old.1);
+                        }
+                    }
+                    retired
+                })
+            })
+            .collect();
+        let mut retired: Vec<u32> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        let last = kept.lock().unwrap().expect("one of the two is kept");
+        assert!(last.0 == 0xA0 || last.0 == 0xB0);
+        assert_eq!(shown[0].load(Relaxed), last.0, "the word names the kept object");
+        let taken = taken.load(Relaxed);
+        assert!(taken > 1, "the objects replaced each other");
+        retired.push(last.1);
+        retired.sort_unstable();
+        assert_eq!(retired, (0..taken).collect::<Vec<_>>(), "each reference is kept or retired once");
+    }
+
     /// A slot given back and taken again at once keeps what its new taker
     /// put there: the release takes the old resource before the slot reads
     /// free, never the new one after (one slot, two threads, many rounds).
@@ -4914,7 +5288,7 @@ mod tests {
                     next.lock().unwrap().1[0] = true;
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    retired.extend(give_back(&next, &kept, &[], 0, 1, 0, 1, |given| count = given));
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -4959,13 +5333,13 @@ mod tests {
         let next = Mutex::new((0u32, vec![true, false, true, true]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        let old = give_back(&next, &kept, &[], 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
         assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        let old = give_back(&next, &kept, &[], 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        let old = give_back(&next, &kept, &[], 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
 
@@ -5143,6 +5517,113 @@ mod tests {
         assert_eq!(stride(kept), 4);
         assert!(listed(kept));
     }
+
+    /// `LARP_BUFFER_INDEX_ATOMIC=1`: a heap with the bitmaps answers as a
+    /// heap with the two locked sets through one random history of makings
+    /// of buffer views and of nothing (by the title, by a draw and inside
+    /// the heap pass's walk), frees with and without a hold, returns, takes
+    /// of the changes and lists of the buffer slots. The lists are equal
+    /// element for element; the changes are the same slots (the locked set
+    /// gives them in no order, the bitmap rising). The heap's count is no
+    /// multiple of 64.
+    #[test]
+    fn a_heap_with_the_bitmaps_answers_as_one_with_the_locked_sets() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        const COUNT: u32 = 200;
+        let mut locked = HostHeap::new(false, COUNT).expect("a host view heap");
+        let mut atomic = HostHeap::new(false, COUNT).expect("a host view heap");
+        // With the switch unset a heap has no bitmaps and counts nothing.
+        if std::env::var_os("LARP_BUFFER_INDEX_ATOMIC").is_none() {
+            assert!(locked.buffer_bits.is_none() && atomic.buffer_bits.is_none());
+            assert_eq!(locked.buffer_index, super::super::bufindex::Mode::Locked);
+        }
+        locked.buffer_bits = None;
+        locked.buffer_index = super::super::bufindex::Mode::Locked;
+        atomic.buffer_bits = Some(super::super::bufindex::Bits::new(atomic.count));
+        atomic.buffer_index = super::super::bufindex::Mode::Atomic;
+        let heaps = [&locked, &atomic];
+        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        // A record a slot for each heap.
+        let mut records = vec![[[0u32; 8]; 2]; COUNT as usize];
+        let handles: Vec<[u64; 2]> = records.iter_mut().map(|r| [r[0].as_mut_ptr() as u64, r[1].as_mut_ptr() as u64]).collect();
+        let stride = |heap: &HostHeap, index: u32| {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the table's mapping, which the heap owns.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        };
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut takes, mut named) = (0, 0);
+        for step in 0..6000 {
+            let r = next();
+            let index = (r >> 8) as u32 % COUNT;
+            let by = [By::Write, By::Draw, By::Drain][(r >> 40) as usize % 3];
+            let again = by != By::Draw && r >> 50 & 1 == 1;
+            match r % 16 {
+                // A buffer view written and made.
+                0..=5 => {
+                    for (heap, &handle) in heaps.iter().zip(&handles[index as usize]) {
+                        assert!(super::super::write_record(handle, view.clone()));
+                        let _ = heap.make_from(index, handle, by, again);
+                    }
+                }
+                // The record cleared and the slot made, some inside the heap pass's walk.
+                6..=8 => {
+                    let _walk = (r >> 52 & 3 == 0).then(HeapPassWalk::enter);
+                    for (heap, &handle) in heaps.iter().zip(&handles[index as usize]) {
+                        // SAFETY: the record's first word, the tag, of a live array.
+                        unsafe { (handle as *mut u32).write_volatile(0) };
+                        let _ = heap.make_from(index, handle, by, again);
+                    }
+                }
+                // The title's free, held back or not; some of slots past the heap.
+                9 | 10 => {
+                    let index = if r >> 52 & 7 == 0 { COUNT + index } else { index };
+                    for (heap, handle) in heaps.iter().zip(handles.get(index as usize).copied().unwrap_or_default()) {
+                        if r >> 55 & 1 == 1 {
+                            heap.buffer_slot_freeing(index);
+                        }
+                        if handle != 0 {
+                            // SAFETY: as above.
+                            unsafe { (handle as *mut u32).write_volatile(0) };
+                        }
+                        heap.buffer_slot_freed(index);
+                    }
+                }
+                11 | 12 => heaps.iter().for_each(|heap| heap.buffer_slot_returning(index)),
+                13 => {
+                    let [mut want, got] = heaps.map(|heap| heap.buffer_changes());
+                    want.sort_unstable();
+                    assert_eq!(got, want, "step {step}: the changes");
+                    takes += 1;
+                    named += got.len();
+                }
+                _ => {}
+            }
+            assert_eq!(atomic.buffer_slots(), locked.buffer_slots(), "step {step}: the buffer slots");
+            assert_eq!(atomic.buffer_slot_held(index), locked.buffer_slot_held(index), "step {step}");
+            assert_eq!(stride(&atomic, index), stride(&locked, index), "step {step}: slot {index}'s stride");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(atomic.buffer_slot_count(), locked.buffer_slot_count());
+                assert_eq!(atomic.buffer_changed(index), locked.buffer_changed(index));
+                assert_eq!(atomic.buffer_slots_from(index, 7), locked.buffer_slots_from(index, 7));
+            }
+        }
+        assert!(takes > 100 && named > 500, "the history took changes: {takes} takes, {named} slots");
+        // The heap with the bitmaps left its locked sets alone.
+        assert!(atomic.buffers.lock().unwrap().is_empty() && atomic.changed.lock().unwrap().is_empty());
+        let made = |heap: &HostHeap| heap.made.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|&k| k != 0).collect::<Vec<_>>();
+        assert_eq!(made(&atomic), made(&locked), "which slots are made");
+    }
 }
 
 thread_local! {
@@ -5182,7 +5663,7 @@ fn name_for_next_pass(changed: &Mutex<std::collections::HashSet<u32>>, index: u3
     if in_heap_pass() {
         return;
     }
-    changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+    super::bufindex::lock(changed, super::bufindex::Which::Changed).insert(index);
 }
 
 /// Marks this thread as walking the heap pass's slots until dropped.

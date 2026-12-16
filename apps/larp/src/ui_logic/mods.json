@@ -136,7 +136,7 @@
    "github": "Alexr03/x3GPS",
    "builtin": false,
    "in_mangrove": false,
-   "reason": "Installing a mod means downloading a DLL or script and loading it into the game: Mangrove does not do that.",
+   "reason": "Comes with Mangrove from build 52, in mods\\x3gps, built from its 0.2.0 source. Home opens its menu in the game.",
    "key": "",
    "switch": "",
    "option": ""

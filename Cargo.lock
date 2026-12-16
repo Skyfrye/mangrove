@@ -366,6 +366,7 @@ dependencies = [
  "larp-protagonist-swap",
  "larp-shader",
  "larp-tracy",
+ "larp-ultrawide",
  "mangrove-mods-api",
  "memchr",
  "sha2",
@@ -515,6 +516,10 @@ version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
+
+[[package]]
+name = "larp-ultrawide"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"

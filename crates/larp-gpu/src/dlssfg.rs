@@ -175,6 +175,34 @@ fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
+/// Which generator could still generate in this run, by what is known of
+/// each (DLSS, FSR): `offered`, whether [`prepare`] found it (`None`: not
+/// asked yet, which counts as found), and `gave_up`, whether it was given
+/// up for the run. `None`: no frame can be generated in this run, whatever
+/// the menu asks for later (neither answer changes back).
+pub(crate) fn could_generate(offered: [Option<bool>; 2], gave_up: [bool; 2]) -> Option<Generator> {
+    Generator::BOTH.into_iter().find(|g| !gave_up[g.index()] && offered[g.index()] != Some(false))
+}
+
+/// `LARP_TABLE_LAZY_NOFG=1` (`crate::draw`): settles whether frames can be
+/// generated in this run, and says which generator could. A generator
+/// [`prepare`] has not asked by now (it asks before any title code runs, and
+/// only where the layer answers the title's upscaler) is set down as not
+/// there, so that it cannot come later: the answer holds for the run.
+/// `off_stays_off` (`LARP_TABLE_LAZY_NOFG=2`): with no frames asked for now,
+/// both generators are given up for the run first, and the menu says so.
+pub(crate) fn settle_for_run(off_stays_off: bool) -> Option<Generator> {
+    const LATE: &str = "not asked before the first table list was built (LARP_TABLE_LAZY_NOFG)";
+    if off_stays_off && asked() == 0 {
+        for generator in Generator::BOTH {
+            let _ = GAVE_UP[generator.index()]
+                .set("off at the start with LARP_TABLE_LAZY_NOFG=2, which keeps it off for the run".to_owned());
+        }
+    }
+    let offered = Generator::BOTH.map(|g| Some(OFFERED[g.index()].get_or_init(|| Err(LATE.to_owned())).is_ok()));
+    could_generate(offered, Generator::BOTH.map(|g| GAVE_UP[g.index()].get().is_some()))
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
@@ -330,8 +358,29 @@ pub fn status() -> String {
             None => {}
         }
     }
+    if generator == Generator::Dlss
+        && let Some(driver) = driver_count()
+    {
+        said.push_str(&format!(
+            " The NVIDIA driver's DLSS override generates {driver} to each frame ({}x) whatever is chosen here (NVIDIA app: DLSS Override - Frame Generation).",
+            driver + 1
+        ));
+    }
     said.push_str(&crate::fggate::note());
     said
+}
+
+/// The frames the NVIDIA driver's own settings make Streamline generate to
+/// each of the title's, whatever it is asked for
+/// (`crate::nvprofile::frame_generation_override`); none: the count asked
+/// for is the one generated.
+fn driver_count() -> Option<u32> {
+    crate::streamline::active()
+        .then(crate::nvprofile::frame_generation_override)
+        .flatten()
+        .filter(|driver| driver.enabled)
+        .map(|driver| driver.count)
+        .filter(|&count| count != 0)
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
@@ -441,6 +490,18 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    if generator == Generator::Dlss
+        && start != 0
+        && let Some(driver) = driver_count()
+        && driver != start
+    {
+        lines.push(format!(
+            "frame generation: the NVIDIA driver's DLSS override generates {driver} to each frame ({}x), not the {start} \
+             asked for ({}x): its setting counts, not the layer's (NVIDIA app: DLSS Override - Frame Generation)",
+            driver + 1,
+            start + 1
+        ));
+    }
     lines
 }
 
@@ -856,7 +917,7 @@ impl View {
     }
 
     /// This camera's clip space to `other`'s.
-    fn clip_to_clip_of(&self, other: &View) -> M4 {
+    pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
@@ -865,6 +926,41 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+
+    /// The camera as Streamline's constants describe one. Its SDK builds the
+    /// camera-to-world matrix from the rows right, up, forward and position
+    /// and takes the up axis as forward x right (`sl_matrix_helpers.h`,
+    /// `recalculateCameraMatrices`, "to validate what the app is providing"):
+    /// a view space whose third axis points ahead, in a left-handed world.
+    /// The title's view space looks down its negative third axis in a
+    /// right-handed world, so its projection is given with the third axis
+    /// turned round (clip space w = the distance ahead), and where its
+    /// (right, up, forward) is not a left-handed set the world is mirrored
+    /// in its first axis. Neither changes the transform between two frames'
+    /// clip spaces ([`View::clip_to_clip_of`]). `as_title`: the title's own
+    /// projection and axes, as given before 12-15.
+    fn for_streamline(&self, as_title: bool) -> StreamlineCamera {
+        let row = |i: usize, sign: f64| [0, 1, 2].map(|j| self.to_world[i][j] * sign);
+        let (right, up, forward, position) = (row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0));
+        if as_title {
+            return StreamlineCamera { to_clip: self.to_clip, from_clip: self.from_clip, axes: [right, up, forward, position], mirrored: false };
+        }
+        let mut to_clip = self.to_clip;
+        to_clip[2] = to_clip[2].map(|v| -v);
+        let mut from_clip = self.from_clip;
+        for row in &mut from_clip {
+            row[2] = -row[2];
+        }
+        // forward x right is up in a left-handed set.
+        let cross = [
+            forward[1] * right[2] - forward[2] * right[1],
+            forward[2] * right[0] - forward[0] * right[2],
+            forward[0] * right[1] - forward[1] * right[0],
+        ];
+        let mirrored = (0..3).map(|i| cross[i] * up[i]).sum::<f64>() < 0.0;
+        let seen = |v: [f64; 3]| if mirrored { [-v[0], v[1], v[2]] } else { v };
+        StreamlineCamera { to_clip, from_clip, axes: [seen(right), seen(up), seen(forward), seen(position)], mirrored }
     }
 
     /// A cut from `before` to this view, where the title did not say one
@@ -897,6 +993,25 @@ impl View {
         let zoomed = (self.fov - before.fov).abs() > 0.25 * before.fov.abs().max(1e-3);
         facing < CUT_DEGREES.to_radians().cos() || moved > CUT_METRES || zoomed
     }
+}
+
+/// A camera for Streamline's constants ([`View::for_streamline`]): view to
+/// clip space and back, its right, up and forward axes and its position in
+/// the world given to Streamline, and whether that world is the title's
+/// mirrored.
+struct StreamlineCamera {
+    to_clip: M4,
+    from_clip: M4,
+    axes: [[f64; 3]; 4],
+    mirrored: bool,
+}
+
+/// `LARP_SLFG_TITLE_HANDED=1`: Streamline is given the title's own
+/// right-handed projection and unmirrored axes, as before 12-15
+/// ([`View::for_streamline`]).
+fn streamline_title_handed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SLFG_TITLE_HANDED").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The title's camera as DLSS Ray Reconstruction takes it (`crate::rr`):
@@ -1405,7 +1520,7 @@ pub(crate) fn present(
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             }
         }
-        return streamline_frame(host, swap_chain, shown, captured, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, captured, size, window, format, plain, target.1, over.len());
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1587,7 +1702,25 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        // `LARP_FG_VECTORS_CHECK=1`: the frame's vectors against its camera.
+        crate::fgcheck::frame(
+            &host.device,
+            list,
+            &crate::fgcheck::Frame {
+                depth: &inputs.copies.depth,
+                vectors: &inputs.copies.vectors,
+                rest: INPUT_REST,
+                render: inputs.render,
+                vectors_size: inputs.vectors_size,
+                vectors_scale: inputs.vectors_scale,
+                view: Some(view),
+                reset,
+            },
+        );
     });
+    if ran {
+        crate::fgcheck::ran(&p.fence, p.sent);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), captured.clone())));
     match made {
@@ -1669,6 +1802,15 @@ static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
 /// The last frame given to Streamline was tagged and DLSS-G on (the HUD-less
 /// capture is then wanted: `crate::hudless`).
 static SL_TAGGED: AtomicBool = AtomicBool::new(false);
+/// For the line said every stretch while DLSS-G runs, since the last: the
+/// title's frames it was given, how many of them showed 0, 1, 2, 3, 4 and 5
+/// or more pictures at their present (`numFramesActuallyPresented`; all in
+/// one place: the count does not change from frame to frame), those with a
+/// reset, and the frames it was not given (shown as they were).
+static SL_STRETCH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const SL_STRETCH_GIVEN: usize = 6;
+const SL_STRETCH_RESET: usize = 7;
+const SL_STRETCH_NOT_GIVEN: usize = 8;
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Whether the last frame given to Streamline was tagged with DLSS-G on.
@@ -1754,6 +1896,137 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(streamline_projection([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn a_still_points_motion_is_what_the_two_cameras_make_of_it() {
+    // A camera of the title's: rows right, up, back and position.
+    let view = |yaw: f32, pitch: f32, at: [f32; 3]| {
+        let forward = [yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()];
+        let right = [yaw.cos(), -yaw.sin(), 0.0];
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+        let camera = Camera {
+            matrix: [
+                [right[0], right[1], right[2], 0.0],
+                [up[0], up[1], up[2], 0.0],
+                [-forward[0], -forward[1], -forward[2], 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            near: 1.0,
+            far: 1500.0,
+            fov_degrees: 50.0,
+            aspect: 16.0 / 9.0,
+        };
+        View::of(&camera, [1500.0, 1.0], 50f32.to_radians(), true).unwrap()
+    };
+    let (now, before) = (view(0.7, 0.2, [12.5, -3.25, 1.5]), view(0.66, 0.21, [12.1, -3.9, 1.55]));
+    // A point of the world in a camera's picture: x to the right and y up
+    // from -1 to 1, and its depth.
+    let seen = |v: &View, point: [f64; 3]| {
+        let world = [point[0], point[1], point[2], 1.0];
+        let m = mul(&v.from_world, &v.to_clip);
+        let c: Vec<f64> = (0..4).map(|j| (0..4).map(|i| world[i] * m[i][j]).sum()).collect();
+        [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+    };
+    let to_before = now.clip_to_clip_of(&before);
+    for point in [[20.0, 9.0, 3.0], [14.0, 2.0, 1.0], [60.0, 40.0, 12.0], [13.4, -1.9, 1.9]] {
+        let (here, there) = (seen(&now, point), seen(&before, point));
+        assert!(here[2] > 0.0 && here[2] < 1.0, "in front of the camera: {here:?}");
+        // From here to where it was, in parts of the screen, y down.
+        let moved = [(there[0] - here[0]) / 2.0, (here[1] - there[1]) / 2.0];
+        let given = crate::fgcheck::camera_motion(&to_before, [here[0], here[1]], here[2]).expect("in front of both");
+        for i in 0..2 {
+            assert!((moved[i] - given[i]).abs() < 1e-6, "{point:?}: {moved:?} against {given:?}");
+        }
+        // Not small: the two cameras differ.
+        assert!(moved[0].hypot(moved[1]) > 1e-3);
+    }
+    // The same camera twice: nothing moves (to what single-float axes hold).
+    let still = crate::fgcheck::camera_motion(&now.clip_to_clip_of(&now), [0.3, -0.2], 0.01).unwrap();
+    assert!(still[0].abs() < 1e-6 && still[1].abs() < 1e-6, "{still:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_camera_is_the_one_its_sdk_rebuilds_from_the_axes() {
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // A camera of the title's: rows right, up, back and position, a
+    // right-handed set in a world whose third axis is up.
+    let view = |yaw: f32, pitch: f32, at: [f32; 3]| {
+        let forward = [yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()];
+        let right = [yaw.cos(), -yaw.sin(), 0.0];
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+        let camera = Camera {
+            matrix: [
+                [right[0], right[1], right[2], 0.0],
+                [up[0], up[1], up[2], 0.0],
+                [-forward[0], -forward[1], -forward[2], 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            near: 1.0,
+            far: 1500.0,
+            fov_degrees: 50.0,
+            aspect: 16.0 / 9.0,
+        };
+        View::of(&camera, [1500.0, 1.0], 50f32.to_radians(), true).unwrap()
+    };
+    // Near the world's origin: the camera's axes are single floats, at right
+    // angles to seven digits, and a position times them is that exact.
+    let (now, before) = (view(0.7, 0.2, [12.5, -3.25, 1.5]), view(0.66, 0.21, [12.1, -3.9, 1.55]));
+    // The SDK's relation (`sl_consts.h`: clipToPrevClip = clipToView *
+    // viewToViewPrev * viewToClipPrev), with each view-to-world matrix made
+    // of the rows right, forward x right, forward and position.
+    let to_world = |c: &StreamlineCamera| {
+        let [right, _, forward, at] = c.axes;
+        let up = cross(forward, right);
+        [[right[0], right[1], right[2], 0.0], [up[0], up[1], up[2], 0.0], [forward[0], forward[1], forward[2], 0.0], [at[0], at[1], at[2], 1.0]]
+    };
+    let rebuilt = |now: &StreamlineCamera, before: &StreamlineCamera| {
+        let (a, b) = (to_world(now), to_world(before));
+        let axis = |i: usize| [b[i][0], b[i][1], b[i][2]];
+        let from_world = [
+            [b[0][0], b[1][0], b[2][0], 0.0],
+            [b[0][1], b[1][1], b[2][1], 0.0],
+            [b[0][2], b[1][2], b[2][2], 0.0],
+            [-dot(axis(3), axis(0)), -dot(axis(3), axis(1)), -dot(axis(3), axis(2)), 1.0],
+        ];
+        mul(&mul(&mul(&now.from_clip, &a), &from_world), &before.to_clip)
+    };
+    let given = now.clip_to_clip_of(&before);
+    let apart = |m: &M4| m.iter().flatten().zip(given.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let (seen, seen_before) = (now.for_streamline(false), before.for_streamline(false));
+    assert!(seen.mirrored && seen_before.mirrored);
+    assert!(apart(&rebuilt(&seen, &seen_before)) < 1e-4, "{}", apart(&rebuilt(&seen, &seen_before)));
+    // Its up axis is forward x right, a point ahead has a positive clip w
+    // and the near plane's depth is 1 (inverted).
+    let [right, up, forward, at] = seen.axes;
+    assert!(dot(cross(forward, right), up) > 0.999);
+    assert_eq!(at[0], -12.5);
+    let ahead = mul(&[[0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4]], &seen.to_clip)[0];
+    assert!(ahead[3] > 0.0 && (ahead[2] / ahead[3] - 1.0).abs() < 1e-6, "{ahead:?}");
+    let round_trip = mul(&seen.to_clip, &seen.from_clip);
+    for (i, row) in round_trip.iter().enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            assert!((value - f64::from(i == j)).abs() < 1e-9, "{i},{j}: {value}");
+        }
+    }
+    // As given before 12-15: the title's projection with its forward axis.
+    // The SDK's rebuilt matrix is another one, and a point ahead of the
+    // camera along the forward axis given has a negative clip w.
+    let (old, old_before) = (now.for_streamline(true), before.for_streamline(true));
+    assert!(!old.mirrored && dot(cross(old.axes[2], old.axes[0]), old.axes[1]) < -0.999);
+    assert!(apart(&rebuilt(&old, &old_before)) > 0.01);
+    assert!(mul(&[[0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4]], &old.to_clip)[0][3] < 0.0);
+}
+
 /// Streamline's frame generation off for good (the player's or the
 /// governor's choice): its resources given back on a small card.
 fn streamline_off() {
@@ -1807,7 +2080,9 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
 /// loading screen, one read back at once) has DLSS-G off for its present.
 /// `captured`: the frame's colour taken in front of the title's interface
 /// composite (`crate::hudless`), which the HUD-less colour is made from in
-/// place of the presented picture.
+/// place of the presented picture. `planes_over`: the planes the title
+/// presents over its picture (its interface, where that is a plane), for the
+/// log.
 #[allow(clippy::too_many_arguments)]
 fn streamline_frame(
     host: &Host,
@@ -1819,6 +2094,7 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    planes_over: usize,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     crate::flipstat::watch(swap_chain);
@@ -1827,7 +2103,15 @@ fn streamline_frame(
             streamline_off();
             return false;
         }
-        SL_EACH.store(count, Relaxed);
+        if SL_EACH.swap(count, Relaxed) == 0 {
+            // On from off: the stretch the "running" line counts begins
+            // here. The markers sent before (since the start, through the
+            // menus and while it was off) are not this stretch's.
+            let _ = crate::reflex::markers_sent();
+            for counted in &SL_STRETCH {
+                counted.store(0, Relaxed);
+            }
+        }
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
         tracing::info!(
@@ -1846,6 +2130,7 @@ fn streamline_frame(
     let mut earlier = held(&SL_EARLIER);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        SL_STRETCH[SL_STRETCH_NOT_GIVEN].fetch_add(1, Relaxed);
         crate::fggate::spoil();
         *earlier = None;
         *held(&SL_SIZES) = None;
@@ -1908,15 +2193,28 @@ fn streamline_frame(
     // camera at the origin of #554/#590): the dispatch's projection.
     constants.view_to_clip = single(&projection.to_clip);
     constants.clip_to_view = single(&projection.from_clip);
+    constants.aspect = projection.aspect;
+    // How the camera was given, for the line below: 0 none (identities), 1
+    // the title's as Streamline's SDK describes one, 2 that with the world
+    // mirrored, 3 the title's own projection and axes.
+    let mut camera_given = 0u8;
     if let Some(view) = camera.as_ref().filter(|_| !streamline_without_camera()) {
         let before = earlier.as_ref().filter(|_| !reset).unwrap_or(view);
         let given = [single(&view.clip_to_clip_of(before)), single(&before.clip_to_clip_of(view))];
         if given.iter().flatten().flatten().all(|v| v.is_finite()) {
-            let [right, up, forward, position] = view.axes();
-            constants.view_to_clip = single(&view.to_clip);
-            constants.clip_to_view = single(&view.from_clip);
+            // The projection with the handedness of the axes given with it
+            // ([`View::for_streamline`]): until 12-15 the title's own went
+            // with its forward axis, a view space Streamline's SDK does not
+            // describe (a point ahead had a negative clip w there).
+            let seen = view.for_streamline(streamline_title_handed());
+            let [right, up, forward, position] = seen.axes.map(|axis| axis.map(|v| v as f32));
+            constants.view_to_clip = single(&seen.to_clip);
+            constants.clip_to_view = single(&seen.from_clip);
             [constants.clip_to_prev_clip, constants.prev_clip_to_clip] = given;
             (constants.right, constants.up, constants.forward, constants.position) = (right, up, forward, position);
+            // The aspect of the projection given, which is the camera's.
+            constants.aspect = view.aspect;
+            camera_given = if streamline_title_handed() { 3 } else { 1 + u8::from(seen.mirrored) };
         }
     }
     constants.jitter = inputs.jitter;
@@ -1930,7 +2228,6 @@ fn streamline_frame(
     constants.near = projection.near;
     constants.far = projection.far;
     constants.fov = projection.fov;
-    constants.aspect = projection.aspect;
     constants.depth_inverted = u8::from(inputs.depth_inverted);
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
@@ -2011,6 +2308,21 @@ fn streamline_frame(
                 }
             }
         }
+        // `LARP_FG_VECTORS_CHECK=1`: the frame's vectors against its camera.
+        crate::fgcheck::frame(
+            &host.device,
+            list,
+            &crate::fgcheck::Frame {
+                depth: &inputs.copies.depth,
+                vectors: &inputs.copies.vectors,
+                rest: INPUT_REST,
+                render: inputs.render,
+                vectors_size: inputs.vectors_size,
+                vectors_scale: inputs.vectors_scale,
+                view: camera,
+                reset,
+            },
+        );
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
@@ -2033,6 +2345,9 @@ fn streamline_frame(
         );
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone(), captured.clone())));
+    if ran {
+        crate::fgcheck::ran(&p.fence, p.sent);
+    }
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
@@ -2042,6 +2357,67 @@ fn streamline_frame(
     SL_TAGGED.store(true, Relaxed);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
+    SL_STRETCH[SL_STRETCH_GIVEN].fetch_add(1, Relaxed);
+    SL_STRETCH[SL_STRETCH_RESET].fetch_add(u64::from(reset), Relaxed);
+    // What Streamline was told of a frame, for one play's log: said at the
+    // first frame given and whenever a part that stays from frame to frame
+    // changes (sizes, flags, the vectors' scale, how the camera is given,
+    // the HUD-less colour), a few times at most. The jitter and the planes
+    // are this frame's.
+    {
+        use std::hash::{Hash, Hasher};
+        const TOLD_MOST: u32 = 12;
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        static TOLD_TIMES: AtomicU32 = AtomicU32::new(0);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            sizes,
+            window,
+            constants.depth_inverted,
+            constants.motion_vectors_jittered,
+            camera_given,
+            hudless.is_some(),
+            captured.is_some(),
+            constants.mvec_scale.map(f32::to_bits),
+            count,
+        )
+            .hash(&mut hasher);
+        let key = hasher.finish() | 1;
+        if TOLD.swap(key, Relaxed) != key {
+            let times = TOLD_TIMES.fetch_add(1, Relaxed);
+            if times < TOLD_MOST {
+                tracing::info!(
+                    frame_token = frame,
+                    asked_each = count,
+                    render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                    vectors = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
+                    picture = format_args!("{}x{}", size[0], size[1]),
+                    window = format_args!("{}x{}", window[0], window[1]),
+                    vectors_scale = format_args!("{:.7},{:.7}", constants.mvec_scale[0], constants.mvec_scale[1]),
+                    upscaler_scale = format_args!("{},{}", inputs.vectors_scale[0], inputs.vectors_scale[1]),
+                    depth_inverted = constants.depth_inverted,
+                    camera_motion_included = constants.camera_motion_included,
+                    vectors_jittered = constants.motion_vectors_jittered,
+                    vectors_dilated = constants.motion_vectors_dilated,
+                    vectors_3d = constants.motion_vectors_3d,
+                    orthographic = constants.orthographic,
+                    reset = constants.reset,
+                    jitter = format_args!("{:.4},{:.4}", constants.jitter[0], constants.jitter[1]),
+                    near = constants.near,
+                    far = constants.far,
+                    fov_degrees = format_args!("{:.2}", constants.fov.to_degrees()),
+                    aspect = format_args!("{:.4}", constants.aspect),
+                    render_aspect = format_args!("{:.4}", inputs.render[0] as f32 / inputs.render[1].max(1) as f32),
+                    camera = ["none: identities between the frames' clip spaces", "the title's, as Streamline's SDK describes one", "the title's, as Streamline's SDK describes one, the world mirrored", "the title's own projection and axes (LARP_SLFG_TITLE_HANDED=1)"]
+                        [usize::from(camera_given.min(3))],
+                    hudless = hudless.is_some(),
+                    without_interface = captured.is_some(),
+                    "DLSS frame generation: what Streamline is told of a frame (said when a lasting part changes{})",
+                    if times + 1 == TOLD_MOST { "; not said again in this run" } else { "" }
+                );
+            }
+        }
+    }
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
@@ -2052,6 +2428,20 @@ fn streamline_frame(
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
         // What the menu offers and a count asked for is held to.
         DLSS_MOST.store(most, Relaxed);
+        SL_STRETCH[presented.min(5) as usize].fetch_add(1, Relaxed);
+        // More shown than asked for: not the layer's doing (it gave a fixed
+        // count), the driver's own setting (`crate::nvprofile::frame_generation_override`).
+        static MORE: AtomicBool = AtomicBool::new(false);
+        if presented > count + 1 && !MORE.swap(true, Relaxed) {
+            tracing::warn!(
+                asked_each = count,
+                presented_each = presented,
+                most_generated = most,
+                driver = %crate::nvprofile::frame_generation_override().map_or_else(|| "its settings were not read".to_owned(), |driver| driver.said()),
+                "DLSS frame generation: Streamline shows more pictures to each frame than the layer asked for ({count} generated, {} shown asked; {presented} shown): the count is not the layer's (said once)",
+                count + 1
+            );
+        }
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(
@@ -2119,13 +2509,25 @@ fn streamline_frame(
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             *last = Some(Instant::now());
+            let stretch: [u64; 9] = std::array::from_fn(|at| SL_STRETCH[at].swap(0, Relaxed));
+            let markers = crate::reflex::markers_sent();
             tracing::info!(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
                 most_generated = most,
                 hudless = hudless.is_some(),
                 without_interface = captured.is_some(),
-                "DLSS frame generation: running"
+                interface_planes = planes_over,
+                asked_each = count,
+                frames_given = stretch[SL_STRETCH_GIVEN],
+                frames_not_given = stretch[SL_STRETCH_NOT_GIVEN],
+                resets = stretch[SL_STRETCH_RESET],
+                shown_each_0_to_5 = ?&stretch[..6],
+                markers_sim_start_end_submit_start_end_present_start_end = ?&markers[..6],
+                markers_refused = markers[6],
+                "DLSS frame generation: running (since the last such line: the title's frames given to it and not, the frames with a reset, how many frames showed 0, 1, 2, 3, 4, 5 or more pictures at their present, and the Reflex markers sent by kind. interface_planes: the planes the \
+                 title presents over its picture at this frame; with 0 and without_interface false, an interface the \
+                 title draws is in the colour given as HUD-less, and DLSS-G moves it with the scene)"
             );
         }
     }
@@ -2227,4 +2629,27 @@ pub(crate) fn report(frames: f64) {
 /// For the memory report (`crate::memreport`): the lengths of the tables.
 pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     crate::memreport::push(out, "dlssfg_pending", PENDING.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+#[cfg(test)]
+mod could_generate_tests {
+    use super::{Generator, could_generate};
+
+    #[test]
+    fn no_generator_found_or_all_given_up_means_none_can() {
+        assert_eq!(could_generate([Some(false), Some(false)], [false, false]), None);
+        assert_eq!(could_generate([Some(true), Some(false)], [true, false]), None);
+        assert_eq!(could_generate([Some(true), Some(true)], [true, true]), None);
+    }
+
+    /// Off in the menu is not "cannot": a generator that is there counts,
+    /// whatever is asked for now.
+    #[test]
+    fn a_generator_that_is_there_or_not_asked_yet_could() {
+        assert_eq!(could_generate([Some(true), Some(false)], [false, false]), Some(Generator::Dlss));
+        assert_eq!(could_generate([Some(false), Some(true)], [false, false]), Some(Generator::Fsr));
+        assert_eq!(could_generate([Some(true), Some(true)], [true, false]), Some(Generator::Fsr));
+        assert_eq!(could_generate([None, Some(false)], [false, false]), Some(Generator::Dlss));
+        assert_eq!(could_generate([Some(false), None], [false, false]), Some(Generator::Fsr));
+    }
 }

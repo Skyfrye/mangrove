@@ -375,6 +375,13 @@ impl Table {
     /// What the keys `held` (as virtual keys; Shift, Ctrl and Alt by side or not) and the combos
     /// down in `cs` do here. A single key does nothing while a combo with it as its last key is
     /// down.
+    /// Whether a binding of this context uses key `k` alone.
+    fn uses(&self, k: u8) -> bool {
+        self.buttons.iter().any(|(b, _)| *b == k)
+            || self.axes.iter().flatten().any(|a| *a == k)
+            || [&self.sprint, &self.first_person, &self.right_drag, &self.left_drag].iter().any(|v| v.contains(&k))
+    }
+
     fn resolve(&self, held: &[u8], cs: &ChordState) -> Resolved {
         let on = |k: u8| held.iter().any(|h| model::overlaps(k, *h)) && !cs.blocks(k);
         let any = |keys: &[u8], chords: &[Chord]| keys.iter().any(|k| on(*k)) || chords.iter().any(|c| cs.active(c));
@@ -1060,8 +1067,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // The first-person key: each press switches the view (not on the
     // title's menus, where no context binds it by default).
     static FIRST_PERSON_HELD: AtomicBool = AtomicBool::new(false);
-    let first_person = ctx != Context::Menu && r.first_person;
-    if FIRST_PERSON_HELD.swap(first_person, Relaxed) != first_person && first_person {
+    let mut first_person = ctx != Context::Menu && r.first_person;
+    // Vehicle views (off by default): while driving, the on-foot first-person key is the
+    // next-view key, unless the vehicle's own bindings use that key for something.
+    if !first_person && matches!(ctx, Context::Vehicle | Context::Aircraft) && crate::settings::vehcam::on() {
+        let foot = b.table(Context::OnFoot);
+        if !foot.first_person.iter().any(|k| t.uses(*k)) {
+            first_person = foot.resolve(&held_keys, &chords).first_person;
+        }
+    }
+    if FIRST_PERSON_HELD.swap(first_person, Relaxed) != first_person && first_person && !crate::settings::vehcam::key() {
         crate::settings::firstperson::toggle();
     }
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);

@@ -4,7 +4,10 @@
 //! refresh it was shown at. Every 5 s a line: how many presents each shown
 //! image moved on by (more than 1: presents never shown) and how many
 //! refreshes lay between two shown images (more than 1: an image held), with
-//! the refresh steps in order. Made for frame generation (user 12-13: "jumps
+//! the refresh steps in order, and the time from one shown image to the next
+//! as the reads saw it (all images, generated ones included: the layer makes
+//! only the title's presents and cannot time the others itself; to about a
+//! millisecond, the reads being half a millisecond apart). Made for frame generation (user 12-13: "jumps
 //! like the frame generation isn't continuous"), where a screen recorder
 //! changes how the pictures are presented.
 use std::sync::OnceLock;
@@ -61,6 +64,12 @@ fn run(chain: Chain) {
     let mut steps = String::new();
     let (mut errors, mut shown) = (0u64, 0u64);
     let mut since = Instant::now();
+    // From one shown image to the next, as these reads saw it: when the last
+    // was seen, the times in buckets [<2, 2-4, 4-6, 6-8, 8-10, 10-13, 13-17,
+    // 17-25, 25+] ms, their sum and the longest (ms).
+    let mut seen_at: Option<Instant> = None;
+    let mut between = [0u64; 9];
+    let (mut between_sum, mut between_longest) = (0f64, 0f64);
     loop {
         let mut stats = DXGI_FRAME_STATISTICS::default();
         // SAFETY: a swap chain we hold; a statistics struct of ours.
@@ -75,6 +84,16 @@ fn run(chain: Chain) {
                     moved[presents.min(5)] += 1;
                     apart[refreshes.min(5)] += 1;
                     shown += 1;
+                    if presents != 0 {
+                        let at = Instant::now();
+                        if let Some(before) = seen_at.replace(at) {
+                            let ms = at.duration_since(before).as_secs_f64() * 1e3;
+                            let bucket = [2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 17.0, 25.0].iter().position(|&top| ms < top).unwrap_or(8);
+                            between[bucket] += 1;
+                            between_sum += ms;
+                            between_longest = between_longest.max(ms);
+                        }
+                    }
                     if steps.len() < 160 {
                         steps.push(char::from_digit(refreshes.min(9) as u32, 10).unwrap_or('9'));
                         if presents > 1 {
@@ -98,6 +117,15 @@ fn run(chain: Chain) {
                 (std::mem::take(&mut g.1), std::mem::take(&mut g.2))
             };
             tracing::info!("flip stats: the title's presents apart, ms [<5,5-10,10-20,20-30,30-40,40+] {b:?}; in order: {s}");
+            let timed: u64 = between.iter().sum();
+            tracing::info!(
+                "flip stats: shown images apart as read (generated ones included; to about 1 ms), ms \
+                 [<2,2-4,4-6,6-8,8-10,10-13,13-17,17-25,25+] {between:?}; {:.1} ms on average, the longest {:.1} ms \
+                 ({timed} timed): even pacing puts nearly all in one or two neighbouring buckets",
+                between_sum / timed.max(1) as f64,
+                between_longest
+            );
+            (between, between_sum, between_longest) = ([0; 9], 0.0, 0.0);
             (moved, apart, steps, errors, shown) = ([0; 6], [0; 6], String::new(), 0, 0);
             since = Instant::now();
         }

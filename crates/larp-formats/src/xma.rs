@@ -375,6 +375,46 @@ fn log2(v: usize) -> u32 {
     usize::BITS - 1 - v.max(1).leading_zeros()
 }
 
+/// Decodes a subframe's base quantisation step (16-bit baseline 90 dB):
+/// a signed 6-bit delta, extended by 5-bit unsigned chunks while saturated at
+/// `-32` or `31` until a chunk `< 31` terminates the run. A run the frame's
+/// end cuts short, or one that would overflow, is an error (it was taken for
+/// a step before, and a long run of ones wrapped).
+///
+/// Ported from larpcity/larp d48a918f (#6906).
+fn decode_quant_step(b: &mut Bits<'_>) -> Result<i32, Error> {
+    // Quantisation step (16-bit samples: 90 * 16 >> 4).
+    let step = b.signed(6);
+    if b.overread() {
+        return Err(Error("quant step"));
+    }
+    let mut quant_step = 90 + step;
+    if step == -32 || step == 31 {
+        let negative = step == -32;
+        let mut quant = 0i32;
+        let mut terminated = false;
+        // `b.pos <= b.end` holds from the overread check above, so `b.end - b.pos` cannot underflow.
+        while b.end - b.pos >= 5 {
+            let ext = b.read(5) as i32;
+            quant = quant.checked_add(ext).ok_or(Error("quant step"))?;
+            if ext < 31 {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err(Error("quant step"));
+        }
+        quant_step = if negative {
+            quant_step.checked_sub(quant)
+        } else {
+            quant_step.checked_add(quant)
+        }
+        .ok_or(Error("quant step"))?;
+    }
+    Ok(quant_step)
+}
+
 // The inverse transform.
 
 /// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
@@ -974,22 +1014,7 @@ impl Decoder {
                     self.ch[self.channel_indexes[i]].num_vec_coeffs = subframe_len;
                 }
             }
-            // Quantisation step (16-bit samples: 90 * 16 >> 4).
-            let mut quant_step = 90;
-            let mut step = b.signed(6);
-            quant_step += step;
-            if step == -32 || step == 31 {
-                let negative = step == -32;
-                let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
-                        break;
-                    }
-                    quant += 31;
-                }
-                quant_step += if negative { -(quant + step) } else { quant + step };
-            }
+            let quant_step = decode_quant_step(b)?;
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
             } else {
@@ -998,11 +1023,15 @@ impl Decoder {
                     let c = self.channel_indexes[i];
                     self.ch[c].quant_step = quant_step;
                     if b.bit() {
-                        self.ch[c].quant_step += if modifier_len > 0 {
+                        let delta = if modifier_len > 0 {
                             b.read(modifier_len) as i32 + 1
                         } else {
                             1
                         };
+                        self.ch[c].quant_step = self.ch[c]
+                            .quant_step
+                            .checked_add(delta)
+                            .ok_or(Error("quant step"))?;
                     }
                 }
             }
@@ -1031,7 +1060,11 @@ impl Decoder {
                 let sf = ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
-                    let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
+                    let exp = ch.quant_step.saturating_sub(
+                        ch.max_scale_factor
+                            .saturating_sub(sf[band])
+                            .saturating_mul(ch.scale_factor_step),
+                    );
                     let quant = 10f32.powf(exp as f32 / 20.0);
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
@@ -1210,5 +1243,129 @@ mod cursor_tests {
         data[4] = 0xFF;
         data[5] = 0xFE;
         assert!(read_frame(&data, HEADER_BITS).is_none());
+    }
+}
+
+/// The quantisation step alone: upstream's tests (larpcity/larp d48a918f, #6906).
+#[cfg(test)]
+mod quant_step_tests {
+    use super::*;
+
+    fn set_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
+        for i in 0..n as usize {
+            let (p, bit) = (pos + i, (value >> (n as usize - 1 - i)) & 1);
+            data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+        }
+    }
+
+    fn quant_step_bits(offset: usize, step: i32, chunks: &[u32], trailing_bits: usize, decoy_ones: bool) -> (Vec<u8>, usize) {
+        let total = offset + 6 + chunks.len() * 5 + trailing_bits;
+        let byte_len = (total + 16).div_ceil(8);
+        let mut data = vec![if decoy_ones { 0xffu8 } else { 0u8 }; byte_len];
+        if decoy_ones {
+            for p in 0..total {
+                data[p / 8] &= !(0x80 >> (p % 8));
+            }
+        }
+        let mut pos = offset;
+        set_bits(&mut data, pos, 6, step as u32 & 0x3f);
+        pos += 6;
+        for &chunk in chunks {
+            set_bits(&mut data, pos, 5, chunk & 0x1f);
+            pos += 5;
+        }
+        (data, total)
+    }
+
+    #[test]
+    fn quant_step_decodes_exact_five_bit_boundary() {
+        for offset in [0usize, 3] {
+            for (step, ext, want) in [
+                (-32, 1u32, 57i32),
+                (-32, 0, 58),
+                (-32, 30, 28),
+                (31, 5, 126),
+                (31, 0, 121),
+                (31, 30, 151),
+            ] {
+                let (data, end) = quant_step_bits(offset, step, &[ext], 0, true);
+                let mut b = Bits { data: &data, pos: offset, end };
+                let got = decode_quant_step(&mut b);
+                assert_eq!(got, Ok(want), "offset={offset} step={step} ext={ext}");
+                assert_eq!(b.pos, end, "offset={offset} step={step} ext={ext}");
+                assert!(!b.overread());
+            }
+
+            // Non-extended 6-bit steps right at the 6-bit boundary (`b.pos + 6 == b.end`).
+            for (step, want) in [(-31, 59), (0, 90), (30, 120)] {
+                let (data, end) = quant_step_bits(offset, step, &[], 0, true);
+                let mut b = Bits { data: &data, pos: offset, end };
+                assert_eq!(decode_quant_step(&mut b), Ok(want));
+                assert_eq!(b.pos, end);
+                assert!(!b.overread());
+            }
+        }
+    }
+
+    #[test]
+    fn quant_step_decodes_multi_chunk_extensions() {
+        for trailing in [0usize, 11] {
+            for (step, want) in [(-32, -11i32), (31, 190i32)] {
+                let (data, end) = quant_step_bits(2, step, &[31, 31, 7], trailing, true);
+                let mut b = Bits { data: &data, pos: 2, end };
+                assert_eq!(decode_quant_step(&mut b), Ok(want), "step={step} trailing={trailing}");
+                assert_eq!(b.pos, 2 + 6 + 15);
+                assert!(!b.overread());
+            }
+        }
+    }
+
+    #[test]
+    fn quant_step_rejects_premature_eof_without_double_count() {
+        // Fewer than 6 bits for the initial delta.
+        let data = [0u8; 4];
+        for end in 0..6 {
+            let mut b = Bits { data: &data, pos: 0, end };
+            assert_eq!(decode_quant_step(&mut b), Err(Error("quant step")), "end={end}");
+        }
+
+        // Truncated right after `-32`/`31` or after a `31` extension chunk with 0..=4 bits left.
+        for step in [-32, 31] {
+            for chunks in [&[][..], &[31][..], &[31, 31][..]] {
+                for rem in 0..=4 {
+                    let (data, end) = quant_step_bits(1, step, chunks, rem, true);
+                    let mut b = Bits { data: &data, pos: 1, end };
+                    assert_eq!(
+                        decode_quant_step(&mut b),
+                        Err(Error("quant step")),
+                        "step={step} chunks={chunks:?} rem={rem}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quant_step_long_all_ones_stream_does_not_overflow_or_wrap() {
+        // 64 KiB stream starting with `+31` / `-32` followed entirely by 1-bits (`31` chunks).
+        for step in [31i32, -32i32] {
+            let mut data = vec![0xffu8; 64 * 1024];
+            set_bits(&mut data, 0, 6, step as u32 & 0x3f);
+            let mut b = Bits {
+                data: &data,
+                pos: 0,
+                end: data.len() * 8,
+            };
+            assert_eq!(decode_quant_step(&mut b), Err(Error("quant step")), "step={step}");
+        }
+
+        // Long terminated run of 1000 chunks of `31` followed by `7`.
+        let mut chunks = vec![31u32; 1000];
+        chunks.push(7);
+        for (step, want) in [(31i32, 121 + 1000 * 31 + 7), (-32i32, 58 - (1000 * 31 + 7))] {
+            let (data, end) = quant_step_bits(0, step, &chunks, 0, false);
+            let mut b = Bits { data: &data, pos: 0, end };
+            assert_eq!(decode_quant_step(&mut b), Ok(want));
+        }
     }
 }

@@ -206,6 +206,13 @@ pub fn pace_tick() {
     if !pace_at_tick() {
         return;
     }
+    if crate::reflex::limits() {
+        // Reflex's own limiter holds the cap in its sleep, which follows
+        // (`LARP_REFLEX_LIMIT=1`): no wait of ours, and the waits before the
+        // present do not pace either.
+        PACED_AT_US.store(now_us(), Ordering::Relaxed);
+        return;
+    }
     let _zone = larp_tracy::zone!("frame pacing: the wait before the game tick");
     let (mut tick, mut wait) = next_tick_after(&TICK_PACED);
     if tick > TICK_PACED.load(Ordering::Relaxed) + 1 {

@@ -1267,6 +1267,34 @@ pub struct RecordPool {
     pub record: usize,
 }
 
+/// The title's 48-byte render record pool (R3) and its 32-byte GPU record
+/// pool (sub-pool 9, R4), made deeper at the start so that a dense crowd does
+/// not empty them and fault at title+0x4F3FC13 (`apps/larp` `poolfix.rs`,
+/// `LARP_RECORD_POOL=1`).
+/// Ported from larp-more-better `crates/larp-game/src/hooks.rs`
+/// (v0.5.2-hotfix-experimental, 42e1644; GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    /// `gpu_slabs_init() -> u64` (`sub_145C5FF00`): allocates the GPU slabs
+    /// R3 and R4 from the u64 byte sizes at `r3_slab_size` and
+    /// `r4_slab_size` (offsets in the image); its low byte is 0 on failure.
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    /// `frameheap_layout_init(cfg, r4_bytes, n)` (`sub_140CC8170`): lays R3
+    /// and R4 out and breaks (`int3`) when either is too small; the u32 at
+    /// `cfg + record48_count_offset` is the 48-byte pool's record count.
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    /// `gpupool_count_lookup(pool: u32) -> u32` (`sub_1450CEF10`): the
+    /// configured record count of one of the `sub_pools` GPU sub-pools (read
+    /// for R4's size, the pools' set-up and the shader views on them).
+    pub gpupool_count_lookup: Function,
+    pub sub_pools: u32,
+    /// The 32-byte GPU record pool among them.
+    pub record32_pool_index: u32,
+}
+
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
 /// diagnostics build to log each line played and each change of a speech
 /// sound's prepare result (`apps/larp` `hooks.rs` `speech`).
@@ -1570,6 +1598,8 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The record pool growth (`apps/larp` `poolfix.rs`, `LARP_RECORD_POOL=1`).
+    pub record_pools: Option<RecordPools>,
     /// The dynamic weather and season fixes (`apps/larp` `weather.rs`,
     /// `LARP_WEATHER_FIX=1`).
     pub weather: Option<Weather>,
@@ -2346,6 +2376,31 @@ const HOOKS: &[Hooks] = &[Hooks {
     // starts by .pdata or int3 padding and direct callers, and every global
     // by the title code that reads it (the RIP-relative loads below, the
     // weather update, the overtime update, the hold check at +0x23710A0).
+    record_pools: Some(RecordPools {
+        // push r15, r14, rsi, rdi, rbx; sub rsp, 40h.
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        // mov rax, [rip+5AEFFD9h] (the game configuration).
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        sub_pools: 24,
+        record32_pool_index: 9,
+    }),
     weather: Some(Weather {
         // In the weather-type native at +0x3E950F0 (rbx = its third
         // argument, the persist flag): `mov r8b, 1` before
@@ -2480,6 +2535,27 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The record pool table: each entry is long enough for a detour's jump,
+    /// the one RIP-relative operand lies inside its entry and still points at
+    /// the game configuration's pointer (`qword_14ABBEEF0`), and the two slab
+    /// sizes are the neighbouring u64s `gpu_slabs_init` reads as one vector.
+    #[test]
+    fn the_record_pool_table_is_consistent() {
+        for h in HOOKS {
+            let Some(rp) = h.record_pools else { continue };
+            for f in [rp.gpu_slabs_init, rp.frameheap_layout_init, rp.gpupool_count_lookup] {
+                assert!(f.entry.len() >= 5);
+                assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()));
+            }
+            let l = rp.gpupool_count_lookup;
+            let d = i32::from_le_bytes(l.entry[3..7].try_into().unwrap()) as i64;
+            assert_eq!(l.rva as i64 + 7 + d, 0xABB_EEF0);
+            assert_eq!(rp.r4_slab_size, rp.r3_slab_size + 8);
+            assert_eq!(rp.record48_count_offset, 0x18);
+            assert!(rp.record32_pool_index < rp.sub_pools);
+        }
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

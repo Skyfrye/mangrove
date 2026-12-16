@@ -30,6 +30,9 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+/// `LARP_FMA_SPLIT`: fused f32 multiply-adds as a multiply and an add, a child module likewise.
+#[path = "fma_split.rs"]
+pub(super) mod fma_split;
 
 type Why = &'static str;
 
@@ -311,6 +314,173 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+thread_local! {
+    /// The tests' own setting of [`mesh_own_counts`] in place of the environment's.
+    static MESH_OWN_COUNTS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_MESH_OWN_COUNTS=1` (read once; off by default): a mesh program tells the host the
+/// vertex and primitive counts it sends the console ([`find_own_counts`]) instead of the
+/// declared maxima, and does not first cull every primitive of the declared count. Programs
+/// whose request is not of that form translate as without it. Part of the translation of mesh
+/// programs alone: their cache keys take it when it is on (`by_hash::rules_for`), and it is
+/// not one of [`crate::SWITCHES`], whose names are in every program's key set or not.
+pub fn mesh_own_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    MESH_OWN_COUNTS_FOR_TEST
+        .get()
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("LARP_MESH_OWN_COUNTS").is_some_and(|v| v == "1")))
+}
+
+thread_local! {
+    /// The tests' own setting of [`helper_reduce`] in place of the environment's.
+    static HELPER_REDUCE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_HELPER_REDUCE=1` (read once; off by default): in a pixel program a helper lane takes
+/// its own value from a wave reduction (`Lower::shape`), as it does from `v_readfirstlane_b32`
+/// (`Lower::helper_reads_own`). Without it a helper lane left alone in the compiler's "next
+/// distinct value" loop over a wave minimum runs to [`LOOP_LIMIT`]. Part of the translation
+/// of pixel programs alone: their cache keys take it when it is on (`by_hash::rules_for`),
+/// and it is not one of [`crate::SWITCHES`], whose names are in every program's key set or
+/// not.
+///
+/// Ported from funkyraptorzz/funk-larp d996b820.
+pub fn helper_reduce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HELPER_REDUCE_FOR_TEST
+        .get()
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("LARP_HELPER_REDUCE").is_some_and(|v| v == "1")))
+}
+
+/// Runs `f` with [`helper_reduce`] as `on`, whatever the environment says.
+#[cfg(test)]
+pub(crate) fn with_helper_reduce<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = HELPER_REDUCE_FOR_TEST.replace(Some(on));
+    let r = f();
+    HELPER_REDUCE_FOR_TEST.set(was);
+    r
+}
+
+/// Runs `f` with [`mesh_own_counts`] as `on`, whatever the environment says.
+#[cfg(test)]
+pub(crate) fn with_mesh_own_counts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = MESH_OWN_COUNTS_FOR_TEST.replace(Some(on));
+    let r = f();
+    MESH_OWN_COUNTS_FOR_TEST.set(was);
+    r
+}
+
+/// Mesh programs lowered with [`mesh_own_counts`] on: those that state their own counts, and
+/// those left in the declared-maxima form.
+static MESH_OWN_COUNTS_STATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_OWN_COUNTS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What [`mesh_own_counts`] did in this process so far: (mesh programs that state their own
+/// counts, mesh programs kept in the declared-maxima form). Both zero with the switch off.
+pub fn mesh_own_counts_report() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (MESH_OWN_COUNTS_STATED.load(Relaxed), MESH_OWN_COUNTS_KEPT.load(Relaxed))
+}
+
+/// Where a mesh program's own output counts are known ([`find_own_counts`]): at the end of
+/// IR block `block`, `vertices` and `primitives` hold them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnCounts {
+    block: usize,
+    vertices: Value,
+    primitives: Value,
+}
+
+/// The place and operands of a mesh program's output allocation request, where the host's
+/// `SetMeshOutputCounts` can stand in for it ([`mesh_own_counts`]). One lane sends the request
+/// (`m0 = vertices | primitives << 12`, put together in the block that sends); the host wants
+/// one call, the same in every thread, before every output write on every path. So: the
+/// program has one request; the block that sends has one predecessor, its immediate dominator
+/// D (the branch that picks the sending lane); both counts are made before the sending block,
+/// so they hold at D's end in every lane; D is in no loop, holds no export itself and
+/// dominates every block that exports and every block the program ends in. The call goes at
+/// D's end. Otherwise the reason why not.
+fn find_own_counts(p: &Program, order: &[usize], idom: &[usize]) -> Result<OwnCounts, Why> {
+    let scalar = |inst: &Inst, k: usize| match &inst.fields {
+        Fields::Sop { src, .. } => match src.get(k) {
+            Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut requests = order.iter().flat_map(|&b| {
+        p.blocks[b].insts.iter().enumerate().filter_map(move |(i, inst)| {
+            (inst.name() == "s_sendmsg" && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ))
+                .then_some((b, i))
+        })
+    });
+    let (Some((a, at)), None) = (requests.next(), requests.next()) else {
+        return Err("not one output allocation request");
+    };
+    let block = &p.blocks[a];
+    // the instruction of the sending block, before the request, that makes `v`
+    let made = |v: Value| block.insts[..at].iter().find(|i| i.writes.iter().any(|w| w.1 == v));
+    let mut m0 = block.insts[at].read(Reg::S(crate::ir::M0)).ok_or("a request that does not read m0")?;
+    while let Some(mov) = made(m0).filter(|i| i.name() == "s_mov_b32") {
+        m0 = scalar(mov, 0).ok_or("counts moved from no register")?;
+    }
+    let or = made(m0).filter(|i| i.name() == "s_or_b32").ok_or("counts not joined where they are sent")?;
+    let (x, y) = (scalar(or, 0).ok_or("a count in no register")?, scalar(or, 1).ok_or("a count in no register")?);
+    // `s_lshl_b32 d, primitives, 12`
+    let shifted = |v: Value| {
+        made(v).filter(|i| i.name() == "s_lshl_b32").and_then(|i| match &i.fields {
+            Fields::Sop { src, .. } if matches!(src.get(1), Some(&Operand::Const(140)) | Some(&Operand::Literal(12))) => {
+                scalar(i, 0)
+            }
+            _ => None,
+        })
+    };
+    let (vertices, primitives) = match (shifted(x), shifted(y)) {
+        (None, Some(n)) => (x, n),
+        (Some(n), None) => (y, n),
+        _ => return Err("counts not joined as vertices and primitives << 12"),
+    };
+    let here = |v: Value| made(v).is_some() || block.phis.iter().any(|phi| phi.value == v);
+    if here(vertices) || here(primitives) {
+        return Err("a count made in the sending block");
+    }
+    let d = idom[a];
+    if d == a || d == usize::MAX || block.preds != [d] {
+        return Err("a sending block reached from more than its dominator");
+    }
+    let exports = |b: usize| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. }));
+    for &b in order {
+        let ends = !matches!(p.blocks[b].exit, Exit::Jump(_) | Exit::Branch { .. });
+        if !exports(b) && !ends {
+            continue;
+        }
+        let mut up = b;
+        while up != d && idom[up] != up && idom[up] != usize::MAX {
+            up = idom[up];
+        }
+        if exports(b) && (b == d || up != d) {
+            return Err("an export the request's place does not come before");
+        }
+        // (the host takes the counts of the first thread that calls: every thread calls)
+        if up != d {
+            return Err("an end of the program the request's place does not come before");
+        }
+    }
+    // in no loop: no way from D's successors back to D
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[d].exit.successors();
+    while let Some(b) = stack.pop() {
+        if b == d {
+            return Err("a request in a loop");
+        }
+        if !std::mem::replace(&mut seen[b], true) {
+            stack.extend(p.blocks[b].exit.successors());
+        }
+    }
+    Ok(OwnCounts { block: d, vertices, primitives })
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -585,6 +755,11 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh, [`mesh_own_counts`]: where the program's own counts are stated, if they are.
+    own_counts: Option<OwnCounts>,
+    /// Mesh, [`mesh_own_counts`]: the counts the host was told (vertices, primitives), once
+    /// the call is made.
+    counts: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -2782,10 +2957,42 @@ pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// See [`with_output_keep`].
+    static OUTPUT_KEEP: std::cell::Cell<Option<super::shader::OutputKeep>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with mesh programs lowered as the variant that keeps the outputs `keep` names
+/// ([`super::translate_mesh_trimmed`], `LARP_MESH_DEPTH_TRIM`): the others leave its
+/// signatures and its code once it is made (`Shader::trim_outputs`). Every other
+/// translation is as before.
+pub(super) fn with_output_keep<R>(keep: super::shader::OutputKeep, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<super::shader::OutputKeep>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTPUT_KEEP.set(self.0);
+        }
+    }
+    let _was = Restore(OUTPUT_KEEP.replace(Some(keep)));
+    f()
+}
+
+thread_local! {
     /// See [`with_lane_pairs`].
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_vertex_form`].
+    static VERTEX_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh programs lowered as their vertex form (`LARP_MESHVS`,
+/// [`super::translate_vertex_form`], which alone asks): the same lowering, with the lane, the
+/// group, the primitive exports and the first-lane reads left as markers in the module
+/// ([`super::shader::Shader::vertex_form`]), which [`super::vertex_form`] then turns into a
+/// vertex shader. Programs of other stages lower as before, and so does every program
+/// outside `f`.
+pub(super) fn with_vertex_form<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&VERTEX_FORM, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3316,8 +3523,10 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut own_counts = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
+            s.keep_outputs = OUTPUT_KEEP.get();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
@@ -3325,6 +3534,12 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if VERTEX_FORM.get() {
+                // The vertex form keeps every output and states no counts, whatever the mesh
+                // form's own variants do (`keep_outputs`, [`mesh_own_counts`]).
+                s.keep_outputs = None;
+                s.begin_vertex_form();
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3336,6 +3551,9 @@ impl<'a> Lower<'a> {
                 index[b] = n;
             }
             let idom = crate::ir::idoms(&p.blocks, &order, &index);
+            if mesh_own_counts() && !s.vertex_form {
+                own_counts = find_own_counts(p, &order, &idom).ok();
+            }
             let alloc: Vec<usize> = (0..p.blocks.len())
                 .filter(|&b| {
                     p.blocks[b].insts.iter().any(|i| {
@@ -3465,6 +3683,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            own_counts,
+            counts: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -3911,7 +4131,21 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // [from funk-larp d996b820, behind `LARP_HELPER_REDUCE`] A pixel program's helper
+        // lane: the reduction over itself alone (its own masked operand), as
+        // `helper_reads_own` does for `v_readfirstlane_b32`. The console's section runs in
+        // every lane of whole-quad mode, helpers included, and every lane gets the result; the
+        // host's wave operations leave helper lanes out and give them no defined value. The
+        // compiler's "next distinct value" loop (the wave's minimum, then the lanes that hold
+        // it advance; out when the minimum is the identity) then never ends in a helper lane
+        // left alone in it: its result is neither its own value nor the identity, so it
+        // neither advances nor leaves, and runs to [`LOOP_LIMIT`]. That is the clustered-light
+        // walk of `4af5fbd951bb410a` in every partly covered quad (a chain-link fence's alpha
+        // edges, explosion sprites): a hung card with no page fault. With its own value a
+        // helper lane advances through its own list and leaves. A live lane's result stays
+        // what it was.
+        Ok(if prefix.is_none() && helper_reduce() { self.helper_reads_own(x, r) } else { r })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -4189,6 +4423,10 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if let Some(own) = self.own_counts.filter(|own| own.block == b) {
+                let offset = p.blocks[b].insts.last().map_or(p.blocks[b].offset, |i| i.machine.offset);
+                self.state_own_counts(own).map_err(|w| unsupported(offset, w))?;
+            }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
@@ -4206,6 +4444,28 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // `LARP_SHADER_LANE_LOOP`: the loops over lanes of equal value run once
+        // (`bitcode/lane_loop.rs`), in the stages the switch names; before the vertex form's
+        // passes are made, so that both forms of a mesh program get it. With the tool's note
+        // (`LARP_LANE_LOOPS`) and the switch off, only counted.
+        {
+            let stages = super::bitcode::lane_loop::lane_loop();
+            let on = if self.s.mesh.is_some() { stages.mesh } else { self.s.threads.is_some() && stages.compute };
+            // (a program whose old and new forms were not compared in every world stays as it is)
+            let on = on && !super::bitcode::lane_loop::left_out(super::by_hash::current_hash());
+            if on || super::bitcode::lanes::loops_noted() {
+                let found = self.s.m.lane_loops(!on);
+                super::bitcode::lanes::note_lane_loops(self.s.mesh.is_some(), self.s.threads.is_some(), on, &found);
+            }
+        }
+        // A mesh program's vertex form (`with_vertex_form`): the marked body becomes the
+        // passes of a vertex shader, which is what is finished below.
+        if self.s.vertex_form {
+            self.s.end_vertex_form(super::corner_index_mask()).map_err(|w| unsupported(0, w))?;
+        }
+        // A compute probe of the form's exports, where the equality harness asked for one
+        // ([`super::probe`]); nothing in any other translation.
+        super::probe::end(&mut self.s).map_err(|w| unsupported(0, w))?;
         // A user-data dword read past the host constant buffer (a host word behind a layout
         // entry that ends at the buffer's end or beyond, [`Self::host_word`]).
         if self.s.user_data > USER_DWORDS {
@@ -4220,10 +4480,15 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         // (a program the container cannot declare is refused here, not finished empty)
+        let mesh = self.s.mesh.is_some();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.try_finish().map_err(|w| unsupported(0, w))?
         };
+        if mesh && mesh_own_counts() {
+            let stated = if self.own_counts.is_some() { &MESH_OWN_COUNTS_STATED } else { &MESH_OWN_COUNTS_KEPT };
+            stated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -5543,6 +5808,7 @@ impl<'a> Lower<'a> {
         // non-zero float constant (bit-exact: `zeros` is provably false or both
         // zeros already share the same sign).
         if a == b
+            || super::plain_minmax()
             || self.s.m.float_bits(a).is_some_and(|bits| bits & 0x7FFF_FFFF != 0)
             || self.s.m.float_bits(b).is_some_and(|bits| bits & 0x7FFF_FFFF != 0)
         {
@@ -5951,6 +6217,10 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // (`LARP_SHADER_PLAIN_MUL=1`, a listed program: the plain product, not bit-exact)
+        if super::by_hash::current_lowering().plain_mul {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -6093,7 +6363,7 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
-        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let group = self.s.threads.map_or(0, |t| t.iter().fold(1u32, |n, &x| n.saturating_mul(x)));
         let partial = if group % 32 != 0 {
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
             let yes = self.s.m.bool(true);
@@ -7047,6 +7317,14 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        // [`mesh_own_counts`]: the call is made where the program's counts are known
+        // ([`Self::state_own_counts`]). The host draws the primitives below that count
+        // alone, and the program writes each of them, so none starts culled.
+        // The vertex form (`with_vertex_form`) sets no counts and culls nothing beforehand: a
+        // primitive no lane exports has no word there ([`super::vertex_form`]).
+        if self.own_counts.is_some() || self.s.vertex_form {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -7083,6 +7361,25 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
+        Ok(())
+    }
+
+    /// Mesh, [`mesh_own_counts`]: the host is told the program's own counts, at the end of
+    /// the IR block [`find_own_counts`] names (the current block). Each is held to what the
+    /// lanes can write and the program declares (lane n writes vertex n and primitive n
+    /// alone), which a count the console takes never passes.
+    fn state_own_counts(&mut self, own: OwnCounts) -> Result<(), Why> {
+        let mesh = self.s.mesh.expect("mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+        let (v, p) = (self.i32_of(own.vertices)?, self.i32_of(own.primitives)?);
+        let c = self.cur;
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let most_v = self.s.m.i32(mesh.max_vertices.min(threads));
+        let most_p = self.s.m.i32(mesh.max_primitives.min(threads));
+        let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[v, most_v]);
+        let p = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[p, most_p]);
+        self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.counts = Some((v, p));
         Ok(())
     }
 
@@ -7519,15 +7816,25 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            // A source lane outside EXEC gives 0. The guard is each lane's own EXEC bit, so
-            // this is right where every lane of the wave is at this instruction; a lane that
-            // left through a branch is read as the host gives it, as before.
+            // A source lane outside EXEC gives 0, as the ISA has it for both modes
+            // (`thread_out[i] = thread_valid[j] ? thread_in[j] : 0`), in every program: the
+            // source lane's register may hold anything there. The guard is each lane's own
+            // EXEC bit, so this is right where every lane of the wave is at this instruction
+            // (in the corpus of 12-15: 43,864 swizzles in 2,882 pixel programs, whose lanes
+            // walk their per-lane branches under guards; no compute program). One select per
+            // swizzle.
+            // shortcut: a lane that left through a branch the host takes is read as the host
+            // gives it (an inactive lane: undefined in D3D), not as 0. That is the case in
+            // CS_AlphTransmissionPrefilterMip 2da4beb386509b77, whose swizzles (0x6d4-0x8a8) lie
+            // behind the branch on the lanes inside the image (0xe8): the rule this replaces,
+            // on for that program alone, never reached them (no guard there). In the corpus of
+            // 12-15: 3,507 swizzles in 90 compute and mesh programs lie in such a branch.
             let x = match guard {
-                Some(g) if self.rules.swizzle_exec => {
+                Some(g) => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
                 }
-                _ => x,
+                None => x,
             };
             if self.s.pixel && quad {
                 // the quad position each position reads: the 2-bit selectors, or the
@@ -10927,7 +11234,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -10950,8 +11257,15 @@ impl<'a> Lower<'a> {
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
-    /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// result (none: all). `guard` is each lane's own EXEC bit (none: all).
+    ///
+    /// A source lane is invalid when it lies outside the row (the row shifts) or, with FI
+    /// (fetch inactive) clear, outside EXEC. A lane whose source is invalid reads 0 with
+    /// BOUND_CTRL set and else does not write. DPP8 has no BOUND_CTRL: with FI clear a
+    /// source lane outside EXEC reads 0. (RDNA ISA, DPP16 and DPP8 fields; LLVM's
+    /// `update.dpp` keeps `old` for such a lane.) A source lane that left through a branch
+    /// is read as the host gives it, as for `ds_swizzle`.
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -10959,6 +11273,25 @@ impl<'a> Lower<'a> {
             return Err("a DPP operand");
         };
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
+        let (fi, zero_off) = match dpp {
+            Dpp::Row { fi, bound_ctrl, .. } => (fi, bound_ctrl),
+            Dpp::Lanes { fi, .. } => (fi, true),
+        };
+        // Source lanes outside EXEC: their value is 0 (BOUND_CTRL, DPP8), or a 1 per lane
+        // in EXEC is read along with the value and a lane whose source gives 0 does not write.
+        let (x, on) = match guard.filter(|_| !fi) {
+            Some(g) => {
+                let c = self.cur;
+                let z = self.s.m.i32(0);
+                if zero_off {
+                    (self.s.m.select(c, g, x, z), None)
+                } else {
+                    let one = self.s.m.i32(1);
+                    (x, Some(self.s.m.select(c, g, one, z)))
+                }
+            }
+            None => (x, None),
+        };
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
         let mesh_quad = self.s.mesh.is_some() && quad;
@@ -10973,7 +11306,13 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if let (Some(pick), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) = (pixel_quad, dpp) {
-            return Ok((self.quad_read(x, pick), None));
+            let r = self.quad_read(x, pick);
+            let enable = on.map(|on| {
+                let src_on = self.quad_read(on, pick);
+                let z = self.s.m.i32(0);
+                self.s.m.cmp(self.cur, pred::NE, src_on, z)
+            });
+            return Ok((r, enable));
         }
         let c = self.cur;
         let lane = self.lane_index();
@@ -11050,20 +11389,31 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if let Some(pick) = pixel_quad {
-            self.quad_read(x, pick)
-        } else if mesh_quad {
-            self.quad_pick(x, src)
-        } else {
-            self.read_lane(x, src)
+        let read = |l: &mut Self, x: V| {
+            if let Some(pick) = pixel_quad {
+                l.quad_read(x, pick)
+            } else if mesh_quad {
+                l.quad_pick(x, src)
+            } else {
+                l.read_lane(x, src)
+            }
         };
+        let mut r = read(self, x);
         let mut enable = None;
+        if let Some(on) = on {
+            let src_on = read(self, on);
+            let z = k(self, 0);
+            enable = Some(self.s.m.cmp(c, pred::NE, src_on, z));
+        }
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(match enable {
+                    Some(e) => self.s.m.bin(c, Bin::And, e, inside),
+                    None => inside,
+                });
             }
         }
         if let Some((rows, banks)) = masks {
@@ -11314,9 +11664,10 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse
+                // (`LARP_FMA_SPLIT=1`: a product and a sum, `fma_split.rs`).
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.fused(a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -11482,7 +11833,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fused(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -15489,7 +15840,16 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
+            // [`mesh_own_counts`]: a lane at or past the count the host was told writes nothing
+            let own = self.own_counts.map(|_| self.counts.map(|(v, p)| if primitive { p } else { v }));
+            let mesh_guard = if let Some(count) = own {
+                let count = count.ok_or("an export before the output counts")?;
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, count);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if limit > 0 && threads > limit {
                 let lim = self.s.m.i32(limit);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
@@ -15503,7 +15863,12 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        // (the vertex form of a mesh program stores its one vertex, as a vertex program does)
+        let indexed = mesh && !self.s.vertex_form;
+        if primitive && mesh && !indexed {
+            return Err(super::vertex_form::PER_PRIMITIVE);
+        }
+        let (name, opcode) = match (indexed, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -15542,7 +15907,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if indexed {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -15565,7 +15930,18 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        // [`mesh_own_counts`]: the counts the host was told
+        let own = match self.own_counts {
+            Some(_) => Some(self.counts.ok_or("an export before the output counts")?),
+            None => None,
+        };
+        let guard = if let Some((_, p)) = own {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -15582,27 +15958,37 @@ impl<'a> Lower<'a> {
         };
         let at = self.begin_guarded(guard);
         let c = self.cur;
+        // The vertex form: the word as it is, for the pass that runs as this primitive's lane
+        // ([`super::vertex_form`] reads it there, with the same function as below).
+        if self.s.vertex_form {
+            self.s.m.mark_prim(c, x);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
+        let written = self.s.written_vertices();
+        let (culled, indices) = match own {
+            // ([`mesh_own_counts`]: past the count the host was told, which is no more)
+            Some((n, _)) => {
+                let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+                let mut indices = [z; 3];
+                for (k, slot) in indices.iter_mut().enumerate() {
+                    let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
+                    let i = self.s.m.bin(c, Bin::LShr, x, shift);
+                    let i = self.s.m.bin(c, Bin::And, i, mask);
+                    if written.is_some() {
+                        let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                        culled = self.s.m.bin(c, Bin::Or, culled, past);
+                    }
+                    *slot = i;
+                }
+                (culled, indices)
             }
-            *slot = i;
-        }
+            None => super::vertex_form::primitive_word(&mut self.s.m, c, x, super::corner_index_mask(), written),
+        };
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -17213,5 +17599,179 @@ mod by_value_tests {
         assert_eq!(by.get(NONE), ['c', 'g']);
         assert_eq!(by.get(v(5000)), [] as [char; 0]);
         assert!(ByValue::<char>::of(Vec::new()).get(v(0)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mesh_own_counts_tests {
+    use super::{OwnCounts, Parts, find_own_counts, lower, mesh_own_counts, with_mesh_own_counts};
+    use crate::emit::container::SigElement;
+    use crate::ir::{Program, Reg, Value};
+    use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    /// A mesh program of one 64-lane wave with the compiler's allocation request: the counts in s22
+    /// (3 vertices) and s28 (1 primitive), lane 0 sends `m0 = s22 | s28 << 12`, then the lanes
+    /// below each count export their primitive and their vertex.
+    const WORDS: [u32; 27] = [
+        0xBEFE_04C1, // 0  s_mov_b64 exec, -1
+        0xD765_0000, // 1  v_mbcnt_lo_u32_b32 v0, -1, 0
+        0x0001_00C1,
+        0xD766_0000, // 3  v_mbcnt_hi_u32_b32 v0, -1, v0
+        0x0002_00C1,
+        0xB016_0003, // 5  s_movk_i32 s22, 3
+        0xB01C_0001, // 6  s_movk_i32 s28, 1
+        0xBE80_047E, // 7  s_mov_b64 s[0:1], exec
+        0x7DA4_0080, // 8  v_cmpx_eq_u32 exec, 0, v0
+        0xBF88_0004, // 9  s_cbranch_execz 14
+        0x8F07_8C1C, // 10 s_lshl_b32 s7, s28, 12
+        0x8806_1607, // 11 s_or_b32 s6, s7, s22
+        0xBEFC_0306, // 12 s_mov_b32 m0, s6
+        0xBF90_0009, // 13 s_sendmsg GS_ALLOC_REQ
+        0xBEFE_0400, // 14 s_mov_b64 exec, s[0:1]
+        0x7D88_001C, // 15 v_cmp_gt_u32 vcc, s28, v0
+        0xBE82_246A, // 16 s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0002, // 17 s_cbranch_execz 20
+        0xF800_0941, // 18 exp prim, v0, off, off, off done
+        0x0000_0000,
+        0xBEFE_0402, // 20 s_mov_b64 exec, s[2:3]
+        0x7D88_0016, // 21 v_cmp_gt_u32 vcc, s22, v0
+        0xBE80_246A, // 22 s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0002, // 23 s_cbranch_execz 26
+        0xF800_08CF, // 24 exp pos0, v0, v0, v0, v0 done
+        0x0000_0000,
+        0xBF81_0000, // 26 s_endpgm
+    ];
+
+    fn program(words: &[u32]) -> (NativeProgram, Program) {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        (native, p)
+    }
+
+    fn found(p: &Program) -> Result<OwnCounts, &'static str> {
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            index[b] = n;
+        }
+        find_own_counts(p, &order, &ir::idoms(&p.blocks, &order, &index))
+    }
+
+    /// The value the instruction at byte `offset` writes to `reg`, and its block.
+    fn written(p: &Program, offset: usize, reg: Reg) -> (usize, Value) {
+        p.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| {
+                block.insts.iter().find(|i| i.machine.offset == offset).map(|i| (b, i.write(reg).expect("written")))
+            })
+            .expect("an instruction there")
+    }
+
+    /// The call's place is the end of the block that picks the sending lane, and its operands
+    /// are the registers the request was joined from: s22 for the vertices, s28 (before its
+    /// shift) for the primitives.
+    #[test]
+    fn the_request_names_the_place_and_the_counts() {
+        let (_, p) = program(&WORDS);
+        let (block, vertices) = written(&p, 4 * 5, Reg::S(22));
+        let (_, primitives) = written(&p, 4 * 6, Reg::S(28));
+        assert_eq!(p.blocks[block].insts.last().map(|i| i.name()), Some("s_cbranch_execz"));
+        assert_eq!(found(&p), Ok(OwnCounts { block, vertices, primitives }));
+    }
+
+    /// Programs the call cannot stand in for keep the declared maxima: no request, two
+    /// requests, counts joined otherwise, an export before the place.
+    #[test]
+    fn other_forms_are_refused() {
+        let with = |at: usize, word: u32| {
+            let mut w = WORDS;
+            w[at] = word;
+            found(&program(&w).1)
+        };
+        // the request as a wait
+        assert_eq!(with(13, 0xBF8C_0000), Err("not one output allocation request"));
+        // the move to m0 as a second request
+        assert_eq!(with(12, 0xBF90_0009), Err("not one output allocation request"));
+        // counts joined with no shift (`s_or_b32 s7, s28, s28` in the shift's place)
+        assert_eq!(with(10, 0x8807_1C1C), Err("counts not joined as vertices and primitives << 12"));
+        // an export in the place's own block (in place of the two count moves)
+        let mut w = WORDS;
+        (w[5], w[6]) = (0xF800_0941, 0);
+        assert_eq!(found(&program(&w).1), Err("an export the request's place does not come before"));
+    }
+
+    fn lowered(on: Option<bool>) -> Vec<u8> {
+        let (native, p) = program(&WORDS);
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![position],
+            prims: Vec::new(),
+            mesh_stride: 64,
+        };
+        let run = || lower(&parts).expect("lowered").dxil;
+        match on {
+            Some(on) => with_mesh_own_counts(on, run),
+            None => run(),
+        }
+    }
+
+    /// With the switch off the program is lowered as without the change (whether the test
+    /// asks for off or leaves the environment's, unset, to say so); with it on the output
+    /// differs and passes the validator, which wants the one call before every output write.
+    #[test]
+    fn the_switch_changes_the_program_only_when_on() {
+        if std::env::var_os("LARP_MESH_OWN_COUNTS").is_some() {
+            return;
+        }
+        assert!(!mesh_own_counts());
+        let (unset, off, mut on) = (lowered(None), lowered(Some(false)), lowered(Some(true)));
+        assert_eq!(unset, off);
+        assert_ne!(on, off);
+        assert!(with_mesh_own_counts(true, mesh_own_counts));
+        if let Ok(mut v) =
+            crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref())
+        {
+            let mut off = off;
+            v.validate(&mut off).expect("the declared-maxima form passes dxil.dll validation");
+            v.validate(&mut on).expect("the own-counts form passes dxil.dll validation");
+        }
     }
 }

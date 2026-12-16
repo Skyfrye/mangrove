@@ -64,6 +64,9 @@ use super::host::{GraphicsState, HostPipeline};
 /// `LARP_PIPELINE_STAGE_ONCE=1`: no background pipeline is begun while one
 /// of its stages is being compiled (off by default).
 mod stage_once;
+/// `LARP_CHUNKS=1` (off by default): the maker's side of the pipeline chunks
+/// (`super::chunks`), pipelines made ahead by where the player stands.
+pub(crate) mod chunked;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -265,6 +268,11 @@ impl Pending {
         &self.key
     }
 
+    /// The shaders its host pipeline is made from (`super::vertex`: its vertex-form variant's too).
+    pub(crate) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
     /// Makes the translations its shaders lack that no other maker is
     /// making, and says whether one of them is being made elsewhere: a
     /// worker would then only wait for it (the translation is made once per
@@ -333,7 +341,9 @@ impl Pending {
         let keep_compute = self.keeps_compute();
         let unasked = !keep_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let keep_quad = unasked && !self.computes() && self.base.is_some() && admit_quad();
-        let admitted = unasked && !self.computes() && (keep_quad || (self.rank.is_some() && admit()));
+        // (`LARP_CHUNKS`: made ahead by a thread of the chunks, kept too; never with it off.)
+        let ahead = chunked::keeps_here();
+        let admitted = unasked && !self.computes() && (keep_quad || ahead || (self.rank.is_some() && admit()));
         let warming = unasked && !admitted;
         super::blobs::set_asked(self.asked.load(Ordering::Relaxed) != u64::MAX);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -343,7 +353,7 @@ impl Pending {
             // The host refused a creation made only to keep it (out of
             // room, it may be): no more are kept, and this one is left to
             // the draw that asks for it, as larp leaves it.
-            keep_refused();
+            if ahead { chunked::refused() } else { keep_refused() }
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -409,11 +419,12 @@ impl Pending {
             let unasked = admitted && self.asked.load(Ordering::Relaxed) == u64::MAX;
             let kept = match (compute, unasked) {
                 (true, _) => &KEPT_COMPUTE,
+                (false, true) if ahead => chunked::kept(if made.is_some() { blob_bytes } else { 0 }),
                 (false, true) => &KEPT_DRAWN,
                 (false, false) => &KEPT_FOR_DRAWS,
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if unasked && made.is_some() && !keep_quad {
+            if unasked && made.is_some() && !keep_quad && !ahead {
                 KEPT_BLOB_BYTES.fetch_add(blob_bytes, Ordering::Relaxed);
             }
             let _ = self.made.set(made);
@@ -1527,11 +1538,13 @@ pub(crate) fn report_draw_path() {
     tracing::info!(
         "pipelines made on the draw path since the last line: {graphics} graphics, {compute} compute, {ms} ms of \
          waits for them (all threads), {} since the start; kept with nothing asking: {} of the drawn list; depth-only \
-         waits since the start: {} made, {} cut short; private {} MB, working set {} MB, PC in use {} MB",
+         waits since the start: {} made, {} cut short, {} ms in all, the longest {} ms; private {} MB, working set {} MB, PC in use {} MB",
         ON_DRAW_PATH_ALL.load(Ordering::Relaxed),
         KEPT_DRAWN.load(Ordering::Relaxed),
         DEPTH_WAITS[0].load(Ordering::Relaxed),
         DEPTH_WAITS[1].load(Ordering::Relaxed),
+        DEPTH_WAIT_MS[0].load(Ordering::Relaxed),
+        DEPTH_WAIT_MS[1].load(Ordering::Relaxed),
         mb(now.private),
         mb(now.working_set),
         mb(now.system_in_use),
@@ -1565,6 +1578,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// The host pipeline if it is made: nothing is queued, noted or waited for.
+pub(crate) fn made(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1579,7 +1597,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             variants_of_set(base);
         }
         note_drawn(p);
+        chunked::first_ask(p);
     }
+    chunked::used(p, frame);
     // The frames it is drawn in, for the drawn list.
     if p.recorded.load(Ordering::Relaxed)
         && p.last_frame.load(Ordering::Relaxed) != frame
@@ -1635,15 +1655,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 SKIPS.fetch_add(1, Ordering::Relaxed);
             }
         } else if p.depth_bounded() {
-            // Depth-only in the world: waited for by a worker in the frame of its first ask,
-            // bounded ([`wait_depth`]), then skipped until made. The wait for every
-            // pipeline held a tester's frame 4.7 s on one made from its blob, and would make
-            // a slow one on the title's thread (one took a driver over 3 minutes).
-            if p.asked.load(Ordering::Relaxed) == frame {
+            // Depth-only in the world (shadow casters, depth pre-passes): by default waited
+            // for until made by a worker, in every frame it is asked for, within the
+            // watchdog's bounds ([`wait_depth_until_made`]); the console never skips a draw,
+            // and a caster skipped once can stay out of a shadow map the title does not draw
+            // again. With `LARP_PIPELINE_DEPTH_WAIT_MS`: in the frame of its first ask within
+            // that budget ([`wait_depth`]), then skipped until made. Never made on the
+            // title's thread (one took a driver over 3 minutes).
+            if depth_wait_budget().is_none() {
+                wait_depth_until_made(p, frame);
+            } else if p.asked.load(Ordering::Relaxed) == frame {
                 wait_depth(p, frame);
             }
-            if first && p.made.get().is_none() {
-                p.flags.fetch_or(SKIPPED, Ordering::Relaxed);
+            if p.made.get().is_none() && p.flags.fetch_or(SKIPPED, Ordering::Relaxed) & SKIPPED == 0 {
                 SKIPS.fetch_add(1, Ordering::Relaxed);
             }
         } else if p.base.is_some() && !p.lasting() && IN_WORLD.load(Ordering::Relaxed) && variant_no_wait_on() {
@@ -1841,6 +1865,38 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// Waits for the card ([`card_wait_feeds`]) that feed the watchdog now ([`feeder`]).
+static CARD_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The watchdog is fed while this lives ([`card_wait_feeds`]).
+pub(crate) struct CardWaitFeed(());
+
+impl Drop for CardWaitFeed {
+    fn drop(&mut self) {
+        CARD_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Feeds the title's watchdog while a wait for the card lasts (`host::wait_card`); `None`
+/// where its heartbeat is not known for this build.
+///
+/// The title's thread waits for a fence the card signals once it ends a submission; while
+/// the card is held up, the title stands still with no call of ours being slow. Upstream
+/// saw an 8 GB card with its memory at the budget (6,969 MB of 7,177) take 33 s for one
+/// submission and then go on, and the watchdog had ended the run at 30 s. A hung card is
+/// still reset by Windows at its GPU timeout (the removed device ends the run with its own
+/// report), and `host::wait_card` feeds for a bounded time only.
+///
+/// Ported from ka1qux/clancy-larp a3179326 and 52d92aae.
+pub(crate) fn card_wait_feeds() -> Option<CardWaitFeed> {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    CARD_WAITS.fetch_add(1, Ordering::Relaxed);
+    feeder();
+    Some(CardWaitFeed(()))
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -2036,7 +2092,7 @@ fn feeder() {
                     FEEDS.fetch_add(1, Ordering::Relaxed);
                     FED_WHY.store(why, Ordering::Relaxed);
                     FED_AT_MS.store(feed_clock_ms(), Ordering::Relaxed);
-                    if why & (WHY_WAIT | WHY_PHASES | WHY_ALWAYS) == 0 {
+                    if why & (WHY_WAIT | WHY_PHASES | WHY_ALWAYS | WHY_CARD) == 0 {
                         FEEDS_QUEUE_ALONE.fetch_add(1, Ordering::Relaxed);
                     }
                     if why == WHY_BACKGROUND {
@@ -2082,6 +2138,8 @@ const WHY_PHASES: u32 = 2;
 const WHY_ALWAYS: u32 = 4;
 const WHY_NEEDED: u32 = 8;
 const WHY_BACKGROUND: u32 = 16;
+/// A title thread has waited for the card for a while ([`card_wait_feeds`]).
+const WHY_CARD: u32 = 32;
 
 /// The reasons of the last feed, and when ([`feed_clock_ms`]).
 static FED_WHY: AtomicU32 = AtomicU32::new(0);
@@ -2116,6 +2174,9 @@ fn feed_reasons() -> u32 {
     if feeds_always() {
         why |= WHY_ALWAYS;
     }
+    if CARD_WAITS.load(Ordering::Relaxed) != 0 {
+        why |= WHY_CARD;
+    }
     if WAITING.load(Ordering::Relaxed) != 0 {
         why |= if NEEDED.load(Ordering::Relaxed) != 0 { WHY_NEEDED } else { WHY_BACKGROUND };
     }
@@ -2130,6 +2191,7 @@ fn feed_reasons_text(why: u32) -> String {
         (WHY_ALWAYS, "validation"),
         (WHY_NEEDED, "needed pipelines are queued"),
         (WHY_BACKGROUND, "only background pipelines are queued"),
+        (WHY_CARD, "a long wait for the card"),
     ];
     let said: Vec<&str> = names.iter().filter(|(bit, _)| why & bit != 0).map(|(_, name)| *name).collect();
     if said.is_empty() { "nothing".to_owned() } else { said.join(", ") }
@@ -2277,6 +2339,21 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    wait_lasting_within(p, frame, LASTING_FRAME, Duration::ZERO);
+}
+
+/// What a frame's depth-only waits until made ([`wait_depth_until_made`]) may take of
+/// [`LASTING_FRAME`], and what they leave in [`LASTING_BANK`]: they share the bounds of
+/// [`wait_lasting`], but a draw or dispatch whose loss lasts waits only in the frame of its
+/// first ask, while a depth-only draw is waited for again in every frame until made. Without
+/// the reserve a cold cache's burst of shadow casters emptied the bank, and a once-only
+/// draw or dispatch asked for in it found nothing left and was lost for good.
+const DEPTH_FRAME: Duration = Duration::from_secs(2);
+const DEPTH_BANK_RESERVE: Duration = LASTING_FRAME;
+
+/// [`wait_lasting`] with at most `frame_cap` of the frame's [`LASTING_FRAME`] spent in all,
+/// and only what the bank holds above `reserve`.
+fn wait_lasting_within(p: &Arc<Pending>, frame: u64, frame_cap: Duration, reserve: Duration) {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -2299,7 +2376,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
         let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
         spent.bank = Some((room, now));
-        let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
+        let left = bounded_left(spent.frame_spent, room, frame_cap.min(LASTING_FRAME), reserve);
         spent.frame_spent += left;
         if let Some((banked, _)) = spent.bank.as_mut() {
             *banked = banked.saturating_sub(left);
@@ -2340,6 +2417,12 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
     KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+}
+
+/// What a wait past the frame's budget may take ([`wait_lasting_within`]): what is left of
+/// `frame_cap` after `frame_spent`, and no more than the bank's `room` above `reserve`.
+fn bounded_left(frame_spent: Duration, room: Duration, frame_cap: Duration, reserve: Duration) -> Duration {
+    frame_cap.saturating_sub(frame_spent).min(room.saturating_sub(reserve))
 }
 
 /// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
@@ -3401,8 +3484,10 @@ fn skip_on() -> bool {
 }
 
 /// Depth-only draws (shadow maps, depth pre-passes) are not skipped in the
-/// world while their pipeline is made: they wait for it in the frame of their
-/// first ask, bounded ([`wait_depth`]), then are skipped until a worker made it.
+/// world while their pipeline is made: they wait for it until a worker made it,
+/// in every frame they are asked for it, bounded only by the watchdog's bank
+/// ([`wait_depth_until_made`]); with `LARP_PIPELINE_DEPTH_WAIT_MS` set, in the frame
+/// of their first ask within that budget ([`wait_depth`]), then skipped until made.
 /// A tester's first run after the
 /// translator changed (every blob made again, 8 min) had shadows missing
 /// until close to them; the second run, warm, had them.
@@ -3421,22 +3506,74 @@ fn depth_wait_on() -> bool {
 }
 
 /// What a frame's depth-only first asks in the world may wait in all, over the title's
-/// threads ([`wait_depth`]): `LARP_PIPELINE_DEPTH_WAIT_MS`, 50 by default (1000 before
-/// 12-14: a VIrage flyover through areas never drawn held 14 frames 100-1042 ms each on
-/// mesh pipelines compiled there; the player felt them with G-Sync and chose shorter
-/// hitches). Past this its draws are skipped until made (a caster can then be missing from
-/// a cached shadow map for a while, not the frame held).
-fn depth_wait_budget() -> Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
-        let ms = std::env::var("LARP_PIPELINE_DEPTH_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
-        tracing::info!(
-            ms,
-            "pipelines in the world: a depth-only draw waits for its pipeline in the frame of its first ask, up to \
-             this much a frame over all of them (LARP_PIPELINE_DEPTH_WAIT_MS), then is skipped until a worker made it"
-        );
+/// threads ([`wait_depth`]), when `LARP_PIPELINE_DEPTH_WAIT_MS` is set: past it their draws
+/// are skipped until made, and a caster can be missing from a shadow map the title does not
+/// draw again every frame (the console never skips a draw). Unset (`None`, the default since
+/// 12-15): no such budget; a depth-only draw waits until made ([`wait_depth_until_made`]).
+/// 50 was the default from 12-14 (1000 before: a VIrage flyover through areas never drawn
+/// held 14 frames 100-1042 ms each on mesh pipelines compiled there; the player felt them
+/// with G-Sync and chose shorter hitches). The cost of the default is those hitches, on a
+/// cold or partly warm pipeline cache only (first run after an update, a new driver, an area
+/// never drawn); a warm cache makes these pipelines from their blobs in a few ms.
+fn depth_wait_budget() -> Option<Duration> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    MS.get_or_init(|| {
+        let ms = depth_budget_of(std::env::var("LARP_PIPELINE_DEPTH_WAIT_MS").ok().as_deref());
+        match ms {
+            Some(ms) => tracing::info!(
+                ms,
+                "pipelines in the world: a depth-only draw waits for its pipeline in the frame of its first ask, up \
+                 to this much a frame over all of them (LARP_PIPELINE_DEPTH_WAIT_MS), then is skipped until a worker \
+                 made it (a shadow caster can be missing from a cached shadow map)"
+            ),
+            None => tracing::info!(
+                "pipelines in the world: a depth-only draw (shadow caster, depth pre-pass) waits until its pipeline is \
+                 made, in every frame, as the console never skips a draw; at most 2 s a frame, and the 8 s bank of the \
+                 waits whose loss lasts down to its last 4 s (LARP_PIPELINE_DEPTH_WAIT_MS=50: the shorter hitches of before, casters skipped until made)"
+            ),
+        }
         ms
-    }))
+    })
+    .map(Duration::from_millis)
+}
+
+/// [`depth_wait_budget`]'s ms from `LARP_PIPELINE_DEPTH_WAIT_MS`: `None` (unset or not a
+/// number) for the wait until made.
+fn depth_budget_of(v: Option<&str>) -> Option<u64> {
+    v.and_then(|v| v.trim().parse().ok())
+}
+
+/// The wait of a depth-only draw in the world by default ([`depth_wait_budget`] `None`):
+/// put at the front of the workers' queue and waited for until made, in every frame it is
+/// asked for unmade, within the bounds of the waits whose loss would last
+/// ([`wait_lasting_within`]: of their 4 s a frame and 8 s bank refilled at a quarter of the
+/// time passed, at most [`DEPTH_FRAME`] a frame and the bank above [`DEPTH_BANK_RESERVE`],
+/// which stays for the once-only waits; no frame nears the title's watchdog). Never made on the title's
+/// thread (a mesh pipeline took a tester's driver over 3 minutes). Counted with
+/// [`DEPTH_WAITS`], its ms in [`DEPTH_WAIT_MS`]; one past the bounds is skipped and said.
+fn wait_depth_until_made(p: &Arc<Pending>, frame: u64) {
+    let _zone = larp_tracy::zone!("pipeline: depth-only wait until made");
+    let started = Instant::now();
+    // (within its share: what a once-only draw or dispatch needs stays for it, [`DEPTH_FRAME`])
+    wait_lasting_within(p, frame, DEPTH_FRAME, DEPTH_BANK_RESERVE);
+    let waited = started.elapsed().as_millis() as u64;
+    DEPTH_WAIT_MS[0].fetch_add(waited, Ordering::Relaxed);
+    DEPTH_WAIT_MS[1].fetch_max(waited, Ordering::Relaxed);
+    let made = p.made.get().is_some();
+    DEPTH_WAITS[usize::from(!made)].fetch_add(1, Ordering::Relaxed);
+    if waited >= 250 || !made {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                key = %p.key,
+                frame,
+                waited_ms = waited,
+                made,
+                "pipeline: a depth-only draw held its frame for its pipeline{} (the first 16 of 250 ms or more)",
+                if made { "" } else { "; past the watchdog's bounds, skipped this frame and waited for again in the next" }
+            );
+        }
+    }
 }
 
 /// The bounded wait of a depth-only draw in the world ([`Pending::depth_bounded`]): put at
@@ -3450,7 +3587,7 @@ fn wait_depth(p: &Arc<Pending>, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = depth_wait_budget().saturating_sub(spent.1);
+        let left = depth_wait_budget().unwrap_or_default().saturating_sub(spent.1);
         spent.1 += left;
         left
     };
@@ -3482,9 +3619,12 @@ fn wait_depth(p: &Arc<Pending>, frame: u64) {
     }
 }
 
-/// Depth-only waits in the world ([`wait_depth`]) that ended with the pipeline made, and
-/// those that did not.
+/// Depth-only waits in the world ([`wait_depth`], [`wait_depth_until_made`]) that ended
+/// with the pipeline made, and those that did not.
 static DEPTH_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The ms of the waits until made ([`wait_depth_until_made`]) since the start, in all and
+/// the longest one.
+static DEPTH_WAIT_MS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether a draw skips waiting for a non-lasting quad mask variant
 /// (`Pending::quad_of`), drawing with its base pipeline meanwhile (upstream
@@ -3620,6 +3760,9 @@ fn say_every_minute() {
     // Every minute (BACKLOG 1r): what the driver's shader heap holds grows
     // with the pipelines alive, and whether it has its 1 GiB.
     tracing::info!("pipelines every minute: {}; {}", super::host::alive(), crate::nvprofile::heap_state());
+    if let Some(line) = super::dedup::line() {
+        tracing::info!("{line}");
+    }
     let made = made_so_far();
     if MADE.swap(made, Ordering::Relaxed) == made {
         return;
@@ -3764,8 +3907,8 @@ enum Prewarm {
     /// `depth`: the depth-only ones (shadow casters, depth pre-passes) of
     /// those, the drawn list's first in its order (the most drawn first),
     /// then those near the drawn, then the rest. Only a depth-only draw
-    /// holds its frame for a pipeline in the world ([`wait_depth`], up to a
-    /// second a frame); the others are skipped until made ([`skip_on`]).
+    /// holds its frame for a pipeline in the world ([`wait_depth_until_made`],
+    /// until made); the others are skipped until made ([`skip_on`]).
     /// Build 33's 5080 tester (12-11, a new exe path: the driver's cache
     /// cold for it): 15 of the 19 frames over 100 ms in 579 s of the world
     /// were such waits, 101-276 ms each, mesh pipelines of the drawn list
@@ -5339,6 +5482,37 @@ mod tests {
         for (variant, no_wait) in [(false, false), (true, false), (false, true), (true, true)] {
             assert!(!waits_briefly(false, variant, no_wait));
         }
+    }
+
+    /// `LARP_PIPELINE_DEPTH_WAIT_MS`: unset, depth-only draws wait until made (as the
+    /// console, which never skips a draw); a number asks for the budget and skip of before.
+    #[test]
+    fn depth_only_draws_wait_until_made_unless_a_budget_is_asked() {
+        assert_eq!(depth_budget_of(None), None);
+        assert_eq!(depth_budget_of(Some("")), None);
+        assert_eq!(depth_budget_of(Some("x")), None);
+        assert_eq!(depth_budget_of(Some(" 50 ")), Some(50));
+        assert_eq!(depth_budget_of(Some("0")), Some(0));
+    }
+
+    /// Depth-only waits until made take their share of the once-only waits' bounds: at most
+    /// [`DEPTH_FRAME`] a frame and the bank above [`DEPTH_BANK_RESERVE`], so a draw or dispatch
+    /// whose loss lasts, waited for in the frame of its first ask only, always finds some.
+    #[test]
+    fn depth_waits_leave_the_once_only_waits_their_reserve() {
+        let s = Duration::from_secs;
+        // A full bank, a fresh frame: depth 2 s, once-only 4 s.
+        assert_eq!(bounded_left(s(0), LASTING_BANK, DEPTH_FRAME, DEPTH_BANK_RESERVE), s(2));
+        assert_eq!(bounded_left(s(0), LASTING_BANK, LASTING_FRAME, Duration::ZERO), s(4));
+        // After the depth waits took their 2 s of the frame: none left for them, 2 s for a
+        // once-only wait in the same frame.
+        assert_eq!(bounded_left(s(2), s(6), DEPTH_FRAME, DEPTH_BANK_RESERVE), s(0));
+        assert_eq!(bounded_left(s(2), s(6), LASTING_FRAME, Duration::ZERO), s(2));
+        // The bank down to its reserve (depth waits over many frames): depth gets nothing, a
+        // once-only wait still its frame's 4 s.
+        assert_eq!(bounded_left(s(0), DEPTH_BANK_RESERVE, DEPTH_FRAME, DEPTH_BANK_RESERVE), s(0));
+        assert_eq!(bounded_left(s(0), DEPTH_BANK_RESERVE, LASTING_FRAME, Duration::ZERO), s(4));
+        assert!(DEPTH_FRAME < LASTING_FRAME && DEPTH_BANK_RESERVE >= LASTING_FRAME && DEPTH_BANK_RESERVE < LASTING_BANK);
     }
 
     #[test]

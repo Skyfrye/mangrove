@@ -269,6 +269,34 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+/// Which outputs a mesh program's variant keeps (`super::translate_mesh_trimmed`,
+/// `LARP_MESH_DEPTH_TRIM`): always what the rasterizer reads (position, clip and cull
+/// distances, target and viewport index, shading rate, cull primitive), and of the others
+/// those whose row is named here. The writes of the rest leave the program, with the code
+/// that only they read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutputKeep {
+    /// Bit `r`: the per-vertex outputs of row `r` stay (rows a pixel program reads).
+    pub rows: u32,
+    /// The same for the per-primitive outputs.
+    pub prim_rows: u32,
+    /// The rows kept are numbered anew from 0, in their order, in each signature: only for
+    /// a pipeline in which no later stage reads them by row.
+    pub pack_rows: bool,
+}
+
+impl OutputKeep {
+    /// What a pipeline without a pixel stage needs: nothing but what the rasterizer reads.
+    pub const RASTERIZER: OutputKeep = OutputKeep { rows: 0, prim_rows: 0, pack_rows: true };
+
+    fn keeps(&self, e: &SigElement, primitive: bool) -> bool {
+        let rows = if primitive { self.prim_rows } else { self.rows };
+        // Position, target and viewport index, clip and cull distance, shading rate, cull
+        // primitive.
+        matches!(e.kind, 3 | 4 | 5 | 6 | 7 | 29 | 30) || e.row.is_some_and(|r| r < 32 && rows >> r & 1 != 0)
+    }
+}
+
 /// What a geometry shader declares: triangles in, triangle strips out on
 /// stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
@@ -319,6 +347,13 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// A mesh shader's variant: the outputs that stay ([`OutputKeep`]). None: all, as ever.
+    pub keep_outputs: Option<OutputKeep>,
+    /// A mesh program being lowered as its vertex form (`LARP_MESHVS`,
+    /// [`Shader::begin_vertex_form`]): [`Shader::op`] leaves markers for the lane, the group
+    /// and the first-lane reads, and [`Shader::end_vertex_form`] ends it. False for every
+    /// other shader, the mesh form of the same program included.
+    pub vertex_form: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -352,6 +387,46 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// Tells [`super::bitcode::lanes`] what the lanes of this finished mesh module share
+    /// ([`super::mesh_lane_class`], which alone asks): the module's class
+    /// ([`Module::lane_levels`]), or what its declarations have that no vertex form can have.
+    fn note_lanes(&self, mesh: Mesh, wave_bits: u32) {
+        use super::bitcode::lanes::{self, LaneClass, MeshCounts};
+        let found = self.m.lane_levels(wave_bits);
+        let declared = if mesh.topology != 2 {
+            Some("a topology other than triangles")
+        } else if !self.prims.is_empty() {
+            Some("per-primitive outputs")
+        } else if !self.outputs.iter().any(|o| o.kind == 3) {
+            Some("no SV_Position output")
+        } else {
+            None
+        };
+        let class = match (found.class, declared) {
+            (LaneClass::No(why), _) | (_, Some(why)) => LaneClass::No(why),
+            (class, None) => class,
+        };
+        let lane = |guarded: bool| {
+            let own = |r: &&lanes::FirstRead| r.level == lanes::LaneLevel::Lane && (r.guarded || !guarded);
+            found.reads.iter().filter(own).count() as u32
+        };
+        let counts = MeshCounts {
+            max_vertices: mesh.max_vertices,
+            max_primitives: mesh.max_primitives,
+            threads: self.threads.map_or(0, |t| group_threads(t).unwrap_or(0)),
+            wave: 1 << wave_bits,
+            reads: found.reads.len() as u32,
+            lane_reads: lane(false),
+            guarded_reads: lane(true),
+            loop_reads: found
+                .reads
+                .iter()
+                .filter(|r| r.level == lanes::LaneLevel::Lane && !r.guarded && r.looped)
+                .count() as u32,
+        };
+        lanes::found(class, counts);
+    }
+
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
@@ -423,6 +498,8 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            keep_outputs: None,
+            vertex_form: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -465,6 +542,17 @@ impl Shader {
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
         Ok(())
+    }
+
+    /// Whether the thread-group shared memory was asked for ([`Shader::lds`]).
+    pub fn has_lds(&self) -> bool {
+        self.lds.is_some()
+    }
+
+    /// Mesh: the vertices a primitive may name: the declared count, and no more than the
+    /// lanes (lane n writes vertex n alone).
+    pub fn written_vertices(&self) -> Option<u32> {
+        self.mesh.map(|m| m.max_vertices.min(self.threads.map_or(u32::MAX, |t| t[0])))
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -525,6 +613,11 @@ impl Shader {
             }
             _ => args,
         };
+        if self.vertex_form
+            && let Some(v) = self.vertex_form_op(block, opcode, args)
+        {
+            return v;
+        }
         let f = self.m.dx_op(name, attr, ret, self.t.i32, args);
         let mut all = Vec::with_capacity(args.len() + 1);
         all.push(self.m.i32(opcode));
@@ -899,12 +992,18 @@ impl Shader {
         // Phase 4's passes (`emit::phase4`, each off unless its switch is
         // set) add no feature use.
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        let extra = super::phase4::Phase4::get().extra(passes);
-        if passes != 0 || extra.passes != 0 {
+        let extra = super::phase4::Phase4::of(super::by_hash::current_hash()).extra(passes);
+        let cleaned = passes != 0 || extra.passes != 0;
+        if cleaned {
             self.m.optimise(passes, &extra);
             if super::stats_on() {
                 super::note_stats(self.m.stats());
             }
+        }
+        // A mesh program's variant (`keep_outputs`; none without its switch): after the
+        // clean-up, which then is the full program's, and before the features are told.
+        let trimmed = self.trim_outputs()?;
+        if cleaned || trimmed {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1253,6 +1352,18 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        // `LARP_SHADER_FAST_FLAGS`, for a listed program: on the module as it is written.
+        if super::by_hash::current_lowering().fast_flags {
+            self.mark_fast();
+        }
+        // Count mode of `LARP_MESHVS` ([`super::mesh_lane_class`]): what the lanes of this mesh
+        // module share. Asked for by that function alone; the module is not changed.
+        if let Some(wave_bits) = super::bitcode::lanes::wanted()
+            && let Some(mesh) = self.mesh
+        {
+            self.note_lanes(mesh, wave_bits);
+        }
+        super::bitcode::lanes::note_loops(&self.m, kind);
         let bitcode = self.m.write()?;
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1334,6 +1445,54 @@ impl Shader {
         Ok(container::build(&parts))
     }
 
+    /// A mesh program's variant ([`Shader::keep_outputs`]): the outputs not kept leave the
+    /// signatures, their writes leave the code, and with them what only they read
+    /// (`Module::trim_output_stores`: removal alone, so the kept outputs' code is the full
+    /// program's). Whether anything left. Nothing is touched without a variant asked for, or
+    /// where every output is kept.
+    fn trim_outputs(&mut self) -> Result<bool, &'static str> {
+        let Some(keep) = self.keep_outputs else {
+            return Ok(false);
+        };
+        if self.mesh.is_none() {
+            return Ok(false);
+        }
+        let numbers = |els: &[SigElement], primitive: bool| -> Vec<Option<u32>> {
+            let mut next = 0;
+            els.iter()
+                .map(|e| {
+                    keep.keeps(e, primitive).then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect()
+        };
+        let (vertex, primitive) = (numbers(&self.outputs, false), numbers(&self.prims, true));
+        if vertex.iter().chain(&primitive).all(|n| n.is_some()) {
+            return Ok(false);
+        }
+        self.m.trim_output_stores(&vertex, &primitive)?;
+        for (els, kept) in [(&mut self.outputs, &vertex), (&mut self.prims, &primitive)] {
+            let mut at = 0;
+            els.retain(|_| {
+                at += 1;
+                kept[at - 1].is_some()
+            });
+            if keep.pack_rows {
+                let mut rows: Vec<u32> = els.iter().filter_map(|e| e.row).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                for e in els.iter_mut() {
+                    if let Some(r) = &mut e.row {
+                        *r = rows.iter().position(|x| x == r).expect("its own row") as u32;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1341,6 +1500,30 @@ impl Shader {
         let new = [self.m.i32(13), self.m.i32(size)];
         let new = self.m.aggregate(self.t.props, &new);
         self.m.replace_const(old, new);
+    }
+
+    /// `LARP_SHADER_FAST_FLAGS`: marks the module's floating-point arithmetic that reaches no
+    /// decision (`bitcode::fast`) and says how much in the log. Only a pixel program's
+    /// floating-point render targets (kind 16, component type 9) are outputs a flagged value
+    /// may reach: a mesh, vertex or geometry program's outputs are positions or what the next
+    /// stage reads, and a compute program has none.
+    fn mark_fast(&mut self) {
+        let pixel = self.pixel && self.mesh.is_none() && self.geometry.is_none() && self.threads.is_none();
+        let colours: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| pixel && e.kind == 16 && e.comp == 9)
+            .map(|(id, _)| id as u32)
+            .collect();
+        let n = self.m.mark_fast(&colours);
+        eprintln!(
+            "FAST-FLAGS {:016x}: {} of {} float operations flagged ({} more held by multiply guards)",
+            super::by_hash::current_hash(),
+            n.flagged,
+            n.float_ops,
+            n.held_by_guards
+        );
     }
 
     fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {
@@ -1384,10 +1567,246 @@ impl Shader {
     }
 }
 
+/// A mesh program made by hand for the tests of the variant that keeps only some outputs
+/// ([`Shader::keep_outputs`]): three lanes, a vertex each. Vertex outputs: `TEXCOORD0`
+/// (element 0, row 0, two channels) and the position (element 1, row 1); a per-primitive
+/// `TEXCOORD1` (row 0). The position is computed from the first user-data row and the lane,
+/// the others from the second row. Returns it unfinished, with the values that only the
+/// position reads and those that only the other outputs read.
+#[cfg(test)]
+pub(crate) fn sample_mesh() -> (Shader, Vec<V>, Vec<V>) {
+    use super::bitcode::{Bin, Cast, Term};
+    let mut s = Shader::new(false);
+    s.threads = Some([3, 1, 1]);
+    s.mesh = Some(Mesh { max_vertices: 3, max_primitives: 1, topology: 2 });
+    let el = |name: &str, index: u32, kind: u8, row: u32, cols: u8, interp: u8| SigElement {
+        name: name.into(),
+        index,
+        kind,
+        comp: 9,
+        interp,
+        row: Some(row),
+        col: 0,
+        cols,
+        usage: (1 << cols) - 1,
+        half: false,
+    };
+    s.outputs = vec![el("TEXCOORD", 0, 0, 0, 2, 2), el("SV_Position", 0, 3, 1, 4, 4)];
+    s.prims = vec![el("TEXCOORD", 1, 0, 0, 1, 1)];
+    s.user_data = 8;
+    let ud = s.user_data_handle();
+    let (e, void, i32t, f32t) = (s.entry, s.t.void, s.t.i32, s.t.f32);
+    let cbuf_ret = s.m.named_struct("dx.types.CBufRet.f32", vec![f32t; 4]);
+    let (k0, k1, k2, k3) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(3));
+    s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[k3, k1]);
+    let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let lane = s.m.cast(e, Cast::UiToFp, flat, f32t);
+    // (the other outputs' code first, between the position's: the order must stay)
+    let row1 = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k1]);
+    let row0 = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+    let a = s.m.extract(e, row0, 0);
+    let c = s.m.extract(e, row1, 0);
+    let b = s.m.extract(e, row0, 1);
+    let u = s.m.bin(e, Bin::Mul, c, lane);
+    let x = s.m.bin(e, Bin::Mul, a, lane);
+    let v = s.m.bin(e, Bin::Add, u, u);
+    let y = s.m.bin(e, Bin::Add, x, b);
+    let store = |s: &mut Shader, name: &str, opcode: u32, id: V, col: u8, value: V| {
+        let col = s.m.i8(col);
+        s.op(e, name, Attr::NoUnwind, void, opcode, &[id, k0, col, value, flat]);
+    };
+    store(&mut s, "storeVertexOutput.f32", 171, k0, 0, u);
+    for (col, value) in [x, y, a, b].into_iter().enumerate() {
+        store(&mut s, "storeVertexOutput.f32", 171, k1, col as u8, value);
+    }
+    store(&mut s, "storeVertexOutput.f32", 171, k0, 1, v);
+    store(&mut s, "storePrimitiveOutput.f32", 172, k0, 0, v);
+    s.op(e, "emitIndices", Attr::NoUnwind, void, 169, &[k0, k0, k1, k2]);
+    s.m.terminate(e, Term::Ret);
+    (s, vec![row0, a, b, x, y, lane, flat], vec![row1, c, u, v])
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::bitcode::Term;
     use super::*;
+
+    /// The vertex and primitive signatures of a finished mesh program.
+    fn mesh_signatures(container: &[u8]) -> (Vec<SigElement>, Vec<SigElement>) {
+        use crate::{Container, FourCC};
+        let c = Container::parse(container).expect("a container");
+        let of = |part| super::super::signature(c.part(part).expect("the part").data).expect("a signature");
+        (of(FourCC::OSG1), of(FourCC::PSG1))
+    }
+
+    /// `LARP_MESH_DEPTH_TRIM`: the variant for a pipeline without a pixel stage keeps the
+    /// position and loses the texture coordinates, per vertex and per primitive; its code is
+    /// smaller, and the validator takes it wherever it takes the full program.
+    #[test]
+    fn a_mesh_variant_for_the_rasterizer_keeps_the_position_alone() {
+        let full = sample_mesh().0.try_finish().expect("the full program");
+        let (mut s, ..) = sample_mesh();
+        s.keep_outputs = Some(OutputKeep::RASTERIZER);
+        let variant = s.try_finish().expect("the variant");
+        let (vertex, prims) = mesh_signatures(&full);
+        assert_eq!(vertex.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>(), [(0, Some(0), 2), (3, Some(1), 4)]);
+        assert_eq!(prims.len(), 1);
+        let (vertex, prims) = mesh_signatures(&variant);
+        // (the position alone, in the first row now)
+        assert_eq!(vertex.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>(), [(3, Some(0), 4)]);
+        assert!(prims.is_empty());
+        assert!(variant.len() < full.len(), "{} against {}", variant.len(), full.len());
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let (mut full, mut variant) = (full, variant);
+            if let Err(e) = v.validate(&mut full) {
+                println!("the validator refuses the sample itself, the variant is not asked: {e}");
+                return;
+            }
+            v.validate(&mut variant).expect("the variant validates as the full program does");
+        }
+    }
+
+    /// `LARP_MESH_DEPTH_TRIM` over real programs: every mesh program of a folder of
+    /// containers (`LARP_TEST_CONTAINERS`) translated as ever and as the variant for a
+    /// pipeline without a pixel stage. The variant translates where the program does, binds
+    /// what it binds, keeps the position's element as it was, passes the validator, and
+    /// leaves the next plain translation as it was. `LARP_MESH_TRIM_LIST` names a file of
+    /// hashes counted apart (the programs of pipelines without a pixel stage);
+    /// `LARP_MESH_TRIM_SAVE` a folder that gets both forms of those, for their listings.
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .cdxil shader containers"]
+    fn mesh_variants_on_containers() {
+        use super::super::{OutputKeep, translate, translate_mesh_trimmed};
+        use crate::{Container, FourCC, HwStage};
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        let listed: Vec<String> = std::env::var("LARP_MESH_TRIM_LIST")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default();
+        let save = std::env::var_os("LARP_MESH_TRIM_SAVE").map(std::path::PathBuf::from);
+        super::super::set_host_max_wave(32);
+        super::super::set_host_nvidia(true);
+        let mut val = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref())
+            .expect("load dxil.dll");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).expect("the folder").flatten().map(|e| e.path()).collect();
+        files.sort();
+        // [all, listed]: programs, variants that differ, components per vertex before and
+        // after, code bytes before and after.
+        let mut sums = [[0u64; 6]; 2];
+        let mut failed = Vec::new();
+        for path in files {
+            if path.extension().is_none_or(|x| x != "cdxil") {
+                continue;
+            }
+            let hash = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+            let bytes = std::fs::read(&path).unwrap();
+            let is_mesh = Container::parse(&bytes)
+                .ok()
+                .and_then(|c| c.part(FourCC::DXIL).and_then(|p| crate::native_programs(p.data).ok()))
+                .is_some_and(|ps| ps.iter().any(|p| p.stage == HwStage::Ms));
+            if !is_mesh {
+                continue;
+            }
+            let full = translate(&bytes);
+            let variant = translate_mesh_trimmed(&bytes, OutputKeep::RASTERIZER);
+            let again = translate(&bytes);
+            assert!(full == again, "{hash}: the plain translation after the variant's differs");
+            let (full, variant) = match (full, variant) {
+                (Ok(f), Ok(v)) => (f, v),
+                (Err(_), Err(_)) => continue,
+                (f, v) => {
+                    failed.push(format!("{hash}: full {:?}, variant {:?}", f.err(), v.err()));
+                    continue;
+                }
+            };
+            let mut same_binds = variant.clone();
+            same_binds.dxil.clone_from(&full.dxil);
+            assert!(same_binds == full, "{hash}: the variant binds other than the program");
+            let (fv, fp) = mesh_signatures(&full.dxil);
+            let (vv, vp) = mesh_signatures(&variant.dxil);
+            let cols = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
+            // What the rasterizer reads stays, element for element (but for its row).
+            let raster = |els: &[SigElement]| -> Vec<(u8, u32, u8, u8, u8, u8)> {
+                els.iter()
+                    .filter(|e| matches!(e.kind, 3 | 4 | 5 | 6 | 7 | 29 | 30))
+                    .map(|e| (e.kind, e.index, e.comp, e.col, e.cols, e.usage))
+                    .collect()
+            };
+            assert_eq!(raster(&fv), raster(&vv), "{hash}");
+            assert_eq!(raster(&fp), raster(&vp), "{hash}");
+            assert!(vv.iter().chain(&vp).all(|e| matches!(e.kind, 3 | 4 | 5 | 6 | 7 | 29 | 30)), "{hash}");
+            let differs = variant.dxil != full.dxil;
+            assert_eq!(differs, cols(&fv) + cols(&fp) != cols(&vv) + cols(&vp), "{hash}");
+            let mut checked = variant.dxil.clone();
+            if let Err(e) = val.validate(&mut checked) {
+                let mut f = full.dxil.clone();
+                if val.validate(&mut f).is_ok() {
+                    failed.push(format!("{hash}: the validator refuses the variant alone: {e}"));
+                }
+            }
+            let is_listed = listed.contains(&hash);
+            for k in 0..=usize::from(is_listed) {
+                let s = &mut sums[k];
+                s[0] += 1;
+                s[1] += u64::from(differs);
+                s[2] += cols(&fv);
+                s[3] += cols(&vv);
+                s[4] += full.dxil.len() as u64;
+                s[5] += variant.dxil.len() as u64;
+            }
+            if is_listed && let Some(dir) = &save {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join(format!("{hash}.full.dxil")), &full.dxil);
+                let _ = std::fs::write(dir.join(format!("{hash}.depth.dxil")), &variant.dxil);
+            }
+        }
+        for (what, s) in ["all mesh programs", "those listed"].into_iter().zip(sums) {
+            let n = s[0].max(1) as f64;
+            println!(
+                "{what}: {} translated, {} variants differ, components per vertex {:.2} -> {:.2}, code bytes {} -> {} ({:+.1} %)",
+                s[0],
+                s[1],
+                s[2] as f64 / n,
+                s[3] as f64 / n,
+                s[4],
+                s[5],
+                100.0 * (s[5] as f64 - s[4] as f64) / (s[4].max(1) as f64),
+            );
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Rows a pixel program is to read stay where they are; an output of a row not named
+    /// leaves.
+    #[test]
+    fn a_mesh_variant_keeps_the_rows_named() {
+        let (mut s, ..) = sample_mesh();
+        s.keep_outputs = Some(OutputKeep { rows: 0, prim_rows: 1, pack_rows: false });
+        let (vertex, prims) = mesh_signatures(&s.try_finish().expect("the variant"));
+        assert_eq!(vertex.iter().map(|e| (e.kind, e.row)).collect::<Vec<_>>(), [(3, Some(1))]);
+        assert_eq!(prims.iter().map(|e| (e.kind, e.row)).collect::<Vec<_>>(), [(0, Some(0))]);
+    }
+
+    /// Without a variant asked for the program is finished as ever, and so is a variant
+    /// that keeps every output, and a program that is no mesh program: the same bytes.
+    #[test]
+    fn a_program_all_of_whose_outputs_stay_is_finished_to_the_same_bytes() {
+        let full = sample_mesh().0.try_finish().expect("the full program");
+        assert_eq!(sample_mesh().0.try_finish().expect("again"), full);
+        let (mut s, ..) = sample_mesh();
+        s.keep_outputs = Some(OutputKeep { rows: 1, prim_rows: 1, pack_rows: true });
+        assert!(s.try_finish().expect("every output kept") == full, "a variant that keeps all differs");
+        let vertex = || {
+            let mut s = Shader::new(false);
+            s.outputs = vec![element(0, 0, 0, 4)];
+            s.m.terminate(s.entry, Term::Ret);
+            s
+        };
+        let mut s = vertex();
+        s.keep_outputs = Some(OutputKeep::RASTERIZER);
+        assert!(s.try_finish().expect("a vertex program") == vertex().try_finish().expect("a vertex program"));
+    }
 
     /// An output `TEXCOORD<index>`: float channels `col..col + cols` of
     /// `row`, all written.

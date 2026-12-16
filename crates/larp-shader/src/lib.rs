@@ -52,12 +52,18 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/fast.rs"),
+        include_str!("emit/bitcode/lane_loop.rs"),
+        include_str!("emit/bitcode/lanes.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/probe.rs"),
+        include_str!("emit/bitcode/twice.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        include_str!("emit/fma_split.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
@@ -66,6 +72,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/phase4.rs"),
+        include_str!("emit/postfx.rs"),
+        include_str!("emit/probe.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/reuse.rs"),
@@ -74,6 +82,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("emit/vertex_form.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -90,7 +99,11 @@ pub fn sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_HEAT_HAZE` and its `heat_haze` settings row) are not among them:
+/// the translator reads none of them, `larp-gpu`'s `shader_cache` takes them
+/// from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_ONE_EXIT",
     "LARP_LOOP_REPORT",
@@ -114,6 +127,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_TABLE_CBV",
     "LARP_TABLE_SRV_CBV",
     "LARP_HANDLE_HOIST",
+    "LARP_SHADER_PLAIN_MINMAX",
     "LARP_HEAP_FIRST_LANE",
     "LARP_NO_LIVE_QUADS",
     "LARP_USER_ZERO",

@@ -200,7 +200,7 @@ fn upper_first(s: &str) -> String {
 fn place(s: &Setting) -> (Tab, &'static str) {
     let k = s.key;
     match k {
-        "frame_rate" | "refresh_rate" | "sync_interval" => (Tab::Picture, "Display"),
+        "frame_rate" | "refresh_rate" | "sync_interval" | "perf_overlay_key" => (Tab::Picture, "Display"),
         "upscaler" | "upscaler_mode" | "render_scale_floor" | "dlss_model" | "upscaler_sharpening" => (Tab::Picture, "Upscaling"),
         "frame_generation" | "frame_generator" | "reflex" | "frame_warp" => (Tab::Picture, "Frame generation and latency"),
         "water_reflection_res_x"
@@ -323,6 +323,7 @@ fn own_items() -> Vec<Item> {
         opt("light", "Light mode at start", "Start", &[("off", "Off"), ("on", "On")]),
         opt("frame_rate", "Frame-rate cap at start", "Start", &[("30", "30"), ("40", "40"), ("60", "60"), ("90", "90"), ("120", "120")]),
         opt("resolution", "Output size at start", "Start", &sizes),
+        opt("ultrawide", "Ultrawide at start", "Start", &[("default", "Default (settings.ini's)"), ("auto", "Auto"), ("on", "On"), ("off", "Off")]),
         opt("stream_budget", "Texture streaming budget", "Memory", &[("default", "Default"), ("2000", "2000 MB"), ("2500", "2500 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("6000", "6000 MB")]),
         opt("texture_detail", "Texture detail at start", "Memory", &[("auto", "Auto"), ("full", "Full")]),
         opt("licenses", "Add-ons you own", "Memory", &[("all", "All"), ("none", "None"), ("ultimate,vcp", "Ultimate and VCP"), ("ultimate", "Ultimate"), ("vcp", "VCP")]),

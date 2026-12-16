@@ -1649,10 +1649,38 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 /// memory's bytes there and not what the GPU wrote into the buffer.
 /// Counted with [`REFUSED`] and said as an error, the first [`SAID_EACH`]
 /// one by one with the buffers met and the frame.
+///
+/// The window is on the finest grid there is (`crate::shadow`
+/// `CLIPPED_GRIDS`), so the ask itself meets the buffer (`ask_meets`, said).
+/// A taken buffer's memory is its creation's own allocation from the
+/// title's write-combined heap (`crate::wcheap::registering`), and a heap
+/// hands out no memory of a live allocation: the ask is then a view of a
+/// buffer the title released, whose description stayed in a slot of its
+/// heap of views, or a view that runs past the end of its own live buffer
+/// into the next one. They come in numbers after a frame reset (a change of the
+/// render size), where the title releases the buffers of the old size and
+/// makes those of the new one in the same frame, at the old ones'
+/// addresses: a play of 12-15 (build 48) had its first at each of two
+/// resets, for buffers taken the frame before.
+///
+/// Which of the two it is, a released buffer's view or a view longer than
+/// its live buffer, is said by what the table of title buffers has at the
+/// ask's first byte (`ask_start`, [`AskStart`]) and counted by kind
+/// ([`WINDOW_KINDS`], in the line): a release log of 12-15 could not tell
+/// them apart.
 #[cold]
-pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+pub(crate) fn window_over_taken(
+    at: usize,
+    len: usize,
+    start: usize,
+    bytes: usize,
+    asker: &'static std::panic::Location<'static>,
+    ask_start: AskStart,
+) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
+    WINDOW_KINDS[ask_start.kind()].fetch_add(1, Relaxed);
     if nth <= SAID_EACH || nth.is_power_of_two() {
+        let kinds: [u64; 4] = std::array::from_fn(|i| WINDOW_KINDS[i].load(Relaxed));
         tracing::error!(
             at = format_args!("{at:#x}"),
             len,
@@ -1661,10 +1689,62 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
             nth,
             frame = crate::frame::current(),
             buffers = %taken_met(start, bytes),
+            ask_meets = touches_taken(at, len),
+            ask_start = %ask_start.words(at, len),
             "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the \
              GPU owns: it shows title memory's bytes there, not what the GPU holds (the first 16 said, then \
-             each that doubles the count)"
+             each that doubles the count); by what the title has at the ask's first byte so far: {} no buffer \
+             (a released buffer's view), {} a live buffer the ask runs past (a view longer than its buffer), {} a \
+             buffer the GPU owns, {} not looked at (the ask itself met none)",
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            kinds[3],
         );
+    }
+}
+
+/// [`window_over_taken`]'s windows since the start by [`AskStart::kind`].
+static WINDOW_KINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the table of title buffers (`crate::shadow`) has at the first byte
+/// of an ask that no registered buffer holds whole and that meets a taken
+/// buffer ([`window_over_taken`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskStart {
+    /// The ask itself met no taken buffer when it was looked up (its window
+    /// does: an ask with no length, whose window is not cut under 256
+    /// bytes).
+    NotLooked,
+    /// No registered buffer holds the byte: the memory is no buffer's now.
+    NoBuffer,
+    /// The innermost registered buffer that holds the byte, `[start, start
+    /// + len)`, which ends before the ask does; `taken`: the GPU owns it.
+    Buffer { start: u64, len: u64, taken: bool },
+}
+
+impl AskStart {
+    /// Its place in [`WINDOW_KINDS`].
+    fn kind(self) -> usize {
+        match self {
+            AskStart::NoBuffer => 0,
+            AskStart::Buffer { taken: false, .. } => 1,
+            AskStart::Buffer { taken: true, .. } => 2,
+            AskStart::NotLooked => 3,
+        }
+    }
+
+    /// In words, for an ask of `[at, at + len)`.
+    fn words(self, at: usize, len: usize) -> String {
+        match self {
+            AskStart::NotLooked => "not looked at".to_owned(),
+            AskStart::NoBuffer => "no registered buffer holds the ask's first byte".to_owned(),
+            AskStart::Buffer { start, len: held, taken } => format!(
+                "the registered buffer {start:#x}+{held:#x}{} holds the ask's first byte and ends {} bytes before the ask does",
+                if taken { " (the GPU owns it)" } else { "" },
+                (at as u64).saturating_add(len.max(1) as u64).saturating_sub(start.saturating_add(held))
+            ),
+        }
     }
 }
 
@@ -1907,6 +1987,32 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     push(out, "regions_coherent", COHERENT.len());
     push(out, "regions_committed", COMMITTED.len());
     push(out, "regions_stale_at", STALE_AT.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+#[cfg(test)]
+mod ask_start_tests {
+    use super::AskStart;
+
+    /// The words of the window error say how far the ask runs past the
+    /// buffer at its first byte, and each kind has its own count.
+    #[test]
+    fn a_view_longer_than_its_buffer_is_told_from_a_released_one() {
+        // The 24,000-byte view of the 12-15 play, were a live buffer of
+        // 0x3510 bytes at its start.
+        let live = AskStart::Buffer { start: 0x15e37f980, len: 0x3510, taken: false };
+        let words = live.words(0x15e37f980, 24_000);
+        assert!(words.contains("0x15e37f980+0x3510 holds"), "{words}");
+        assert!(words.contains(&format!("ends {} bytes before", 24_000 - 0x3510)), "{words}");
+        assert!(AskStart::NoBuffer.words(0x15e37f980, 24_000).starts_with("no registered buffer"));
+        let kinds = [
+            AskStart::NoBuffer,
+            live,
+            AskStart::Buffer { start: 0, len: 16, taken: true },
+            AskStart::NotLooked,
+        ]
+        .map(AskStart::kind);
+        assert_eq!(kinds, [0, 1, 2, 3]);
+    }
 }
 
 #[cfg(test)]

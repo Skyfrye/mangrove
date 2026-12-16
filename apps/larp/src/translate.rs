@@ -532,7 +532,7 @@ fn translate_program(
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            shader_replace::apply_without_translation(hash, stage, &mut shader).map(|file| (shader, file))
         });
         match replaced {
             Some((shader, file)) => {

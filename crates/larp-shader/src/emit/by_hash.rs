@@ -107,6 +107,12 @@ fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
     LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
 }
 
+/// Whether a rule keyed by a program's code as stored applies to it on this host ([`CODE`],
+/// [`GI_ULTRA`], [`LDS_BYTES`]): `super::postfx` leaves such a program as it is.
+pub(super) fn code_ruled(code: &[u8]) -> bool {
+    code_rules(code).next().is_some() || lds_rule(code.len(), code_key(code)).is_some()
+}
+
 /// The LDS bytes a compute program is given: the header's, or [`LDS_BYTES`]' for its code
 /// as stored. Only codes of a listed length are hashed.
 pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
@@ -139,11 +145,6 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
-    /// `ds_swizzle_b32` gives 0 for a source lane outside EXEC, as the ISA has it (the
-    /// instruction reads `thread_valid[j] ? data[j] : 0`), where every lane of the wave walks
-    /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
-    /// source lane's register holds.
-    pub swizzle_exec: bool,
     /// Registers whose values coming into a join over one of its edges the console never
     /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
     /// value without a host form there stops nothing. The entry's comment says why no lane
@@ -186,7 +187,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+        const { std::cell::Cell::new(Rules { unread: &[] }) };
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
@@ -416,6 +417,22 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// the idea and the program's hash.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// The heavy programs whose floating-point arithmetic that reaches no decision is written with
+/// the `fast` flags under `LARP_SHADER_FAST_FLAGS=1` ([`super::fast_flags`];
+/// `bitcode::fast` says which operations): the driver's compiler may then reorder and merge
+/// them as the console's did. Off by default: a flagged operation may differ in its last bit,
+/// so each host vendor needs picture pairs first. The list is the 40 programs with the most
+/// card time in the two captures of the translator study (2026-12-15), less those a hand
+/// replacement runs for; the entries name them.
+const FAST_FLAGS: &[u64] = include!("by_hash/fast_flags.rs");
+
+/// The programs whose multiplies where a zero factor gives zero are the plain product under
+/// `LARP_SHADER_PLAIN_MUL=1` ([`super::plain_mul`]; `lower.rs` `legacy_mul`). NOT bit-exact:
+/// a plain product differs from the console's where one factor is zero and the other an
+/// infinity or a NaN (a NaN in place of zero). Off unless set. Programs whose output a later
+/// frame reads again are left out by name, so a NaN cannot start in one of them. Sorted.
+const PLAIN_MUL: &[u64] = include!("by_hash/plain_mul.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -437,6 +454,10 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`FAST_FLAGS`], with its switch on.
+    pub fast_flags: bool,
+    /// [`PLAIN_MUL`], with its switch on.
+    pub plain_mul: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -455,6 +476,8 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && super::rounded_point(),
+        fast_flags: super::fast_flags() && FAST_FLAGS.contains(&h),
+        plain_mul: super::plain_mul() && PLAIN_MUL.binary_search(&h).is_ok(),
     }
 }
 
@@ -471,6 +494,8 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             rounded_points: false,
+            fast_flags: false,
+            plain_mul: false,
         }) };
 }
 
@@ -608,9 +633,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules { unread } = r;
         f.u64(2);
-        f.bool(swizzle_exec);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
             f.usize(*join);
@@ -634,8 +658,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, rounded_points } =
-            l;
+        let Lowering {
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            rounded_points,
+            fast_flags,
+            plain_mul,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -653,6 +688,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // stay as they were)
         if rounded_points {
             f.u64(10);
+        }
+        // (likewise; tag 14: 11 is [`LDS_BYTES`]', 12 the clean-up levels', 13 the mesh
+        // counts'; with the translator's sources, as those two, since its output version is
+        // checked with every switch unset)
+        if fast_flags {
+            f.u64(14);
+            f.0.update(crate::sources_digest().as_bytes());
+        }
+        // (likewise, tag 17: a program of [`PLAIN_MUL`] with its switch on)
+        if plain_mul {
+            f.u64(17);
+            f.0.update(crate::sources_digest().as_bytes());
         }
         any = true;
     }
@@ -689,7 +736,97 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         });
         any = true;
     }
+    // the clean-up levels of a program `LARP_SHADER_EXACT_HEAVY` names (`phase4::exact_heavy`):
+    // only with the switch on and for those programs, so every other key stays as it was
+    if let Some(levels) = super::phase4::exact_heavy_levels(h) {
+        let super::phase4::Phase4 { edge_blocks, guard_runs, shift_opt, addr_fuse, legacy_mul, licm } = levels;
+        f.u64(12);
+        for level in [edge_blocks, guard_runs, shift_opt, addr_fuse, legacy_mul, licm] {
+            f.u8(level);
+        }
+        // and the translator's sources: the shader cache may know the translator by its
+        // output with every switch unset (`crate::output_version`), which a change to one
+        // of these passes leaves as it was
+        f.0.update(crate::sources_digest().as_bytes());
+        any = true;
+    }
+    if super::mesh_own_counts() {
+        any |= feed_mesh_own_counts(&mut f, super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ms));
+    }
+    if super::helper_reduce() {
+        any |= feed_helper_reduce(&mut f, super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ps));
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// [`rules_for`]'s part of `LARP_HELPER_REDUCE` (`lower::helper_reduce`), asked only when it
+/// is on: its own marker, for pixel programs alone, so every other key, and every key with it
+/// off, stays as it was. Whether anything was fed.
+fn feed_helper_reduce(f: &mut Feed, pixel: bool) -> bool {
+    if pixel {
+        // 15: 14 is the fast flags' (`LARP_SHADER_FAST_FLAGS`)
+        f.u64(15);
+        // and, as for tags 12 to 14, the translator's sources: its output version is checked
+        // with every switch unset, so a change to this lowering alone would leave it as it was
+        f.0.update(crate::sources_digest().as_bytes());
+    }
+    pixel
+}
+
+#[cfg(test)]
+mod helper_reduce_tests {
+    use super::{Feed, feed_helper_reduce, feed_mesh_own_counts};
+
+    /// The switch's marker is fed for a pixel program and for no other, and is not the mesh
+    /// counts' marker.
+    #[test]
+    fn the_marker_is_for_pixel_programs_alone() {
+        let digest = |pixel: Option<bool>| {
+            let mut f = Feed(blake3::Hasher::new());
+            let fed = pixel.is_some_and(|p| feed_helper_reduce(&mut f, p));
+            (fed, *f.0.finalize().as_bytes())
+        };
+        let (off, other, pixel) = (digest(None), digest(Some(false)), digest(Some(true)));
+        assert!(!off.0 && !other.0 && pixel.0);
+        assert_eq!(off.1, other.1);
+        assert_ne!(off.1, pixel.1);
+        let mut mesh = Feed(blake3::Hasher::new());
+        feed_mesh_own_counts(&mut mesh, true);
+        assert_ne!(*mesh.0.finalize().as_bytes(), pixel.1);
+    }
+}
+
+/// [`rules_for`]'s part of `LARP_MESH_OWN_COUNTS` (`lower::mesh_own_counts`), asked only when
+/// it is on: its own marker, for mesh programs alone, so every other key, and every key with
+/// it off, stays as it was. Whether anything was fed.
+fn feed_mesh_own_counts(f: &mut Feed, mesh: bool) -> bool {
+    if mesh {
+        // 13: 12 is the clean-up levels' (`LARP_SHADER_EXACT_HEAVY`)
+        f.u64(13);
+        // and, as there, the translator's sources: its output version is checked with every
+        // switch unset, so a change to this lowering alone would leave it as it was
+        f.0.update(crate::sources_digest().as_bytes());
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod mesh_own_counts_tests {
+    use super::{Feed, feed_mesh_own_counts};
+
+    /// The switch's marker is fed for a mesh program and for no other, and is no other tag's.
+    #[test]
+    fn the_marker_is_for_mesh_programs_alone() {
+        let digest = |mesh: Option<bool>| {
+            let mut f = Feed(blake3::Hasher::new());
+            let fed = mesh.is_some_and(|m| feed_mesh_own_counts(&mut f, m));
+            (fed, *f.0.finalize().as_bytes())
+        };
+        let (off, other, mesh) = (digest(None), digest(Some(false)), digest(Some(true)));
+        assert!(!off.0 && !other.0 && mesh.0);
+        assert_eq!(off.1, other.1);
+        assert_ne!(off.1, mesh.1);
+    }
 }
 
 /// [`rules_for`]'s part of the code rules for a program's code as stored (`len`, `fnv`):
@@ -788,6 +925,29 @@ mod tests {
         on(None);
     }
 
+    /// The heavy programs get the flags in their lowering details only with the switch on (and
+    /// are then the only ones whose rules, and so whose cache keys, differ); with it off a
+    /// listed program's details are what they were, and a program the list does not name never
+    /// gets them.
+    #[test]
+    fn fast_flags_reach_the_lowering_of_the_listed_programs_only() {
+        assert_eq!(FAST_FLAGS.len(), 40);
+        let on = |v| crate::emit::FAST_FLAGS_FOR_TEST.with(|c| c.set(v));
+        on(Some(false));
+        let before: Vec<Lowering> = FAST_FLAGS.iter().map(|&h| lowering_of(h)).collect();
+        assert!(before.iter().all(|l| !l.fast_flags));
+        on(Some(true));
+        for (&h, was) in FAST_FLAGS.iter().zip(&before) {
+            assert_eq!(lowering_of(h), Lowering { fast_flags: true, ..*was }, "{h:016x}");
+        }
+        assert!(!lowering_of(0).fast_flags);
+        for &h in ROUNDED_POINT_SAMPLES.iter().chain(ALIKE) {
+            assert!(!lowering_of(h).fast_flags, "{h:016x} is not listed");
+        }
+        on(None);
+        assert!(!crate::emit::fast_flags(), "off unless the environment sets it");
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -795,7 +955,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -809,6 +969,8 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("FAST_FLAGS", FAST_FLAGS.to_vec()),
+            ("PLAIN_MUL", PLAIN_MUL.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();

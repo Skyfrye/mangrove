@@ -35,12 +35,14 @@ mod census;
 mod compile;
 mod copyback;
 mod corpus;
+mod cpu_guard;
 mod first_person_fov;
 mod heap_events;
 mod history;
 mod hooks;
 mod inspect;
 mod menyoo;
+mod meshvs;
 mod mips;
 mod mods;
 mod once;
@@ -49,6 +51,7 @@ mod pcscan;
 mod pcsetup;
 mod pieces;
 mod play;
+mod poolfix;
 mod prepare;
 mod run;
 mod sessions;
@@ -57,6 +60,7 @@ mod shader_diff;
 mod subrender;
 mod summary;
 mod translate;
+mod ultrawide;
 mod ui;
 mod ui_logic;
 mod weather;
@@ -70,6 +74,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// the layer uses unless `LARP_SHADER_REPLACE` names a folder (`larp_gpu::shader_replace`).
 /// Empty for a tree without `shaders/replace`.
 static SHADER_REPLACE: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shader_replace_embedded.rs"));
+
+/// The leaf variants of the sun shadow programs this build compiled (`build.rs`), used only with
+/// `LARP_SUN_LEAF_ALPHA=1` (`larp_gpu::shader_replace`). Empty for a tree without `shaders/replace`.
+static SHADER_REPLACE_LEAF: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shader_replace_leaf_embedded.rs"));
 
 #[derive(Parser)]
 #[command(
@@ -224,6 +232,13 @@ enum Command {
         #[command(subcommand)]
         op: corpus::Op,
     },
+    /// Mesh programs drawn as vertex shaders (`LARP_MESHVS`), counted offline: the mesh
+    /// programs of a folder of containers by what their lanes share, and a bench run's
+    /// census files by those classes.
+    Meshvs {
+        #[command(subcommand)]
+        op: meshvs::Op,
+    },
     /// Proves a changed translation computes what the old one did: runs two translations of
     /// the same programs (switch sets, builds, or a replacement HLSL) on random inputs on the
     /// WARP software device (never the real card) and compares every output
@@ -281,6 +296,13 @@ enum Command {
     /// Print what swap chains' making takes of the card's memory on this PC
     /// (`larp-gpu` `swapprobe.rs`).
     Swapprobe,
+    /// Replays a drain diet trace (`LARP_DRAINDIET_TRACE`): the counts as traced and under each
+    /// what-if. Reads the file, or every `.trace` file of the folder; starts nothing.
+    #[command(hide = true)]
+    DrainReplay {
+        /// A `.trace` file or the folder of them.
+        path: PathBuf,
+    },
     /// The launcher's checks of this PC (`pcsetup.rs`), printed: nothing is changed.
     Pccheck,
     /// Make the PC key icons (keyboard and mouse art in place of the
@@ -389,7 +411,30 @@ enum Console {
     SeriesS,
 }
 
+/// The tester profile (`larp_game::testfixes`) for the processes that run the title's code: the
+/// game (`run`) and the launcher's shader compile (`prepare-shaders`). Where the profile is on
+/// (settings.ini's `test_fixes`, `LARP_TEST_FIXES`), each fix's switch that is not already set
+/// is set here; off, nothing is. Called first in `main`, before any other thread.
+fn test_fixes_at_start() {
+    if !std::env::args().nth(1).is_some_and(|c| matches!(c.as_str(), "run" | "prepare-shaders")) {
+        return;
+    }
+    use larp_game::testfixes;
+    // The same file the game reads and the launcher writes: `<data>/<title>/settings.ini`.
+    let ini = larp_core::Config::load().ok().and_then(|c| std::fs::read(c.data_dir.join(play::TITLE_ID).join("settings.ini")).ok());
+    let existing: Vec<(String, String)> =
+        std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+    let plan = testfixes::plan_at_start(ini.as_deref(), std::env::var(testfixes::ENV).ok().as_deref(), &existing);
+    for (k, v) in &plan.set {
+        // SAFETY: the process has one thread.
+        unsafe { std::env::set_var(k, v) };
+    }
+    testfixes::remember(plan);
+}
+
 fn main() -> Result<()> {
+    // Before anything that may use the build's wider instructions (`cpu_guard`).
+    cpu_guard::check_or_exit();
     // VIctory's names of the paths, as the VIrage benchmark sets them (user 12-13): taken where
     // ours are unset. SAFETY: the first thing the process does, before any other thread.
     for name in ["GAME_DIR", "DATA_DIR", "CACHE_DIR"] {
@@ -397,8 +442,11 @@ fn main() -> Result<()> {
             unsafe { std::env::set_var(format!("LARP_{name}"), v) };
         }
     }
+    // The tester profile's switches, before anything reads one.
+    test_fixes_at_start();
     // Before any command reads the replacements (`run`, `translate`, the pipelines' names).
     larp_gpu::shader_replace::set_embedded(SHADER_REPLACE);
+    larp_gpu::shader_replace::set_embedded_leaf(SHADER_REPLACE_LEAF);
     larp_core::logging::init();
     larp_gpu::allocator_setup();
     larp_tracy::thread_name("larp-main");
@@ -465,6 +513,7 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Corpus { op } => corpus::command(op),
+        Command::Meshvs { op } => meshvs::command(op),
         Command::ShaderDiff { op } => shader_diff::command(op),
         Command::Run {
             exe,
@@ -490,6 +539,10 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Nvprofile { write } => std::process::exit(larp_hle::nvprofile::command(write)),
         Command::Swapprobe => std::process::exit(larp_hle::swapprobe::command()),
+        Command::DrainReplay { path } => {
+            print!("{}", larp_gpu::bench::drain_replay(&path)?);
+            Ok(())
+        }
         Command::Pccheck => {
             let exe = std::env::current_exe()?;
             let cache = std::env::var_os("LARP_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| exe.clone());

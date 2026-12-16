@@ -23,6 +23,21 @@
 //! `LARP_SHADER_REPLACE_SKIP=<hash>[.<stage>],...` leaves the named replacements of the
 //! source out, one by one, and keeps the rest ([`skip_list`]).
 //!
+//! Variants. A source may also hold `<hash>.<stage>.dxil.<tag>`: the same program built
+//! another way (`apps/larp/build.rs`, `VARIANTS`). [`variant_tags`] says which tags the
+//! switches ask for; the first asked tag a program has takes the place of its plain
+//! `.dxil`, under the plain name, and every other variant is dropped before anything
+//! else reads the set ([`pick`]). With no switch set the set is the plain files, the
+//! same names and bytes, so the digest and the log are those of a source without variants.
+//! The tags: `lamp-mean` (`LARP_LAMP_MEAN=1`), `lamp-tile` (`LARP_LAMP_TILE=1`) and
+//! `lamp-mean-tile` (both), of the lamp shadow atlas' filters b1eb5db361c10621 and
+//! c07823591d4c66c0 (their heads say what each changes). Both are off unless set: each
+//! departs from the console code and changes the picture.
+//!
+//! `LARP_SUN_LEAF_ALPHA=1` puts the leaf variants in the place of the sun shadow programs'
+//! containers ([`sun_leaf_alpha`], [`overlay`]): off unless set, and then the set in use is
+//! the one build 49 had, file for file.
+//!
 //! A source holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
 //! the code is replaced: the translation still runs (or comes from the
@@ -182,6 +197,74 @@ fn embedded() -> Option<&'static [(&'static str, &'static [u8])]> {
     EMBEDDED.get().copied().filter(|files| !files.is_empty())
 }
 
+/// The leaf variants the program carries (`apps/larp/build.rs`): the sun shadow programs
+/// compiled with the alpha test of `shaders/replace/sun_leaf_alpha.hlsli`, by the name of
+/// the container each takes the place of.
+static EMBEDDED_LEAF: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+
+/// Gives the layer the leaf variants the program carries. Called beside [`set_embedded`];
+/// a later call is ignored. They are used only with [`sun_leaf_alpha`].
+pub fn set_embedded_leaf(files: &'static [(&'static str, &'static [u8])]) {
+    let _ = EMBEDDED_LEAF.set(files);
+}
+
+/// `LARP_SUN_LEAF_ALPHA=1` (or `on`, `true`), read once: the sun's ray-traced shadows test a
+/// see-through triangle's own texture (`shaders/replace/sun_leaf_alpha.hlsli`, ported from
+/// zeldapkmn/larp), so leaves and gratings shadow by their cut-out and not as whole
+/// triangles. Off unless set: it departs from the console's shadows (it also adds shadow
+/// the console's sun code does not cast), and off the set in use, its digest and so the
+/// pipelines' names are what they were without the variants.
+fn sun_leaf_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_SUN_LEAF_ALPHA").ok().as_deref()))
+}
+
+/// Whether a switch's text turns it on: `1`, `on` or `true`; anything else, or unset, is off.
+fn switch_on(text: Option<&str>) -> bool {
+    text.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// The folder of a set's leaf variants: `leaf` in a folder source (the build writes them to
+/// `target\shader-replace\leaf`; a source's own folders are not its files), and the name
+/// a carried variant is shown under.
+const LEAF: &str = "leaf";
+
+/// The leaf variants that go with `source`: the carried ones for the carried set, the files
+/// of `leaf` in a folder (none when it has no such folder).
+fn leaf_entries(source: &Source) -> Vec<Entry> {
+    match source {
+        Source::Embedded(_) => EMBEDDED_LEAF
+            .get()
+            .copied()
+            .unwrap_or_default()
+            .iter()
+            .map(|&(name, bytes)| Entry {
+                name: name.to_owned(),
+                path: Path::new(BUILT_IN).join(LEAF).join(name),
+                bytes: Ok(Cow::Borrowed(bytes)),
+            })
+            .collect(),
+        Source::Folder { dir, .. } => {
+            entries(&Source::Folder { dir: dir.join(LEAF), named: false }).unwrap_or_default()
+        }
+    }
+}
+
+/// Puts each of `variants` in the place of the file of `entries` with its name (its bytes
+/// and where it is said to be); a variant with no such file (left out by the skip list, or
+/// not in the source) is not used, and no file is added. The number put in place.
+fn overlay(entries: &mut [Entry], variants: Vec<Entry>) -> usize {
+    let mut placed = 0;
+    for v in variants {
+        if let Some(e) = entries.iter_mut().find(|e| e.name == v.name) {
+            e.path = v.path;
+            e.bytes = v.bytes;
+            placed += 1;
+        }
+    }
+    placed
+}
+
 /// Where the replacements come from ([`source`]).
 enum Source {
     /// A folder: `LARP_SHADER_REPLACE`'s (`named`), or one found beside the executable.
@@ -223,8 +306,85 @@ impl Entry {
     }
 }
 
-/// The files of `source`, by name: a folder's files (not its folders), or the carried set.
+/// A switch of the process's, by the rule of [`switch_on`] (`1`, `on` or `true`; the same rule as
+/// `LARP_SUN_LEAF_ALPHA`, so that `no` or a mistyped value does not turn a filter on).
+fn env_on(name: &str) -> bool {
+    switch_on(std::env::var(name).ok().as_deref())
+}
+
+/// The variant tags asked for, most wanted first (the module's comment, "Variants"), for
+/// `LARP_LAMP_MEAN` as `mean` and `LARP_LAMP_TILE` as `tile`. None with both off.
+fn tags_for(mean: bool, tile: bool) -> &'static [&'static str] {
+    match (mean, tile) {
+        (true, true) => &["lamp-mean-tile", "lamp-mean", "lamp-tile"],
+        (true, false) => &["lamp-mean"],
+        (false, true) => &["lamp-tile"],
+        (false, false) => &[],
+    }
+}
+
+/// `LARP_LAMP_MEAN` and `LARP_LAMP_TILE`, read once.
+fn lamp_switches() -> (bool, bool) {
+    static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
+    *ASKED.get_or_init(|| (env_on("LARP_LAMP_MEAN"), env_on("LARP_LAMP_TILE")))
+}
+
+/// [`tags_for`] the process's switches.
+fn variant_tags() -> &'static [&'static str] {
+    let (mean, tile) = lamp_switches();
+    tags_for(mean, tile)
+}
+
+/// The plain name and the tag of a variant's name (`<hash>.<stage>.dxil.<tag>`, a tag of
+/// [`tags_for`]'s; any other name is no variant).
+fn variant_of(name: &str) -> Option<(&str, &str)> {
+    let at = name.find(".dxil.")?;
+    let tag = &name[at + ".dxil.".len()..];
+    tags_for(true, true).contains(&tag).then(|| (&name[..at + ".dxil".len()], tag))
+}
+
+/// `names` with the variants settled for `tags`: for each name, `None` to drop it (a
+/// variant not chosen, or a plain file whose variant is), else the name it goes by (a
+/// chosen variant goes by its plain name). A program's chosen variant is that of the first
+/// of `tags` it has.
+fn settle(names: &[&str], tags: &[&str]) -> Vec<Option<String>> {
+    let chosen = |plain: &str| tags.iter().map(|t| format!("{plain}.{t}")).find(|v| names.contains(&v.as_str()));
+    names
+        .iter()
+        .map(|&name| match variant_of(name) {
+            Some((plain, _)) => (chosen(plain).as_deref() == Some(name)).then(|| plain.to_owned()),
+            None => chosen(name).is_none().then(|| name.to_owned()),
+        })
+        .collect()
+}
+
+/// `entries` with the variants settled for `tags` ([`settle`]), by name; and how many
+/// variants took a plain file's place.
+fn pick(entries: Vec<Entry>, tags: &[&str]) -> (Vec<Entry>, usize) {
+    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    let settled = settle(&names.iter().map(String::as_str).collect::<Vec<_>>(), tags);
+    let mut taken = 0;
+    let mut picked: Vec<Entry> = entries
+        .into_iter()
+        .zip(settled)
+        .filter_map(|(mut e, name)| {
+            let name = name?;
+            taken += usize::from(name != e.name);
+            e.name = name;
+            Some(e)
+        })
+        .collect();
+    picked.sort_by(|a, b| a.name.cmp(&b.name));
+    (picked, taken)
+}
+
+/// The files of `source`, by name, with its variants settled ([`pick`]).
 fn entries(source: &Source) -> Result<Vec<Entry>, String> {
+    Ok(pick(all_entries(source)?, variant_tags()).0)
+}
+
+/// Every file of `source`, by name: a folder's files (not its folders), or the carried set.
+fn all_entries(source: &Source) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = match source {
         Source::Embedded(files) => files
             .iter()
@@ -281,7 +441,23 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let file = files().get(&(hash.to_owned(), stage))?;
+    // Software ray tracing a card without DXR tier 1.1 gives (`LARP_SOFT_RT` unset,
+    // `larp_shader::emit::sites::soft_rt`): known once the layer's device is made, after the
+    // files were read ([`open`] leaves these out for the switch itself), so left out here: a
+    // replacement that traces with hardware ray queries, which the card cannot make.
+    if (!file.views.is_empty() || file.heap) && file.interface.is_none() && larp_shader::emit::sites::soft_rt() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                hash,
+                "software ray tracing (LARP_SOFT_RT, or a card without DXR tier 1.1): replacement shaders that trace \
+                 with hardware ray queries are left out, their translations run (the first said)"
+            );
+        });
+        return None;
+    }
+    Some(file)
 }
 
 /// Reads the source, once. Called at the start of `larp run` and
@@ -345,8 +521,13 @@ pub(crate) fn digest() -> [u8; 32] {
             h.update(b"off");
             return *h.finalize().as_bytes();
         }
-        let mut entries = source().and_then(|source| entries(&source)).unwrap_or_default();
+        let source = source();
+        let mut entries = source.as_ref().map_err(Clone::clone).and_then(entries).unwrap_or_default();
         entries.retain(|e| !skipped_by(&e.name, skip_list()));
+        // The leaf variants in use are part of the set ([`sun_leaf_alpha`]); off, nothing is.
+        if let (true, Ok(source)) = (sun_leaf_alpha(), &source) {
+            overlay(&mut entries, leaf_entries(source));
+        }
         digest_of(&entries)
     })
 }
@@ -429,6 +610,18 @@ fn against_carried(dir: &Path, entries: &[Entry]) {
     let Some(carried) = embedded() else {
         return;
     };
+    // The carried set with its variants settled as the folder's were ([`pick`]).
+    let names: Vec<&str> = carried.iter().map(|c| c.0).collect();
+    let settled = settle(&names, variant_tags());
+    let carried: Vec<(&'static str, &'static [u8])> = carried
+        .iter()
+        .zip(&settled)
+        .filter_map(|(c, name)| {
+            let name = name.as_deref()?;
+            carried.iter().find(|p| p.0 == name).map(|plain| (plain.0, c.1))
+        })
+        .collect();
+    let carried = carried.as_slice();
     let found = unlike(carried, entries);
     if found == Unlike::default() {
         tracing::info!(folder = %dir.display(), "shader replacements: the folder is the program's own set");
@@ -469,13 +662,35 @@ fn against_carried(dir: &Path, entries: &[Entry]) {
 fn read(source: &Source) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
-    let entries = entries(source)?;
+    let (entries, variants) = pick(all_entries(source)?, variant_tags());
+    let (mean, tile) = lamp_switches();
+    tracing::info!(
+        mean,
+        tile,
+        variants,
+        "lamp shadow atlas filters (LARP_LAMP_MEAN: the mean of nine for the sum; LARP_LAMP_TILE: reads kept to \
+         the lane's own tile; both off unless set): {variants} replacement shaders taken in their variant form"
+    );
     if let Source::Folder { dir, named: true } = source {
         against_carried(dir, &entries);
     }
     // `LARP_SHADER_REPLACE_SKIP` ([`skip_list`]): those replacements' files are not read.
     let list = skip_list();
-    let (left_out, entries): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| skipped_by(&e.name, list));
+    let (left_out, mut entries): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| skipped_by(&e.name, list));
+    // `LARP_SUN_LEAF_ALPHA` ([`sun_leaf_alpha`]): the leaf variants take their programs' places.
+    if sun_leaf_alpha() {
+        let variants = leaf_entries(source);
+        let found = variants.len();
+        let placed = overlay(&mut entries, variants);
+        tracing::info!(
+            placed,
+            found,
+            "sun leaf alpha test: on (LARP_SUN_LEAF_ALPHA): the sun shadow programs' leaf variants are in use; not \
+             the console's shadows"
+        );
+    } else {
+        tracing::info!("sun leaf alpha test: off (LARP_SUN_LEAF_ALPHA=1 turns it on): the console's sun shadows");
+    }
     for e in &left_out {
         tracing::info!(file = %e.path.display(), "shader replacement left out (LARP_SHADER_REPLACE_SKIP); the translation is used");
     }
@@ -889,11 +1104,54 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether there is a usable replacement for program `hash` of `stage`.
+pub fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
+///
+/// Not for a program whose translation holds constants
+/// (`larp_shader::emit::holds_constants`: `LARP_SHADER_CONSTANT_OF`, or the
+/// layer's own, such as `rr`'s hold of a denoiser's history): the
+/// replacement reads the title's buffer as it is, so the hold would be
+/// logged and not take effect. Such a program runs as translated.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    apply_to(hash, stage, host, true)
+}
+
+/// [`apply`] for a program that does not translate (`host` from
+/// [`without_translation`]): its replacement is used even where its constants
+/// are held, as there is no translation to take the hold; refusing it would
+/// drop the program's draws or dispatches. The log says the hold does not take
+/// effect.
+pub fn apply_without_translation(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    apply_to(hash, stage, host, false)
+}
+
+fn apply_to(hash: &str, stage: &str, host: &mut HostShader, translated: bool) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::holds_constants) {
+        if translated {
+            tracing::info!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement not used: constants of this program are held, which only its translation \
+                 takes; the translation is used"
+            );
+            return None;
+        }
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement used although constants of this program are held: it does not translate, so \
+             the hold does not take effect"
+        );
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1166,6 +1424,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The variants of a set, as the build makes them for the lamp atlas' two filters.
+    static VARIED: [(&str, &[u8]); 7] = [
+        ("b1eb5db361c10621.compute.dxil", b"plain b"),
+        ("b1eb5db361c10621.compute.dxil.lamp-mean", b"mean b"),
+        ("c07823591d4c66c0.compute.dxil", b"plain c"),
+        ("c07823591d4c66c0.compute.dxil.lamp-mean", b"mean c"),
+        ("c07823591d4c66c0.compute.dxil.lamp-mean-tile", b"both c"),
+        ("c07823591d4c66c0.compute.dxil.lamp-tile", b"tile c"),
+        ("c07823591d4c66c0.compute.views", b"0 3 8\n"),
+    ];
+
+    fn picked(mean: bool, tile: bool) -> Vec<(String, Vec<u8>)> {
+        let all = all_entries(&Source::Embedded(&VARIED)).unwrap();
+        let (set, _) = pick(all, tags_for(mean, tile));
+        set.into_iter().map(|e| (e.name, e.bytes.unwrap().into_owned())).collect()
+    }
+
+    /// With both switches off the set is the plain files only: the names, bytes and digest
+    /// of the same source without any variant in it (build 49's set and cache keys).
+    #[test]
+    fn variants_are_not_there_with_the_switches_off() {
+        let plain: Vec<(&str, &[u8])> = VARIED.iter().copied().filter(|f| variant_of(f.0).is_none()).collect();
+        let off = picked(false, false);
+        assert_eq!(off.iter().map(|f| (f.0.as_str(), f.1.as_slice())).collect::<Vec<_>>(), plain);
+        let (set, taken) = pick(all_entries(&Source::Embedded(&VARIED)).unwrap(), tags_for(false, false));
+        assert_eq!(taken, 0);
+        let plain: &'static [(&'static str, &'static [u8])] = Vec::leak(plain);
+        assert_eq!(digest_of(&set), digest_of(&all_entries(&Source::Embedded(plain)).unwrap()));
+    }
+
+    /// A switch puts its variant under the plain name, drops the rest and changes the digest;
+    /// a program without the asked variant keeps its plain file.
+    #[test]
+    fn a_switch_takes_its_variant_under_the_plain_name() {
+        let bytes = |set: &[(String, Vec<u8>)], name: &str| {
+            String::from_utf8(set.iter().find(|f| f.0 == name).unwrap().1.clone()).unwrap()
+        };
+        let (b, c) = ("b1eb5db361c10621.compute.dxil", "c07823591d4c66c0.compute.dxil");
+        for (mean, tile, want_b, want_c, taken) in [
+            (true, false, "mean b", "mean c", 2),
+            (false, true, "plain b", "tile c", 1),
+            (true, true, "mean b", "both c", 2),
+        ] {
+            let set = picked(mean, tile);
+            assert_eq!(set.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), [b, c, "c07823591d4c66c0.compute.views"]);
+            assert_eq!((bytes(&set, b), bytes(&set, c)), (want_b.to_owned(), want_c.to_owned()));
+            let all = all_entries(&Source::Embedded(&VARIED)).unwrap();
+            let (on, n) = pick(all, tags_for(mean, tile));
+            assert_eq!(n, taken);
+            let off = pick(all_entries(&Source::Embedded(&VARIED)).unwrap(), tags_for(false, false)).0;
+            assert_ne!(digest_of(&on), digest_of(&off));
+        }
+    }
+
+    /// The two lamp filters' sources hold each change only under its define, and the build
+    /// compiles them a second time (the files the tests above stand for).
+    #[test]
+    fn the_lamp_filters_keep_the_old_form_without_their_defines() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap().replace("\r\n", "\n");
+        // What is left of a source with every `#ifdef X .. #else .. #endif` of `on` taken
+        // and every other one's `#else` side kept.
+        let form = |text: &str, on: &[&str]| {
+            let (mut out, mut keep) = (Vec::new(), None::<bool>);
+            for line in text.lines() {
+                if let Some(name) = line.strip_prefix("#ifdef LARP_LAMP_") {
+                    keep = Some(on.contains(&name.trim()));
+                } else if line == "#else" && keep.is_some() {
+                    keep = keep.map(|k| !k);
+                } else if line == "#endif" && keep.is_some() {
+                    keep = None;
+                } else if keep != Some(false) {
+                    out.push(line);
+                }
+            }
+            out.join("\n")
+        };
+        let c = read("shaders/replace/c07823591d4c66c0.compute.hlsl");
+        let b = read("shaders/replace/b1eb5db361c10621.compute.hlsl");
+        for (text, sum, mean) in [
+            (&c, "uint _5351 = _4915 ? asuint(_5349) : _4854;", "0.111111111938953399658203125f * _5349"),
+            (&b, "uint _5349 = _4913 ? asuint(_5347) : _4852;", "0.111111111938953399658203125f * _5347"),
+        ] {
+            let (old, new) = (form(text, &[]), form(text, &["MEAN", "TILE"]));
+            assert!(old.contains(sum) && !old.contains(mean), "the old form stores the sum");
+            assert!(new.contains(mean) && !new.contains(sum), "the new form stores the mean");
+        }
+        let (old, new) = (form(&c, &[]), form(&c, &["TILE"]));
+        let (low, high) = ("(_4933 < (_73 & 4u)) ? (_73 & 4u) : _4933", "(_4992 > (_73 | 3u)) ? (_73 | 3u) : _4992");
+        assert!(!old.contains(low) && !old.contains(high) && !old.contains("0.111111111938953399658203125f * _5349"));
+        assert!(new.contains(low) && new.contains(high) && new.contains("asuint(_5349) : _4854"));
+        assert!(!form(&b, &["TILE"]).contains("_73 & 4u"), "one 8 x 8 tile a group: no tile clamp");
+        let build = read("apps/larp/build.rs");
+        for row in [
+            r#"("b1eb5db361c10621.compute", "lamp-mean", &["-DLARP_LAMP_MEAN"])"#,
+            r#"("c07823591d4c66c0.compute", "lamp-mean", &["-DLARP_LAMP_MEAN"])"#,
+            r#"("c07823591d4c66c0.compute", "lamp-tile", &["-DLARP_LAMP_TILE"])"#,
+            r#"("c07823591d4c66c0.compute", "lamp-mean-tile", &["-DLARP_LAMP_MEAN", "-DLARP_LAMP_TILE"])"#,
+        ] {
+            assert!(build.contains(row), "{row}");
+        }
+    }
+
+    /// The own-tile clamp of c07823591d4c66c0, as numbers: the console's column clamp(v0 + dx, 0, 7)
+    /// leaves the lane's tile (columns v0 & 4 .. v0 | 3) for four of its eight columns, the
+    /// new one for none, and they agree wherever the console's stays in the tile.
+    #[test]
+    fn the_tile_clamp_keeps_each_read_in_the_lanes_own_tile() {
+        let console = |v0: i32, dx: i32| (v0 + dx).clamp(0, 7);
+        let ours = |v0: i32, dx: i32| console(v0, dx).clamp(v0 & 4, v0 | 3);
+        let mut left = Vec::new();
+        for v0 in 0..8 {
+            for dx in [-2, 2] {
+                let (c, o) = (console(v0, dx), ours(v0, dx));
+                assert_eq!(o & 4, v0 & 4, "v0 {v0} dx {dx}");
+                if c & 4 == v0 & 4 {
+                    assert_eq!(c, o);
+                } else {
+                    left.push((v0, dx));
+                }
+            }
+        }
+        assert_eq!(left, [(2, 2), (3, 2), (4, -2), (5, -2)]);
+        // And the store: nine values of 0..1 as a sum run over the 6 bits, as a mean never.
+        let byte = |v: f32| ((63.0 * v + 0.5) as u32) << 2;
+        assert!(byte(9.0) > 255 && byte(9.0 / 9.0) == 252);
+    }
+
     /// A carried set is checked as a folder's is: here every file is refused, from either.
     #[test]
     fn a_set_is_refused_the_same_from_a_folder_and_from_the_program() {
@@ -1215,6 +1601,124 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(digest_of(&kept), digest_of(&entries(&Source::Embedded(&SET[3..])).unwrap()));
         assert_ne!(digest_of(&kept), digest_of(&carried));
+    }
+
+    /// `LARP_SUN_LEAF_ALPHA`: off unless it says on.
+    #[test]
+    fn the_leaf_switch_is_off_unless_set_on() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true"] {
+            assert!(switch_on(Some(on)), "{on:?}");
+        }
+    }
+
+    /// The leaf variants take the place of the files they are named for and of no other,
+    /// and add none: the set's names stay, its digest changes, and a variant whose file is
+    /// not in the set (left out, or of another build) is not used.
+    #[test]
+    fn leaf_variants_take_their_files_places_only() {
+        static LEAF_SET: [(&str, &[u8]); 2] = [
+            ("0123456789abcdef.compute.dxil", b"DXBC the leaf variant"),
+            ("fedcba9876543210.compute.dxil", b"DXBC of no file in the set"),
+        ];
+        let variants = || entries(&Source::Embedded(&LEAF_SET)).unwrap();
+        let plain = entries(&Source::Embedded(&SET)).unwrap();
+        let mut with = entries(&Source::Embedded(&SET)).unwrap();
+        assert_eq!(overlay(&mut with, variants()), 1);
+        let names = |e: &[Entry]| e.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&with), names(&plain));
+        assert_eq!(with[0].bytes.as_deref().ok(), Some(LEAF_SET[0].1));
+        for (a, b) in with[1..].iter().zip(&plain[1..]) {
+            assert_eq!(a.bytes.as_deref().ok(), b.bytes.as_deref().ok());
+            assert_eq!(a.path, b.path);
+        }
+        assert_ne!(digest_of(&with), digest_of(&plain));
+        // Without the switch nothing is put in place, so the digest is the plain set's.
+        assert_eq!(digest_of(&entries(&Source::Embedded(&SET)).unwrap()), digest_of(&plain));
+        // A replacement left out by the skip list stays left out.
+        let mut kept = entries(&Source::Embedded(&SET)).unwrap();
+        kept.retain(|e| !skipped_by(&e.name, &parse_skip("0123456789abcdef")));
+        let before = digest_of(&kept);
+        assert_eq!(overlay(&mut kept, variants()), 0);
+        assert_eq!(digest_of(&kept), before);
+    }
+
+    /// A folder's leaf variants are the files of its `leaf` folder, which the set itself
+    /// does not read: the folder's own files, and its digest, are the same with and without it.
+    #[test]
+    fn a_folders_leaf_variants_are_beside_its_set_not_in_it() {
+        let dir = folder_with(&SET, "leaf");
+        let source = Source::Folder { dir: dir.clone(), named: true };
+        let plain = digest_of(&entries(&source).unwrap());
+        assert!(leaf_entries(&source).is_empty());
+        std::fs::create_dir_all(dir.join(LEAF)).unwrap();
+        std::fs::write(dir.join(LEAF).join(SET[0].0), b"DXBC the leaf variant").unwrap();
+        let mut with = entries(&source).unwrap();
+        assert_eq!(with.len(), SET.len());
+        assert_eq!(digest_of(&with), plain);
+        let variants = leaf_entries(&source);
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].path, dir.join(LEAF).join(SET[0].0));
+        assert_eq!(overlay(&mut with, variants), 1);
+        assert_eq!(with[0].bytes.as_deref().ok(), Some(&b"DXBC the leaf variant"[..]));
+        assert_ne!(digest_of(&with), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The twenty sun shadow programs reach the test only through the `SUN_LEAF_*` words of
+    /// `sun_leaf_alpha.hlsli`, which are empty without the define: so each candidate body
+    /// takes the two arguments, makes the one decision through `SUN_LEAF_COMMITS`, and is
+    /// called with the face note and the two arguments, as many times as it is defined.
+    #[test]
+    fn the_sun_shadow_programs_reach_the_leaf_test_through_the_switch_words() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let include = std::fs::read_to_string(dir.join("sun_leaf_alpha.hlsli")).unwrap();
+        // Everything the include adds to a program is inside the define; outside it, only the words.
+        let (_, rest) = include.split_once("#ifdef LARP_SUN_LEAF_ALPHA\n").unwrap();
+        let (inside, outside) = rest.split_once("\n#else\n").unwrap();
+        assert!(inside.contains("bool sun_alpha_commits("));
+        let code: Vec<&str> =
+            outside.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
+        assert_eq!(
+            code,
+            [
+                "#define SUN_LEAF_PARAMS",
+                "#define SUN_LEAF_FRONT(q)",
+                "#define SUN_LEAF_ARGS(q)",
+                "#define SUN_LEAF_COMMITS(whole, records, at, s) whole",
+                "#endif",
+                "#endif"
+            ]
+        );
+        let (mut programs, mut sites) = (0, 0);
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            if !text.contains("#include \"sun_leaf_alpha.hlsli\"") {
+                assert!(!text.contains("SUN_LEAF_"), "{}", path.display());
+                continue;
+            }
+            programs += 1;
+            let count = |what: &str| text.matches(what).count();
+            let bodies = text.lines().filter(|l| l.starts_with("bool site") && l.contains("_commits(")).count();
+            assert!(bodies > 0, "{}", path.display());
+            assert_eq!(count("uint cand_geometry, SUN_LEAF_PARAMS "), bodies, "{}", path.display());
+            assert_eq!(count(" = SUN_LEAF_COMMITS(("), bodies, "{}", path.display());
+            assert_eq!(count("&& SUN_LEAF_FRONT(rq_type_"), bodies, "{}", path.display());
+            assert_eq!(count(".CandidateGeometryIndex(), SUN_LEAF_ARGS(rq_type_"), bodies, "{}", path.display());
+            assert_eq!(count("_commits(rq_type_"), bodies, "{}", path.display());
+            // Nothing of the test is written out: a program compiled without the define has none of it.
+            for word in ["sun_alpha_commits", "sun_note_front", "cand_primitive", "cand_bary"] {
+                assert_eq!(count(word), 0, "{}: {word}", path.display());
+            }
+            sites += bodies;
+        }
+        assert_eq!((programs, sites), (20, 256));
     }
 
     /// A folder's file is shown at its path, a carried one under `[built in]`.

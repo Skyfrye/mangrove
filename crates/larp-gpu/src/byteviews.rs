@@ -104,20 +104,24 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
-pub(crate) fn srv(
+/// structured one, the format's size of a typed one). Returns the buffer
+/// shown; a view the runtime refuses by byte offset writes a null buffer view
+/// into the slot (said once) and returns `None`, so the slot never keeps the
+/// view it showed before.
+///
+/// Ported from larpcity/larp 93e415ba (#6858).
+pub(crate) fn srv<'a>(
     device: &ID3D12Device,
-    buffer: &ID3D12Resource,
+    buffer: &'a ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> Option<&'a ID3D12Resource> {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return Some(buffer);
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
@@ -132,9 +136,6 @@ pub(crate) fn srv(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
     if made.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -145,8 +146,37 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, made null (said once)"
             );
         });
+    }
+    finish_srv(made, buffer, |shown| match shown {
+        Some(_) => crate::shows::wrote(at, shown, "as a buffer view"),
+        None => crate::descriptor::host::null_buffer_view(at),
+    })
+}
+
+/// A failed `TryCreate` does not overwrite a reused slot: the slot is written
+/// (the buffer shown, or a null view) before the caller can retire the old
+/// reference or give the slot back.
+fn finish_srv<'a, T>(made: HRESULT, buffer: &'a T, write: impl FnOnce(Option<&'a T>)) -> Option<&'a T> {
+    let shown = made.is_ok().then_some(buffer);
+    write(shown);
+    shown
+}
+
+#[cfg(test)]
+mod finish_tests {
+    #[test]
+    fn refused_srv_clears_the_previous_buffer() {
+        use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
+
+        let mut slot = Some(7);
+        let kept = super::finish_srv(S_OK, &11, |shown| slot = shown.copied());
+        assert_eq!(slot, Some(11));
+        assert_eq!(kept, Some(&11));
+        let kept = super::finish_srv(E_INVALIDARG, &23, |shown| slot = shown.copied());
+        assert_eq!(slot, None, "the slot must be null after a refused replacement");
+        assert_eq!(kept, None, "the refused buffer must not be published");
     }
 }

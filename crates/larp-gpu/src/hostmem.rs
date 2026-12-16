@@ -600,6 +600,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     );
     if as_info {
         tracing::info!("{msg}");
+        if let Some(fill) = crate::heaps::fill_line() {
+            tracing::info!("{fill}");
+        }
         if crate::pieces::census_on()
             && let Some(c) = crate::pieces::census()
         {

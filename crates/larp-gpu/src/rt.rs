@@ -271,7 +271,7 @@ fn make_ready() -> Option<Ready> {
     }
     if larp_shader::emit::sites::soft_rt() {
         tracing::warn!(
-            "host ray tracing: LARP_SOFT_RT: the title's walks run in shader code; no host structure is built, and              nothing builds the console's structures, so every walk finds an empty structure and misses"
+            "host ray tracing: software ray tracing (LARP_SOFT_RT, or a card without tier 1.1): the title's walks run in shader code; no host structure is built, and              nothing builds the console's structures, so every walk finds an empty structure and misses"
         );
     }
     let host = host()?;
@@ -291,7 +291,7 @@ fn make_ready() -> Option<Ready> {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         if !larp_shader::emit::sites::soft_rt() {
             tracing::warn!(
-                "host ray tracing: the programs translated with ray queries cannot be made on this card and their                  dispatches are dropped; LARP_SOFT_RT=1 keeps the title's walks in shader code instead"
+                "host ray tracing: the programs translated with ray queries cannot be made on this card and their                  dispatches are dropped (LARP_SOFT_RT=0; unset, the title's walks run in shader code instead)"
             );
         }
         return None;
@@ -658,6 +658,12 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // The priority of the heaps it would have come from (`crate::heaps::Kind::Card`), so
+            // it is not paged out ahead of cold textures (`LARP_RT_PRIORITY`: ported from
+            // larp-more-better crates/larp-gpu/src/rt.rs (v0.5.2), GPL-3.0-or-later).
+            if crate::pixguards::get().rt_priority {
+                crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
+            }
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
@@ -748,8 +754,9 @@ const C_UNPLACED: usize = 45;
 const C_FREED_NEITHER: usize = 46;
 const C_ASIDE: usize = 47;
 /// Builds refused for their scratch ([`title_scratch`]): the description names none, the
-/// address is in no memory the card owns, the range is smaller than the host's need, the host
-/// address is not on 256 bytes.
+/// address is in no memory the card owns, the host address is not on 256 bytes; and builds
+/// whose range is smaller than the host's need, made on the layer's scratch instead
+/// ([`scratch_pick`], not refused).
 const C_SCRATCH_NONE: usize = 48;
 const C_SCRATCH_NOT_OWNED: usize = 49;
 const C_SCRATCH_SHORT: usize = 50;
@@ -2088,10 +2095,26 @@ pub(crate) fn walks_bound(hash: &str) {
         return;
     }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+    let programs = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+        }
+        said.len()
+    };
+    // (with counts, release builds too: such a program's walks read memory no build writes in
+    // the console's layout, structures S4)
+    static BOUND: AtomicU64 = AtomicU64::new(0);
+    let n = BOUND.fetch_add(1, Ordering::Relaxed) + 1;
+    if said_at(n) {
+        tracing::warn!(
+            total = n,
+            programs,
+            last = hash,
+            "host ray tracing: dispatches of listed programs bound with their walks since the start (said at the 1st, \
+             10th, 100th...)"
+        );
     }
 }
 
@@ -2106,18 +2129,39 @@ pub(crate) fn walks_bound(hash: &str) {
 /// (device removed 0x887A0006 in 6d7fe7745ab9c6d8). Its effect is lost either way.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
-    if !run {
-        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
-    } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let programs = {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+            if run {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
         }
+        said.len()
+    };
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    }
+    // Release builds too, with counts (structures S4): every program of the corpus with a node
+    // test is replaced or listed (64 of 25,905 containers, 12-15), so a dispatch here is one
+    // whose replacement was refused at its pipeline, `LARP_SOFT_RT`, a program outside the
+    // corpus, or one that reads title memory by address without a walk. Its rays all miss (or,
+    // dropped, its targets stay as they were).
+    let n = UNBUILT_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if said_at(n) {
+        tracing::warn!(
+            total = n,
+            programs,
+            last = hash,
+            run,
+            soft_rt = larp_shader::emit::sites::soft_rt(),
+            "host ray tracing: dispatches of programs that walk the console's structures, which nothing builds, \
+             since the start (said at the 1st, 10th, 100th...)"
+        );
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2129,6 +2173,9 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     }
     run
 }
+
+/// [`walks_unbuilt`]'s dispatches since the start, run or dropped.
+static UNBUILT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
 #[cfg(feature = "diagnostics")]
@@ -2226,29 +2273,78 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // (only a structure the update can stand on, [`update_compatible`]: else the full build
             // [`record_jobs`] makes of it must fit the title's range, larp #5464)
             let geom_sig = job_signature(&job);
+            // (its size, and whether it stands in the layer's memory, [`own_place`])
             let standing = (job.flags & 0x20 != 0)
                 .then(|| {
                     map_read()
                         .as_ref()
                         .and_then(|m| m.get(&dest))
                         .filter(|s| update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, geom_sig))
-                        .map(|s| s.size)
+                        .map(|s| (s.size, s.lease.is_some()))
                 })
                 .flatten();
             let (need, what) = match standing {
-                Some(size) => (size, "an update"),
+                Some((size, _)) => (size, "an update"),
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let own = match standing {
+                // Updated in place where it stands, in the layer's memory, when the title's range
+                // cannot hold it (one [`own_place`] put there). One that fits (a rehydrate's) is
+                // updated into the title's range as before, and its lease goes back.
+                Some((size, true)) => stays_own(range_at(dest).map(|r| r.1), size),
+                Some((_, false)) => false,
+                None => job.flags & 0x20 != 0 && own_place(dest, need),
+            };
+            if !own {
+                let Some((block, span)) = placed(dest, need, what) else { continue };
+                job.block = Some(block);
+                job.span = span.map(|s| (s, need));
+            }
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
-            job.block = Some(block);
-            job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
             jobs.push(job);
         }
     }
     record(list, jobs, false);
+}
+
+/// Full builds of an update with no structure, made in the layer's memory ([`own_place`]): a
+/// total since the start.
+static OWN_PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the full build of an update at `dest` with no structure to stand on (its record lost:
+/// a refusal, or the memory taken back) goes into the layer's own memory ([`Lease`], as a
+/// rehydrate's): where its host size `need` is larger than the range the title gave it, which
+/// it is for a structure the title compacted and updates in its compacted range. Refused there
+/// ([`placed`]), its record ended again at every update, and the object stayed out of every
+/// trace until the title built it in full (structures S1); the console's update stands on the
+/// structure's own bytes. Its updates from then on are in place there ([`built`],
+/// [`record_jobs`]), and the title's giving the memory at `dest` back ends it as any other. A
+/// range the title did not hand out is left to [`placed`] (refused, as before).
+fn own_place(dest: u64, need: u64) -> bool {
+    let own = stays_own(range_at(dest).map(|r| r.1), need);
+    if own {
+        let n = OWN_PLACED.fetch_add(1, Ordering::Relaxed) + 1;
+        if said_at(n) {
+            tracing::info!(
+                total = n,
+                at = format_args!("{dest:#x}"),
+                need,
+                "host ray tracing: an update with no structure to stand on, whose full build is larger than the \
+                 title's range (a compacted structure): built in the layer's memory and updated there, not refused \
+                 (said at the 1st, 10th, 100th...)"
+            );
+        }
+    }
+    own
+}
+
+/// Whether a structure of `size` bytes is built or updated in the layer's memory rather than in
+/// the range the title handed out at its address (`range`, bytes; `None` or 0: none handed out,
+/// left to [`placed`]): where that range cannot hold it.
+fn stays_own(range: Option<u64>, size: u64) -> bool {
+    range.is_some_and(|r| r != 0 && size > r)
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -3344,84 +3440,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         });
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
-    // level's instance array.
+    // level's instance array, made in the builds' loop below, each top level's at its place in
+    // the batch: its table then holds the bottom levels mapped before it in the same batch
+    // (structures S3). On the console a top-level build reads its bottom levels' addresses
+    // directly, so a bottom level built earlier in the batch is in it; a table taken before the
+    // batch's bottom levels were mapped gave a bottom level new at its address (streamed in,
+    // spawned, or built again after its record was lost) a null instance, mask 0, for a frame.
     // (with the table its instances were translated with: what its build can read, `crate::rtorder`)
     #[allow(clippy::type_complexity)]
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>, Arc<Live>)> = Vec::new();
-    for (k, job) in jobs.iter_mut().enumerate() {
-        // (an empty top level has its array too: a list recorded while it was empty binds it, and
-        // may run after a build with instances)
-        if job.top {
-            job.array = instance_array(job);
-        }
-        let Some((source, bias)) = job.instances else { continue };
-        let Some(array) = job.array.clone() else {
-            // No room for its instance array: the top level gets no host structure.
-            continue;
-        };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
-            continue;
-        };
-        let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
-        l.hold(Box::new(array.clone()));
-        #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
-        let array_gpu = ready.copies.gpu + array.at;
-        // SAFETY: an open list, live buffers.
-        unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-            );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
-        }
-        l.keep(&ready.counts);
-        POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
-        passes = true;
-        tables.push((k, out.clone(), holds, ranges, live.clone()));
-        written.push(out);
-    }
-    // With `LARP_GPU_JOIN_BARRIERS=1` (`crate::diet`) these barriers are
-    // held and recorded in the builds' first call below, nothing being
-    // recorded between the two (`record_held` where no build follows).
-    let mut held: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-    if !written.is_empty() {
-        let mut barriers = vec![uav_barrier()];
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        if crate::diet::JOIN_BARRIERS.mode() == crate::diet::Mode::Once {
-            held = barriers;
-        } else {
-            // SAFETY: an open list, live buffers in unordered access.
-            unsafe { l.list.ResourceBarrier(&barriers) };
-        }
-        for w in &written {
-            l.keep(w);
-        }
-    }
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
@@ -3443,15 +3470,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
-            let instances = tables.iter().find(|t| t.0 == k);
-            if job.top && job.count > 0 && job.array.is_none() {
-                // No room for its instance array (counted).
-                map().as_mut().and_then(|m| gone(m, job.dest));
-                continue;
+            if job.top {
+                // (an empty top level has its array too: a list recorded while it was empty binds
+                // it, and may run after a build with instances)
+                job.array = instance_array(job);
+                if let Some(t) = instance_pass(ready, l, k, job) {
+                    passes = true;
+                    written.push(t.1.clone());
+                    tables.push(t);
+                }
             }
-            if job.top && job.count > 0 && instances.is_none() {
-                Refusal::NoCopy.count();
-                map().as_mut().and_then(|m| gone(m, job.dest));
+            let instances = tables.iter().find(|t| t.0 == k);
+            if job.top && job.count > 0 && (job.array.is_none() || instances.is_none()) {
+                // No room for its instance array (counted), or no instance pass (no buffer or
+                // upload memory for it, or the instances could not be read): the rebuild is
+                // refused, and the top level built last there stays bound ([`kept_top`]).
+                if job.array.is_some() {
+                    Refusal::NoCopy.count();
+                }
+                kept_top(job.dest, if job.array.is_none() { "no room for its instance array" } else { "no instance pass" });
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
@@ -3479,6 +3516,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
+            if updating && job.top {
+                // D3D12 takes no update of a top level where an instance gains or loses its
+                // structure, which the instance pass does as structures come and go.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("host ray tracing: the title updates a top level in place"));
+            }
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -3496,6 +3539,39 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     None => Lease::take(info.ResultDataMaxSizeInBytes)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
+            };
+            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            let pick = scratch_pick(job.scratch, need);
+            // An update the layer makes a full build (its record was lost: refused once, or its
+            // memory taken back) needs the full build's scratch, more than the title gave it for
+            // the update: a buffer of the layer's for it then (structures S1). Refusing it took
+            // the record out again, so every later update was refused the same way and the object
+            // stayed out of every trace until the title built it in full; the console's update
+            // stands on its own bytes and never fails so. (Made with the map not locked; where
+            // none can be had the build is refused as before, and before its record is put, so a
+            // top level later in the batch cannot name it unbuilt.)
+            let own = if pick == (Scratch::Layer { short: true }) {
+                C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                let total = SCRATCH_OWN.fetch_add(1, Ordering::Relaxed) + 1;
+                if said_at(total) {
+                    tracing::info!(
+                        total,
+                        at = format_args!("{:#x}", job.dest),
+                        need,
+                        given = job.scratch.map_or(0, |s| s.1),
+                        "host ray tracing: a build needs more scratch than the title gave it (an update made a full \
+                         build, its record lost): built on a scratch buffer of the layer's, not refused (said at the \
+                         1st, 10th, 100th...)"
+                    );
+                }
+                let Some(own) = buffer(need.max(1).next_multiple_of(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch for a full build in place of an update")
+                else {
+                    map().as_mut().and_then(|m| gone(m, job.dest));
+                    continue;
+                };
+                Some(own)
+            } else {
+                None
             };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
@@ -3516,17 +3592,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     continue;
                 }
             }
-            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
-                // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
+            match (pick, &own) {
+                (Scratch::Title(at), _) => scratch_at.push((Ok(at), need)),
+                (_, Some(own)) => {
+                    l.keep(own);
+                    // SAFETY: a live buffer.
+                    scratch_at.push((Ok(unsafe { own.GetGPUVirtualAddress() }), need));
                 }
-                Some((at, _)) => scratch_at.push((Ok(at), need)),
-                None => {
+                (Scratch::Layer { .. }, None) => {
                     scratch_at.push((Err(scratch_len), need));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
@@ -3674,6 +3747,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
+    // With `LARP_GPU_JOIN_BARRIERS=1` (`crate::diet`) these barriers are
+    // held and recorded in the builds' first call below, nothing being
+    // recorded between the two (`record_held` where no build follows).
+    // (after the instance passes, recorded in the loop above; the loop records nothing else)
+    let mut held: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    if !written.is_empty() {
+        let mut barriers = vec![uav_barrier()];
+        barriers.extend(written.iter().map(|w| {
+            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        }));
+        if crate::diet::JOIN_BARRIERS.mode() == crate::diet::Mode::Once {
+            held = barriers;
+        } else {
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(&barriers) };
+        }
+        for w in &written {
+            l.keep(w);
+        }
+    }
     if descs.is_empty() {
         record_held(l, &held);
         return passes;
@@ -3684,7 +3777,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         None
     } else {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
+            // The structures stay mapped but unbuilt this time: they are taken out. (Only a
+            // rehydrate call's builds are on this buffer, all of them.)
             let mut m = map();
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
@@ -3922,7 +4016,8 @@ fn arrays_end(at: u64, len: u64) {
 /// and no less than this build's. A build of more instances than the array holds gets a new
 /// one at another place (counted: must be 0; a list recorded before then reads the old one,
 /// which is short of the new structure's instances). `None` when the pool has no room
-/// (counted): the top level gets no host structure.
+/// (counted): this build of the top level is refused, and the one built last there stays
+/// bound ([`kept_top`], in [`record_jobs`]).
 fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let len = u64::from(job.count) * 4;
     if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
@@ -3932,17 +4027,183 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let given = range_at(job.dest).map_or(0, |r| r.1);
     let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
     let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
-    match &made {
-        Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
-                POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            map().as_mut().and_then(|m| gone(m, job.dest));
-        }
+    if let Some(r) = &made
+        && arrays().insert(job.dest, r.clone()).is_some()
+    {
+        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
     }
     made
+}
+
+/// The instance pass of top level `job`, the `k`th of its call, recorded on `l`: the title's
+/// instance descriptions with the host addresses of their bottom levels (by the table of the
+/// bottom levels mapped now, [`live`]), and each instance's copy in the top level's instance
+/// array. The call's index, the instance buffer it wrote, what the top level holds of the
+/// bottom levels, the copies' ranges and the table. `None`, with nothing recorded, when the top
+/// level has no instances or no array, or no buffer or upload memory can be had.
+#[allow(clippy::type_complexity)]
+fn instance_pass(
+    ready: &Ready,
+    l: &HostList,
+    k: usize,
+    job: &Job,
+) -> Option<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>, Arc<Live>)> {
+    let (source, bias) = job.instances?;
+    let array = job.array.clone()?;
+    let out = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")?;
+    let live = live();
+    let (table, offsets) = (&live.table, &live.offsets);
+    let bytes = (table.len() as u64 * 8).max(16);
+    let (table_gpu, data) = l.scratch(bytes)?;
+    // SAFETY: `bytes` of upload memory the list holds; the table fits.
+    unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+    let bytes = (offsets.len() as u64 * 4).max(16);
+    let (offsets_gpu, data) = l.scratch(bytes)?;
+    // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+    unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+    ready.copies.instances.bind(l);
+    l.hold(Box::new(array.clone()));
+    #[cfg(feature = "diagnostics")]
+    count_instances(&job.described, table, offsets);
+    let array_gpu = ready.copies.gpu + array.at;
+    // SAFETY: an open list, live buffers.
+    unsafe {
+        let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+        l.list.SetComputeRootShaderResourceView(2, table_gpu);
+        l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+        l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+        l.list.SetComputeRootUnorderedAccessView(5, ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4);
+        l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+        // The array may be written again in place: after any dispatch on this list that
+        // read it.
+        l.list.ResourceBarrier(&[uav_barrier()]);
+        l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+    }
+    l.keep(&ready.counts);
+    POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+    let (holds, ranges) = (live.holds.clone(), live.ranges.clone());
+    Some((k, out, holds, ranges, live))
+}
+
+/// Top-level rebuilds refused ([`kept_top`]): with the top level built last at the address kept
+/// bound, and with none there to keep. Totals since the start.
+static TOPS_KEPT: AtomicU64 = AtomicU64::new(0);
+static TOPS_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// A rebuild of the top level at `dest` is refused for `why` (no room for its instance array, or
+/// no instance pass): the top level built last there stays mapped, and every trace binds it,
+/// stale until a rebuild there succeeds (structures S7). Its bytes are the last build's (the
+/// refused one recorded nothing), its instance array is the one that build wrote, and it holds
+/// the bottom levels it was built over. Removing it made every trace of the frame bind the empty
+/// top level (on AMD with `LARP_DROP_UNBUILT_RT`: dropped the dispatch), so RT shadows,
+/// reflections and the V-buffer blinked out for those frames; the console builds into memory
+/// the title owns, with nothing to refuse. A structure of another level there is taken out as
+/// before.
+fn kept_top(dest: u64, why: &'static str) {
+    let kept = {
+        let mut m = map();
+        match m.as_mut() {
+            Some(m) if m.get(&dest).is_some_and(|s| s.top) => true,
+            Some(m) => {
+                gone(m, dest);
+                false
+            }
+            None => false,
+        }
+    };
+    let n = (if kept { &TOPS_KEPT } else { &TOPS_LOST }).fetch_add(1, Ordering::Relaxed) + 1;
+    if said_at(n) {
+        if kept {
+            tracing::warn!(
+                total = n,
+                why,
+                at = format_args!("{dest:#x}"),
+                "host ray tracing: a top level's rebuild is refused; the one built last there stays bound (stale \
+                 until a rebuild succeeds; said at the 1st, 10th, 100th...)"
+            );
+        } else {
+            tracing::warn!(
+                total = n,
+                why,
+                at = format_args!("{dest:#x}"),
+                "host ray tracing: a top level's first build is refused; its traces bind the empty top level until \
+                 one succeeds (said at the 1st, 10th, 100th...)"
+            );
+        }
+    }
+}
+
+/// Builds made on the layer's scratch because the title's range was short of the build's need
+/// ([`scratch_pick`]): a total since the start.
+static SCRATCH_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// The scratch a build runs on ([`scratch_pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scratch {
+    /// The title's range, at this host address.
+    Title(u64),
+    /// A range of the layer's buffer for the call: a rehydrate's (the title gives it none), or,
+    /// `short`, a build the title's range is too small for.
+    Layer { short: bool },
+}
+
+/// The scratch of a build that needs `need` bytes, given the title's range `title` (host address,
+/// bytes; `None` for a rehydrate): the title's where it is large enough, else the layer's. An
+/// update the layer makes a full build ([`update_compatible`]: its record was lost) needs a full
+/// build's scratch, which can be more than the title gave the update (structures S1).
+fn scratch_pick(title: Option<(u64, u64)>, need: u64) -> Scratch {
+    match title {
+        Some((at, range)) if need <= range => Scratch::Title(at),
+        Some(_) => Scratch::Layer { short: true },
+        None => Scratch::Layer { short: false },
+    }
+}
+
+/// Whether the `n`th time (from 1) a path fires is said in the log: the 1st, 10th, 100th, and so
+/// on, so a run's log shows whether and how often it fires without a line a frame.
+fn said_at(n: u64) -> bool {
+    let mut p = 1u64;
+    while p < n {
+        let Some(q) = p.checked_mul(10) else { return false };
+        p = q;
+    }
+    p == n
+}
+
+#[cfg(test)]
+mod structures_kept_tests {
+    use super::{Scratch, said_at, scratch_pick, stays_own};
+
+    /// S1: only a structure the title's range cannot hold stays in the layer's memory; one that
+    /// fits there (a rehydrate's lease) is updated into the title's range, as before 12-15.
+    #[test]
+    fn only_a_structure_too_large_for_its_range_stays_in_the_layers_memory() {
+        assert!(stays_own(Some(0x1000), 0x1001));
+        assert!(!stays_own(Some(0x1000), 0x1000));
+        assert!(!stays_own(Some(0x1000), 0x800));
+        assert!(!stays_own(Some(0), 0x800));
+        assert!(!stays_own(None, 0x800));
+    }
+
+    /// S1: a build whose need is past the title's range runs on the layer's scratch, not refused.
+    #[test]
+    fn a_short_title_scratch_gives_the_layers() {
+        assert_eq!(scratch_pick(Some((0x1000, 0x800)), 0x800), Scratch::Title(0x1000));
+        assert_eq!(scratch_pick(Some((0x1000, 0x800)), 0x100), Scratch::Title(0x1000));
+        assert_eq!(scratch_pick(Some((0x1000, 0x800)), 0x801), Scratch::Layer { short: true });
+        assert_eq!(scratch_pick(None, 0x801), Scratch::Layer { short: false });
+    }
+
+    #[test]
+    fn said_at_each_power_of_ten() {
+        let said: Vec<u64> = (0..=10_000).filter(|&n| said_at(n)).collect();
+        assert_eq!(said, [1, 10, 100, 1000, 10_000]);
+        assert!(!said_at(0));
+        assert!(said_at(10_u64.pow(19)));
+        assert!(!said_at(u64::MAX));
+    }
 }
 
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
@@ -4319,7 +4580,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted. An
+/// instance whose transform holds a value that is no number, infinite or past 1e10 gets mask 0
+/// and the identity: a top level built over one sends rays into boxes that are no numbers, and
+/// cards were reported to stop for good in the passes that trace it. It keeps its structure, so
+/// that an update finds it as the build left it (ported from ka1qux/clancy-larp fda86e86).
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -4344,6 +4609,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    // (0x501502F9: 1e10, as the positions' pass has it)
+    if (any((d0 & 0x7FFFFFFFu) > 0x501502F9u) || any((d1 & 0x7FFFFFFFu) > 0x501502F9u)
+        || any((d2 & 0x7FFFFFFFu) > 0x501502F9u)) {
+        d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+        d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+        d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+        d3.x &= 0x00FFFFFFu;
+    }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -5379,8 +5652,9 @@ pub(crate) fn report(frames: f64) {
              address in no range the title handed out {:.2}; frees of an address neither a range of the arena nor \
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
-             the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             the title's buffer: none named {:.2}, not memory the card owns {:.2}, a host address not on 256 bytes \
+             {:.2} (all must be 0); builds whose range in it is smaller than the host's need, made on the layer's \
+             scratch {:.2}",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -5397,8 +5671,8 @@ pub(crate) fn report(frames: f64) {
             },
             per(C_SCRATCH_NONE),
             per(C_SCRATCH_NOT_OWNED),
-            per(C_SCRATCH_SHORT),
             per(C_SCRATCH_UNALIGNED),
+            per(C_SCRATCH_SHORT),
         );
     }
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
@@ -5582,11 +5856,11 @@ mod triangles_tests {
 /// (cs_5_1, no device needed), and each pass's root takes the constants it reads.
 #[cfg(test)]
 mod meshlet_bounds_tests {
-    use super::{D3DCompile, DECODE, DECODE_ROOT, ID3DBlob, PCSTR, POSITIONS, POSITIONS_ROOT, s};
+    use super::{D3DCompile, DECODE, DECODE_ROOT, ID3DBlob, INSTANCES, PCSTR, POSITIONS, POSITIONS_ROOT, s};
 
     #[test]
     fn decode_and_positions_compile() {
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
             let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
             // SAFETY: a static source; the entry and target are literals.
             let made = unsafe {

@@ -46,8 +46,14 @@ impl StaticSampler {
             2 => 3,
             _ => 0,
         };
+        // Anisotropic with a point mip filter is MIN_MAG_ANISOTROPIC_MIP_POINT (0x54), which
+        // the layer gives the host only where the device takes it (D3D12_OPTIONS19
+        // AnisoFilterWithPointMipSupported) and else makes ANISOTROPIC (0x55, linear mip):
+        // `larp-gpu` `sampler::host_filter`. None of the title's immediate samplers is one
+        // (the corpus of 12-15: 350 anisotropic, all with a linear mip filter).
         let filter = if mag >= 2 || min >= 2 {
-            0x55 | reduction << 7
+            let mip_point = u32::from(mip == 1);
+            (0x55 ^ mip_point) | reduction << 7
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
@@ -70,5 +76,33 @@ impl StaticSampler {
             min_lod,
             max_lod,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StaticSampler;
+
+    /// Word 2 with these magnification, minification and mip filters.
+    fn filters(mag: u32, min: u32, mip: u32) -> [u32; 4] {
+        [0, 0, mag << 20 | min << 22 | mip << 26, 0]
+    }
+
+    #[test]
+    fn an_anisotropic_sampler_keeps_its_mip_filter() {
+        // anisotropic bilinear, mip linear: ANISOTROPIC
+        assert_eq!(StaticSampler::from_words(filters(3, 3, 2)).filter, 0x55);
+        // mip point: MIN_MAG_ANISOTROPIC_MIP_POINT, not ANISOTROPIC's linear mip
+        assert_eq!(StaticSampler::from_words(filters(3, 3, 1)).filter, 0x54);
+        // with a minimum reduction (word 0 bits 29-30 = 1)
+        let mut w = filters(2, 3, 1);
+        w[0] |= 1 << 29;
+        assert_eq!(StaticSampler::from_words(w).filter, 0x154);
+        // no mip filter: the base level alone, the mip filter does not matter
+        let none = StaticSampler::from_words(filters(3, 3, 0));
+        assert_eq!((none.filter, none.max_lod), (0x55, 0.0));
+        // not anisotropic: as before
+        assert_eq!(StaticSampler::from_words(filters(1, 1, 1)).filter, 0x14);
+        assert_eq!(StaticSampler::from_words(filters(1, 1, 2)).filter, 0x15);
     }
 }

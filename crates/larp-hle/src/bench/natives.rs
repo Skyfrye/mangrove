@@ -73,6 +73,53 @@ pub mod id {
     pub const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
     pub const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
 
+    /// For `drive` steps only ([`DRIVE`]): a scenario without one does not need them.
+    /// `SET_PED_INTO_VEHICLE(ped, vehicle, seat)`: seat -1 the driver's.
+    pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+    /// `TASK_VEHICLE_DRIVE_WANDER(ped, vehicle, speed, driving flags, 0)`.
+    pub const TASK_VEHICLE_DRIVE_WANDER: u64 = 0x62CC_82FF_B7FE_BD6A;
+    /// `SET_VEHICLE_FORWARD_SPEED(vehicle, speed, bool)`.
+    pub const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
+    /// `SET_VEHICLE_ENGINE_ON(vehicle, on, at once, bool)`.
+    pub const SET_VEHICLE_ENGINE_ON: u64 = 0x3465_D187_49B3_05EB;
+    /// `GET_PED_IN_VEHICLE_SEAT(vehicle, seat)`: the ped's reference, zero for an empty seat.
+    pub const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+    /// `GET_ENTITY_MODEL(entity)`: the 64-bit model.
+    pub const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
+    /// `IS_THIS_MODEL_A_...(model)`.
+    pub const IS_THIS_MODEL_A_CAR: u64 = 0x5385_2E42_645E_00E9;
+    pub const IS_THIS_MODEL_A_BOAT: u64 = 0xA48B_C4EA_8663_0383;
+    pub const IS_THIS_MODEL_A_HELI: u64 = 0x6241_EB3F_464A_92E9;
+    pub const IS_THIS_MODEL_A_PLANE: u64 = 0x5350_7852_9427_C5E3;
+    /// `TASK_LEAVE_VEHICLE(ped, vehicle, flags, entity, any, int)`.
+    pub const TASK_LEAVE_VEHICLE: u64 = 0x5B6F_41FD_2C24_319E;
+    pub const DRIVE: &[(&str, u64)] = &[
+        ("GET_ENTITY_MODEL", GET_ENTITY_MODEL),
+        ("IS_THIS_MODEL_A_CAR", IS_THIS_MODEL_A_CAR),
+        ("IS_THIS_MODEL_A_BOAT", IS_THIS_MODEL_A_BOAT),
+        ("IS_THIS_MODEL_A_HELI", IS_THIS_MODEL_A_HELI),
+        ("IS_THIS_MODEL_A_PLANE", IS_THIS_MODEL_A_PLANE),
+        ("TASK_LEAVE_VEHICLE", TASK_LEAVE_VEHICLE),
+        ("GET_PED_IN_VEHICLE_SEAT", GET_PED_IN_VEHICLE_SEAT),
+        ("SET_PED_INTO_VEHICLE", SET_PED_INTO_VEHICLE),
+        ("TASK_VEHICLE_DRIVE_WANDER", TASK_VEHICLE_DRIVE_WANDER),
+        ("SET_VEHICLE_FORWARD_SPEED", SET_VEHICLE_FORWARD_SPEED),
+        ("SET_VEHICLE_ENGINE_ON", SET_VEHICLE_ENGINE_ON),
+    ];
+
+    /// The speedometer's (`crate::speedo`), read only: `GET_VEHICLE_ESTIMATED_MAX_SPEED(vehicle)`,
+    /// metres a second.
+    pub const GET_VEHICLE_ESTIMATED_MAX_SPEED: u64 = 0x6EAD_60F4_01AD_0CBB;
+    /// `GET_ENTITY_HEIGHT_ABOVE_GROUND(entity, bool)`, metres.
+    pub const GET_ENTITY_HEIGHT_ABOVE_GROUND: u64 = 0x5F70_9C16_F2C4_A451;
+    /// Unnamed in the NativeDB, which guesses `IS_CUTSCENE_PLAYING()`.
+    pub const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
+    pub const SPEEDO: &[(&str, u64)] = &[
+        ("GET_VEHICLE_ESTIMATED_MAX_SPEED", GET_VEHICLE_ESTIMATED_MAX_SPEED),
+        ("GET_ENTITY_HEIGHT_ABOVE_GROUND", GET_ENTITY_HEIGHT_ABOVE_GROUND),
+        ("_IS_CUTSCENE_PLAYING", IS_CUTSCENE_PLAYING),
+    ];
+
     /// Every id above with its name, for the table and the log.
     pub const ALL: &[(&str, u64)] = &[
         ("PLAYER_PED_ID", PLAYER_PED_ID),
@@ -122,7 +169,7 @@ pub mod id {
     ];
 
     pub fn name(id: u64) -> &'static str {
-        ALL.iter().find(|n| n.1 == id).map_or("?", |n| n.0)
+        ALL.iter().chain(DRIVE).chain(SPEEDO).find(|n| n.1 == id).map_or("?", |n| n.0)
     }
 }
 
@@ -293,6 +340,10 @@ impl Args {
     pub fn vec3(mut self, [x, y, z]: [f32; 3]) -> Self {
         self.0.push(u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32);
         self.0.push(u64::from(z.to_bits()));
+        self
+    }
+    pub fn u64(mut self, v: u64) -> Self {
+        self.0.push(v);
         self
     }
     /// An entity reference (two cells).

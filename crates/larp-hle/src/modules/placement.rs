@@ -51,6 +51,9 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
+//! `LARP_CORE_FLOOR=1` (off by default) widens `fast` on a host with few fast
+//! cores, for the threads the title creates ([`floor`]).
+//!
 //! The title's thread priorities pass through here too, with a floor
 //! ([`SetThreadPriority`], `LARP_TITLE_PRIORITY_FLOOR`).
 //!
@@ -68,6 +71,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
+
+mod floor;
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -343,7 +348,62 @@ fn chosen(physical: bool) -> Option<usize> {
     );
     // In the world the background's pipeline compiles run on the others.
     larp_gpu::pipeline::set_title_processors(wanted);
+    if !physical {
+        core_floor(wanted, allowed as u64);
+    }
     Some(wanted as usize)
+}
+
+/// `LARP_CORE_FLOOR`'s value read: `1` (or `on`) is on, anything else
+/// (unset, `0`) off.
+fn core_floor_of(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on"].iter().any(|f| v.trim().eq_ignore_ascii_case(f)))
+}
+
+/// The processors a thread the title creates is bound to with
+/// `LARP_CORE_FLOOR=1` where they are more than [`bound_to`]'s
+/// ([`floor::floored`]); 0: [`bound_to`]'s, as with the switch off.
+static FLOORED: AtomicU64 = AtomicU64::new(0);
+
+/// Reads `LARP_CORE_FLOOR` (off by default) and, when on, sets [`FLOORED`]
+/// for a host whose `wanted` processors are fewer than the console's
+/// ([`floor`]'s text). Called once, by [`chosen`] in [`Mode::Fast`] when
+/// threads are bound.
+fn core_floor(wanted: u64, allowed: u64) {
+    if !core_floor_of(std::env::var("LARP_CORE_FLOOR").ok().as_deref()) {
+        tracing::info!(
+            "thread placement: no floor of processors for a host with few fast cores (LARP_CORE_FLOOR=1 lets the \
+             threads the title creates run on the slower cores under the same cache too)"
+        );
+        return;
+    }
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48 ([`better`]).
+    const ENTRY: usize = 56;
+    let cores = classed_cores().unwrap_or_default();
+    let caches: Vec<(u64, u64)> = described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .collect();
+    let floored = floor::floored(&cores, &caches, wanted, allowed, CONSOLE_PROCESSORS as u32);
+    if floored == wanted {
+        tracing::info!(
+            bound = listed(wanted),
+            "thread placement: LARP_CORE_FLOOR=1: nothing to add (the bound processors are {CONSOLE_PROCESSORS} or \
+             more, or the host has no slower cores under their cache)"
+        );
+        return;
+    }
+    FLOORED.store(floored, Relaxed);
+    tracing::info!(
+        created = listed(floored),
+        fast = listed(wanted),
+        "thread placement: LARP_CORE_FLOOR=1: the fast cores have fewer than {CONSOLE_PROCESSORS} processors; the \
+         threads the title creates also run on the slower cores under the same cache. The title's main thread, the \
+         layer's threads that run title code and its frame threads stay on the fast cores"
+    );
 }
 
 /// Whose a bound thread is.
@@ -360,6 +420,23 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    bind_mask(thread, mask, side);
+}
+
+/// Binds a thread the title created: to [`FLOORED`]'s processors where the
+/// floor widened them, otherwise as [`bind`] does.
+fn bind_created(thread: *mut c_void) {
+    if bound_to().is_none() {
+        return;
+    }
+    match FLOORED.load(Relaxed) {
+        0 => bind(thread, Side::Title),
+        mask => bind_mask(thread, mask as usize, Side::Title),
+    }
+}
+
+/// Binds `thread` to `mask`.
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -564,7 +641,7 @@ fn create_title_thread(
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    bind_created(thread);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -796,6 +873,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_core_floor_is_off_unless_asked() {
+        assert!(!core_floor_of(None));
+        assert!(!core_floor_of(Some("")));
+        assert!(!core_floor_of(Some("0")));
+        assert!(!core_floor_of(Some("off")));
+        assert!(core_floor_of(Some("1")));
+        assert!(core_floor_of(Some(" ON ")));
+    }
 
     #[test]
     fn the_floor_is_lowest_unless_set() {

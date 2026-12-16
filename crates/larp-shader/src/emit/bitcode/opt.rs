@@ -493,6 +493,13 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Whether `part` is `whole` with some of its entries left out (the rest in their order).
+#[cfg(any(test, debug_assertions))]
+fn in_order(part: &[u32], whole: &[u32]) -> bool {
+    let mut rest = whole.iter();
+    part.iter().all(|p| rest.any(|w| w == p))
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one), and
     /// the phase-4 passes `extra` names (only with [`DEAD`] and [`FOLD`]).
@@ -3582,7 +3589,7 @@ impl Module {
     /// reader in its block, or in a block that dominates the reader's; a
     /// join's value at the end of the block its edge leaves).
     #[cfg(any(test, debug_assertions))]
-    fn check_blocks(&self) -> Result<(), String> {
+    pub(super) fn check_blocks(&self) -> Result<(), String> {
         let (rpo, preds, idom) = self.analyze();
         let dom = Dominance::new(&idom);
         // Per instruction: its block and place (joins 0, the body from 1).
@@ -4316,6 +4323,80 @@ impl Module {
         u
     }
 
+    /// A mesh program's writes to the outputs that are not kept leave it, and with them what
+    /// only they read (`LARP_MESH_DEPTH_TRIM`, `Shader::trim_outputs`). `vertex` and
+    /// `primitive` give, per element of the vertex and primitive signatures, its number among
+    /// the kept ones (None: not kept). Returns how many writes left.
+    ///
+    /// Run after [`Self::optimise`], and nothing but removal: every instruction that stays is
+    /// the instruction it was, in its block, in its order (the kept writes name their
+    /// element's new number, nothing else changes). So what a kept output is computed from is
+    /// the full program's code to the letter: the depth a pipeline writes must not differ by
+    /// a bit from the full program's, other passes test for equal depth.
+    pub(crate) fn trim_output_stores(
+        &mut self,
+        vertex: &[Option<u32>],
+        primitive: &[Option<u32>],
+    ) -> Result<usize, &'static str> {
+        let kinds: Vec<u8> = self
+            .funcs
+            .iter()
+            .map(|f| match f.name.strip_prefix("dx.op.") {
+                Some(n) if n.starts_with("storeVertexOutput") => 1,
+                Some(n) if n.starts_with("storePrimitiveOutput") => 2,
+                _ => 0,
+            })
+            .collect();
+        // (instruction, the element's new number) of the kept writes, and the writes that leave
+        let mut renumbered: Vec<(u32, u32)> = Vec::new();
+        let mut leaving: Vec<u32> = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let map = match kinds[*f as usize] {
+                    1 => vertex,
+                    2 => primitive,
+                    _ => continue,
+                };
+                // (the opcode, then the element)
+                let id = args.get(1).and_then(|&v| self.int_k(v)).ok_or("an output write that names no element")?;
+                match map.get(id.1 as usize).ok_or("an output write past the signature")? {
+                    Some(new) if u64::from(*new) == id.1 => {}
+                    Some(new) => renumbered.push((i, *new)),
+                    None => leaving.push(i),
+                }
+            }
+        }
+        if leaving.is_empty() && renumbered.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(debug_assertions)]
+        let before: Vec<(Vec<u32>, Vec<u32>)> = self.blocks.iter().map(|b| (b.phis.clone(), b.body.clone())).collect();
+        let mut leaves = vec![false; self.insts.len()];
+        for &i in &leaving {
+            leaves[i as usize] = true;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| !leaves[i as usize]);
+        }
+        for (i, new) in renumbered {
+            let k = self.i32(new);
+            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                args[1] = k;
+            }
+        }
+        // Dead code only (no folding, no merging, no change of the blocks): see above.
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+        #[cfg(debug_assertions)]
+        for (blk, (phis, body)) in self.blocks.iter().zip(&before) {
+            debug_assert!(in_order(&blk.phis, phis) && in_order(&blk.body, body), "a trim that is more than removal");
+        }
+        Ok(leaving.len())
+    }
+
     /// A constant table no remaining load reads leaves the module (the
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.
@@ -4370,7 +4451,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -4451,7 +4532,79 @@ mod tests {
         Kit { m, b, reads, writes }
     }
 
-    /// The fused address (`ADDR_FUSE`) is the guarded sum clamped, for every
+    /// `LARP_MESH_DEPTH_TRIM`: with the texture coordinates' writes gone, the instructions
+    /// that only fed them are gone, and the position's are the full program's own, each
+    /// where it was and reading what it read. The kept writes name the position's new
+    /// number and nothing else of them changes.
+    #[test]
+    fn trimmed_outputs_take_their_code_and_leave_the_position_as_it_was() {
+        let (s, position, others) = crate::emit::shader::sample_mesh();
+        let mut m = s.m;
+        // (a call by its function's name: the declarations nothing calls any more leave, and
+        // those after them are numbered anew)
+        let said = |m: &Module, i: u32| match &m.insts[i as usize] {
+            Inst { ty, op: Op::Call(f, args) } => format!("{ty:?} {} {args:?}", m.funcs[*f as usize].name),
+            inst => format!("{inst:?}"),
+        };
+        let inst = |v: &V| match v {
+            V::Inst(i) => *i,
+            v => panic!("{v:?}"),
+        };
+        let before = m.blocks[0].body.clone();
+        let texts: Vec<String> = before.iter().map(|&i| said(&m, i)).collect();
+        let stores = |m: &Module| -> Vec<(String, u64, u64, V)> {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(f, args) if m.funcs[*f as usize].name.contains("Output.") => Some((
+                        m.funcs[*f as usize].name.clone(),
+                        m.int_k(args[1]).expect("an element").1,
+                        m.int_k(args[3]).expect("a channel").1,
+                        args[4],
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let full_stores = stores(&m);
+        assert_eq!(full_stores.len(), 7);
+        // Element 0 of each signature leaves; the position becomes element 0.
+        assert_eq!(m.trim_output_stores(&[None, Some(0)], &[None]), Ok(3));
+        let after = m.blocks[0].body.clone();
+        assert!(in_order(&after, &before), "an instruction moved or is new");
+        for v in &position {
+            assert!(after.contains(&inst(v)), "the position lost {v:?}");
+        }
+        for v in &others {
+            assert!(!after.contains(&inst(v)), "{v:?} fed only what left, and stays");
+        }
+        // Every instruction that stays is the one it was, but for the element a write names.
+        for (&i, text) in before.iter().zip(&texts) {
+            if !after.contains(&i) {
+                continue;
+            }
+            let is_store = matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.contains("Output."));
+            if !is_store {
+                assert_eq!(&said(&m, i), text);
+            }
+        }
+        // The position's writes: the same channels from the same values, in the same order.
+        let position_of = |stores: &[(String, u64, u64, V)], id: u64| -> Vec<(u64, V)> {
+            stores.iter().filter(|s| s.0.contains("storeVertexOutput") && s.1 == id).map(|s| (s.2, s.3)).collect()
+        };
+        let kept = stores(&m);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(position_of(&kept, 0), position_of(&full_stores, 1));
+        assert!(!m.funcs.iter().any(|f| f.name.contains("storePrimitiveOutput")), "a declaration nothing calls");
+        // Nothing to do: nothing done.
+        let body = m.blocks[0].body.clone();
+        assert_eq!(m.trim_output_stores(&[Some(0)], &[]), Ok(0));
+        assert_eq!(m.blocks[0].body, body);
+        // A write past the signature it is told of is refused.
+        assert!(m.trim_output_stores(&[], &[]).is_err());
+    }
+
     /// offset and every shift up to `CONSTANTS_REACH`.
     #[test]
     fn fused_address_wrap_is_the_guarded_clamp() {

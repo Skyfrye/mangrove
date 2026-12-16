@@ -370,6 +370,114 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// When it was opened: how long the handle showed its texture before
+    /// while this one's levels were on their way (`crate::cardmem`'s line).
+    opened: std::time::Instant,
+    /// With levels to read (not found, `new` not empty): counted among the
+    /// changes on their way while this lives ([`Reading`]).
+    reading: Option<Reading>,
+}
+
+/// A change that reads levels, from its opening to its end, counted among
+/// those on their way now ([`ON_THE_WAY`]) for `crate::texwatch`'s line:
+/// how many streamed textures wait for levels the title asked for, and for
+/// how long. Counted by its own life (made with the change, dropped with
+/// it), so every way a change ends takes it out: complete, its handle
+/// released, a handle that got no index.
+struct Reading {
+    /// A later change of its handle ([`set_levels`]): the handle shows its
+    /// coarser levels meanwhile. Not: a hand-out's first, whose texture
+    /// shows the handle it had before, or nothing.
+    grows: bool,
+    /// When it was opened (`crate::cardmem::now_ms`), and the levels it
+    /// brings.
+    opened_ms: u64,
+    levels: u32,
+    /// It completed ([`complete`]); else its end is its handle's.
+    done: bool,
+}
+
+/// Reading changes on their way now, by [`Reading::grows`]: how many, and
+/// the sum of when they were opened (their mean age is now less the sum
+/// over the count); the levels the growing ones bring; and those that ended
+/// with their handle before their levels came, since the start.
+static ON_THE_WAY: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static ON_THE_WAY_LEVELS: AtomicU64 = AtomicU64::new(0);
+static LET_GO_READING: AtomicU64 = AtomicU64::new(0);
+
+impl Reading {
+    fn new(grows: bool, levels: u32) -> Reading {
+        let opened_ms = crate::cardmem::now_ms();
+        let at = &ON_THE_WAY[usize::from(grows)];
+        at[0].fetch_add(1, Relaxed);
+        at[1].fetch_add(opened_ms, Relaxed);
+        if grows {
+            ON_THE_WAY_LEVELS.fetch_add(u64::from(levels), Relaxed);
+        }
+        Reading { grows, opened_ms, levels, done: false }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let at = &ON_THE_WAY[usize::from(self.grows)];
+        at[0].fetch_sub(1, Relaxed);
+        at[1].fetch_sub(self.opened_ms, Relaxed);
+        if self.grows {
+            ON_THE_WAY_LEVELS.fetch_sub(u64::from(self.levels), Relaxed);
+        }
+        if !self.done {
+            LET_GO_READING.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Mip handles alive by the first level the title last asked them for (0,
+/// 1, 2, 3 and more): kept where a handle gets its index ([`insert`]), where
+/// a change moves its target ([`open_change`]) and where its record goes
+/// ([`free`]). Loaded handles are not in it.
+static ASKED_FROM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`ASKED_FROM`]'s place for a first level.
+fn asked_from(first: u32) -> &'static AtomicU64 {
+    &ASKED_FROM[first.min(3) as usize]
+}
+
+/// What `crate::texwatch`'s line says of the handles.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Watch {
+    /// Mip handles alive by the first level asked for: 0, 1, 2, 3 and more.
+    pub(crate) asked_from: [u64; 4],
+    /// Reading changes on their way: a hand-out's (count, mean age in ms),
+    /// and those growing a handle in place (count, mean age, the levels
+    /// they bring).
+    pub(crate) handed: (u64, u64),
+    pub(crate) growing: (u64, u64, u64),
+    /// Reading changes that ended with their handle before their levels
+    /// came, since the start.
+    pub(crate) let_go: u64,
+    /// Premises found wrong since the start, all kinds ([`premise`]).
+    pub(crate) premises: u64,
+}
+
+/// [`Watch`] now: atomics only, no lock.
+pub(crate) fn watch() -> Watch {
+    let now = crate::cardmem::now_ms();
+    // Two loads that a change opened or ended between can tear: a mean age
+    // of a moment, not an account.
+    let on_the_way = |grows: bool| {
+        let at = &ON_THE_WAY[usize::from(grows)];
+        let (n, opened) = (at[0].load(Relaxed), at[1].load(Relaxed));
+        (n, if n == 0 { 0 } else { now.saturating_sub(opened / n) })
+    };
+    let (grown, grown_age) = on_the_way(true);
+    Watch {
+        asked_from: std::array::from_fn(|i| ASKED_FROM[i].load(Relaxed)),
+        handed: on_the_way(false),
+        growing: (grown, grown_age, ON_THE_WAY_LEVELS.load(Relaxed)),
+        let_go: LET_GO_READING.load(Relaxed),
+        premises: WRONG.iter().map(|w| w.load(Relaxed)).sum(),
+    }
 }
 
 /// A handle's record.
@@ -589,7 +697,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo, new.0 < new.1),
         _ => None,
     };
     let (hosted, found, found_hashes) = match found {
@@ -607,7 +715,14 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
+    // (A hand-out's record has no index yet and is counted at its first
+    // level where it gets one, [`insert`].)
+    if id > 0 && r.target.min(3) != first.min(3) {
+        asked_from(r.target).fetch_sub(1, Relaxed);
+        asked_from(first).fetch_add(1, Relaxed);
+    }
     r.target = first;
+    let reading = (!found && new.0 < new.1).then(|| Reading::new(id > 0, new.1 - new.0));
     r.changes.push_back(Change {
         id,
         first,
@@ -621,6 +736,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        opened: std::time::Instant::now(),
+        reading,
     });
 }
 
@@ -675,6 +792,9 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         }
     };
     let slot = &mut m.slots[index as usize];
+    if record.loaded.is_none() {
+        asked_from(record.target).fetch_add(1, Relaxed);
+    }
     slot.record = Some(record);
     handle_of(index, slot.generation)
 }
@@ -693,7 +813,9 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(r) = slot.record.take().filter(|r| r.loaded.is_none()) {
+        asked_from(r.target).fetch_sub(1, Relaxed);
+    }
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     crate::texevents::handle_released(handle);
@@ -1469,7 +1591,10 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(store: &mut Store, handle: u64, r: &mut Record, mut c: Change) {
+    if let Some(reading) = c.reading.as_mut() {
+        reading.done = true;
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1550,6 +1675,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         }
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    if c.new.0 < c.new.1 {
+        crate::cardmem::read_change_done(c.opened.elapsed());
+    }
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1645,15 +1773,73 @@ struct Store {
     looked: u64,
     /// With `LARP_KEPT_MIPS_MB`: the most kept, as of that look ([`kept_limit`]).
     limit: Option<u64>,
+    /// [`Store::limit`] is give-back mode's or a frame reset's
+    /// ([`GIVE_BACK_KEPT`]), not the ceiling's.
+    limit_small: bool,
+    /// The names dropped last ([`DROPS_REMEMBERED`] at most) with when
+    /// (`crate::cardmem::now_ms`), and their order: a change that does not
+    /// find its name here was answered from the kept ones had the drop not
+    /// been (counted, with how long after the drop).
+    dropped: HashMap<Name, u64>,
+    dropped_order: VecDeque<(Name, u64)>,
+    /// With `LARP_KEPT_AGAIN=1` (`crate::keptagain`): the kept textures
+    /// asked for again soon after their drop, passed over when they come up
+    /// to be dropped.
+    again: crate::keptagain::Guard,
+    /// The frame of the last pass-over and the pass-overs in it
+    /// ([`Store::pass_over`]).
+    passes: (u64, usize),
+}
+
+/// The drops whose names [`Store::dropped`] remembers: about six minutes of
+/// them at the 330 a second of a play of 70 minutes (12-15), 5 MB.
+const DROPS_REMEMBERED: usize = 1 << 17;
+
+/// Why a kept texture is dropped ([`Store::drop_oldest`]), for the count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropFor {
+    /// The cache's own ceiling (`LARP_KEPT_MIPS_MB`, [`kept_limit`]).
+    Ceiling,
+    /// Give-back mode's or a frame reset's small cache ([`GIVE_BACK_KEPT`]).
+    Small,
+    /// The free space the card's target asks of the heaps, or no budget
+    /// reported.
+    Target,
+    /// No budget reported: nothing is kept, and none is passed over
+    /// ([`Store::pass_over`]). Counted as [`DropFor::Target`].
+    NoBudget,
 }
 
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
-    /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    /// hashes; none: not on the card (counted). `reads`: the change brings
+    /// levels, which the title reads if this finds none; one that only lets
+    /// levels go is then made by copies on the card, with no read
+    /// ([`set_levels`]), and shows nothing late.
+    fn find(
+        &mut self,
+        name: Name,
+        key: &[u32; 14],
+        texinfo: usize,
+        reads: bool,
+    ) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        let not_found = if reads { crate::cardmem::NOT_FOUND } else { crate::cardmem::NOT_FOUND_NO_READ };
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(not_found, 1);
+            if let Some(ms) = self.back_after_drop(name, reads, crate::cardmem::now_ms()) {
+                crate::cardmem::back_after_drop(ms);
+            }
+            if self.again.active() {
+                let key = (name.path, name.index, name.first);
+                if reads {
+                    let limit = crate::keptagain::limit(self.kept.len());
+                    self.again.asked(key, crate::cardmem::now_ms(), limit);
+                } else {
+                    self.again.forget(key);
+                }
+            }
             return None;
         };
         if s.key != *key {
@@ -1662,10 +1848,12 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            crate::cardmem::add(not_found, 1);
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            crate::cardmem::add(not_found, 1);
             return None;
         }
         if s.users == 0 {
@@ -1673,11 +1861,18 @@ impl Store {
             KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::cardmem::add(crate::cardmem::FOUND_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
+            crate::cardmem::add(crate::cardmem::FOUND_SHOWN, 1);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let found = (s.hosted.clone(), s.hashes.clone());
+        if self.again.active() {
+            self.again.found((name.path, name.index, name.first), crate::cardmem::now_ms());
+            self.hold_share();
+        }
+        Some(found)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1697,6 +1892,7 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.hold_share();
         true
     }
 
@@ -1735,10 +1931,18 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        if self.again.active() {
+            self.hold_share();
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+        }
         if self.looked == frame {
             self.trim_to_limit(frame);
             return;
         }
+        if self.again.active() {
+            crate::keptagain::second();
+        }
+        self.limit_small = false;
         self.looked = frame;
         TRIM_FRAME.store(frame, Relaxed);
         let finished = crate::host::finished();
@@ -1746,7 +1950,7 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = kept_ceiling().map(|_| 0);
-            while self.drop_oldest(frame).is_some() {}
+            while self.drop_oldest(frame, DropFor::NoBudget).is_some() {}
             return;
         };
         self.limit = kept_limit(f.target(), kept_ceiling());
@@ -1759,6 +1963,7 @@ impl Store {
         // compaction there.
         let giving_back = crate::cardmem::giving_back();
         if giving_back {
+            self.limit_small = self.limit.is_none_or(|l| l > GIVE_BACK_KEPT);
             self.limit = Some(self.limit.map_or(GIVE_BACK_KEPT, |l| l.min(GIVE_BACK_KEPT)));
         }
         self.trim_to_limit(frame);
@@ -1766,15 +1971,21 @@ impl Store {
         let asked = if giving_back {
             f.reserve()
         } else {
-            f.used.saturating_add(f.reserve()).saturating_sub(f.target())
+            let whole = target_ask(f.used, f.target(), f.reserve(), None);
+            let asked = target_ask(f.used, f.target(), f.reserve(), kept_room());
+            if asked < whole {
+                room_held(whole, asked);
+            }
+            asked
         };
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let why = if giving_back { DropFor::Small } else { DropFor::Target };
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, why) else { break };
             free += bytes;
         }
     }
@@ -1783,16 +1994,23 @@ impl Store {
     /// under it.
     fn trim_to_limit(&mut self, frame: u64) {
         let Some(limit) = self.limit else { return };
+        let why = if self.limit_small { DropFor::Small } else { DropFor::Ceiling };
         while self.kept_bytes > limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, why).is_none() {
                 break;
             }
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted, by
+    /// `why`): its bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64, why: DropFor) -> Option<u64> {
+        if self.again.active() && why != DropFor::NoBudget {
+            let (&since, &name) = self.kept.first_key_value()?;
+            if self.pass_over(name, since, frame) {
+                return Some(0);
+            }
+        }
         let (_, name) = self.kept.pop_first()?;
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
@@ -1802,7 +2020,84 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        match why {
+            DropFor::Ceiling => crate::cardmem::add(crate::cardmem::KEPT_DROPPED_CEILING, 1),
+            DropFor::Small => crate::cardmem::add(crate::cardmem::KEPT_DROPPED_SMALL, 1),
+            DropFor::Target | DropFor::NoBudget => {}
+        }
+        self.remember_drop(name, crate::cardmem::now_ms());
+        if self.again.active() {
+            self.again.dropped((name.path, name.index, name.first), crate::cardmem::now_ms());
+            self.hold_share();
+        }
         Some(s.bytes)
+    }
+
+    /// With `LARP_KEPT_AGAIN=1`: no more of the kept textures are protected
+    /// than their share (`crate::keptagain::limit`).
+    fn hold_share(&mut self) {
+        if self.again.active() {
+            self.again.hold_to(crate::keptagain::limit(self.kept.len()));
+        }
+    }
+
+    /// With `LARP_KEPT_AGAIN=1`: whether the least recently kept texture
+    /// `name`, kept at `since`, is protected and stays, kept as if new
+    /// (`crate::keptagain`). Not with a limit of nothing, and no more times
+    /// in a frame than textures are kept: the store's limits are held as
+    /// before, a frame later at most, and every loop that drops ends.
+    fn pass_over(&mut self, name: Name, since: u64, frame: u64) -> bool {
+        if self.limit == Some(0) {
+            return false;
+        }
+        if self.passes.0 != frame {
+            self.passes = (frame, 0);
+        }
+        if self.passes.1 >= self.kept.len() {
+            return false;
+        }
+        self.hold_share();
+        let Some(bytes) = self.by_name.get(&name).map(|s| s.bytes) else {
+            return false;
+        };
+        if !self.again.pass_over((name.path, name.index, name.first), bytes, crate::cardmem::now_ms()) {
+            return false;
+        }
+        self.passes.1 += 1;
+        self.kept.remove(&since);
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(s) = self.by_name.get_mut(&name) {
+            s.since = tick;
+        }
+        self.kept.insert(tick, name);
+        true
+    }
+
+    /// A change of `name` found no texture of it at `now`: the ms since the
+    /// name's drop from the kept ones, if it is remembered and the change
+    /// `reads` (a kept texture had saved those reads, and the time the
+    /// handle shows its coarser levels while they are on their way). A
+    /// change that only lets levels go costs copies on the card and shows
+    /// nothing late: not counted. The drop is forgotten either way, the
+    /// name's texture is made again.
+    fn back_after_drop(&mut self, name: Name, reads: bool, now: u64) -> Option<u64> {
+        let at = self.dropped.remove(&name)?;
+        reads.then(|| now.saturating_sub(at))
+    }
+
+    /// `name` was dropped at `at`: remembered among the last
+    /// [`DROPS_REMEMBERED`] ([`Store::dropped`]).
+    fn remember_drop(&mut self, name: Name, at: u64) {
+        self.dropped.insert(name, at);
+        self.dropped_order.push_back((name, at));
+        while self.dropped_order.len() > DROPS_REMEMBERED {
+            let Some((old, old_at)) = self.dropped_order.pop_front() else { break };
+            // (Not one dropped again since: that drop is later in the order.)
+            if self.dropped.get(&old) == Some(&old_at) {
+                self.dropped.remove(&old);
+            }
+        }
     }
 }
 
@@ -1849,11 +2144,357 @@ fn kept_ceiling() -> Option<Ceiling> {
     })
 }
 
+/// The free space the card's target asks of the streamed textures' heaps
+/// ([`Store::trim`]), which kept textures are dropped for: what the textures
+/// of the next frames take (`reserve`) less what the heaps may still grow by
+/// under the target, and, past the target, the excess besides.
+///
+/// `room` (`LARP_KEPT_ROOM_MB`, [`kept_room`]): no more than that is asked.
+/// A dropped kept texture is free space of a heap that stays, so the drop
+/// lowers nothing the system counts: past the target the whole ask is never
+/// met, and every texture is dropped the frame after it is kept. A tester's
+/// 16 GB card (build 49, 12-15) spent 128 of its 204 minutes so: the use
+/// within 0.9 GB of the target or past it, 545 to 1,050 MB free in these
+/// heaps, the kept textures at 0 to 200 MB, 6.2 million drops for the target
+/// and 3.7 million reads of a texture dropped under 10 s before. What a
+/// placement needs is room in the heaps there are, and that is `room`.
+fn target_ask(used: u64, target: u64, reserve: u64, room: Option<u64>) -> u64 {
+    let asked = used.saturating_add(reserve).saturating_sub(target);
+    room.map_or(asked, |r| asked.min(r))
+}
+
+/// `LARP_KEPT_ROOM_MB` as set: a number of MB over 0; anything else: off.
+fn parse_kept_room(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb.saturating_mul(1 << 20))
+}
+
+/// `LARP_KEPT_ROOM_MB=<n>` (off by default: as before): the most free space
+/// the card's target asks of the streamed textures' heaps ([`target_ask`]),
+/// in bytes. Read once, said once.
+fn kept_room() -> Option<u64> {
+    static ROOM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let room = parse_kept_room(std::env::var("LARP_KEPT_ROOM_MB").ok().as_deref());
+        if let Some(r) = room {
+            tracing::info!(
+                "mip textures: the card's target asks at most {} MB of free space of the streamed textures' heaps \
+                 (LARP_KEPT_ROOM_MB): kept textures are dropped for the target until the heaps have that, not until \
+                 they have the reserve and the whole excess over the target",
+                r >> 20
+            );
+        }
+        room
+    })
+}
+
+/// Looks at which [`kept_room`] held the ask under what the target asked
+/// before, the most of those asks and of the asks made instead, in bytes,
+/// and when the line was last said ([`room_held`]).
+static ROOM_HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// How often [`room_held`]'s line is said, in ms.
+const ROOM_LINE_MS: u64 = 60_000;
+
+/// A look asked `asked` of the heaps where the target asked `whole` before
+/// (`LARP_KEPT_ROOM_MB`): counted, and said once a minute.
+fn room_held(whole: u64, asked: u64) {
+    ROOM_HELD[0].fetch_add(1, Relaxed);
+    ROOM_HELD[1].fetch_max(whole, Relaxed);
+    ROOM_HELD[2].fetch_max(asked, Relaxed);
+    let now = crate::cardmem::now_ms();
+    let last = ROOM_HELD[3].load(Relaxed);
+    if now.saturating_sub(last) < ROOM_LINE_MS || ROOM_HELD[3].compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let looks = ROOM_HELD[0].swap(0, Relaxed);
+    let whole = ROOM_HELD[1].swap(0, Relaxed);
+    let asked = ROOM_HELD[2].swap(0, Relaxed);
+    tracing::info!("{}", room_line(looks, whole, asked));
+}
+
+/// [`room_held`]'s line.
+fn room_line(looks: u64, whole: u64, asked: u64) -> String {
+    format!(
+        "mip textures: kept textures' room (LARP_KEPT_ROOM_MB): since the last line {looks} looks asked the streamed \
+         textures' heaps for {} MB of free space at most where the target asked up to {} MB before",
+        asked >> 20,
+        whole >> 20
+    )
+}
+
+#[cfg(test)]
+mod kept_room_tests {
+    use super::{parse_kept_room, room_line, target_ask};
+
+    const MB: u64 = 1 << 20;
+
+    /// Off unless a number of MB over 0 is named.
+    #[test]
+    fn off_unless_a_size_is_named() {
+        assert_eq!(parse_kept_room(None), None);
+        assert_eq!(parse_kept_room(Some("")), None);
+        assert_eq!(parse_kept_room(Some("0")), None);
+        assert_eq!(parse_kept_room(Some("on")), None);
+        assert_eq!(parse_kept_room(Some("-4")), None);
+        assert_eq!(parse_kept_room(Some(" 256 ")), Some(256 * MB));
+        assert_eq!(parse_kept_room(Some("128")), Some(128 * MB));
+    }
+
+    /// With the switch off the ask is what it was: nothing while the use and
+    /// the reserve fit under the target, then what they pass it by.
+    #[test]
+    fn off_the_ask_is_the_reserve_and_the_excess() {
+        let (target, reserve) = (13_411 * MB, 894 * MB);
+        assert_eq!(target_ask(10_893 * MB, target, reserve, None), 0);
+        assert_eq!(target_ask(target - reserve, target, reserve, None), 0);
+        assert_eq!(target_ask(13_000 * MB, target, reserve, None), 483 * MB);
+        assert_eq!(target_ask(target, target, reserve, None), reserve);
+        // The tester's last line: 212 MB past the target.
+        assert_eq!(target_ask(13_623 * MB, target, reserve, None), 1_106 * MB);
+    }
+
+    /// With it on the ask rises as before up to the room and stays there,
+    /// however far the use is past the target.
+    #[test]
+    fn on_the_ask_stops_at_the_room() {
+        let (target, reserve, room) = (13_411 * MB, 894 * MB, Some(256 * MB));
+        assert_eq!(target_ask(10_893 * MB, target, reserve, room), 0);
+        assert_eq!(target_ask(12_617 * MB, target, reserve, room), 100 * MB);
+        assert_eq!(target_ask(13_000 * MB, target, reserve, room), 256 * MB);
+        assert_eq!(target_ask(13_623 * MB, target, reserve, room), 256 * MB);
+        assert_eq!(target_ask(u64::MAX, target, reserve, room), 256 * MB);
+        // A room over the reserve changes nothing under the target.
+        assert_eq!(target_ask(target, target, reserve, Some(2_048 * MB)), reserve);
+    }
+
+    /// The tester's last line (22:06, build 49): 766 MB free in the heaps
+    /// and nothing kept. Before, the target asked 1,106 MB, so whatever was
+    /// kept was dropped; with a room of 256 MB the heaps have 510 MB over it,
+    /// which is what may stay kept.
+    #[test]
+    fn the_testers_heaps_had_the_room() {
+        let (used, target, reserve, free) = (13_623 * MB, 13_411 * MB, 894 * MB, 766 * MB);
+        assert!(free < target_ask(used, target, reserve, None));
+        let asked = target_ask(used, target, reserve, Some(256 * MB));
+        assert!(free >= asked);
+        assert_eq!(free - asked, 510 * MB);
+    }
+
+    #[test]
+    fn the_line_names_both_asks() {
+        let line = room_line(1_600, 1_106 * MB, 256 * MB);
+        assert!(line.contains("1600 looks"));
+        assert!(line.contains("256 MB of free space at most"));
+        assert!(line.contains("up to 1106 MB before"));
+    }
+}
+
 /// The most the store keeps for the card's `target` under ceiling `c` ([`Ceiling`]).
 fn kept_limit(target: u64, c: Option<Ceiling>) -> Option<u64> {
     match c? {
         Ceiling::Auto => Some((target / 24).clamp(128 << 20, 512 << 20)),
         Ceiling::Mb(mb) => Some(mb.saturating_mul(1 << 20)),
+    }
+}
+
+#[cfg(test)]
+mod dropped_names_tests {
+    use super::{DROPS_REMEMBERED, Name, Store};
+
+    /// The store remembers the last drops only, and of a name dropped twice
+    /// the later drop.
+    #[test]
+    fn the_last_drops_are_remembered_with_their_latest_time() {
+        let name = |index: u32| Name { path: 7, index, first: 0 };
+        let mut store = Store::default();
+        store.remember_drop(name(0), 10);
+        store.remember_drop(name(1), 11);
+        // Dropped again later: the later time, and it outlives the first
+        // drop's place in the order.
+        store.remember_drop(name(0), 500);
+        for i in 0..DROPS_REMEMBERED as u32 - 2 {
+            store.remember_drop(name(100 + i), 600);
+        }
+        // One more than is remembered: the first drop of name 0 left the
+        // order, and its later drop stays.
+        assert_eq!(store.dropped_order.len(), DROPS_REMEMBERED);
+        assert_eq!(store.dropped.get(&name(0)), Some(&500));
+        assert_eq!(store.dropped.get(&name(1)), Some(&11));
+        store.remember_drop(name(2), 700);
+        assert_eq!(store.dropped.get(&name(1)), None, "older than the last drops remembered");
+        assert_eq!(store.dropped.get(&name(0)), Some(&500));
+        store.remember_drop(name(3), 701);
+        assert_eq!(store.dropped.get(&name(0)), None);
+        assert_eq!(store.dropped.len(), DROPS_REMEMBERED);
+        assert_eq!(store.dropped_order.len(), DROPS_REMEMBERED);
+    }
+
+    /// Only a change that reads levels counts as a texture asked for again
+    /// after its drop: one that lets levels go is made by copies on the
+    /// card and shows nothing late. Either forgets the drop.
+    #[test]
+    fn only_a_change_that_reads_counts_as_back_after_a_drop() {
+        let name = |index: u32| Name { path: 7, index, first: 2 };
+        let mut store = Store::default();
+        store.remember_drop(name(0), 1_000);
+        store.remember_drop(name(1), 1_000);
+        assert_eq!(store.back_after_drop(name(0), true, 4_500), Some(3_500));
+        assert_eq!(store.back_after_drop(name(0), true, 5_000), None, "made again: no drop to come back from");
+        assert_eq!(store.back_after_drop(name(1), false, 4_500), None, "no read: nothing late");
+        assert_eq!(store.back_after_drop(name(1), true, 5_000), None, "forgotten by the change that made it again");
+        assert_eq!(store.back_after_drop(name(2), true, 5_000), None, "never dropped");
+    }
+}
+
+#[cfg(test)]
+mod kept_again_tests {
+    // Ported from larp-more-better crates/larp-gpu/src/mips.rs (v0.5.1, 09feacd),
+    // GPL-3.0-or-later: the store's tests, fitted to this store; and this tree's own.
+    use super::{DropFor, Hosted, Name, Store, Stored};
+    use crate::keptagain::{Guard, PROTECTED_SHARE, limit};
+
+    fn n(path: u32) -> Name {
+        Name { path, index: 0, first: 0 }
+    }
+
+    fn stored(store: &mut Store, name: Name, users: u32, bytes: u64) {
+        store.tick += 1;
+        let since = if users == 0 { store.tick } else { 0 };
+        store.by_name.insert(name, Stored { hosted: Hosted::for_test(), key: [0; 14], users, since, bytes, hashes: None });
+        if users == 0 {
+            store.kept.insert(since, name);
+            store.kept_bytes += bytes;
+        }
+    }
+
+    /// Four kept textures, 0 the least recently kept, of which 0 was
+    /// dropped before and asked for again a second later.
+    fn four_with_the_oldest_asked_again(on: bool) -> Store {
+        let mut store = Store { again: Guard::forced(on), limit: Some(64 << 20), ..Store::default() };
+        store.again.dropped((0, 0, 0), 0);
+        store.again.asked((0, 0, 0), 1_000, limit(4));
+        for path in 0..4 {
+            stored(&mut store, n(path), 0, 1 << 20);
+        }
+        store
+    }
+
+    /// Off (the default): the least recently kept goes, as before, whatever
+    /// the guard holds.
+    #[test]
+    fn off_the_least_recently_kept_goes_first() {
+        let mut store = four_with_the_oldest_asked_again(false);
+        assert_eq!(store.drop_oldest(1, DropFor::Ceiling), Some(1 << 20));
+        assert!(!store.by_name.contains_key(&n(0)));
+        assert_eq!(store.kept.values().copied().collect::<Vec<_>>(), vec![n(1), n(2), n(3)]);
+        assert_eq!(store.kept_bytes, 3 << 20);
+    }
+
+    /// On: the one asked for again soon is kept as if new and the next goes.
+    #[test]
+    fn on_one_asked_again_soon_is_passed_over_and_the_next_goes() {
+        let mut store = four_with_the_oldest_asked_again(true);
+        assert_eq!(store.drop_oldest(1, DropFor::Ceiling), Some(0), "passed over: nothing freed by this call");
+        assert_eq!(store.kept.values().copied().collect::<Vec<_>>(), vec![n(1), n(2), n(3), n(0)]);
+        assert_eq!(store.by_name[&n(0)].since, store.tick);
+        assert_eq!(store.drop_oldest(1, DropFor::Ceiling), Some(1 << 20));
+        assert!(store.by_name.contains_key(&n(0)));
+        assert!(!store.by_name.contains_key(&n(1)));
+        assert_eq!(store.kept_bytes, 3 << 20);
+    }
+
+    /// The limits hold: a limit under the protected bytes is reached in the
+    /// same call, and with no budget or a limit of nothing none is passed over.
+    #[test]
+    fn on_the_limits_are_held_as_before() {
+        let mut store = four_with_the_oldest_asked_again(true);
+        store.limit = Some(0);
+        store.trim_to_limit(1);
+        assert!(store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+
+        let mut store = four_with_the_oldest_asked_again(true);
+        assert_eq!(store.drop_oldest(1, DropFor::NoBudget), Some(1 << 20));
+        assert!(!store.by_name.contains_key(&n(0)));
+
+        let mut store = Store { again: Guard::forced(true), limit: Some(1 << 20), ..Store::default() };
+        for path in 0..4 {
+            store.again.dropped((path, 0, 0), 0);
+            store.again.asked((path, 0, 0), 1, 4);
+            stored(&mut store, n(path), 0, 1 << 20);
+        }
+        store.trim_to_limit(1);
+        assert_eq!(store.kept_bytes, 1 << 20, "every one protected: the limit is reached all the same");
+    }
+
+    /// A miss that reads earns protection; one that does not forgets the drop.
+    #[test]
+    fn only_a_miss_that_reads_earns_protection() {
+        let mut store = Store { again: Guard::forced(true), limit: Some(64 << 20), ..Store::default() };
+        for path in 0..8 {
+            stored(&mut store, n(path), 0, 1 << 20);
+        }
+        store.drop_oldest(1, DropFor::Ceiling);
+        store.drop_oldest(1, DropFor::Ceiling);
+        assert!(store.find(n(0), &[0; 14], 0, true).is_none());
+        assert_eq!(store.again.holding(), 1);
+        assert!(store.find(n(1), &[0; 14], 0, false).is_none());
+        assert!(store.find(n(1), &[0; 14], 0, true).is_none());
+        assert_eq!(store.again.holding(), 1, "its drop was forgotten by the miss that did not read");
+
+        let mut off = Store { again: Guard::forced(false), limit: Some(64 << 20), ..Store::default() };
+        stored(&mut off, n(0), 0, 1 << 20);
+        off.drop_oldest(1, DropFor::Ceiling);
+        assert!(off.find(n(0), &[0; 14], 0, true).is_none());
+        assert_eq!(off.again.holding(), 0, "off: nothing is noted");
+    }
+
+    #[test]
+    fn protections_shrink_with_the_kept_textures_a_find_takes_out() {
+        let mut store = Store { again: Guard::forced(true), ..Store::default() };
+        for path in 0..8 {
+            stored(&mut store, n(path), 0, 1 << 20);
+            store.again.dropped((path, 0, 0), 0);
+            store.again.asked((path, 0, 0), 1, limit(8));
+        }
+        assert_eq!(store.again.holding(), 6);
+        for path in 0..4 {
+            assert!(store.find(n(path), &[0; 14], 0, true).is_some());
+            assert!(store.again.holding() <= limit(store.kept.len()));
+        }
+        assert_eq!(store.kept.len(), 4);
+        assert_eq!(store.again.holding(), 3);
+    }
+
+    #[test]
+    fn protected_kept_textures_never_pass_three_quarters_and_one_pass_over_each_a_frame() {
+        let mut store = Store { again: Guard::forced(true), limit: Some(64 << 20), ..Store::default() };
+        for path in 0..8 {
+            let key = (path, 0, 0);
+            store.again.dropped(key, 0);
+            store.again.asked(key, 1, limit(8));
+        }
+        assert_eq!(store.again.holding(), 6);
+        assert!(store.again.holding() * PROTECTED_SHARE.1 <= 8 * PROTECTED_SHARE.0);
+        for path in 0..8 {
+            stored(&mut store, n(path), 0, 1 << 20);
+        }
+        let frame = 5;
+        let mut passes = 0;
+        let mut drops = 0;
+        while drops < 8 {
+            let Some(bytes) = store.drop_oldest(frame, DropFor::Target) else { break };
+            if bytes == 0 {
+                passes += 1;
+            } else {
+                drops += 1;
+            }
+            assert!(passes <= 8, "pass-overs a frame are bounded by the kept count");
+            assert!(store.again.holding() <= limit(store.kept.len()), "the share follows the kept count");
+        }
+        assert!(store.kept.is_empty());
+        assert!(passes <= 8);
+        assert_eq!(drops, 8);
     }
 }
 

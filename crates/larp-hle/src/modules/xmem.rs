@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
@@ -72,6 +72,110 @@ fn address_range(flags: u64) -> (usize, usize) {
         _ => return (0, u32::MAX as usize),
     };
     (1 << 32, (1 << bits) - 1)
+}
+
+/// Address space kept below 4 GiB from the start for the title's one block
+/// there (its renderer start-up reserves about 185 MiB with the 32-bit flag
+/// and stops at a break when that fails). Later in a start the host's own
+/// stacks and libraries can leave no hole that large.
+const LOW_KEEP: usize = 256 * MIB;
+
+/// The kept range (start), until the title's request takes it.
+static LOW: Mutex<Option<usize>> = Mutex::new(None);
+
+/// `LARP_LOW_KEEP=0` leaves the title's block to the host's placement, as before.
+fn low_keep_on() -> bool {
+    std::env::var("LARP_LOW_KEEP").map_or(true, |v| v.trim() != "0")
+}
+
+/// A placeholder of `size` bytes below 4 GiB, or null.
+fn low_placeholder(size: usize) -> *mut c_void {
+    let (lowest, highest) = address_range(ADDRESS_32BIT);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a reservation at the host's choice; the parameter points at
+    // `requirements`, which outlives the call.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    }
+}
+
+/// Keeps the range, once, before the title runs.
+fn keep_low() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !low_keep_on() {
+            tracing::info!("XMemVirtualAlloc: no range kept below 4 GiB (LARP_LOW_KEEP=0)");
+            return;
+        }
+        let at = low_placeholder(LOW_KEEP);
+        if at.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(size = LOW_KEEP, largest_free_below_4gib = largest_low_hole(), %error, "XMemVirtualAlloc: no range kept below 4 GiB");
+            return;
+        }
+        tracing::info!(size = LOW_KEEP, at = format_args!("{at:p}"), "XMemVirtualAlloc: range kept below 4 GiB for the title's block");
+        *LOW.lock().unwrap() = Some(at as usize);
+    });
+}
+
+/// The first `size` bytes of the kept range as a placeholder of their own;
+/// the rest goes back to the host. `None` when nothing is kept or it is too small.
+fn take_low(size: usize) -> Option<usize> {
+    let mut low = LOW.lock().unwrap();
+    let at = (*low)?;
+    if size == 0 || size > LOW_KEEP || size % (64 << 10) != 0 {
+        return None;
+    }
+    *low = None;
+    if size < LOW_KEEP {
+        // SAFETY: our own placeholder, split in two, then its rest released.
+        unsafe {
+            if VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(size, %error, "XMemVirtualAlloc: the kept range did not split");
+                VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
+                return None;
+            }
+            VirtualFree((at + size) as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+    Some(at)
+}
+
+/// The largest free run of address space below 4 GiB, for the failure line.
+fn largest_low_hole() -> usize {
+    let (mut at, mut most) = (0x1_0000usize, 0usize);
+    while at < 1 << 32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space into `info`.
+        if unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as usize + info.RegionSize).min(1 << 32);
+        if info.State == MEM_FREE {
+            most = most.max(end - at);
+        }
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    most
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -136,7 +240,14 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    // The title's 32-bit block: in the range kept for it from the start, in every start.
+    let kept = (base.is_null() && flags & ADDRESS_32BIT != 0 && kind & MEM_COMMIT == 0 && kind & MEM_RESERVE_PLACEHOLDER != 0)
+        .then(|| take_low(size))
+        .flatten();
+    if let Some(kept) = kept {
+        tracing::info!(size, at = format_args!("{kept:#x}"), "XMemVirtualAlloc: the title's block below 4 GiB placed in the range kept from the start");
+    }
+    let at = if let Some(kept) = kept { kept as *mut c_void } else { unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -150,7 +261,26 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    } };
+    if at.is_null() {
+        // The title takes a null as "no memory" and often only breaks: name the request.
+        let error = std::io::Error::last_os_error();
+        let hole = if flags & ADDRESS_32BIT != 0 { largest_low_hole() } else { 0 };
+        tracing::warn!(
+            size,
+            base = format_args!("{base:p}"),
+            kind = format_args!("{asked_kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked_protect:#x}"),
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            largest_free_below_4gib = hole,
+            %error,
+            "XMemVirtualAlloc: failed"
+        );
+    } else if base.is_null() && flags & ADDRESS_32BIT != 0 {
+        tracing::info!(size, kind = format_args!("{asked_kind:#x}"), at = format_args!("{at:p}"), "XMemVirtualAlloc: memory below 4 GiB");
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -1483,23 +1613,33 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
+    // What the title is told, said in every build at the first asking and
+    // at each that doubles the count (a release log of 12-15 could not say
+    // whether the title asks at all): "used" is all the process has
+    // committed, the layer's own memory and the card's included (27 GB in
+    // one run's gameplay against a limit of 13.5 GB), where the console
+    // answers with the title's own memory, never more than the limit. A
+    // title that budgets its streaming from these two figures believes it
+    // is far over its limit.
+    // This title does not: its three calls are two in a function that moves
+    // title memory to tools memory (reached only with tools memory, which a
+    // retail console has none of) and one in its fatal out-of-memory
+    // handler; its stream budgets are constants by console type
+    // (`larp_gpu::pager` `title_pool`). So no line is expected in a play.
     // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // heaps and the pages it mapped); count those if this line shows a
+    // title asking in play.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
-        tracing::debug!(
-            asked = asked + 1,
-            which = _which,
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if asked.is_power_of_two() {
+        tracing::info!(
+            asked,
+            which = format_args!("{_which:#x}"),
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
-            "title memory: the title asked how much it uses"
+            "title memory: the title asked the system how much memory it has and uses (XMemGetWorkingSetStatistics); \
+             told its console's limit and, as its use, all this process has committed, the layer's own included (the \
+             console counts the title's alone; said at the first asking and at each that doubles the count)"
         );
     }
     // SAFETY: checked non-null; the title passes room for the structure.
@@ -1529,6 +1669,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    keep_low();
     larp_gpu::regions::mapped_pages_from(mapped_pages);
     larp_gpu::on_memory_report(memory_report);
     HleModule {
@@ -1549,5 +1690,47 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod low_tests {
+    use super::*;
+
+    /// The title's block: 185 MiB, reserved as a placeholder with the 32-bit flag.
+    const BLOCK: usize = 193_986_560;
+
+    #[test]
+    fn the_kept_range_serves_the_titles_block_when_the_low_4_gib_are_crowded() {
+        keep_low();
+        assert!(LOW.lock().unwrap().is_some(), "a fresh process has 256 MiB free below 4 GiB");
+        // Crowd the rest: take every hole that could hold the block.
+        let mut crowd = Vec::new();
+        loop {
+            let at = low_placeholder(BLOCK);
+            if at.is_null() {
+                break;
+            }
+            crowd.push(at);
+        }
+        assert!(largest_low_hole() < BLOCK);
+        // What the host's placement answers now: the fault of the faulty starts.
+        assert!(low_placeholder(BLOCK).is_null());
+        // The title's request, as it makes it.
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), BLOCK, 0x42000, 7, 1);
+        assert!(!at.is_null());
+        assert!((at as usize) + BLOCK <= 1 << 32);
+        assert!(LOW.lock().unwrap().is_none());
+        // The title then splits it; a placeholder of the host's own making splits the same way.
+        let part = 64 << 10;
+        // SAFETY: the block just reserved.
+        unsafe {
+            assert_ne!(VirtualFree(at, part, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(at.byte_add(part), 0, MEM_RELEASE), 0);
+            for at in crowd {
+                VirtualFree(at, 0, MEM_RELEASE);
+            }
+        }
     }
 }

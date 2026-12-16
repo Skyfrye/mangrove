@@ -205,7 +205,11 @@ enum Backend {
 fn api() -> Option<Backend> {
     let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
+        give(wanted, false);
+    } else if crate::streamline::reflex_limit_stale() {
+        // The cap changed under Reflex's own limiter (`LARP_REFLEX_LIMIT=1`):
+        // the options again, with the new interval.
+        give(wanted, true);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -228,16 +232,30 @@ pub(crate) fn marker_counts() -> [u64; 5] {
     [&OF_A_TICK, &OF_THEIR_OWN, &NOT_BEGUN, &NOT_RUN, &REFUSED].map(|c| c.load(Relaxed))
 }
 
+/// Whether Reflex's own limiter holds the frame-rate cap now
+/// (`LARP_REFLEX_LIMIT=1`, its mode on through Streamline and a limit
+/// given): the layer's wait before the game tick then stands aside.
+pub(crate) fn limits() -> bool {
+    crate::streamline::reflex_limit() && ACTIVE.load(Relaxed) && crate::streamline::reflex_limit_given() != 0
+}
+
 pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
-/// Gives the mode asked for to the driver: one thread at a time.
+/// Gives the mode asked for to the driver: one thread at a time. `again`:
+/// the mode is the one given, and goes once more with the frame-rate cap's
+/// new interval (`crate::streamline::reflex_limit_stale`, looked at again
+/// here: of the title's three threads that come by, one gives it).
 #[cold]
-fn give(wanted: u8) {
+fn give(wanted: u8, again: bool) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    if again {
+        if GIVEN.load(Relaxed) != wanted || !crate::streamline::reflex_limit_stale() {
+            return;
+        }
+    } else if GIVEN.load(Relaxed) == wanted {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -248,8 +266,22 @@ fn give(wanted: u8) {
         if given {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+                markers_optimize = crate::streamline::reflex_markers_optimize(),
+                frame_limit_us = crate::streamline::reflex_limit_given(),
+                "Reflex: through Streamline; the update thread sleeps before each game tick as it says \
+                 (markers_optimize: the driver times the sleep by our markers; off as Streamline's SDK has it, \
+                 LARP_REFLEX_MARKERS_OPTIMIZE=1 on as before 12-15. frame_limit_us: 0, the layer's own wait holds \
+                 the frame-rate cap; with LARP_REFLEX_LIMIT=1 Reflex's limiter holds it at this interval)"
             );
+        } else if again {
+            // The mode stands as Streamline last took it: the sleep and the
+            // markers (which DLSS-G needs) go on, with the limit as it was.
+            tracing::warn!(
+                frame_limit_us = crate::streamline::reflex_limit_given(),
+                "Reflex: Streamline refused the frame-rate cap's new interval (LARP_REFLEX_LIMIT=1); its limit stays \
+                 as it was until the cap changes again"
+            );
+            return;
         } else {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
@@ -432,6 +464,19 @@ fn epoch_us() -> u64 {
     EPOCH.elapsed().as_micros() as u64 + 1
 }
 
+/// Markers given since [`markers_sent`] was last asked, by kind (simulation
+/// start and end, submit start and end, present start and end), and those
+/// refused, last.
+static SENT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The markers given since the last call, by kind in the order of [`Kind`],
+/// then those refused: for the line frame generation says every stretch
+/// (DLSS-G places its frames by them; each kind should count the title's
+/// frames).
+pub(crate) fn markers_sent() -> [u64; 7] {
+    std::array::from_fn(|kind| SENT[kind].swap(0, Relaxed))
+}
+
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
@@ -441,6 +486,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
             unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
         }
     };
+    SENT[if given { kind as usize } else { 6 }].fetch_add(1, Relaxed);
     if !given {
         REFUSED.fetch_add(1, Relaxed);
     }

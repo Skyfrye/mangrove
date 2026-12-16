@@ -43,13 +43,13 @@ pub fn dump_stacks_on_schedule() {
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
 #[repr(C)]
-struct BasicInfo {
-    exit_status: i32,
-    teb: *const usize,
-    client_id: [usize; 2],
-    affinity: usize,
-    priority: i32,
-    base_priority: i32,
+pub(crate) struct BasicInfo {
+    pub(crate) exit_status: i32,
+    pub(crate) teb: *const usize,
+    pub(crate) client_id: [usize; 2],
+    pub(crate) affinity: usize,
+    pub(crate) priority: i32,
+    pub(crate) base_priority: i32,
 }
 
 /// `GetThreadContext` wants a 16-byte aligned context.
@@ -59,7 +59,7 @@ struct Aligned(CONTEXT);
 #[link(name = "kernel32")]
 unsafe extern "system" {
     /// The CPU cycles `thread` has run (kernel32; nonzero on success).
-    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    pub(crate) fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
     fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usize;
     fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, length: *mut u32) -> i32;
 }
@@ -187,7 +187,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -202,7 +202,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {
@@ -328,7 +328,7 @@ fn threads_of_process() -> Vec<(u32, HANDLE)> {
 }
 
 /// Every thread of this process but the calling one, opened with `access`.
-fn threads_of_process_with(access: u32) -> Vec<(u32, HANDLE)> {
+pub(crate) fn threads_of_process_with(access: u32) -> Vec<(u32, HANDLE)> {
     // SAFETY: plain queries.
     let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcess()) };
     let mut threads = Vec::new();

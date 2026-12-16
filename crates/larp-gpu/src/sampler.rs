@@ -43,7 +43,8 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // with a point mip filter: MIN_MAG_ANISOTROPIC_MIP_POINT where the device takes it
+            host_filter(0x55 ^ u32::from(self.mip == 1))
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -100,18 +101,23 @@ fn level_bias(first: f32, second: f32) -> f32 {
 /// The title's upscaler bias after the layer's correction: `fix` levels added to
 /// a negative second bias, never past 0. The title's bias is the AMD formula,
 /// `log2(render / output) - 1` (-2 at half, -1.585 at two thirds), one level
-/// sharper than the render size asks (`log2(render / output)`, -1 at half): a
-/// texture sampled that sharp aliases and DLSS cannot resolve it, so it looks
-/// soft and shimmers. `fix` = 1 gives the render size's own bias. A second bias
-/// of 0 (no upscaler bias asked) is left alone.
+/// sharper than the render size's own (`log2(render / output)`, -1 at half).
+/// It is what the console samples with: the title writes it into the sampler's
+/// `LOD_BIAS_SEC` for its own FidelityFX upscaler, and the hardware adds it. So
+/// no correction is the default on every card (12-15); `fix` = 1 gives the
+/// render size's own bias, a level softer than the console's picture, and saves
+/// no card memory (the texture streamer's levels follow the render or output
+/// size, [`crate::dlss`]'s `set_stream_scale`, not the samplers' bias). A second
+/// bias of 0 (no upscaler bias asked) is left alone.
 fn corrected_second(second: f32, fix: f32) -> f32 {
     if second < 0.0 && fix.is_finite() && fix != 0.0 { (second + fix).min(0.0) } else { second }
 }
 
-/// `LARP_MIP_SECOND_FIX`: the levels [`corrected_second`] adds (0, none, unset;
-/// `1` is the correction the launcher gives cards under 11.5 GB), while DLSS
-/// upscales: the AMD formula is what FSR and the title's own upscaler ask for,
-/// so under them the title's bias stays.
+/// `LARP_MIP_SECOND_FIX`: the levels [`corrected_second`] adds (0, none, unset:
+/// the console's bias, the launcher's default on every card since 12-15; `1`,
+/// given to cards under 11.5 GB until then, is now only a player's choice),
+/// while DLSS upscales: under FSR and the title's own upscaler the title's bias
+/// always stays.
 fn second_fix_now() -> f32 {
     match crate::dlss::upscaler() {
         crate::dlss::DLSS | crate::dlss::DLSS_RR => second_fix(),
@@ -123,7 +129,13 @@ fn second_fix() -> f32 {
     static FIX: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *FIX.get_or_init(|| {
         let v = std::env::var("LARP_MIP_SECOND_FIX").ok().and_then(|t| t.trim().parse::<f32>().ok());
-        v.filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0))
+        let fix = v.filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0));
+        tracing::info!(
+            fix,
+            "samplers: under DLSS the title's upscaler texture bias gets {fix} levels added (LARP_MIP_SECOND_FIX; 0, \
+             the default, is the bias the console samples with)"
+        );
+        fix
     })
 }
 
@@ -175,6 +187,8 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 /// a shader declares itself are part of its pipeline and are left as the
 /// title has them (changing them would make every pipeline again).
 pub(crate) fn finish(mut d: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    // A description in the host's own terms may ask for anisotropy with a point mip filter.
+    d.Filter = D3D12_FILTER(host_filter(d.Filter.0 as u32) as i32);
     let f = d.Filter.0 as u32;
     let reduction = (f >> 7) & 3;
     let aniso = f & 0x40 != 0;
@@ -191,6 +205,47 @@ pub(crate) fn finish(mut d: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         }
     }
     d
+}
+
+/// Whether the device takes `MIN_MAG_ANISOTROPIC_MIP_POINT` (D3D12_OPTIONS19
+/// `AnisoFilterWithPointMipSupported`): set once, right after the device is made
+/// ([`probe_point_mip`]). Unset (tests, a device not probed): no.
+static POINT_MIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Asks the device whether it takes anisotropy with a point mip filter, and says once
+/// which filter the console's anisotropic samplers with a point mip filter get in this run.
+pub(crate) fn probe_point_mip(device: &ID3D12Device) {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: a live device and an out struct of the size given.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut o).cast(), size_of_val(&o) as u32)
+    };
+    let on = asked.is_ok() && o.AnisoFilterWithPointMipSupported.as_bool();
+    if POINT_MIP.set(on).is_ok() {
+        if on {
+            tracing::info!(
+                "samplers: anisotropic with a point mip filter as MIN_MAG_ANISOTROPIC_MIP_POINT, as the console \
+                 (the device takes it)"
+            );
+        } else {
+            tracing::info!(
+                options19 = asked.is_ok(),
+                "samplers: anisotropic with a point mip filter as ANISOTROPIC, linear between mips (the device \
+                 does not take MIN_MAG_ANISOTROPIC_MIP_POINT)"
+            );
+        }
+    }
+}
+
+/// `filter` as the device takes it: `MIN_MAG_ANISOTROPIC_MIP_POINT` (0x54, with any
+/// comparison or reduction bits) stays where the device takes it and becomes
+/// `ANISOTROPIC` (0x55, linear mip) elsewhere; every other filter is left.
+pub(crate) fn host_filter(filter: u32) -> u32 {
+    point_mip_filter(filter, POINT_MIP.get().copied().unwrap_or(false))
+}
+
+fn point_mip_filter(filter: u32, supported: bool) -> u32 {
+    if filter & 0x7f == 0x54 && !supported { filter | 1 } else { filter }
 }
 
 /// `LARP_ANISO`: 2 to 16 (0 or unset: the title's own).
@@ -303,6 +358,27 @@ mod tests {
         assert_eq!((out.Filter.0, out.MaxAnisotropy), (0x55, 4));
         let t = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x15), MaxAnisotropy: 1, MaxLOD: 15.0, ..Default::default() };
         assert_eq!(super::finish(t).Filter.0, 0x15);
+    }
+
+    #[test]
+    fn anisotropy_with_a_point_mip_filter_only_where_the_device_takes_it() {
+        use super::point_mip_filter;
+        // MIN_MAG_ANISOTROPIC_MIP_POINT, its comparison, minimum and maximum forms
+        for f in [0x54, 0xd4, 0x154, 0x1d4] {
+            assert_eq!(point_mip_filter(f, true), f);
+            assert_eq!(point_mip_filter(f, false), f | 1);
+        }
+        // anything else is left
+        for f in [0x55, 0xd5, 0x15, 0x14, 0x0, 0x94] {
+            assert_eq!(point_mip_filter(f, false), f);
+        }
+        // A console description, anisotropic bilinear with a point mip filter: ANISOTROPIC as
+        // before on a device not probed, and what the device takes on one that was (a test
+        // of the process that draws through a title list makes the device and probes it).
+        let mut words = [0u32; 27];
+        (words[1], words[2], words[3], words[13]) = (3, 3, 1, 8);
+        let takes = super::POINT_MIP.get().copied().unwrap_or(false);
+        assert_eq!(console(&words).Filter.0, if takes { 0x54 } else { 0x55 });
     }
 
     #[test]

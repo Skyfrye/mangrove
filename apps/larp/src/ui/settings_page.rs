@@ -62,8 +62,8 @@ const SHORT: usize = 14;
 pub(crate) const SIMPLE: &[(&str, &[&str])] = &[
     ("Display", &["s:frame_rate", "s:reflex", "s:frame_warp"]),
     ("Upscaling and frame generation", &["s:upscaler", "s:upscaler_mode", "s:frame_generation"]),
-    ("Look", &["w:LARP_LOW_LOOK", "s:motion_blur", "s:depth_of_field", "s:gamma", "s:first_person_fov"]),
-    ("Start", &["o:console", "o:survey"]),
+    ("Look", &["w:LARP_LOW_LOOK", "s:motion_blur", "s:depth_of_field", "s:heat_haze", "s:gamma", "s:first_person_fov"]),
+    ("Start", &["o:console", "o:survey", "s:test_fixes"]),
 ];
 
 impl SettingsPage {
@@ -164,8 +164,15 @@ impl SettingsPage {
         doc_first(&mut self.doc, "Graphics", "Graphics", false);
         self.pc_sections();
         self.note(&lang::t("Saved at once; the game takes each as its line says. Every other option is in the game's F10 menu."));
+        let menyoo_on = self.pkg.run_dir().as_deref().is_some_and(crate::ui_logic::menyoo::installed)
+            && crate::ui_logic::menyoo::enabled(&self.pkg);
         for (section, ids) in SIMPLE {
-            let mine: Vec<&larp_settings::LarpOption> = ids.iter().filter_map(|id| all.iter().find(|o| o.id == *id)).collect();
+            let mut mine: Vec<&larp_settings::LarpOption> = ids.iter().filter_map(|id| all.iter().find(|o| o.id == *id)).collect();
+            if *section == "Display" && menyoo_on {
+                if let Some(o) = all.iter().find(|o| o.id == "s:perf_overlay_key") {
+                    mine.push(o);
+                }
+            }
             if mine.is_empty() {
                 continue;
             }
@@ -808,6 +815,29 @@ mod tests {
         p.recs = vec![Rec { name: "light_mode".into(), value: "on".into(), why: "a small card.".into() }];
         p.rebuild();
         assert!(p.doc.row("rec:s:light_mode").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn perf_overlay_key_shows_in_display_only_when_menyoo_is_on() {
+        let (mut p, root) = page("set-perf-key");
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join(crate::ui_logic::GAME_EXE_NAME), b"x").unwrap();
+        p.set_game_dir(&game.display().to_string()).unwrap();
+        assert!(p.doc.row("item:s:perf_overlay_key").is_none(), "hidden without Menyoo");
+        let run = p.pkg.run_dir().unwrap();
+        let dll = crate::ui_logic::menyoo::dll_path(&run);
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"mz").unwrap();
+        p.rebuild();
+        assert!(p.doc.row("item:s:perf_overlay_key").is_some(), "shown when Menyoo is installed and on");
+        let e = ev(&p, "s:perf_overlay_key", "f11");
+        p.apply(&e).unwrap();
+        assert_eq!(larp_settings::read(&p.pkg, "s:perf_overlay_key").as_deref(), Some("f11"));
+        crate::ui_logic::menyoo::set_enabled(&p.pkg, false).unwrap();
+        p.rebuild();
+        assert!(p.doc.row("item:s:perf_overlay_key").is_none(), "hidden when Menyoo is switched off");
         let _ = std::fs::remove_dir_all(root);
     }
 }

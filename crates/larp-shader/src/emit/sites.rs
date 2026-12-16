@@ -744,16 +744,43 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     Some(check_all(entry, native, p))
 }
 
-/// Whether `LARP_SOFT_RT` (set, and not `0`) asks for software ray tracing ([`plan`]); read
-/// once. One of [`crate::SWITCHES`], so the shader cache keeps its translations apart. The
-/// layer then builds no host structure (`larp-gpu` `rt`).
+/// Whether software ray tracing is on ([`plan`]): `LARP_SOFT_RT` set, and not `0`; unset, on a
+/// host card without DXR tier 1.1 ([`set_host_without_queries`], structures S8), where the
+/// programs translated with ray queries cannot be made and their dispatches were dropped, their
+/// targets (RT shadow masks, reflections, the V-buffer) left stale for the denoisers and temporal
+/// passes to smear. With it every walk runs in shader code and misses (no host structure is
+/// built, `larp-gpu` `rt`): the title's own miss path, as `LARP_RT=off` gives a card that has
+/// the tier. `LARP_SOFT_RT=0` keeps the drop. The variable is read once; one of
+/// [`crate::SWITCHES`], so the shader cache keeps its translations apart (and the host's tier,
+/// `larp-gpu` `shader_cache`).
 pub fn soft_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = SOFT_RT_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SOFT.get_or_init(|| std::env::var_os("LARP_SOFT_RT").is_some_and(|v| !v.is_empty() && v != "0"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| soft_rt_asked(std::env::var_os("LARP_SOFT_RT").as_deref()));
+    asked.unwrap_or_else(soft_rt_by_host)
+}
+
+/// What `LARP_SOFT_RT` asks: on (set, not `0`), off (`0`), or nothing (unset or empty).
+fn soft_rt_asked(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    value.filter(|v| !v.is_empty()).map(|v| v != "0")
+}
+
+/// The host card has no DXR tier 1.1 ([`set_host_without_queries`]).
+static HOST_WITHOUT_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The layer's device says its card has no DXR tier 1.1 (no inline ray queries): with
+/// `LARP_SOFT_RT` unset, [`soft_rt`] is on. Set where the device is made, before any
+/// translation or the shader cache's key.
+pub fn set_host_without_queries(without: bool) {
+    HOST_WITHOUT_QUERIES.store(without, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`soft_rt`] is on for the host card's tier alone (`LARP_SOFT_RT` unset).
+pub fn soft_rt_by_host() -> bool {
+    HOST_WITHOUT_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -3276,5 +3303,16 @@ mod soft_rt_tests {
         assert!(!super::soft_rt());
         SOFT_RT_FOR_TEST.with(|s| s.set(None));
         assert!(crate::SWITCHES.contains(&"LARP_SOFT_RT"));
+    }
+
+    /// S8: `LARP_SOFT_RT` set wins either way; unset (or empty), the host card's tier decides.
+    #[test]
+    fn soft_rt_asked_values() {
+        use std::ffi::OsStr;
+        assert_eq!(super::soft_rt_asked(None), None);
+        assert_eq!(super::soft_rt_asked(Some(OsStr::new(""))), None);
+        assert_eq!(super::soft_rt_asked(Some(OsStr::new("0"))), Some(false));
+        assert_eq!(super::soft_rt_asked(Some(OsStr::new("1"))), Some(true));
+        assert_eq!(super::soft_rt_asked(Some(OsStr::new("on"))), Some(true));
     }
 }

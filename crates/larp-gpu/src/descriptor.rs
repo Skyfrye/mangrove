@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod bufindex;
 pub(crate) mod host;
 pub(crate) mod stage;
 
@@ -381,6 +382,13 @@ impl Drop for Heap {
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
+        }
+        // The host heap and what its slots show go once the submissions running have
+        // finished: one may have it bound (ported from ka1qux/clancy-larp 0c811d17). Taken
+        // only after the caches forgot it: the draw cache knows it by the address it has
+        // here, which the move changes.
+        if let Some(Some(host)) = self.host.take() {
+            crate::host::retire(host);
         }
     }
 }

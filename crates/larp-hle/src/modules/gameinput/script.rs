@@ -17,8 +17,11 @@
 //!           <after> (f<frames> frames begun, <seconds>s) since the last
 //!           step happened; both must pass where both are given
 //!         | <when>!d<draws>: as <when>, but left out if by then the host
-//!           draws <draws> a frame (the world is up): start-screen presses
-//!           that must not reach the world
+//!           draws <draws> a frame, or has at any time before (the world is
+//!           up, or was: its draws dip for a second or two when the title
+//!           cuts to its opening camera, and a press that got through there
+//!           changed how the game started): start-screen presses that must
+//!           not reach the world
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         tap <button>            down, up once two frames more have
 //!                                 begun: held through one whole frame of
@@ -87,8 +90,31 @@ enum What {
 struct Step {
     when: When,
     what: What,
-    /// Left out if, when due, the host draws this many a frame.
+    /// Left out if, when due, the host draws this many a frame or has
+    /// before.
     unless: Option<u64>,
+}
+
+/// Why a due step with a `!d<draws>` guard is left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LeftOut {
+    /// The host draws that many a frame now.
+    Now,
+    /// It did before and draws fewer now: the world has been up.
+    Before,
+}
+
+/// Whether a due step guarded by `unless` is left out, and why: by the
+/// host's draws a frame `now`, or by the `most` it has drawn so far.
+fn left_out(unless: Option<u64>, now: f64, most: f64) -> Option<LeftOut> {
+    let draws = unless? as f64;
+    if now >= draws {
+        Some(LeftOut::Now)
+    } else if most >= draws {
+        Some(LeftOut::Before)
+    } else {
+        None
+    }
 }
 
 fn button_name(bit: u32) -> &'static str {
@@ -226,8 +252,22 @@ struct Scripted {
     /// The host's draws a frame over the last second or more, and when,
     /// with the draws and frames then, it was last measured.
     draw_rate: (f64, Instant, u64, u64),
+    /// The most of those measured so far: once the world has been drawn, a
+    /// guarded step stays out through the seconds it is not.
+    most_draws: f64,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+}
+
+/// Presses asked for from code (the bench's `pad` command): button and how long it is held.
+static ASKED: std::sync::Mutex<Vec<(u32, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+/// Presses `name` on the scripted pad for `ms`; false for a name that is no button. Only with
+/// an input script playing (the pad is the script's).
+pub fn press(name: &str, ms: u64) -> bool {
+    let Ok(bit) = button(name) else { return false };
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((bit, Duration::from_millis(ms)));
+    true
 }
 
 impl Scripted {
@@ -236,6 +276,10 @@ impl Scripted {
     fn advance(&mut self) {
         let now = Instant::now();
         let frame = larp_gpu::frame::current();
+        for (bit, held) in std::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner())) {
+            self.buttons |= bit;
+            self.releases.push((now + held, bit));
+        }
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -259,6 +303,7 @@ impl Scripted {
             let draws = larp_gpu::frame::draws();
             let rate = draws.saturating_sub(drawn) as f64 / frame.saturating_sub(frames).max(1) as f64;
             self.draw_rate = (rate, now, draws, frame);
+            self.most_draws = self.most_draws.max(rate);
         }
         let elapsed = now.saturating_duration_since(self.started);
         let mut left: Vec<Step> = Vec::new();
@@ -276,14 +321,27 @@ impl Scripted {
                 left.push(step);
                 continue;
             }
-            if step.unless.is_some_and(|d| self.draw_rate.0 >= d as f64) {
-                tracing::info!(
-                    "input script: left out (the host draws {:.0} a frame), {:.1} s: {}",
-                    self.draw_rate.0,
-                    elapsed.as_secs_f64(),
-                    step.what
-                );
-                continue;
+            match left_out(step.unless, self.draw_rate.0, self.most_draws) {
+                Some(LeftOut::Now) => {
+                    tracing::info!(
+                        "input script: left out (the host draws {:.0} a frame), {:.1} s: {}",
+                        self.draw_rate.0,
+                        elapsed.as_secs_f64(),
+                        step.what
+                    );
+                    continue;
+                }
+                Some(LeftOut::Before) => {
+                    tracing::info!(
+                        "input script: left out (the host drew {:.0} a frame before, {:.0} now: the world has been up), {:.1} s: {}",
+                        self.most_draws,
+                        self.draw_rate.0,
+                        elapsed.as_secs_f64(),
+                        step.what
+                    );
+                    continue;
+                }
+                None => {}
             }
             self.last = Some((now, frame));
             if let When::Draws(at) = step.when {
@@ -434,6 +492,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 tap_releases: Vec::new(),
                 last: None,
                 draw_rate: (0.0, started, 0, 0),
+                most_draws: 0.0,
                 sticks: [None; 2],
                 triggers: [None; 2],
             })
@@ -463,5 +522,20 @@ mod tests {
         let s = parse("60s!d1000 press A").unwrap()[0];
         assert_eq!((s.when, s.unless), (When::Seconds(Duration::from_secs(60)), Some(1000)));
         assert!(parse("60s!x press A").is_err());
+    }
+
+    #[test]
+    fn a_draw_guard_stays_shut_once_the_world_was_up() {
+        // The start screen and the loading screen: few draws, none before.
+        assert_eq!(left_out(Some(1000), 12.0, 12.0), None);
+        // The world.
+        assert_eq!(left_out(Some(1000), 11048.0, 11048.0), Some(LeftOut::Now));
+        // The second after the title cuts to its opening camera.
+        assert_eq!(left_out(Some(1000), 310.0, 11048.0), Some(LeftOut::Before));
+        // At the count itself, now and before.
+        assert_eq!(left_out(Some(1000), 1000.0, 1000.0), Some(LeftOut::Now));
+        assert_eq!(left_out(Some(1000), 999.0, 1000.0), Some(LeftOut::Before));
+        // A step with no guard is never left out.
+        assert_eq!(left_out(None, 11048.0, 11048.0), None);
     }
 }

@@ -144,17 +144,21 @@ pub static RULES: &[Rule] = &[
     // (`larp_gpu::dlss::roomy_card`, 0ccd0e8). Memory costs: crisp1 (12-11, RTX 5080, Series S, 1440p
     // output, card memory peak: half 7807 MB; two thirds +400 MB; with Ray Reconstruction +620 MB)
     // for the render scale; the rest are ESTIMATES from the targets' sizes (not measured).
-    // 8 GB class (6.5-8.5 GB card): +0 MB mip fix, ~+6 MB water, ~+30 MB sharpening = ~+36 MB.
-    // 10 GB class (8.5-11.5 GB card): the same ~+36 MB and two thirds +400 MB = ~+436 MB.
+    // 8 GB class (6.5-8.5 GB card): ~+6 MB water.
+    // 10 GB class (8.5-11.5 GB card): the same ~+6 MB and two thirds +400 MB = ~+406 MB.
+    // (Until 12-15 these cards also had the mip fix, +0 MB, and, in the Series S mode, sharpening
+    // 0.2, ~+30 MB: both departed from the console's picture and are gone; see `console-mip-bias`
+    // and NO_RULE's sharpening.)
     Rule {
-        id: "crisp-mip-small-card",
-        when: &[If::CardMbBelow(11776)],
-        then: Then::Switch("LARP_MIP_SECOND_FIX", "1"),
-        why: "the title's upscaler texture bias is the AMD formula, one level sharper than the render size \
-              asks (-2 at half, -1 at the render size's own): textures alias and DLSS shows them soft and \
-              shimmering; +1 gives the render size's own. No card memory (sampling coarser levels)",
-        source: "fps-loop NOTES 12-11 01:48 crisp audit; sampler.rs corrected_second (applied under DLSS only: \
-                 FSR and the title's own upscaler want the AMD formula)",
+        id: "console-mip-bias",
+        // Every PC. Until 12-15 cards under 11.5 GB got LARP_MIP_SECOND_FIX=1 (crisp-mip-small-card).
+        when: &[],
+        then: Then::Switch("LARP_MIP_SECOND_FIX", "0"),
+        why: "the textures are sampled with the title's own upscaler bias, log2(render / output) - 1 (-2 at \
+              half, -1.58 at two thirds), as the console's samplers take it; the +1 correction once given to \
+              cards under 11.5 GB saved no card memory (the streamer picks levels from the render size, not \
+              the samplers' bias) and made textures one level softer than the console's",
+        source: "visual review 12-15 U1; sampler.rs level_bias and corrected_second; dlss.rs set_stream_scale",
     },
     Rule {
         id: "crisp-water-s-small-card",
@@ -169,14 +173,6 @@ pub static RULES: &[Rule] = &[
               Series X look's 2048x1024 with its fog cost 0.3-0.9 ms on an RTX 5080 (wat1 vs ltoA2 12-12)",
         source: "crisp1 12-11 (water 512x256 in all four arms); wat1 12-12 (sharper dock reflections and ripples \
                  with the Series X look on a Series S); the Series X look, 2048x1024, was played 48 min",
-    },
-    Rule {
-        id: "crisp-sharpening-s-small-card",
-        when: &[If::SeriesS, If::CardMbBelow(11776)],
-        then: Then::Setting("upscaler_sharpening", "0.2"),
-        why: "half-size DLSS output is soft; NVIDIA Image Scaling's sharpen-only pass (strength 0.2) costs one \
-              output-sized copy, about 30 MB (estimated: 2560x1440 at 8 B a pixel) and a short compute pass",
-        source: "crisp audit 12-11 (sharpening listed); strength not yet judged in play: the look run checks it",
     },
     Rule {
         id: "crisp-scale-s-10gb",
@@ -289,7 +285,8 @@ pub static RULES: &[Rule] = &[
     },
 ];
 
-/// What the scan reads but no rule decides yet, said in the log with why the default stays.
+/// What the scan reads but no rule decides yet, and the defaults no rule changes on purpose (the
+/// console's own), said in the log with why the default stays.
 pub static NO_RULE: &[(&str, &str)] = &[
     (
         "the processor's cores (count, hybrid, X3D)",
@@ -303,6 +300,13 @@ pub static NO_RULE: &[(&str, &str)] = &[
     ),
     ("an AMD or Intel card", "no runs of ours or testers' on them yet; the layer picks its vendor paths itself"),
     ("two GPUs", "the game runs on the high-performance one itself (LARP_ADAPTER)"),
+    (
+        "sharpening after the upscaler (upscaler_sharpening)",
+        "off on every card, as on the console: the title's FidelityFX dispatch asks for sharpness 0 and its own \
+         sharpening never runs with an upscaler (larp-gpu sharpen.rs). Until 12-15 the Series S mode on cards under \
+         11.5 GB got 0.2 (crisp-sharpening-s-small-card), which sharpened the denoisers' leftover speckle too (not captured); \
+         off saves those cards about 30 MB and a short output-sized pass",
+    ),
 ];
 
 /// What the player set: settings.ini's options (not `default`), options.ini's choices that stand
@@ -596,7 +600,7 @@ mod tests {
         assert!(at(&pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, 12_282), true).is_empty());
         assert!(at(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false).is_empty());
         let d = decide(&laptop_5050(), true, &player);
-        assert_eq!(d.auto_settings().as_deref(), Some("texture_detail=1,upscaler_sharpening=0.2"));
+        assert_eq!(d.auto_settings().as_deref(), Some("texture_detail=1"));
         assert!(has(&d, "auto: texture_detail=1 level down"));
         assert!(decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &player).auto_settings().is_none());
     }
@@ -607,21 +611,21 @@ mod tests {
         let has_set = |d: &Decision, k: &str, v: &str| d.settings.contains(&(k, v)) || d.switches.iter().any(|s| *s == (k, v));
         // 8 GB (5050 laptop): the free levers only; no render scale step.
         let d8 = decide(&laptop_5050(), true, &player);
-        assert!(has_set(&d8, "LARP_MIP_SECOND_FIX", "1") && has_set(&d8, "LARP_S_WATER", "1024x512"));
-        assert!(has_set(&d8, "upscaler_sharpening", "0.2"));
+        assert!(has_set(&d8, "LARP_S_WATER", "1024x512"));
+        // No sharpening on any card (12-15, U5): the console sharpens nothing.
+        assert!(!d8.settings.iter().any(|s| s.0 == "upscaler_sharpening"));
+        assert!(has(&d8, "auto: no rule for sharpening after the upscaler (upscaler_sharpening): off on every card"));
         assert!(!d8.settings.iter().any(|s| s.0 == "upscaler_mode"));
         // 10 GB (an RTX 3080): two thirds as well.
         let d10 = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), true, &player);
-        assert!(has_set(&d10, "upscaler_mode", "0.6667") && has_set(&d10, "LARP_MIP_SECOND_FIX", "1"));
-        // Series X on 10 GB: only the mip fix (no water or scale rule for it).
+        assert!(has_set(&d10, "upscaler_mode", "0.6667"));
+        // Series X on 10 GB: no water or scale rule for it.
         let x10 = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), false, &player);
-        assert!(has_set(&x10, "LARP_MIP_SECOND_FIX", "1"));
         assert!(!has_set(&x10, "LARP_S_WATER", "1024x512") && !x10.settings.iter().any(|s| s.0 == "upscaler_mode"));
         // 12 GB and up keep the title's values (their two thirds and RR are the layer's default),
         // but for the water: 1024x512 on 12 GB, the Series X look's on 16 GB (below).
         for mb in [12_282, 16_303] {
             let big = decide(&pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, mb), true, &player);
-            assert!(!big.switches.iter().any(|s| s.0 == "LARP_MIP_SECOND_FIX"), "{mb}");
             assert!(!big.settings.iter().any(|s| s.0 == "upscaler_mode" || s.0 == "upscaler_sharpening"), "{mb}");
             assert_eq!(has_set(&big, "LARP_S_WATER", "1024x512"), mb == 12_282, "{mb}");
         }
@@ -643,16 +647,28 @@ mod tests {
             light.add(name, if name == "light_mode" { "on" } else { "1" }, from);
             let d = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), true, &light);
             assert!(!d.settings.iter().any(|s| s.0 == "upscaler_mode"), "{name}");
-            assert!(has_set(&d, "upscaler_sharpening", "0.2"), "{name}");
+            assert!(!d.settings.iter().any(|s| s.0 == "upscaler_sharpening"), "{name}");
         }
-        // A card not read: none of them.
-        assert!(!has_set(&decide(&Scan::default(), true, &player), "LARP_MIP_SECOND_FIX", "1"));
+        // The title's own texture bias, as the console samples it, on every card (12-15, U1): the
+        // +1 correction is no card's default, and the reason is in the log.
+        for (scan, s) in [(laptop_5050(), true), (pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), false), (pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), true), (Scan::default(), true)] {
+            let d = decide(&scan, s, &player);
+            assert!(has_set(&d, "LARP_MIP_SECOND_FIX", "0") && !has_set(&d, "LARP_MIP_SECOND_FIX", "1"), "{:?}", d.switches);
+            assert!(has(&d, "auto: LARP_MIP_SECOND_FIX=0 because the textures are sampled with the title's own upscaler bias"));
+        }
+        // The player's own correction still wins.
+        let mut fix = Player::default();
+        fix.add("LARP_MIP_SECOND_FIX", "1", "options.ini switches");
+        assert!(!has_set(&decide(&laptop_5050(), true, &fix), "LARP_MIP_SECOND_FIX", "0"));
     }
 
     #[test]
     fn every_pc_gets_the_standing_switches() {
         let d = decide(&Scan::default(), false, &Player::default());
-        assert_eq!(d.switches, vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70")]);
+        assert_eq!(
+            d.switches,
+            vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_MIP_SECOND_FIX", "0")]
+        );
         assert!(has(&d, "auto: LARP_D3D12_DRED=faults because"));
     }
 
@@ -673,7 +689,7 @@ mod tests {
         let mut player = Player::default();
         player.add("LARP_D3D12_DRED", "1", "the environment");
         let d = decide(&Scan::default(), false, &player);
-        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70")]);
+        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_MIP_SECOND_FIX", "0")]);
         assert!(has(&d, "auto: LARP_D3D12_DRED left to the player: the environment has LARP_D3D12_DRED=1"));
     }
 
@@ -773,7 +789,6 @@ mod tests {
                 "LARP_MIP_SECOND_FIX",
                 "LARP_RENDER_FLOOR",
                 "LARP_SECTION_MB",
-                "LARP_SHARPENING",
                 "LARP_STALL_MS",
                 "LARP_S_WATER",
                 "LARP_TEXTURE_DETAIL",

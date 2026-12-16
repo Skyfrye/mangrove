@@ -25,6 +25,14 @@
 //! beside the output folder, which the layer does not read). From
 //! gamingwithhomie/larp PR #995 (Logan1h).
 //!
+//! The sun shadow programs (the sources that include `sun_leaf_alpha.hlsli`,
+//! ported from zeldapkmn/larp) are compiled a second time with
+//! `-DLARP_SUN_LEAF_ALPHA` into `leaf/` of the output folder, under the same
+//! names: the leaf variants, which the layer puts in their places only with
+//! `LARP_SUN_LEAF_ALPHA=1` in a run's environment. The first compile has no
+//! such define, so its output is the one a tree without the port makes. The
+//! program carries the variants too (`shader_replace_leaf_embedded.rs`).
+//!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
@@ -39,6 +47,12 @@
 //! folder beside it, and runs no other build's. A file left in the output
 //! folder whose source is gone is not in the set. Without sources (a tree
 //! without `shaders/replace`) the set is empty.
+//!
+//! Variants ([`VARIANTS`]): a source named there is compiled once more per
+//! row, with the row's defines, into `<16 hex>.<stage>.dxil.<tag>`, and
+//! carried beside the plain output. The layer takes one in place of the
+//! plain file only when its switch asks (`larp_gpu::shader_replace`,
+//! "Variants"); otherwise it leaves them out as if they were not there.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,8 +78,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         resources();
     }
-    let made = replacements();
-    write_embedded(&made);
+    let (made, leaf) = replacements();
+    write_embedded(&made, "shader_replace_embedded.rs");
+    write_embedded(&leaf, "shader_replace_leaf_embedded.rs");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -187,12 +202,13 @@ fn resources() {
     println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
-/// `shader_replace_embedded.rs` in `OUT_DIR`: `&[("<file name>", include_bytes!(<its path>) as &[u8]), ..]`
+/// `file` (`shader_replace_embedded.rs`, and the leaf variants' `shader_replace_leaf_embedded.rs`) in
+/// `OUT_DIR`: `&[("<file name>", include_bytes!(<its path>) as &[u8]), ..]`
 /// for each file `made`, by name (the order the layer digests them in); empty without sources.
 /// Written only when it changes.
-fn write_embedded(made: &[(String, PathBuf)]) {
+fn write_embedded(made: &[(String, PathBuf)], file: &str) {
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let out = dir.join("shader_replace_embedded.rs");
+    let out = dir.join(file);
     let mut text = String::from("&[\n");
     for (name, path) in made {
         let path = path.to_str().unwrap_or_else(|| panic!("{}: not a UTF-8 path", path.display()));
@@ -206,6 +222,15 @@ fn write_embedded(made: &[(String, PathBuf)]) {
 
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+
+/// The sources compiled a second time: (`<16 hex>.<stage>`, the output's tag, the defines added).
+/// The lamp shadow atlas' two filters (`LARP_LAMP_MEAN`, `LARP_LAMP_TILE`: each file's head).
+const VARIANTS: [(&str, &str, &[&str]); 4] = [
+    ("b1eb5db361c10621.compute", "lamp-mean", &["-DLARP_LAMP_MEAN"]),
+    ("c07823591d4c66c0.compute", "lamp-mean", &["-DLARP_LAMP_MEAN"]),
+    ("c07823591d4c66c0.compute", "lamp-tile", &["-DLARP_LAMP_TILE"]),
+    ("c07823591d4c66c0.compute", "lamp-mean-tile", &["-DLARP_LAMP_MEAN", "-DLARP_LAMP_TILE"]),
+];
 
 /// The target profile of a file named `<16 hex>.<stage>` (without its
 /// extension); `None` for any other name.
@@ -280,9 +305,14 @@ fn defines() -> Vec<&'static str> {
     if asked || std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() { vec!["-DLARP_RT_COUNTS"] } else { Vec::new() }
 }
 
+/// The define of the leaf variants, and the include whose users have one (the module's comment).
+const LEAF_DEFINE: &str = "-DLARP_SUN_LEAF_ALPHA";
+const LEAF_INCLUDE: &str = "#include \"sun_leaf_alpha.hlsli\"";
+
 /// Compiles the replacements (the module's comment). The files made from
-/// the sources, by name, and where each is: what the program carries.
-fn replacements() -> Vec<(String, PathBuf)> {
+/// the sources, by name, and where each is: what the program carries; and
+/// the same of the leaf variants.
+fn replacements() -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -292,7 +322,7 @@ fn replacements() -> Vec<(String, PathBuf)> {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_RT_COUNTS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
@@ -308,6 +338,10 @@ fn replacements() -> Vec<(String, PathBuf)> {
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     let mut made: Vec<(String, PathBuf)> = Vec::new();
+    let mut leaf: Vec<(String, PathBuf)> = Vec::new();
+    let leaf_out = out.join("leaf");
+    let mut leaf_defines = defines.clone();
+    leaf_defines.push(LEAF_DEFINE);
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -332,13 +366,37 @@ fn replacements() -> Vec<(String, PathBuf)> {
             made.push((format!("{name}.{kind}"), to));
             continue;
         }
+        for (_, tag, more) in VARIANTS.iter().filter(|v| v.0 == name) {
+            let to = out.join(format!("{name}.dxil.{tag}"));
+            made.push((format!("{name}.dxil.{tag}"), to.clone()));
+            if same_defines && modified(&to).is_some_and(|built| Some(built) >= from && Some(built) >= include) {
+                continue;
+            }
+            let with: Vec<&str> = defines.iter().chain(more.iter()).copied().collect();
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &with) {
+                failed.push(e);
+            }
+        }
         let to = out.join(format!("{name}.dxil"));
         made.push((format!("{name}.dxil"), to.clone()));
-        if same_defines && modified(&to).is_some_and(|built| Some(built) >= from && Some(built) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &defines) {
+        let fresh = |to: &Path| {
+            same_defines && modified(to).is_some_and(|built| Some(built) >= from && Some(built) >= include)
+        };
+        if !fresh(&to)
+            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &defines)
+        {
             failed.push(e);
+        }
+        // Its leaf variant, when it has one: the same source with the define.
+        if std::fs::read_to_string(path).is_ok_and(|text| text.contains(LEAF_INCLUDE)) {
+            let to = leaf_out.join(format!("{name}.dxil"));
+            leaf.push((format!("{name}.dxil"), to.clone()));
+            if !fresh(&to) {
+                std::fs::create_dir_all(&leaf_out).unwrap_or_else(|e| panic!("{}: {e}", leaf_out.display()));
+                if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &leaf_defines) {
+                    failed.push(e);
+                }
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
@@ -346,5 +404,6 @@ fn replacements() -> Vec<(String, PathBuf)> {
         std::fs::write(&stamp, &stamped).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
     }
     made.sort();
-    made
+    leaf.sort();
+    (made, leaf)
 }

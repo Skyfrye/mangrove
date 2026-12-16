@@ -48,7 +48,7 @@ pub(crate) fn script_playing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|p| !p.is_empty()))
 }
 mod latch;
-mod script;
+pub(crate) mod script;
 mod vkeys;
 mod sdl;
 mod stats;
@@ -290,16 +290,78 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// Default monitoring overlay toggle key: F9 (`VK_F9` = 0x78).
+pub const DEFAULT_PERF_KEY: u8 = 0x78;
+
+static PERF_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEFAULT_PERF_KEY);
+static PERF_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Parses a monitoring overlay hotkey name (`f9`, `f8`, `f11`, `f12`, `insert`,
+/// `end`, `pause`, `scroll lock`, or `off`/`none`/`0` to disable).
+pub fn parse_perf_key(text: &str) -> Option<u8> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "f9" | "default" => Some(0x78),
+        "f8" => Some(0x77),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        "insert" | "ins" => Some(0x2D),
+        "end" => Some(0x23),
+        "pause" => Some(0x13),
+        "scroll lock" | "scrolllock" | "scroll_lock" => Some(0x91),
+        "off" | "none" | "0" => Some(0),
+        _ => None,
+    }
+}
+
+/// Display name of a monitoring overlay virtual key code.
+pub fn perf_key_name(vk: u8) -> &'static str {
+    match vk {
+        0 => "off",
+        0x78 => "F9",
+        0x77 => "F8",
+        0x7A => "F11",
+        0x7B => "F12",
+        0x2D => "Insert",
+        0x23 => "End",
+        0x13 => "Pause",
+        0x91 => "Scroll Lock",
+        _ => "custom",
+    }
+}
+
+/// Sets the monitoring overlay toggle key (`None`: default F9; `Some(0)`: off).
+pub fn set_perf_key(vk: Option<u8>) {
+    let vk = vk.unwrap_or(DEFAULT_PERF_KEY);
+    if PERF_KEY.swap(vk, Ordering::Relaxed) != vk {
+        PERF_HELD.store(false, Ordering::Relaxed);
+        tracing::info!(key = perf_key_name(vk), vk, "performance overlay key changed");
+    }
+}
+
+/// Current status text of the monitoring overlay hotkey, for the F10 menu.
+pub fn perf_key_status() -> String {
+    let vk = PERF_KEY.load(Ordering::Relaxed);
+    if vk == 0 {
+        "hotkey off".to_owned()
+    } else {
+        format!("key: {}", perf_key_name(vk))
+    }
+}
+
+/// The performance panel's key (default F9, configurable via `perf_overlay_key`
+/// / `LARP_PERF_KEY`): each press shows or hides the panel. The title is not
+/// given the configured key; when changed away from F9 (or off), F9 passes
+/// through untouched (e.g. for Menyoo DX12).
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
+    let vk = PERF_KEY.load(Ordering::Relaxed);
+    if vk == 0 {
+        return keys;
+    }
+    let held = keys.iter().any(|k| k.virtual_key == vk);
+    if PERF_HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    keys.retain(|k| k.virtual_key != vk);
     keys
 }
 
@@ -1604,4 +1666,46 @@ mod host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod perf_key_tests {
+    use super::*;
+
+    #[test]
+    fn perf_key_parses_and_names_all_choices() {
+        for (text, vk, name) in [
+            ("f9", 0x78, "F9"),
+            ("default", 0x78, "F9"),
+            ("F8", 0x77, "F8"),
+            ("f11", 0x7A, "F11"),
+            ("f12", 0x7B, "F12"),
+            ("Insert", 0x2D, "Insert"),
+            ("end", 0x23, "End"),
+            ("pause", 0x13, "Pause"),
+            ("scroll lock", 0x91, "Scroll Lock"),
+            ("scrolllock", 0x91, "Scroll Lock"),
+            ("off", 0, "off"),
+            ("none", 0, "off"),
+            ("0", 0, "off"),
+        ] {
+            assert_eq!(parse_perf_key(text), Some(vk), "{text}");
+            assert_eq!(perf_key_name(vk), name, "{text}");
+        }
+        assert_eq!(parse_perf_key("bogus"), None);
+    }
+
+    #[test]
+    fn changing_perf_key_lets_f9_pass_through() {
+        let k = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+        set_perf_key(Some(0x7A)); // F11
+        let out = perf_key(vec![k(0x78), k(0x41)]);
+        assert_eq!(out.iter().map(|s| s.virtual_key).collect::<Vec<_>>(), vec![0x78, 0x41]);
+        let out = perf_key(vec![k(0x7A), k(0x78)]);
+        assert_eq!(out.iter().map(|s| s.virtual_key).collect::<Vec<_>>(), vec![0x78]);
+        set_perf_key(Some(0)); // off
+        let out = perf_key(vec![k(0x78), k(0x7A)]);
+        assert_eq!(out.iter().map(|s| s.virtual_key).collect::<Vec<_>>(), vec![0x78, 0x7A]);
+        set_perf_key(None); // restore default F9
+    }
 }

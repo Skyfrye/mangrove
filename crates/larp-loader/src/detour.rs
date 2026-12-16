@@ -287,6 +287,19 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
     crate::tls::near_block(target, 0, len).map(|p| p as usize).map_err(|_| DetourError::NoRoom(target))
 }
 
+/// `len` zeroed bytes of ours that code near `target` reaches with a 32-bit
+/// displacement, readable, writable and executable: for code that keeps its
+/// own data beside it (`apps/larp` ultrawide's HUD page). Never freed.
+pub fn near_code(target: usize, len: usize) -> Result<usize, DetourError> {
+    let at = near_data(target, len)?;
+    let mut before = 0u32;
+    // SAFETY: the fresh block of ours, `len` bytes.
+    if unsafe { VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) } == 0 {
+        return Err(DetourError::Protect(at));
+    }
+    Ok(at)
+}
+
 /// Writes `new` over the bytes `old` of title code at `target` (whole
 /// instructions of the same length). On an error the code is as it was.
 ///

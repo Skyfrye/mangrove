@@ -56,9 +56,22 @@ pub enum Target {
     /// The title's depth of field (`larp_gpu::pipeline`
     /// `set_depth_of_field`): 0 left out, 1 drawn.
     DepthOfField,
+    /// The title's heat haze (`larp_gpu::shader_cache` `ask_heat_haze`): 0
+    /// left out, 1 drawn. Read once, at the first translation.
+    HeatHaze,
+    /// The tester profile (`crate::testfixes`): 0 off, 1 on. Read once, when the
+    /// process starts; nothing follows a change while the game runs.
+    TestFixes,
     /// The first-person view's field of view (`larp_hle::settings::firstperson`
     /// `set_fov`): 0 the game's own, else horizontal degrees at 16:9 (70 to 120).
     FirstPersonFov,
+    /// The next-view key while driving (`larp_hle::settings::vehcam`): 0 off, 1 on.
+    VehicleViews,
+    /// The speedometer (`larp_hle::speedo`): 0 off, 1 km/h, 2 mph.
+    Speedometer,
+    /// The monitoring overlay's hotkey (`larp_hle::modules::gameinput::set_perf_key`):
+    /// 0 off, else Windows virtual key (default 0x78 = F9).
+    PerfKey,
     /// DLSS's model (`larp_gpu::dlss` `ask_preset`): 0 by card, else a
     /// preset's number (E 5, J 10, K 11, L 12, M 13).
     DlssPreset,
@@ -82,6 +95,9 @@ pub enum Target {
     /// whose fields hold one row's values reads as that row's number; one
     /// that matches no row reads as -1, which puts nothing.
     Preset { fields: &'static [(usize, Kind)], rows: &'static [&'static [i32]] },
+    /// Ultrawide (`apps/larp` `ultrawide`, crate `larp-ultrawide`): 0 off, 1 on, 2 auto.
+    /// Read once, before the title starts: it is patched for its picture's shape then.
+    Ultrawide,
 }
 
 impl Target {
@@ -101,11 +117,17 @@ impl Target {
             Target::FrameGenerationTarget => Some("the screen's refresh rate"),
             Target::TextureDetail => Some("full"),
             Target::DepthOfField => Some("off"),
+            Target::HeatHaze => Some("on"),
+            Target::TestFixes => Some(if crate::testfixes::TEST_FIXES_DEFAULT { "on" } else { "off" }),
             Target::FirstPersonFov => Some("the game's own"),
+            Target::VehicleViews => Some("off"),
+            Target::Speedometer => Some("km/h"),
+            Target::PerfKey => Some("f9"),
             Target::DlssPreset => Some("auto"),
             Target::RefreshRate => Some("the desktop's own"),
             Target::LightMode => Some("off"),
             Target::RenderFloor => Some("none, or Light mode's while it is on"),
+            Target::Ultrawide => Some("off"),
         }
     }
 
@@ -124,11 +146,17 @@ impl Target {
             | Target::FrameGenerationTarget
             | Target::TextureDetail
             | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::TestFixes
             | Target::FirstPersonFov
+            | Target::VehicleViews
+            | Target::Speedometer
+            | Target::PerfKey
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
-            | Target::RenderFloor => false,
+            | Target::RenderFloor
+            | Target::Ultrawide => false,
         }
     }
 }
@@ -361,6 +389,9 @@ impl Setting {
             Target::Preset { fields, .. } if fields.iter().any(|&(at, _)| held(at)) => {
                 Some("it sets ray-tracing fields, which are made only at a start")
             }
+            Target::HeatHaze => Some("the programs that carry it are translated once, at the start"),
+            Target::TestFixes => Some("the fixes are switched on once, when the game starts"),
+            Target::Ultrawide => Some("the title is patched for its picture's shape before it starts"),
             _ => None,
         }
     }
@@ -507,6 +538,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    // `apps/larp` `ultrawide`: the patch lists of VI-Ultrawide by outcome (crate `larp-ultrawide`).
+    Setting {
+        key: "ultrawide",
+        page: Page::Picture,
+        label: "Ultrawide",
+        about: "Picture, HUD and menus in the screen's shape for 21:9 and 32:9 screens (VI-Ultrawide by outcome). Off: nothing is patched. Auto: only on a screen wider than 16:9, and only while Resolution is left at default. On: the screen's shape at the chosen lines. Needs a restart.",
+        target: Target::Ultrawide,
+        choices: &[c("off", 0.0), c("on", 1.0), c("auto", 2.0)],
+        when: When::Start("the title is patched for its picture's shape before it starts"),
+        env: Some("LARP_ULTRAWIDE"),
     },
     Setting {
         key: "frame_rate",
@@ -662,6 +704,28 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_DEPTH_OF_FIELD"),
     },
+    // After Project Kovak's Heat Haze option (wagnur/Project-Kovak, GPL-3.0-or-later).
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The title's shimmer of hot air over roads at noon, exhausts and fires, which can look like a fault in the picture. Off leaves it out (not the underwater one); the sky and the haze of distance stay.",
+        target: Target::HeatHaze,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HEAT_HAZE"),
+    },
+    // The tester profile (`crate::testfixes`): the fixes waiting for testers, all together.
+    Setting {
+        key: crate::testfixes::KEY,
+        page: Page::Picture,
+        label: "Test fixes",
+        about: "The fixes that wait for testers, all switched on together. Off behaves like the last public build.",
+        target: Target::TestFixes,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some(crate::testfixes::ENV),
+    },
     Setting {
         key: "first_person_fov",
         page: Page::Picture,
@@ -684,6 +748,47 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "vehicle_views",
+        page: Page::Picture,
+        label: "Vehicle camera views",
+        about: "While driving, the first-person key (V) steps through the game's own views: close, medium and far behind the vehicle, then the driver's seat (first person). Each kind of vehicle keeps its own view. Off: the key does nothing in a vehicle, as before.",
+        target: Target::VehicleViews,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VEHICLE_VIEWS"),
+    },
+    // Drawn after the Evail pack for vodka (evaildev/vodka-evail, GPL-3.0-or-later).
+    Setting {
+        key: "speedometer",
+        page: Page::Picture,
+        label: "Speedometer",
+        about: "A speedometer in the lower right corner while you sit in a vehicle: speed, gear and revs in cars, speed and gear on motorcycles, knots and a compass in boats, height and climb in aircraft. Hidden on foot, in menus, on the map and in cutscenes.",
+        target: Target::Speedometer,
+        choices: &[c("off", 0.0), c("km/h", 1.0), c("mph", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SPEEDOMETER"),
+    },
+    Setting {
+        key: "perf_overlay_key",
+        page: Page::Picture,
+        label: "Monitoring overlay key",
+        about: "The key that shows or hides the performance monitoring overlay (default F9). Change it or turn it off if a mod menu such as Menyoo DX12 uses F9.",
+        target: Target::PerfKey,
+        choices: &[
+            c("f9", 120.0),
+            c("f8", 119.0),
+            c("f11", 122.0),
+            c("f12", 123.0),
+            c("insert", 45.0),
+            c("end", 35.0),
+            c("pause", 19.0),
+            c("scroll lock", 145.0),
+            c("off", 0.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_PERF_KEY"),
     },
     Setting {
         key: "texture_detail",

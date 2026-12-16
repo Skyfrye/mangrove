@@ -39,6 +39,13 @@ pub fn run(
     // Ours, where the line above is the game's: a tester's log says which build made it.
     println!("mangrove       {}", crate::summary::build_stamp());
     println!("allocator      {}", larp_gpu::allocator());
+    // Which fixes this run has on (`larp_game::testfixes`): testers send this log.
+    if let Some(plan) = larp_game::testfixes::at_start() {
+        println!("{}", plan.line());
+        if let Some(unknown) = plan.unknown_line() {
+            println!("{unknown}");
+        }
+    }
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -168,6 +175,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands.
+    larp_hle::modules::d3d12x::chunks_install(image.base(), &hash);
     // SAFETY: the mapped title image `hash` names, before the title runs.
     unsafe { crate::first_person_fov::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
@@ -194,6 +203,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     // `LARP_BENCH`: the bench's native table and its tick hook (on the title's PLAYER_PED_ID).
     // SAFETY: the mapped title image, before any title code runs; `install` checks the bytes it changes.
@@ -201,7 +211,11 @@ pub fn run(
     if !std::env::var("LARP_MONEY_MENU").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
         larp_hle::bench::want_tick();
     }
+    larp_hle::speedo::install();
     unsafe { larp_hle::bench::install(image.base()) };
+    // Ultrawide (`ultrawide = on | auto`, off by default): after every hook above, so code one of
+    // them changed is seen and nothing is patched then.
+    crate::ultrawide::install(&hash, image.base());
     // Last of the hooks: it checks that no other hook stands at its places.
     crate::hooks::protagonist_swap(image.base());
     crate::hooks::money_menu(image.base());

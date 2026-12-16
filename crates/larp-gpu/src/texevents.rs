@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from larp-more-better crates/larp-gpu/src/texevents.rs (v0.5.2-hotfix-experimental, 42e1644):
+// a drain's exchanges published together (`handles_sent`, `distinct_handles`, `collect_slots_showing`).
 //! Textures driven by the title's events: placed views, and texture
 //! objects the title fills. Textures the host writes hold what the host
 //! wrote (`crate::texture`), but for a lock of the title's that writes one
@@ -577,20 +580,82 @@ fn get_or_init_serialized<T, R>(
     r
 }
 
+/// Like [`get_or_init_serialized`], but a `None` is cached only if `permanent`
+/// (asked after the make, under the lock) says it is; else the cell stays unset and a
+/// later ask makes again.
+fn get_or_init_serialized_unless<T, R>(
+    cell: &RwLock<Option<Option<T>>>,
+    lock: &Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+    read: impl Fn(&Option<T>) -> R,
+    permanent: impl FnOnce() -> bool,
+) -> R {
+    if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return read(existing);
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return read(existing);
+    }
+    let made = make();
+    let r = read(&made);
+    if made.is_some() || permanent() {
+        *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    }
+    r
+}
+
+/// Whether a failed make can be cached as the host having no memory for this texture:
+/// only if the textures' allocator was there before the make and after it. A make that
+/// found no allocator (it failed or was resting) is left to be asked again.
+///
+/// Ported from larpcity/larp 47207067 (#4950).
+fn allocator_failure_is_permanent(ready_before: bool, ready_after: bool) -> bool {
+    ready_before && ready_after
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted {
+        Some(Self::described(desc, shape.desc, kind))
+    }
+
+    /// A texture of host description `desc` and title description `title`,
+    /// not made yet.
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+        Hosted {
             desc,
-            title: shape.desc,
+            title,
             made: RwLock::new(None),
             writes: AtomicU64::new(0),
             relocating: AtomicBool::new(false),
             make_lock: Mutex::new(()),
             kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        }
+    }
+
+    /// A described texture that is never made, for the tests of the mip
+    /// handles' store (`crate::mips`).
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: RwLock::new(None),
+            writes: AtomicU64::new(0),
+            relocating: AtomicBool::new(false),
+            make_lock: Mutex::new(()),
+            kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -645,12 +710,17 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask. A
+    /// the host had no memory for it, and has none at any later ask (but a
+    /// miss while the textures' allocator was not there is not kept: a later
+    /// ask makes again, [`allocator_failure_is_permanent`]). A
     /// reference of its own: the compaction may put another in its place
     /// later ([`compact`]), and this one stays alive while it is held.
     pub(crate) fn texture(self: &Arc<Self>, by: Maker) -> Option<ID3D12Resource> {
         let mut joined = None;
-        let texture = get_or_init_serialized(
+        // Checked on both sides of the make: the allocator may be published by another
+        // thread during it, and that miss must not be cached either.
+        let ready_before = crate::texheap::allocator_ready();
+        let texture = get_or_init_serialized_unless(
             &self.made,
             &self.make_lock,
             || {
@@ -660,6 +730,7 @@ impl Hosted {
                 Some(made)
             },
             |made| made.as_ref().map(|m| m.texture.clone()),
+            || allocator_failure_is_permanent(ready_before, crate::texheap::allocator_ready()),
         );
         if let Some((heap, pool, bytes)) = joined {
             compact::joined(self, heap, pool, bytes);
@@ -2170,7 +2241,17 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    told_as(address, crate::mips::is_handle(address) && crate::descriptor::stage::mip_count_on());
+}
+
+/// [`told`]; `own`: of a mip handle, told to the handle's own count
+/// (`LARP_MIP_HANDLE_COUNT`, `crate::descriptor::stage::mips_changed`).
+fn told_as(address: u64, own: bool) {
+    if own {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -3362,31 +3443,181 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
+    let made = with_registry(|r| handle_sent_in(r, handle, hosted));
     if made {
         told(handle);
     }
+}
+
+/// [`handle_sent`] in the registry: whether the handle's entry is another.
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    let Some(entry) = ahead.pop() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+/// `LARP_MIP_BATCH=1` (off by default; larp-more-better v0.5.2): a drain
+/// that sent the copies of many exchanges (`Host::mips_send`) publishes
+/// them together. Off, each exchange takes the registry's lock for itself
+/// ([`handle_sent`]), tells its change for itself, and the slots showing
+/// each handle are asked for and made again handle by handle, a slot that
+/// shows two of them twice. On: one hold of the registry's lock for all
+/// ([`handles_sent`]), each changed handle told once, and one hold for the
+/// slots to make again, each made once ([`slots_showing_all`]).
+pub(crate) fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MIP_BATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("mip handles: a drain's exchanges are published together, and each slot showing them made again once (LARP_MIP_BATCH)");
+        }
+        on
+    })
+}
+
+/// [`handle_sent`] for a drain's exchanges, in the order it sent them,
+/// under one hold of the registry's lock (`LARP_MIP_BATCH`). Each handle
+/// advances only through its own texture, as one by one. The changes are
+/// told after the lock is let go, each handle once in the order first
+/// changed: a handle exchanged several times in the drain shows only its
+/// last texture to any making, as nothing reads the registry in between.
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| handles_sent_in(r, sent));
+    distinct_handles(&mut changed);
+    if crate::descriptor::stage::mip_count_on() {
+        crate::descriptor::stage::mips_changed(&changed);
+    } else {
+        for &handle in &changed {
+            told(handle);
+        }
+    }
+    add_batched(sent.len() as u64, changed.len() as u64);
+}
+
+/// [`handles_sent`] in the registry: the handles whose entry is another,
+/// in the order sent (one exchanged twice is there twice).
+fn handles_sent_in(r: &mut Registry, sent: &[(u64, Arc<Hosted>)]) -> Vec<u64> {
+    let mut changed = Vec::new();
+    for (handle, hosted) in sent {
+        // (A first texture and one sent before wait behind nothing, and
+        // nothing joins those waiting while the lock is held.)
+        if r.waiting.is_empty() {
+            break;
+        }
+        if handle_sent_in(r, *handle, hosted) {
+            changed.push(*handle);
+        }
+    }
+    changed
+}
+
+/// Exchanges published by [`handles_sent`], the handles they changed, and
+/// the calls, since the start: said at the first and at powers of two.
+fn add_batched(sent: u64, changed: u64) {
+    static BATCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let before = BATCHED[0].fetch_add(sent, Relaxed);
+    let changed = BATCHED[1].fetch_add(changed, Relaxed) + changed;
+    let drains = BATCHED[2].fetch_add(1, Relaxed) + 1;
+    let now = before + sent;
+    if before == 0 || now.next_power_of_two() != before.next_power_of_two() {
+        tracing::info!(
+            exchanges = now,
+            changed,
+            drains,
+            "mip handles: exchanges published together, the handles whose entry they changed, and the drains that sent them, since the start (LARP_MIP_BATCH)"
+        );
+    }
+}
+
+/// Leaves in `handles` the first of each, in order. (A few are compared
+/// with each other; many go through a set.)
+fn distinct_handles(handles: &mut Vec<u64>) {
+    if handles.len() <= 1 {
+        return;
+    }
+    if handles.is_sorted() {
+        handles.dedup();
+        return;
+    }
+    if handles.len() <= 8 {
+        let mut seen = [0; 8];
+        let mut n = 0;
+        handles.retain(|h| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
+        });
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(handles.len(), Default::default());
+    handles.retain(|&h| seen.insert(h));
+}
+
+/// The distinct title slots showing a texture at one of `addresses`, in
+/// the order first found: each address's slots in `by_address`'s order, an
+/// address or a slot met again passed over.
+fn collect_slots_showing<T>(addresses: &[u64], by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+    let mut seen_addresses = crate::host::FastSet::default();
+    let mut seen_slots = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    for &address in addresses {
+        if !seen_addresses.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`slots_showing`] of every one of `handles` and their
+/// [`creation_slots`], under one hold of the registry's lock
+/// (`LARP_MIP_BATCH`): each slot once, in the order first found. A slot is
+/// made again from its record as it is then, so once serves for all the
+/// handles it showed.
+pub(crate) fn slots_showing_all(handles: &[u64]) -> Vec<u64> {
+    if handles.is_empty() {
+        return Vec::new();
+    }
+    let mut slots = with_registry(|r| collect_slots_showing(handles, &r.by_address));
+    if creation_remake_on() {
+        let found = slots.len();
+        for &handle in handles {
+            slots.extend(creation_slots(handle));
+        }
+        if slots.len() > found {
+            distinct_handles(&mut slots);
+        }
+    }
+    slots
 }
 
 /// The title slots whose host slot shows a texture of the entry at
@@ -6076,5 +6307,188 @@ mod tests {
         assert_eq!(drop_for_release(&state, &settled), Some(0));
         assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
         assert_eq!(drop_for_release(&state, &settled), None);
+    }
+}
+
+#[cfg(test)]
+mod mip_batch_tests {
+    use super::*;
+
+    fn handle(n: u64) -> u64 {
+        crate::mips::HANDLE | (1 << 24) | n
+    }
+
+    /// One linear RGBA8 level: no host resource or device is needed.
+    const KEY: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+
+    fn hosted() -> Arc<Hosted> {
+        Arc::new(Hosted::described(Default::default(), KEY, MIP_HANDLE))
+    }
+
+    fn entry(shape: &Arc<Shape>, hosted: &Arc<Hosted>, serial: u64) -> Entry {
+        hosted.enter();
+        Entry {
+            key: KEY,
+            first: 0,
+            serial,
+            kind: LEVELS,
+            shape: shape.clone(),
+            hosted: hosted.clone(),
+            hash: None,
+            frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        }
+    }
+
+    /// (larp-more-better v0.5.2.)
+    #[test]
+    fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {
+        let mut registry = Registry::default();
+        let handle = handle(17);
+        let shape = Arc::new(make_shape(&KEY, 0, true).unwrap());
+        let (old, passed, shown, later) = (hosted(), hosted(), hosted(), hosted());
+        registry.entries.insert(handle, entry(&shape, &old, 1));
+        registry.waiting.insert(handle, vec![entry(&shape, &passed, 2), entry(&shape, &shown, 3), entry(&shape, &later, 4)]);
+        assert!(!handle_sent_in(&mut registry, handle, &hosted()));
+        assert_eq!(registry.entries[&handle].serial, 1);
+        assert_eq!(registry.waiting[&handle].len(), 3);
+        assert!(handle_sent_in(&mut registry, handle, &shown));
+        assert_eq!(registry.entries[&handle].serial, 3);
+        assert_eq!(registry.waiting[&handle].len(), 1);
+        assert!(old.left.load(Relaxed) && passed.left.load(Relaxed));
+        assert!(!shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        assert!(!handle_sent_in(&mut registry, handle, &passed));
+        assert!(handle_sent_in(&mut registry, handle, &later));
+        assert_eq!(registry.entries[&handle].serial, 4);
+        assert!(registry.waiting.is_empty());
+        assert!(shown.left.load(Relaxed));
+        assert!(!later.left.load(Relaxed));
+        registry.remove_entry(handle);
+        assert!(later.left.load(Relaxed));
+    }
+
+    /// A drain's exchanges published together leave the registry as the
+    /// same exchanges published one by one, and name the same handles.
+    #[test]
+    fn a_batch_leaves_the_registry_as_one_by_one() {
+        let shape = Arc::new(make_shape(&KEY, 0, true).unwrap());
+        let textures: Vec<Arc<Hosted>> = (0..8).map(|_| hosted()).collect();
+        let build = || {
+            let mut r = Registry::default();
+            for h in 0..3u64 {
+                r.entries.insert(handle(h), entry(&shape, &textures[h as usize], h));
+            }
+            // Handle 0 exchanged twice, handle 1 once, handle 2 not at all;
+            // handle 3 has no entry (released since).
+            r.waiting.insert(handle(0), vec![entry(&shape, &textures[3], 10), entry(&shape, &textures[4], 11)]);
+            r.waiting.insert(handle(1), vec![entry(&shape, &textures[5], 12)]);
+            r.waiting.insert(handle(3), vec![entry(&shape, &textures[6], 13)]);
+            r
+        };
+        let sent = vec![
+            (handle(0), textures[3].clone()),
+            (handle(2), textures[2].clone()),
+            (handle(1), textures[5].clone()),
+            (handle(3), textures[6].clone()),
+            (handle(0), textures[4].clone()),
+            (handle(1), textures[7].clone()),
+        ];
+        let mut one = build();
+        let singly: Vec<u64> = sent.iter().filter(|(h, t)| handle_sent_in(&mut one, *h, t)).map(|(h, _)| *h).collect();
+        let mut all = build();
+        let mut together = handles_sent_in(&mut all, &sent);
+        assert_eq!(together, singly);
+        assert_eq!(together, [handle(0), handle(1), handle(0)]);
+        let state = |r: &Registry| -> Vec<(u64, u64)> { r.entries.iter().map(|(h, e)| (*h, e.serial)).collect() };
+        assert_eq!(state(&all), state(&one));
+        assert_eq!(state(&all), [(handle(0), 11), (handle(1), 12), (handle(2), 2)]);
+        assert!(all.waiting.is_empty() && one.waiting.is_empty());
+        distinct_handles(&mut together);
+        assert_eq!(together, [handle(0), handle(1)]);
+    }
+
+    /// (After larp-more-better v0.5.2.)
+    #[test]
+    fn handles_are_distinct_in_first_seen_order() {
+        let mut ordered = vec![0, 0, 4, 6, 6, 8];
+        distinct_handles(&mut ordered);
+        assert_eq!(ordered, [0, 4, 6, 8]);
+        let mut few = vec![7, 5, 7, 3, 5];
+        distinct_handles(&mut few);
+        assert_eq!(few, [7, 5, 3]);
+        let mut burst: Vec<u64> = (0..6904).map(|i| 2047 - i % 2048).collect();
+        distinct_handles(&mut burst);
+        assert!(burst.into_iter().eq((0..2048).rev()));
+    }
+
+    /// (larp-more-better v0.5.2.) The slots are those asked handle by
+    /// handle, each once: none is lost and none is new.
+    #[test]
+    fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
+        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        by_address.insert(0x1000, vec![(11, ()), (12, ())]);
+        by_address.insert(0x2000, vec![(12, ()), (13, ())]);
+        by_address.insert(0x3000, vec![(14, ())]);
+        let asked = [0x1000, 0x9999, 0x2000, 0x1000];
+        let slots = collect_slots_showing(&asked, &by_address);
+        assert_eq!(slots, vec![11, 12, 13]);
+        let mut one_by_one: Vec<u64> =
+            asked.iter().flat_map(|a| by_address.get(a).into_iter().flatten().map(|(slot, ())| *slot)).collect();
+        assert_eq!(one_by_one, [11, 12, 12, 13, 11, 12]);
+        distinct_handles(&mut one_by_one);
+        assert_eq!(slots, one_by_one);
+        assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    /// An exchange told to the handle's own count (`LARP_MIP_HANDLE_COUNT`)
+    /// is not among the buffers' changes; told as before, it is. A placed
+    /// texture's address, no handle, is told as before either way.
+    #[test]
+    fn an_exchange_told_to_its_own_count_is_no_change_of_the_buffers() {
+        use crate::descriptor::stage::{met_since, seq};
+        let (own, plain) = (handle(0x51), handle(0x52));
+        let stamp = seq();
+        told_as(own, true);
+        assert!(!met_since(stamp, (own, own + 1)));
+        told_as(plain, false);
+        assert!(met_since(stamp, (plain, plain + 1)));
+        let address = 0x7_1234_5000u64;
+        assert!(!crate::mips::is_handle(address));
+        let stamp = seq();
+        told(address);
+        assert!(met_since(stamp, (address, address + 1)));
+    }
+}
+
+/// A texture's miss while the allocator was not there is not kept (ported from
+/// larpcity/larp 47207067, #4950).
+#[cfg(test)]
+mod allocator_miss_tests {
+    use super::{allocator_failure_is_permanent, get_or_init_serialized_unless};
+    use std::sync::{Mutex, RwLock};
+
+    #[test]
+    fn allocator_unavailability_does_not_settle_a_miss() {
+        assert!(!allocator_failure_is_permanent(false, false));
+        assert!(!allocator_failure_is_permanent(false, true));
+        assert!(!allocator_failure_is_permanent(true, false));
+        assert!(allocator_failure_is_permanent(true, true));
+    }
+
+    #[test]
+    fn an_unsettled_miss_is_made_again_and_a_settled_one_is_kept() {
+        let cell: RwLock<Option<Option<u32>>> = RwLock::new(None);
+        let lock = Mutex::new(());
+        let read = |v: &Option<u32>| *v;
+        // A miss that is not permanent: the cell stays unset, the next ask makes.
+        assert_eq!(get_or_init_serialized_unless(&cell, &lock, || None, read, || false), None);
+        assert!(cell.read().unwrap().is_none());
+        assert_eq!(get_or_init_serialized_unless(&cell, &lock, || Some(7), read, || false), Some(7));
+        assert_eq!(get_or_init_serialized_unless(&cell, &lock, || panic!("made twice"), read, || false), Some(7));
+        // A permanent miss is kept.
+        let cell: RwLock<Option<Option<u32>>> = RwLock::new(None);
+        assert_eq!(get_or_init_serialized_unless(&cell, &lock, || None, read, || true), None);
+        assert_eq!(get_or_init_serialized_unless(&cell, &lock, || panic!("made again"), read, || true), None);
     }
 }

@@ -1408,6 +1408,29 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
+/// The title's own account of its streaming, for `crate::texwatch`'s line:
+/// the pool's use, its budget and the use's peak, in bytes, whether the
+/// title's starved flag is set now, and the hand-outs refused since the
+/// start. `None` before the arena is open. The budget is the title's
+/// constant by console type (`xmem_set_stream_budgets`: 6,540 MB on a
+/// Series X, 3,977 MB on a Series S); nothing of the host's memory is in
+/// it.
+pub(crate) fn title_pool() -> Option<([u64; 3], bool, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let t = TITLE.get()?;
+    // SAFETY: the title's counters in its image, eight bytes each and the
+    // starved byte; read without its lock, as the frame line does.
+    let (figures, starved) = unsafe {
+        (
+            [t.used, t.budget, t.peak].map(|at| (at as *const u64).read_volatile()),
+            (t.starved as *const u8).read_volatile() != 0,
+        )
+    };
+    Some((figures, starved, REFUSED_TOTAL.load(Relaxed)))
+}
+
 /// The refusals and the back-off's waits since the start, at most every 5 s
 /// and only once a hand-out was refused.
 fn backoff_line() {

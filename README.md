@@ -13,7 +13,7 @@ builds and runs without them.
 You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
 folder that has `game_scarlett_master.exe`).
 
-1. Download the newest `mangrove-buildNN.zip` (build 52 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 53 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
    inside the zip.
 3. Double-click `mangrove.exe`. The launcher opens; it finds the game's folder on your drives, or asks you to
@@ -35,10 +35,10 @@ Swap, **V** first person and **Home** the GPS menu. Keys can be changed in the l
 Many forks share this base, and good ones; a lot of what is here came from them, with credit. What we put first:
 
 - **Numbers you can check.** The frame rates below are counted without generated frames, with the render size and
-  the console mode next to them (and the slowest 1% for build 52), and our bad results are in the table too. A big number from Series S
+  the console mode next to them (and the slowest 1% for build 53), and our bad results are in the table too. A big number from Series S
   at a low render size with frame generation is not the same as native Series X.
 - **The Series X picture at native resolution.** The speed work goes into making the same picture in less time: in
-  build 52 our street view went from 23.2 to about 21.5 ms a frame at native 1440p with ray tracing on. Choices that
+  builds 52 and 53 our street view got 2 to 2.5 ms a frame faster at native 1440p with ray tracing on. Choices that
   cost picture quality (Light mode, the low settings) are there, but they are yours to switch on.
 - **One program, few decisions.** `mangrove.exe` is the launcher and the game layer for both consoles. It reads the
   card and memory and suggests the console and settings; **BEST PERFORMANCE** goes back to them in one press.
@@ -46,7 +46,7 @@ Many forks share this base, and good ones; a lot of what is here came from them,
   wrong picture can be traced to one of them without going back a build. Each release says what was tested and what
   was not.
 - **Fixes from everywhere.** We read what the other forks change and bring the fixes over by hand, about 60 from
-  larpcity alone in builds 35 to 48 and ten more from three forks in build 52.
+  larpcity alone in builds 35 to 48 and sixteen more from three forks in builds 52 and 53.
 - **A lot built in.** Speedometer, GPS, first person, Protagonist Swap, vehicle camera views, ultrawide, a benchmark,
   a mods page and full key rebinding, without hunting for separate downloads.
 
@@ -60,27 +60,26 @@ ported from vodka-rdna and larp-amd, and we have no Radeon card to test it on.
 **Frame time** is the average time per frame (lower is better) and **fps** the same as a rate. Generated frames are
 never counted.
 
-### Build 52 on our PC
+### Build 53 on our PC
 
 RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Series X, native 2560x1440, ray tracing on, no upscaler to a higher size, no
 frame generation. Standing camera, 10 seconds a view. The slowest 1% is the frame time that 1 frame in 100 exceeds.
 
-| View | Build 51 | Build 52 | fps, build 52 | Slowest 1%, build 52 |
+| View | Build 52 | Build 53 | fps, build 53 | Slowest 1%, build 53 |
 |---|---|---|---|---|
-| Street, night | 23.2-23.4 ms | 21.3-21.8 ms | 46-47 | 22.6-23.8 ms |
-| Street, noon | 21.7 ms | 19.9 ms | 50 | 21.2 ms |
-| Water, night | 18.6-18.8 ms | 17.8-18.4 ms | 54-56 | 20.4-23.2 ms |
-| Water, noon | 18.3 ms | 17.6 ms | 57 | 19.9 ms |
+| Street, night | 22.4-22.9 ms | 21.3-21.7 ms | 46-47 | 22.6-24.9 ms |
+| Street, noon | 20.0 ms | 19.4 ms | 51 | 20.3 ms |
+| Water, night | 18.5-19.0 ms | 17.6-17.7 ms | 57 | 18.8-19.6 ms |
+| Water, noon | 17.6 ms | 16.9 ms | 59 | 17.5 ms |
 
-Measured on 16 December 2026, just before the last merge of build 52; the published program itself was not timed again.
-Night rows are two starts of build 51 and four of build 52, noon rows one of each. One more night start of build 52
-made 430 more draw calls and took 23.0 ms at the street; it is left out of the row because build 51 has no like start.
-These are fixed views, not play: expect lower numbers in heavy traffic, and see the sessions below.
+Measured on 16 December 2026, one commit before the published program, which only adds a setting for the overlay's key
+and was not started in the game itself. Night rows are two starts of build 52 and three of build 53, noon rows one of
+each. These are fixed views, not play: expect lower numbers in heavy traffic, and see the sessions below.
 
 ### Real sessions, older builds
 
 From the `mangrove-logs\play.log` of our and testers' sessions, counted only once the game world is up. No tester has
-sent a build 52 log yet.
+sent a build 52 or 53 log yet.
 
 | Graphics card | Build | Console, output from render size | Frame gen | Frame time | fps | Session |
 |---|---|---|---|---|---|---|
@@ -165,8 +164,18 @@ first (GPU-Z shows it). 8 GB cards are the weak spot, with the deepest frame dro
   its vehicle list (from **CptnTrainer** by CptnMathh, GPL-3.0-or-later) and the places it reads gear and revs from.
 - **[x3GPS](https://github.com/Alexr03/x3GPS)** by Alexr03 (MIT): comes with the download in `mods\x3gps`, built from its
   0.2.0 source.
-- **clancy-larp** by ka1qux and **funk-larp** by funkyraptorzz (GPL-3.0): five guards in build 52 for the card, the
-  watchdog and ray tracing.
+- **clancy-larp** by ka1qux and **funk-larp** by funkyraptorzz (GPL-3.0): guards in builds 52 and 53 for the card,
+  the watchdog and ray tracing.
+- **[larp-more-better](https://github.com/larp-more-better/larp-more-better)** by its contributors (GPL-3.0-or-later):
+  ray-tracing, memory and texture guards, the processor check, audio timing and the spill trim. It credits the rule
+  behind the protection of kept textures to the AMER project.
+- **[Project Kovak](https://github.com/wagnur/Project-Kovak)** by wagnur and its contributors (GPL-3.0-or-later): the
+  Heat haze option, which came from **Darner** by TrustNo1 (GPL-3.0) and before that from **VIda**.
+- **[DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** by RicerBoy and its contributors
+  (GPL-3.0-or-later): the read-back upload snapshot and the pipeline chunks.
+- **[zeldapkmn/larp](https://github.com/zeldapkmn/larp)** by zeldapkmn and its contributors (GPL-3.0-or-later): the sun
+  shadows' leaf test and the lamp shadow filters (both off by default).
+- **victory-rx580** by bymsec: the idea of running mesh programs as vertex programs.
 - **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** by outcome (MIT): the ultrawide patch lists.
 - **[Ignition](https://github.com/zro-zro-zro-zro/Ignition)** by zro (MIT, (c) 2026 zro) is the launcher: ported
   to Rust file by file and renamed Mangrove. Its key art is fetched from its repository at run time, not kept
@@ -183,8 +192,7 @@ first (GPU-Z shows it). 8 GB cards are the weak spot, with the deepest frame dro
 
 ## Building
 
-The source in this repository is that of **build 48**. Builds 49 to 52 were published as downloads only, so what is new
-in them is not in this source yet.
+The source in this repository is that of **build 53**.
 
 Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler, and `dxc` (the one
 `DXC` names, else the newest of the Windows Kits, else `dxc` on the path).

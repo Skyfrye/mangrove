@@ -329,13 +329,13 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// and the submission number of `State::resting`'s first entry (`u64::MAX`:
 /// none; stored under the lock wherever `resting` changes). With neither,
 /// `take` would settle nothing, take nothing and wake no one: it returns
-/// without the lock. (Upstream's flag is set for copies only: a `take`
-/// while a `go_up` has counted its bytes and not yet queued its copy then
-/// leaves the bytes counted and the waiters of [`wait_for_room`] asleep,
-/// where ours zeroes them and wakes them, as before.)
+/// without the lock. (A `take` while a `go_up` has counted its bytes and
+/// not yet queued its copy leaves those bytes counted, as upstream's does
+/// since #6855: that `go_up` sets the flag again when it queues its copy,
+/// or wakes the waiters itself when it gives the bytes back.)
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission took what waited, or a making gave its bytes back.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -829,7 +829,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -841,7 +841,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -857,7 +857,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// took them or a making gave its own back (at most a second, counted); then
+/// counts `len` with them, from here through the reading and the queueing
+/// until the copy is taken ([`take`]) or given up ([`release_room`]).
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -877,9 +879,39 @@ fn wait_for_room(len: u64) {
     HAS_COPIES.store(true, Ordering::Release);
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+/// A making gives back the `len` bytes it counted ([`wait_for_room`]) and
+/// wakes those waiting for room, the lock let go first.
+///
+/// Ported from larpcity/larp 78bfffd1 (#6855): the bytes were given back
+/// with nobody woken, so a making that waited for room waited out its second.
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        drop(g);
+        DRAINED.notify_all();
+    }
+}
+
+/// The bytes still counted once the copies `taken` have gone to a
+/// submission: those of makings that counted theirs and have not queued
+/// their copy yet stay (#6855; they were zeroed with the rest, and the bound
+/// then let more wait than [`MOST`]).
+fn bytes_after_take(bytes: u64, taken: impl Iterator<Item = u64>) -> u64 {
+    taken.fold(bytes, |left, len| left.saturating_sub(len))
+}
+
+#[cfg(test)]
+mod room_tests {
+    #[test]
+    fn a_take_leaves_the_bytes_of_makings_under_way_counted() {
+        // Three copies queued, and a making that counted 4096 bytes and has not queued its copy.
+        let queued = [256u64, 1024, 65_536];
+        let counted = queued.iter().sum::<u64>() + 4096;
+        assert_eq!(super::bytes_after_take(counted, queued.iter().copied()), 4096);
+        // Nothing under way: nothing left.
+        assert_eq!(super::bytes_after_take(queued.iter().sum(), queued.iter().copied()), 0);
+        // A count that fell short never wraps.
+        assert_eq!(super::bytes_after_take(100, queued.iter().copied()), 0);
     }
 }
 
@@ -893,12 +925,11 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled = s.settle();
     let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    s.bytes = bytes_after_take(s.bytes, copies.iter().map(|c| c.len));
     HAS_COPIES.store(false, Ordering::Release);
     drop(g);
     drop(settled);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies

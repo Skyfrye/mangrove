@@ -4327,11 +4327,20 @@ fn owned_upload_held(
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+                // `LARP_READBACK_SNAPSHOT`: read and hashed as one snapshot
+                // under the object's landing count.
+                // SPDX-License-Identifier: GPL-3.0-or-later
+                // Ported from DropItLikeItsHot crates/larp-gpu/src/shadow.rs (DILIH 1.4.2).
+                if crate::copyback::readbacks::snapshot_under_count() {
+                    crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
+                    into.copy_from_slice(&beside);
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::copyback::readbacks::sent_up(rb, &beside);
                 }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -4379,8 +4388,8 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+/// its copy (diagnostics: which buffer a dropped program's root view names;
+/// the drain diet: the memory a root view reaches, `crate::draindiet::glue`).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))
@@ -5561,6 +5570,15 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
     let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
         map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
     });
+    // For an ask that meets a taken buffer (a few a run): what the table
+    // has at its first byte, said with the window's error ([`loose`]). Read
+    // here, under the table's lock, which is never taken under the
+    // windows'.
+    let ask_start = if crate::regions::touches_taken(address as usize, (end - address) as usize) {
+        ask_start(&map, address)
+    } else {
+        crate::regions::AskStart::NotLooked
+    };
     drop(map);
     // An ask in the first 64 KiB, which nothing maps (one run: a window
     // at 0 refreshed 2.2 times a frame, 15 ms, reaching a thread's
@@ -5577,7 +5595,19 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
         let what = if crossing { Miss::Crossing } else { Miss::Unknown };
         crate::bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
     }
-    loose(address, end, len <= 1)
+    loose(address, end, len <= 1, ask_start)
+}
+
+/// What the table of title buffers has at `address`, the first byte of an
+/// ask no registered buffer holds whole ([`missed`]): the innermost buffer
+/// that holds the byte, among the 64 that start at or below it, or none.
+fn ask_start(map: &Buffers, address: u64) -> crate::regions::AskStart {
+    use crate::regions::AskStart;
+    map.range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end > address)
+        .map_or(AskStart::NoBuffer, |(k, e)| AskStart::Buffer { start: k.0, len: e.end - k.0, taken: e.taken })
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -5599,11 +5629,44 @@ const WINDOW: u64 = 4 << 20;
 
 /// Grids for a window that on [`WINDOW`]'s would lie over a taken buffer,
 /// coarsest first: the first whose window keeps clear of taken buffers is
-/// used (`loose`). The last, 256 bytes, keeps a window to its ask: in
-/// testers' logs (12-07, 12-08) 21 of 33 windows still over a taken buffer
-/// on 4 KiB had an ask clear of every taken buffer (a 124-byte view 0x10
-/// bytes past one, a 270,000-byte view ending 0x50 bytes short of one).
-const CLIPPED_GRIDS: [u64; 5] = [1 << 20, 256 << 10, 64 << 10, 4 << 10, 256];
+/// used (`loose`). The last two keep a window to its ask: in testers' logs
+/// (12-07, 12-08) 21 of 33 windows still over a taken buffer on 4 KiB had
+/// an ask clear of every taken buffer (a 124-byte view 0x10 bytes past
+/// one, a 270,000-byte view ending 0x50 bytes short of one), which 256
+/// bytes cleared; a play of 12-15 (build 48) had 4 of 16 such windows
+/// still over one on 256 bytes with the ask clear of it by 12 to 28 bytes
+/// (the title's heap hands its buffers out on 16), which 16 bytes clear
+/// ([`clear_window`]). 16 is the least: a raw view begins on 16 bytes of
+/// its buffer (`crate::descriptor` `raw_window`). A window still over a
+/// taken buffer there has an ask that meets one itself.
+///
+/// An ask with no length ([`UNSIZED_GRIDS`]) stops at 256 bytes, as it did
+/// before 12-15: its reader reads from the address to the window's end
+/// (a root view), so the window is all it gets, and the 16 bytes around
+/// the address are less than any constant block.
+const CLIPPED_GRIDS: [u64; 6] = [1 << 20, 256 << 10, 64 << 10, 4 << 10, 256, 16];
+
+/// How many of [`CLIPPED_GRIDS`] an ask with no length is tried on: down
+/// to 256 bytes.
+const UNSIZED_GRIDS: usize = 5;
+
+/// The window (start, bytes) for an ask of `[address, end)` whose window
+/// on [`WINDOW`]'s grid lies over a taken buffer (`taken`: whether any byte
+/// of a range is in one): on the coarsest of [`CLIPPED_GRIDS`] that keeps
+/// clear of them, else on the finest. `unsized_ask`: the ask gave no
+/// length (`end` is the byte after `address`); it is tried on the first
+/// [`UNSIZED_GRIDS`] only.
+fn clear_window(address: u64, end: u64, unsized_ask: bool, taken: impl Fn(u64, u64) -> bool) -> (u64, u64) {
+    let grids = if unsized_ask { &CLIPPED_GRIDS[..UNSIZED_GRIDS] } else { &CLIPPED_GRIDS[..] };
+    let mut window = window_of(address, end, WINDOW);
+    for &grid in grids {
+        window = window_of(address, end, grid);
+        if !taken(window.0, window.1) {
+            break;
+        }
+    }
+    window
+}
 
 /// Windows made on a finer grid to keep clear of taken buffers since the start.
 static CLIPPED: AtomicU64 = AtomicU64::new(0);
@@ -5644,7 +5707,7 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
 #[track_caller]
-fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, ask_start: crate::regions::AskStart) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut start, mut len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
@@ -5689,12 +5752,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // GPU keeps a buffer. Two testers' runs (12-07) made one such 4 MiB window
     // each, over 11-13 taken buffers, for a 452- or 576-byte view.
     if crate::regions::touches_taken(start as usize, len as usize) {
-        for grid in CLIPPED_GRIDS {
-            (start, len) = window_of(address, end, grid);
-            if !crate::regions::touches_taken(start as usize, len as usize) {
-                break;
-            }
-        }
+        (start, len) =
+            clear_window(address, end, unsized_ask, |at, bytes| crate::regions::touches_taken(at as usize, bytes as usize));
         if CLIPPED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(
                 at = format_args!("{address:#x}"),
@@ -5722,9 +5781,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Still partly over a taken buffer on the finest grid (the ask itself
-    // meets one): mirrored as any window, its bytes there title memory's
-    // (counted, and said).
+    // Still partly over a taken buffer on the finest grid: the ask itself
+    // meets one. Two readings, told apart by what the table has at the
+    // ask's first byte (`ask_start`, said and counted): no buffer there, a
+    // view of a buffer the title released, left in its heap of views (the
+    // title's heap gave memory of the ask to a buffer made since); or a
+    // live buffer there that ends before the ask does, a view longer than
+    // its buffer (the console is lax about that). Mirrored as any window,
+    // its bytes there title memory's.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -5732,6 +5796,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             start as usize,
             len as usize,
             std::panic::Location::caller(),
+            ask_start,
         );
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
@@ -5820,6 +5885,105 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
     out.push(("shadow_let_go_bytes", LET_GO[1].load(Ordering::Relaxed)));
     out.push(("shadow_card_bytes", CARD_BYTES[0].load(Ordering::Relaxed)));
     out.push(("shadow_card_before_bytes", CARD_BYTES[1].load(Ordering::Relaxed)));
+}
+
+#[cfg(test)]
+mod clear_window_tests {
+    use super::{WINDOW, clear_window, window_of};
+
+    /// What the table has at an ask's first byte tells a released buffer's
+    /// view (no buffer there) from a view longer than its buffer (a buffer
+    /// there that ends before the ask does).
+    #[test]
+    fn the_table_says_what_is_at_an_ask_s_first_byte() {
+        use super::{Buffers, Entry, ask_start};
+        use crate::regions::AskStart;
+        let entry = |end: u64, taken: bool| Entry { end, shadow: None, taken, upload: false, object: None };
+        let mut map = Buffers::new();
+        // A heap's own buffer, a small live buffer in it, and a taken one
+        // right after that.
+        map.insert((0x1000, 1), entry(0x9000, false));
+        map.insert((0x2000, 2), entry(0x2100, false));
+        map.insert((0x2100, 3), entry(0x2200, true));
+        // In the small buffer: the innermost one that holds the byte.
+        assert_eq!(ask_start(&map, 0x2010), AskStart::Buffer { start: 0x2000, len: 0x100, taken: false });
+        // In the taken one.
+        assert_eq!(ask_start(&map, 0x2100), AskStart::Buffer { start: 0x2100, len: 0x100, taken: true });
+        // Past both, still in the heap's.
+        assert_eq!(ask_start(&map, 0x3000), AskStart::Buffer { start: 0x1000, len: 0x8000, taken: false });
+        // Below and above every buffer: none.
+        assert_eq!(ask_start(&map, 0x800), AskStart::NoBuffer);
+        assert_eq!(ask_start(&map, 0x9000), AskStart::NoBuffer);
+    }
+
+    /// Whether `[at, at + bytes)` shares a byte with one of `taken` (start,
+    /// bytes).
+    fn meets(taken: &[(u64, u64)]) -> impl Fn(u64, u64) -> bool + '_ {
+        move |at, bytes| taken.iter().any(|&(start, len)| at < start + len && start < at + bytes)
+    }
+
+    /// The four windows of a play (build 48, 12-15) that lay over a taken
+    /// buffer on 256 bytes with an ask clear of it keep clear on 16.
+    #[test]
+    fn an_ask_clear_of_taken_buffers_gets_a_window_clear_of_them() {
+        for (address, len, taken) in [
+            (0x1_6088_fc10u64, 130u64, (0x1_6088_fca0u64, 0x100u64)),
+            (0x1_9be6_dc50, 2048, (0x1_9be6_d9c0, 0x284)),
+            (0x1_8894_fcc0, 532, (0x1_8894_fee0, 0x108)),
+            (0x1_5f39_bf00, 900, (0x1_5f39_c2a0, 0x100)),
+        ] {
+            let taken = [taken];
+            let end = address + len;
+            assert!(!meets(&taken)(address, len), "the ask is clear");
+            let on_256 = window_of(address, end, 256);
+            assert!(meets(&taken)(on_256.0, on_256.1), "{address:#x}: over it on 256 bytes");
+            let (start, bytes) = clear_window(address, end, false, meets(&taken));
+            assert!(!meets(&taken)(start, bytes), "{address:#x}: clear on 16");
+            assert!(start <= address && end <= start + bytes, "the window holds the ask");
+            assert_eq!((start % 16, bytes % 16), (0, 0));
+        }
+    }
+
+    /// The coarsest grid that keeps clear is used; an ask that meets a
+    /// taken buffer itself ends on the finest, still over it.
+    #[test]
+    fn the_coarsest_clear_grid_is_used() {
+        let (address, end) = (0x1_6d51_e000u64, 0x1_6d51_e000u64 + 0x1000);
+        // A taken buffer 1 MiB above: clear from 1 MiB down.
+        let far = [(0x1_6d70_0000u64, 0x100u64)];
+        assert!(meets(&far)(window_of(address, end, WINDOW).0, WINDOW));
+        assert_eq!(clear_window(address, end, false, meets(&far)), window_of(address, end, 1 << 20));
+        // One 0x100 above the ask, in its 64 KiB: clear on 4 KiB.
+        let near = [(end + 0x100, 0x100u64)];
+        assert_eq!(clear_window(address, end, false, meets(&near)), (address, 0x1000));
+        // One inside the ask (the play's first: a view of 1,179,648 bytes
+        // over a buffer taken the frame before): the finest grid, over it.
+        let (address, end) = (0x1_6d51_e000u64, 0x1_6d51_e000u64 + 1_179_648);
+        let inside = [(0x1_6d61_0000u64, 0x2a300u64)];
+        let window = clear_window(address, end, false, meets(&inside));
+        assert_eq!(window, window_of(address, end, 16));
+        assert!(meets(&inside)(window.0, window.1));
+    }
+
+    /// An ask with no length is read from its address to the window's end
+    /// (a root view): its window is never cut under 256 bytes, so a block
+    /// of constants 0x40 bytes before a taken buffer keeps the bytes up to
+    /// the 256-byte line (as before 12-15), where 16 bytes had left it its
+    /// first 16.
+    #[test]
+    fn an_ask_with_no_length_keeps_256_bytes() {
+        let address = 0x1_6088_fc40u64;
+        let taken = [(0x1_6088_fca0u64, 0x100u64)];
+        let unsized_window = clear_window(address, address + 1, true, meets(&taken));
+        assert_eq!(unsized_window, (0x1_6088_fc00, 0x100));
+        // The same address with a length that is clear of the buffer: cut to it.
+        let sized = clear_window(address, address + 0x40, false, meets(&taken));
+        assert_eq!(sized, (address, 0x40));
+        assert!(!meets(&taken)(sized.0, sized.1));
+        // Clear on a coarser grid, an ask with no length gets that grid as any other.
+        let far = [(0x1_6088_e000u64, 0x100u64)];
+        assert_eq!(clear_window(address, address + 1, true, meets(&far)), window_of(address, address + 1, 4 << 10));
+    }
 }
 
 #[cfg(test)]

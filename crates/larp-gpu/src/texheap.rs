@@ -110,7 +110,97 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+/// The base rest after a failed allocator make; repeated failures back off
+/// exponentially (so a failure that does not go away costs one try a minute).
+const RETRY_AFTER_MS: u64 = 1000;
+/// The rest stops growing at a minute.
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
+
+/// The rest after `failures` failed makes in a row.
+fn retry_delay_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(6);
+    RETRY_AFTER_MS.saturating_mul(1u64 << shift).min(MAX_RETRY_AFTER_MS)
+}
+
+/// Whether a make may be tried at `now_ms`: the last failure was at `last_fail_ms`
+/// (0: never failed).
+fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
+    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= retry_delay_ms(failures)
+}
+
+/// Whether the current run of failed makes was already said at error level: the
+/// retries say it at debug level, and a make that works lets the next failure be
+/// loud again.
+static MAKE_FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The allocator: made at the first texture, kept for the run. A make that fails is
+/// tried again after a rest ([`retry_delay_ms`]) instead of being cached as no
+/// allocator for the whole run (a card short of memory at that moment would
+/// otherwise get no placed texture ever). Makes are one at a time, and a placement
+/// that asks while one runs waits for it, as it did behind the `OnceLock`.
+///
+/// Ported from larpcity/larp 47207067 (#4950), without its nonblocking asks.
+struct AllocatorCell {
+    allocator: OnceLock<Allocator>,
+    making: std::sync::Mutex<()>,
+    last_fail_ms: std::sync::atomic::AtomicU64,
+    failures: std::sync::atomic::AtomicU32,
+}
+
+impl AllocatorCell {
+    const fn new() -> Self {
+        Self {
+            allocator: OnceLock::new(),
+            making: std::sync::Mutex::new(()),
+            last_fail_ms: std::sync::atomic::AtomicU64::new(0),
+            failures: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    fn get(&self) -> Option<&Allocator> {
+        self.allocator.get()
+    }
+
+    /// The allocator, made now if it is not and the rest after a failure is over.
+    fn get_or_make(&self, now: impl Fn() -> u64, make: impl FnOnce() -> Option<Allocator>) -> Option<&Allocator> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        let due = || retry_due(self.last_fail_ms.load(Acquire), self.failures.load(Relaxed), now());
+        if !due() {
+            return None;
+        }
+        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        if !due() {
+            return None;
+        }
+        match make() {
+            Some(a) => {
+                self.failures.store(0, Relaxed);
+                self.last_fail_ms.store(0, Release);
+                let _ = self.allocator.set(a);
+                self.get()
+            }
+            None => {
+                self.failures.fetch_add(1, Relaxed);
+                self.last_fail_ms.store(now().max(1), Release);
+                None
+            }
+        }
+    }
+}
+
+static ALLOCATOR: AllocatorCell = AllocatorCell::new();
+
+/// Whether the allocator is made. Not while the first make is under way, nor
+/// during the rest after a failed one.
+pub(crate) fn allocator_ready() -> bool {
+    ALLOCATOR.get().is_some()
+}
 
 /// Whether the pools take the small heaps ([`SMALL_BLOCK`]): a small card, or one with under
 /// 4 GiB of its budget free when the first texture is made. A 10-12 GiB card that starts
@@ -122,43 +212,46 @@ fn crowded_at_start(budget: u64, used: u64) -> bool {
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            let asked = std::env::var("LARP_TEXHEAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-            let small = host.video_memory().is_some_and(|[budget, used, ..]| crowded_at_start(budget, used));
-            let size = match asked {
-                Some(mb) if (4..=256).contains(&mb) => mb << 20,
-                _ if small => SMALL_BLOCK,
-                _ => BLOCK,
-            };
-            BLOCK_NOW.store(size, std::sync::atomic::Ordering::Relaxed);
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows (LARP_TEXHEAP_MB sets the size)",
-                        block() >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+    ALLOCATOR.get_or_make(crate::host::now_ms, || {
+        let asked = std::env::var("LARP_TEXHEAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let small = host.video_memory().is_some_and(|[budget, used, ..]| crowded_at_start(budget, used));
+        let size = match asked {
+            Some(mb) if (4..=256).contains(&mb) => mb << 20,
+            _ if small => SMALL_BLOCK,
+            _ => BLOCK,
+        };
+        BLOCK_NOW.store(size, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: plain queries and object creation; the allocator
+        // holds the device and the adapter it is given.
+        let made = unsafe {
+            (|| -> windows::core::Result<Allocator> {
+                let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                    .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                let mut allocator = std::ptr::null_mut();
+                larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
+                Ok(Allocator(allocator))
+            })()
+        };
+        match made {
+            Ok(allocator) => {
+                MAKE_FAILURE_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                     layer's pools, a heap made while the card's budget allows (LARP_TEXHEAP_MB sets the size)",
+                    block() >> 20
+                );
+                Some(allocator)
             }
-        })
-        .as_ref()
+            Err(e) => {
+                if MAKE_FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::debug!(error = %e, "placed textures: no allocator for their host textures: none is made");
+                } else {
+                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+                }
+                None
+            }
+        }
+    })
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -223,7 +316,7 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
@@ -234,7 +327,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
@@ -265,7 +358,7 @@ pub(crate) fn relocate(
     desc: &D3D12_RESOURCE_DESC,
     avoid: u64,
 ) -> Option<(ID3D12Resource, u64, u64)> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut heap) = (0u64, 0u64);
     // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -293,7 +386,7 @@ pub(crate) fn relocate(
 /// on 4 KiB): its heaps' count and bytes, and the bytes of the pieces taken
 /// in them. `None` before the first texture. A pass over the heaps.
 pub(crate) fn pool_stats() -> Option<[[u64; 3]; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut blocks, mut bytes, mut taken) = ([0u64; 3], [0u64; 3], [0u64; 3]);
     // SAFETY: the allocator is live; three of each, ours.
     unsafe { larp_d3d12ma_pool_stats(allocator.0, blocks.as_mut_ptr(), bytes.as_mut_ptr(), taken.as_mut_ptr()) };
@@ -305,7 +398,7 @@ pub(crate) fn pool_stats() -> Option<[[u64; 3]; 3]> {
 /// so): before a batch of [`relocate`], so that the heap being emptied is
 /// looked at last.
 pub(crate) fn sort_for_relocation() {
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    let Some(allocator) = ALLOCATOR.get() else { return };
     // SAFETY: the allocator is live.
     unsafe { larp_d3d12ma_sort(allocator.0) };
 }
@@ -323,5 +416,48 @@ mod crowded_tests {
         assert!(crowded_at_start(11 * GIB, 8 * GIB + GIB / 2));
         // An 8 GB card: always small.
         assert!(crowded_at_start(7 * GIB, 0));
+    }
+}
+
+/// A failed allocator make is tried again after a rest, not cached for the run
+/// (ported from larpcity/larp 47207067, #4950).
+#[cfg(test)]
+mod retry_tests {
+    use super::{AllocatorCell, Allocator, MAX_RETRY_AFTER_MS, RETRY_AFTER_MS, retry_delay_ms, retry_due};
+    use std::cell::Cell;
+
+    #[test]
+    fn the_rest_doubles_to_a_minute() {
+        assert_eq!(retry_delay_ms(0), RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(1), RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(2), 2 * RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(4), 8 * RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(7), MAX_RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(u32::MAX), MAX_RETRY_AFTER_MS);
+        assert!(retry_due(0, 5, 0));
+        assert!(!retry_due(10, 1, 10 + RETRY_AFTER_MS - 1));
+        assert!(retry_due(10, 1, 10 + RETRY_AFTER_MS));
+    }
+
+    #[test]
+    fn a_failed_make_is_tried_again_after_the_rest_and_a_made_one_is_kept() {
+        let cell = AllocatorCell::new();
+        let tries = Cell::new(0);
+        let now = Cell::new(5_000u64);
+        let fail = || {
+            tries.set(tries.get() + 1);
+            None
+        };
+        assert!(cell.get_or_make(|| now.get(), fail).is_none());
+        assert_eq!(tries.get(), 1);
+        // In the rest: no try.
+        now.set(5_000 + RETRY_AFTER_MS - 1);
+        assert!(cell.get_or_make(|| now.get(), || panic!("tried during the rest")).is_none());
+        // After it: tried, and works.
+        now.set(5_000 + RETRY_AFTER_MS);
+        assert!(cell.get_or_make(|| now.get(), || Some(Allocator(std::ptr::null_mut()))).is_some());
+        assert!(cell.get().is_some());
+        // Made: never made again.
+        assert!(cell.get_or_make(|| now.get(), || panic!("made twice")).is_some());
     }
 }

@@ -6,7 +6,9 @@
 //! (`larp_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, a rebuild that changes no translation keeps every
 //! one, and a rule by hash edited, added or removed translates again only
-//! the programs it applies to. Entries go through `larp-pipeline`'s
+//! the programs it applies to. A screen effect the settings leave out
+//! (heat haze, `LARP_HEAT_HAZE=0`) is in the keys of the programs it changes
+//! and of no other ([`postfx_key`]). Entries go through `larp-pipeline`'s
 //! content-addressed cache, which writes them atomically; an entry that
 //! does not read back is translated again.
 //!
@@ -20,7 +22,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -54,6 +56,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// unset), never finds another's entries.
 fn translator() -> String {
     let switched = larp_shader::SWITCHES.iter().any(|name| std::env::var_os(name).is_some());
+    // (`LARP_FMA_SPLIT=1` is a translation switch too, kept out of `SWITCHES`: `hash_fma_split`.)
+    let switched = switched || larp_shader::emit::fma_split() || larp_shader::emit::lane_loop().any();
     match larp_shader::output_version() {
         Some(v) if !switched => {
             tracing::info!(version = v.version, "shader cache: translations kept by the translator's output version");
@@ -97,6 +101,15 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_CONSTANT_OF: these programs see constants of the user's"
             );
         }
+        // (nor are the programs `LARP_SHADER_EXACT_HEAVY` names: their levels are each
+        // program's rules too, so every other program's key stays as it is)
+        let heavy = larp_shader::emit::exact_heavy_programs();
+        if heavy != 0 {
+            tracing::info!(
+                programs = heavy,
+                "LARP_SHADER_EXACT_HEAVY: these programs are translated with every exact clean-up pass"
+            );
+        }
         let mut hash = blake3::Hasher::new();
         hash.update(translator().as_bytes());
         hash.update(&limit.to_le_bytes());
@@ -115,6 +128,11 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // And the AMD forms, on AMD only: other hosts' keys stay as they were.
         hash_amd_settings(&mut hash);
+        // And software ray tracing given by a card without DXR tier 1.1 (`LARP_SOFT_RT` unset,
+        // `larp_shader::emit::sites::soft_rt`): on such a card only, so other hosts' keys stay.
+        if std::env::var_os("LARP_SOFT_RT").is_none_or(|v| v.is_empty()) && larp_shader::emit::sites::soft_rt_by_host() {
+            hash.update(b"soft ray tracing: no DXR tier 1.1");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -125,6 +143,18 @@ fn build() -> &'static [u8; 32] {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
+        }
+        // And `LARP_FMA_SPLIT=1`, only when on: unset, the key is the one of before.
+        let fma_split = larp_shader::emit::fma_split();
+        tracing::info!(on = fma_split, "LARP_FMA_SPLIT: fused f32 multiply-adds translated as a multiply and an add when on (default off)");
+        hash_fma_split(&mut hash, fma_split);
+        // And `LARP_SHADER_LANE_LOOP`, only when it names a stage.
+        let lane_loop = larp_shader::emit::lane_loop_key();
+        tracing::info!(stages = lane_loop, "LARP_SHADER_LANE_LOOP: loops over lanes of equal value run once in the named stages (default none)");
+        if !lane_loop.is_empty() {
+            hash.update(b"LARP_SHADER_LANE_LOOP=");
+            hash.update(lane_loop.as_bytes());
+            hash.update(&larp_shader::emit::lane_loop_rounds().to_le_bytes());
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
@@ -141,6 +171,27 @@ fn hash_amd_settings(hash: &mut blake3::Hasher) {
     if larp_shader::emit::host_is_amd() {
         hash.update(b"amd");
     }
+}
+
+/// `LARP_FMA_SPLIT` in the translations' key ([`build`]): only when on, so with the switch
+/// unset every key stays as it was. It is not one of `larp_shader::SWITCHES`, whose names are
+/// hashed set or not. On, the translator is also keyed by its sources ([`translator`]).
+fn hash_fma_split(hash: &mut blake3::Hasher, on: bool) {
+    if on {
+        hash.update(b"LARP_FMA_SPLIT=1");
+    }
+}
+
+#[test]
+fn the_fma_split_is_in_the_key_only_when_on() {
+    let key = |on: bool| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"what came before");
+        hash_fma_split(&mut hash, on);
+        *hash.finalize().as_bytes()
+    };
+    assert_eq!(key(false), *blake3::hash(b"what came before").as_bytes(), "off: the key of before");
+    assert_ne!(key(true), key(false), "on: translations of its own");
 }
 
 /// This translator's identity ([`build`]): part of what the names of the
@@ -164,23 +215,181 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The variant of a mesh program's translation for a pipeline without a pixel stage
+/// (`larp_shader::emit::translate_mesh_trimmed` keeping what the rasterizer reads,
+/// `LARP_MESH_DEPTH_TRIM`), from the cache when there is one: an entry of its own, beside
+/// the program's translation, whose key is as it was.
+pub(crate) fn host_shader_mesh_depth(container: &[u8]) -> Result<HostShader, String> {
+    let keep = larp_shader::emit::OutputKeep::RASTERIZER;
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_trimmed(c, keep).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-depth.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    // The screen effects left out of this program ([`postfx_strips`]; none unless the settings
+    // ask, and then of the few programs that carry them): set around the translation itself, so
+    // every way to it (a cache miss, the retry of an entry that does not read back, no cache) on
+    // whatever thread asks for it translates with them; and part of the key of this program's
+    // entry alone ([`postfx_key`]).
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    if larp_shader::emit::mesh_own_counts() {
+        say_mesh_own_counts();
+    }
+    out
+}
+
+/// `LARP_MESH_OWN_COUNTS=1` (`larp_shader::emit::mesh_own_counts`; in the mesh programs' own
+/// keys, `larp_shader::emit::rules_for`): says once how many of the first mesh programs this
+/// run translated tell the host their own counts. Translations served from the cache are not
+/// counted (`larp corpus run` counts every program).
+fn say_mesh_own_counts() {
+    /// Mesh programs translated before the line is written.
+    const FIRST: u64 = 64;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let (stated, kept) = larp_shader::emit::mesh_own_counts_report();
+    if stated + kept >= FIRST && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            stated,
+            kept,
+            "LARP_MESH_OWN_COUNTS: mesh programs translated so far that state their own output counts, and that keep the declared maxima"
+        );
+    }
+}
+
+// The screen effect options: ported from Project Kovak (`engine/renderer/src/shader_cache.rs`,
+// GPL-3.0-or-later, github.com/wagnur/Project-Kovak, commit 6d3e3fd; it names Darner's
+// `darner-gpu` `shader_cache`, GPL-3.0-or-later, release v2026.12.04.01, as its source;
+// licenses/PROJECT-KOVAK-GPL-3.0.txt). Heat haze only.
+
+/// Whether heat haze is kept, as the settings asked ([`ask_heat_haze`]); kept unless asked
+/// otherwise.
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the heat-haze shimmer (`kept`) or takes the built-in zero-heat-haze skip path in
+/// `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the settings'
+/// `heat_haze` row). Given by `larp_hle::settings` when it loads, before the title runs: read
+/// once, at the first translation, so a later ask changes nothing until the next start.
+pub fn ask_heat_haze(kept: bool) {
+    KEEP_HEAT_HAZE.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && asked.heat_haze == kept
+        && heat_haze_env_kept()
+    {
+        tracing::warn!(kept, "heat haze: asked after the first translation, it takes effect at the next start");
+    }
+}
+
+/// `LARP_HEAT_HAZE=0` leaves heat haze out; unset or anything else keeps it. Read here too (the
+/// settings give the same variable, [`ask_heat_haze`]), so that a run without the settings file
+/// (the pipelines prepared before the game, the tools) translates as the game will.
+fn heat_haze_env_kept() -> bool {
+    !std::env::var("LARP_HEAT_HAZE").is_ok_and(|v| v.trim() == "0")
+}
+
+/// The option's line for the menu.
+pub fn heat_haze_status() -> String {
+    let asked_kept = KEEP_HEAT_HAZE.load(Ordering::Relaxed) && heat_haze_env_kept();
+    match ASKED.get() {
+        Some(running) if running.heat_haze == asked_kept => {
+            format!("This run {} heat haze; the change takes effect at the next start.", if asked_kept { "leaves out" } else { "draws" })
+        }
+        _ if asked_kept => "On: the title's heat haze is drawn.".to_owned(),
+        _ => "Off: the shimmer over hot roads, exhausts and fires is left out (not the underwater one).".to_owned(),
+    }
+}
+
+/// The strips for the screen effects kept or not.
+fn strips_of(heat_haze: bool) -> Strips {
+    Strips { heat_haze: !heat_haze }
+}
+
+/// The screen effects left out, read once at the first translation (the settings ask before
+/// the title runs, [`ask_heat_haze`]) and said then when any is. The translator reads none of
+/// them, so they are not in `larp_shader::SWITCHES`: only the programs they change get keys of
+/// their own ([`postfx_key`]).
+pub(crate) fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(KEEP_HEAT_HAZE.load(Ordering::Relaxed) && heat_haze_env_kept());
+        if asked.any() {
+            tracing::info!(
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (settings heat_haze = off, LARP_HEAT_HAZE=0): the programs they change are \
+                 translated without them"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the screen effects asked to be left out ([`postfx_asked`]) change the program of
+/// `container` (`larp_shader::emit::postfx_strips_for`: only a program of exactly the shape
+/// looked for); none when none is asked, without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    strips_asked_of(container, postfx_asked())
+}
+
+/// [`postfx_strips`] for what is `asked`.
+fn strips_asked_of(container: &[u8], asked: Strips) -> Strips {
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
+/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
+/// entry, whatever the options; else a digest of its own for each set of them, so a
+/// translation is never served to a run that leaves out other effects.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    // (one byte an effect, in the order they were added: a strip added later keeps these keys)
+    hasher.update(&[u8::from(strips.heat_haze)]);
+    *hasher.finalize().as_bytes()
+}
+
+/// Says that a program was given out with screen effects left out: a warning when it does not
+/// translate without them.
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
 
@@ -214,6 +423,14 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
 
+/// What an entry is kept by ([`cached`]): the build, the host wave mode, the diagnostics mark
+/// and the rules ([`KEYED`] bytes), then the container.
+fn key_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    input
+}
+
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
 /// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
@@ -230,8 +447,7 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let input = key_input(build, wave32, diagnostics, rules, container);
     let converter = Translate {
         id,
         translate,
@@ -260,6 +476,130 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// A mesh program's vertex form (`LARP_MESHVS`, `larp_shader::emit::translate_vertex_form`)
+/// as the layer keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VertexForm {
+    pub(crate) host: HostShader,
+    /// The vertices of a group.
+    pub(crate) vertices: u32,
+    /// The class of the program's first-lane reads: `a`, `b` or `c`.
+    pub(crate) class: char,
+}
+
+/// The cache entry's name of a vertex form made with `options`: one for each, so the forms
+/// of a run with other options are kept apart.
+fn vertex_form_id(options: larp_shader::emit::VertexOptions) -> &'static str {
+    use larp_shader::emit::{Classes, FirstLane};
+    match (options.classes, options.first) {
+        (Classes::A, FirstLane::Console) => "shader-vertex-form.a.dxil",
+        (Classes::A, FirstLane::Host) => "shader-vertex-form.a.host.dxil",
+        (Classes::Ab, FirstLane::Console) => "shader-vertex-form.ab.dxil",
+        (Classes::Ab, FirstLane::Host) => "shader-vertex-form.ab.host.dxil",
+        (Classes::Abc, FirstLane::Console) => "shader-vertex-form.abc.dxil",
+        (Classes::Abc, FirstLane::Host) => "shader-vertex-form.abc.host.dxil",
+    }
+}
+
+/// The vertex form of the mesh program in `container`, from the cache when there is one:
+/// an entry of its own beside the program's translation, asked for only with `LARP_MESHVS`
+/// on. A program without a vertex form has an entry too (the reason): finding that out
+/// takes a translation. The key holds what the translations' holds and the translator's
+/// sources always: no corpus run names the vertex forms' bytes.
+pub(crate) fn vertex_form(container: &[u8], options: larp_shader::emit::VertexOptions) -> Result<VertexForm, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::translate_vertex_form(c, options).map_err(|e| e.to_string()).and_then(|form| {
+            let class = match form.class {
+                larp_shader::emit::LaneClass::Plain => 'a',
+                larp_shader::emit::LaneClass::Companion => 'b',
+                larp_shader::emit::LaneClass::LaneGuarded => 'c',
+                larp_shader::emit::LaneClass::No(why) => return Err(why.to_owned()),
+            };
+            Ok(VertexForm { host: form.shader, vertices: form.vertices, class })
+        })
+    };
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    let sources = blake3::hash(larp_shader::sources_digest().as_bytes());
+    let input = [
+        &build()[..],
+        &sources.as_bytes()[..],
+        &[u8::from(larp_shader::emit::host_uses_wave32())],
+        &larp_shader::emit::rules_for(container)[..],
+        container,
+    ]
+    .concat();
+    let converter = TranslateVertex { id: vertex_form_id(options), translate };
+    let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+    match std::fs::read(&path).ok().and_then(|b| decode_vertex_form(&b)) {
+        Some(entry) => entry,
+        None => {
+            tracing::debug!(path = %path.display(), "shader cache: vertex form entry unreadable, translated again");
+            let _ = std::fs::remove_file(&path);
+            (converter.translate)(container)
+        }
+    }
+}
+
+/// The bytes of a vertex form's key before the container ([`vertex_form`]).
+const VERTEX_KEYED: usize = 32 + 32 + 1 + 32;
+
+/// The vertex form's converter: the entry is [`encode_vertex_form`]'s.
+struct TranslateVertex<F> {
+    id: &'static str,
+    translate: F,
+}
+
+impl<F: Fn(&[u8]) -> Result<VertexForm, String> + Send + Sync> Converter for TranslateVertex<F> {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(encode_vertex_form(&(self.translate)(&input[VERTEX_KEYED..])))
+    }
+}
+
+const VERTEX_MAGIC: &[u8; 4] = b"LVF1";
+
+/// A vertex form's entry: the tag; then 0 and the reason there is none, or 1, the vertices
+/// of a group, the class and the shader as every translation's entry holds it ([`encode`]).
+fn encode_vertex_form(form: &Result<VertexForm, String>) -> Vec<u8> {
+    let mut out = VERTEX_MAGIC.to_vec();
+    match form {
+        Err(why) => {
+            out.push(0);
+            out.extend(why.as_bytes());
+        }
+        Ok(form) => {
+            out.push(1);
+            out.extend(form.vertices.to_le_bytes());
+            out.push(form.class as u8);
+            out.extend(encode(&form.host));
+        }
+    }
+    out
+}
+
+fn decode_vertex_form(bytes: &[u8]) -> Option<Result<VertexForm, String>> {
+    let rest = bytes.strip_prefix(VERTEX_MAGIC)?;
+    match *rest.first()? {
+        0 => Some(Err(String::from_utf8(rest[1..].to_vec()).ok()?)),
+        1 => {
+            let vertices = u32::from_le_bytes(rest.get(1..5)?.try_into().ok()?);
+            let class = char::from(*rest.get(5)?);
+            if !matches!(class, 'a' | 'b' | 'c') {
+                return None;
+            }
+            Some(Ok(VertexForm { host: decode(rest.get(6..)?)?, vertices, class }))
+        }
+        _ => None,
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -593,4 +933,132 @@ fn the_encoding_is_pinned() {
         (2, "bd9f50e12d1730f6"),
         "the entries' encoding changed: bump `Translate::version` and this pin"
     );
+}
+
+/// A vertex form's entry reads back, with a form and with the reason there is none; a
+/// damaged one is no entry; and each set of options has a name of its own.
+#[cfg(test)]
+#[test]
+fn a_vertex_form_entry_reads_back() {
+    use larp_shader::emit::{Classes, FirstLane, VertexOptions};
+    let host = HostShader {
+        stage: HwStage::Ms,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 9, 8],
+        user_data: vec![UserData { index: 3, slot: 1, root: RootType::Constants, dword: 2 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![1],
+        table_cbvs: Vec::new(),
+        root_srvs: vec![5],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let form = Ok(VertexForm { host, vertices: 384, class: 'b' });
+    let bytes = encode_vertex_form(&form);
+    assert_eq!(decode_vertex_form(&bytes), Some(form));
+    let none = Err("a vertex form of a class C program".to_owned());
+    assert_eq!(decode_vertex_form(&encode_vertex_form(&none)), Some(none));
+    assert_eq!(decode_vertex_form(&bytes[..bytes.len() - 1]), None);
+    assert_eq!(decode_vertex_form(b"VSH1"), None);
+    let mut other = bytes.clone();
+    other[9] = b'z';
+    assert_eq!(decode_vertex_form(&other), None, "a class that is none");
+    let mut ids = Vec::new();
+    for classes in [Classes::A, Classes::Ab, Classes::Abc] {
+        for first in [FirstLane::Console, FirstLane::Host] {
+            ids.push(vertex_form_id(VertexOptions { classes, first }));
+        }
+    }
+    ids.extend(["shader.dxil", "shader-quad-mask.dxil"]);
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+}
+
+#[cfg(test)]
+mod postfx_tests {
+    use super::*;
+
+    const HEAT_HAZE: Strips = Strips { heat_haze: true };
+
+    /// An entry's key bytes for `container` as build 49 made them (the rules alone), and as
+    /// they are made now with `asked` left out.
+    fn keys(container: &[u8], asked: Strips) -> (Vec<u8>, Vec<u8>) {
+        let build = [0x49; 32];
+        let rules = larp_shader::emit::rules_for(container);
+        let now = postfx_key(rules, strips_asked_of(container, asked));
+        (key_input(&build, true, false, &rules, container), key_input(&build, true, false, &now, container))
+    }
+
+    #[test]
+    fn the_key_of_a_program_without_a_strip_is_its_rules() {
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let with = postfx_key([7; 32], HEAT_HAZE);
+        assert_ne!(with, [7; 32]);
+        assert_ne!(with, postfx_key([8; 32], HEAT_HAZE));
+        assert_ne!(postfx_key([0; 32], HEAT_HAZE), [0; 32]);
+        assert_eq!(with, postfx_key([7; 32], HEAT_HAZE));
+    }
+
+    #[test]
+    fn the_settings_keep_heat_haze_unless_asked() {
+        assert_eq!(strips_of(true), Strips::default());
+        assert!(!strips_of(true).any());
+        assert_eq!(strips_of(false), HEAT_HAZE);
+    }
+
+    /// What is no program the strip changes keeps its key, asked or not; nothing is looked at
+    /// when nothing is asked.
+    #[test]
+    fn other_programs_keep_their_keys() {
+        for bytes in [&b""[..], b"HeatHaze", b"DXBC PS_EarlyComposite_HeatHaze_Simple, yet no container"] {
+            for asked in [Strips::default(), HEAT_HAZE] {
+                assert_eq!(strips_asked_of(bytes, asked), Strips::default());
+                let (was, now) = keys(bytes, asked);
+                assert_eq!(was, now);
+            }
+        }
+    }
+
+    /// The whole corpus (`LARP_TEST_CONTAINERS`): with heat haze kept every entry's key bytes
+    /// are build 49's; with it left out the six programs the strip changes get keys of their
+    /// own, and every other program keeps its key.
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .cdxil shader containers"]
+    fn the_corpus_keys_change_for_the_six_programs_alone() {
+        const PATCHED: [&str; 6] = [
+            "1965252b040ab7a1",
+            "2c2075d881142585",
+            "2ec90dde3a54bd61",
+            "6866a329e6c04b06",
+            "731a39171b568298",
+            "82d44f765c54eb89",
+        ];
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "cdxil"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut changed = Vec::new();
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().trim_end_matches(".cdxil").to_owned();
+            let bytes = std::fs::read(entry.path()).expect("read container");
+            let (was, kept) = keys(&bytes, Strips::default());
+            assert_eq!(was, kept, "{name}: heat haze kept, another key");
+            let (was, left_out) = keys(&bytes, HEAT_HAZE);
+            if was != left_out {
+                changed.push(name);
+            }
+        }
+        eprintln!("{} containers: {} keys change with heat haze left out, none with it kept", entries.len(), changed.len());
+        assert_eq!(changed, PATCHED);
+    }
 }

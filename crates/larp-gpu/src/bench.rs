@@ -26,6 +26,16 @@ static TIMES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 pub fn begin() {
     TIMES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OPEN.store(true, Ordering::Release);
+    // (Nothing with `LARP_DRAINDIET` unset.)
+    crate::draindiet::trace::stop_begins();
+}
+
+/// What the replay of the drain diet's trace file at `path`, or of every
+/// `.trace` file in the folder at `path`, says (`LARP_DRAINDIET_TRACE`):
+/// the counts as traced and under each what-if. Reads files and nothing
+/// else.
+pub fn drain_replay(path: &std::path::Path) -> std::io::Result<String> {
+    crate::draindiet::trace::replay_path(path)
 }
 
 /// Closes the window and hands its times between presents (microseconds, in order).
@@ -34,9 +44,23 @@ pub fn end() -> Vec<u32> {
     std::mem::take(&mut *TIMES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// When the last present inside an open window was (`clock_us`).
+static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
+
+fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Microseconds since the last present counted inside a window (`LARP_CPUWALL`'s sampler).
+pub fn since_present_us() -> u64 {
+    clock_us().saturating_sub(PRESENT_AT.load(Ordering::Relaxed))
+}
+
 /// At a counted present: `us` since the present before.
 pub(crate) fn presented(us: u32) {
     if OPEN.load(Ordering::Acquire) {
+        PRESENT_AT.store(clock_us(), Ordering::Relaxed);
         TIMES.lock().unwrap_or_else(|e| e.into_inner()).push(us);
     }
 }

@@ -506,23 +506,35 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning (see f22a76fcb967ee59)
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
     "4a1a6cda9de2974b", // a screen-probe ray pass of GI ultra (see f22a76fcb967ee59)
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
+    "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
     "cfd83392ec9ae408", // a screen-probe ray pass of GI ultra (see f22a76fcb967ee59)
+    "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
     // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar and the two above: at
     // GI ultra the three ask for 101,792 to 108,871 groups at 1440p; the rays past the limit
     // were never traced, bright specks on glossy metal (port of a fork's fix, Velox 8f1981dd:
     // over-limit records 3.0 -> 0.0 a frame, frame time unchanged).
+    // The seven other ScreenProbes_TraceRays forms (Shared or Mixed structures, with or
+    // without ray binning, with or without far field) read their probe word at the same
+    // group + group base from the same list (their translations take the base at user dword
+    // 8, `larp-shader` tests/group_base.rs): the console runs each record in one dispatch, so
+    // any of them the title picks at a size past the limit is split the same way.
     "f22a76fcb967ee59",
+    "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -839,6 +851,27 @@ mod clamp_shader_tests {
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 
+    /// The premise of `LARP_PSO_DEDUP` (`crate::pipeline::host`): whether the
+    /// host's own runtime already hands out one object for two identical
+    /// creations. Prints what it finds; asserts nothing about the runtime.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn probe_the_runtime_shares_identical_root_signatures_and_pipelines() {
+        use windows::core::Interface;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let a = make_for(&device).expect("first");
+        let b = make_for(&device).expect("second");
+        println!(
+            "PROBE root signatures: same object {}; pipelines: same object {}",
+            a.root.as_raw() == b.root.as_raw(),
+            a.pso.as_raw() == b.pso.as_raw()
+        );
+    }
+
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn clamp_shader_executes_bit_exact_on_hardware() {
@@ -1104,10 +1137,22 @@ mod clamp_shader_tests {
 #[cfg(test)]
 mod list_tests {
     #[test]
-    fn the_lists_are_sorted_and_hold_the_gi_ultra_ray_passes() {
+    fn the_lists_are_sorted_and_hold_every_screen_probe_ray_pass() {
         assert!(super::OVER.windows(2).all(|w| w[0] < w[1]));
         assert!(super::BOUNDED.windows(2).all(|w| w[0].0 < w[1].0));
-        for h in ["4a1a6cda9de2974b", "cfd83392ec9ae408", "f22a76fcb967ee59"] {
+        for h in [
+            "4a1a6cda9de2974b",
+            "cfd83392ec9ae408",
+            "f22a76fcb967ee59",
+            // the seven other screen-probe trace forms
+            "306e8053bb5c7b83",
+            "3adb6fc86da11a5b",
+            "9ac4b1d124bf5473",
+            "0f9382de73901605",
+            "f76abe011ea678b3",
+            "ca91c1392fd098a4",
+            "d5f6125b52723fc9",
+        ] {
             assert_eq!(super::bounded(h), None, "{h}");
         }
     }

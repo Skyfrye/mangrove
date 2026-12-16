@@ -4,10 +4,14 @@
 //! Both translations run on the WARP software device with the same seeded random inputs
 //! (buffers, constants and descriptors at every slot the program reads) and every output is
 //! compared bit for bit (or within a ULP tolerance for floats). See `Op` for the commands.
+//!
+//! `mesh` compares the two forms of a mesh program instead (its mesh form and its vertex
+//! form, `LARP_MESHVS`): see `mesh.rs`.
 
 mod compare;
 mod dxtext;
 mod known;
+mod mesh;
 mod plan;
 mod run;
 mod warp;
@@ -51,6 +55,9 @@ pub enum Op {
     /// Known-answer kernels (`shaders/diff-kernels`): console compiler + translator vs the PC
     /// compiler, both on WARP. Needs `LARP_CONSOLE_DXC`.
     Known(known::KnownArgs),
+    /// A mesh program's mesh form against its vertex form (`LARP_MESHVS`), both as compute
+    /// probes on WARP: every primitive of several groups, bit for bit.
+    Mesh(mesh::MeshArgs),
     /// (internal) the worker `run` starts.
     #[command(hide = true)]
     Work(run::WorkArgs),
@@ -117,6 +124,7 @@ pub fn command(op: Op) -> Result<()> {
         Op::Run(a) => run::sweep(a),
         Op::Known(a) => known::command(a),
         Op::Work(a) => run::work(a),
+        Op::Mesh(a) => mesh::command(a),
         Op::Pipelines { hashes, n, seed } => {
             apply_settings();
             let w = warp::Warp::new().map_err(anyhow::Error::msg)?;

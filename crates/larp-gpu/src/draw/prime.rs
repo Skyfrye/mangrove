@@ -62,6 +62,12 @@ impl Prime {
         self.quad_mask = Some(mask);
     }
 
+    /// The pipeline and the quad mask the title had set (`crate::list`
+    /// `defer`, `LARP_DEPTH_SORT`).
+    pub(crate) fn pipeline_and_quad_mask(&self) -> (usize, Option<u64>) {
+        (self.pipeline, self.quad_mask)
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: [usize; 2]) {
         self.heaps = heaps;
     }

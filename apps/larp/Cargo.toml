@@ -22,6 +22,7 @@ tiny-skia.workspace = true
 larp-protagonist-swap.workspace = true
 # The F6 money menu (Kerosene, MIT).
 larp-money.workspace = true
+larp-ultrawide.workspace = true
 mangrove-mods-api.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

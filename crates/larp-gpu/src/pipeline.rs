@@ -67,6 +67,12 @@ pub(crate) struct Shader {
     /// The translation without its replacement, made once if a pipeline with
     /// the replacement is refused ([`Shader::translate_unreplaced`]).
     unreplaced: OnceLock<Option<Translated>>,
+    /// A mesh program's variant for a pipeline without a pixel stage
+    /// ([`Shader::depth_trimmed`], `LARP_MESH_DEPTH_TRIM`).
+    depth: OnceLock<Option<Translated>>,
+    /// A mesh program's vertex form, or why it has none ([`Shader::vertex_translated`]):
+    /// never asked for without `LARP_MESHVS=1`.
+    vertex: OnceLock<Result<VertexTranslated, String>>,
     /// Claimed by the pipeline maker that makes the translation, and the
     /// quad mask variant's ([`Shader::busy_elsewhere`]).
     claimed: [std::sync::atomic::AtomicBool; 2],
@@ -133,6 +139,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 unreplaced: OnceLock::new(),
+                depth: OnceLock::new(),
+                vertex: OnceLock::new(),
                 claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
                 translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
             })
@@ -161,6 +169,13 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Its container as the title gave it (empty for a stage the layer
+    /// made): what the drain diet reads the program's view places from
+    /// (`crate::draindiet::glue::places`).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Whether another pipeline maker is making this shader's translation
     /// (with `quad`, its quad mask variant's) and it is not there yet: a
     /// maker that would only wait for it makes other pipelines first
@@ -221,12 +236,37 @@ impl Shader {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
+                // A program translated with screen effects left out (`shader_cache::postfx_strips`,
+                // the heat haze option) keeps that translation: a replacement was written from the
+                // translation with them, and would put the effect back. One that does not
+                // translate and comes with its own interface (`without`) is still the
+                // replacement's, as it was: there is no translation to leave them out of. Nothing
+                // is asked of the replacements unless an effect is left out of this program.
+                // Ported from Project Kovak (`engine/renderer/src/pipeline.rs`, GPL-3.0-or-later,
+                // commit 6d3e3fd; licenses/PROJECT-KOVAK-GPL-3.0.txt).
+                let stripped = !without
+                    && done.is_ok()
+                    && crate::shader_cache::postfx_strips(&self.container).any()
+                    && crate::shader_replace::has(&self.hash, self.stage);
+                if stripped {
+                    tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader replacement not used: screen effects are left out of this program, \
+                         its replacement has them; the translation without them is used"
+                    );
+                }
                 // Our own code for the program in place of the translation's, its bindings the
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
+                    Ok(_) if stripped => {}
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = if without {
+                            crate::shader_replace::apply_without_translation(&self.hash, self.stage, &mut t.host)
+                        } else {
+                            crate::shader_replace::apply(&self.hash, self.stage, &mut t.host)
+                        };
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -326,6 +366,49 @@ impl Shader {
         })
     }
 
+    /// A mesh program's variant for a pipeline without a pixel stage, made on first use
+    /// (`LARP_MESH_DEPTH_TRIM`; `larp_shader::emit::translate_mesh_trimmed`): its translation
+    /// without the outputs only a pixel program would read, and without the code that only
+    /// they read. What it binds is the translation's. None for other stages, for a program
+    /// whose code is a replacement's or does not translate, for one that has no such output
+    /// (the variant would be the translation itself), and for a variant that does not
+    /// translate or binds anything else: the pipeline is then made from the translation, as
+    /// without the switch.
+    pub(crate) fn depth_trimmed(&self) -> Option<&Translated> {
+        timed(&self.depth, || {
+            if self.stage != "mesh" {
+                return None;
+            }
+            let full = self.translated()?;
+            if full.replaced {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (mesh depth variant)", "{}", self.hash);
+            let done = translate_mesh_depth(&self.container);
+            drop(zone);
+            match done {
+                Ok(t) if t.host.dxil == full.host.dxil => None,
+                Ok(t) if mesh_depth_binds_alike(&t.host, &full.host) => {
+                    tracing::trace!(
+                        hash = %self.hash,
+                        full = full.host.dxil.len(),
+                        variant = t.host.dxil.len(),
+                        "mesh depth variant: translated"
+                    );
+                    Some(t)
+                }
+                Ok(_) => {
+                    tracing::warn!(hash = %self.hash, "mesh depth variant: binds other than its program, not used");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(hash = %self.hash, %error, "mesh depth variant: does not translate, not used");
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -377,6 +460,53 @@ impl Shader {
             },
         )
     }
+}
+
+/// A mesh program's vertex form (`LARP_MESHVS=1`, `larp_shader::emit::translate_vertex_form`).
+pub(crate) struct VertexTranslated {
+    /// The vertex shader, with the console resources the program reads: the mesh form's.
+    pub(crate) translated: Translated,
+    /// The vertices of a group.
+    pub(crate) vertices: u32,
+    /// The class of its first-lane reads: `a`, `b` or `c`.
+    pub(crate) class: char,
+}
+
+impl Shader {
+    /// A mesh program's vertex form, made on first use by the options of the run
+    /// (`crate::meshvs::options`), or why it has none: another stage, a program that does
+    /// not translate or whose code is a replacement's, or the translator's reason. Asked
+    /// for only where a vertex-form variant is made (`host::HostPipeline::new_vertex`).
+    pub(crate) fn vertex_translated(&self) -> Result<&VertexTranslated, &str> {
+        self.vertex
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return Err("not a mesh program".to_owned());
+                }
+                match self.translated() {
+                    None => return Err("the program does not translate".to_owned()),
+                    Some(t) if t.replaced => return Err("the program's code is a replacement's".to_owned()),
+                    Some(_) => {}
+                }
+                let _zone = larp_tracy::zone!("shader translation (vertex form)", "{}", self.hash);
+                translate_vertex(&self.container, crate::meshvs::options())
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+}
+
+/// The vertex form of the mesh program in `container` ([`Shader::vertex_translated`]).
+fn translate_vertex(container: &[u8], options: larp_shader::emit::VertexOptions) -> Result<VertexTranslated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let form = crate::shader_cache::vertex_form(container, options)?;
+    Ok(VertexTranslated { translated: native_half(form.host, programs), vertices: form.vertices, class: form.class })
 }
 
 impl Shader {
@@ -499,6 +629,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         translated,
         quad: OnceLock::new(),
         unreplaced: OnceLock::new(),
+        depth: OnceLock::new(),
+        vertex: OnceLock::new(),
         claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
         translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
         cull: false,
@@ -535,6 +667,42 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(native_half(host, programs))
+}
+
+/// [`translate`] of a mesh program as its variant for a pipeline without a pixel stage
+/// ([`Shader::depth_trimmed`]).
+fn translate_mesh_depth(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    Ok(native_half(crate::shader_cache::host_shader_mesh_depth(container)?, programs))
+}
+
+/// Whether a mesh program's variant binds what its translation binds: everything of the
+/// two but the code is the same, so a stage laid out for one is laid out for the other.
+fn mesh_depth_binds_alike(variant: &larp_shader::emit::HostShader, full: &larp_shader::emit::HostShader) -> bool {
+    let mut variant = variant.clone();
+    variant.dxil.clone_from(&full.dxil);
+    variant == *full
+}
+
+/// The translation of `container` as [`translate`] makes it, straight from
+/// the translator (no shader cache, no replacement): for the drain diet's
+/// offline census of the programs' classes, a test run by hand.
+#[cfg(test)]
+pub(crate) fn translated_uncached(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = larp_shader::emit::translate(container).map_err(|e| e.to_string())?;
     Ok(native_half(host, programs))
 }
 
@@ -670,6 +838,9 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its vertex-form variants (`LARP_MESHVS=1`, [`vertex_pipeline`]): of its host pipeline
+    /// and of its quad mask variant. Never set with the switch off.
+    vertex: [OnceLock<Arc<vertex::Variant>>; 2],
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
     /// What DLSS Ray Reconstruction notes of its draws or dispatches
@@ -681,8 +852,63 @@ struct Pipeline {
     /// on every draw and compared the shaders' hash strings each time
     /// (12-10 profile: 0.9-1.6% of the recording threads' time).
     skip: u8,
+    /// Limit-study probes (`crate::perfprobe`): its verdict for the current probe, and its
+    /// counts under the census.
+    probe: std::sync::atomic::AtomicU32,
+    census: OnceLock<Arc<crate::perfprobe::Entry>>,
+    /// Its mesh calls' counts (`crate::meshvs`): made at its first mesh call while
+    /// `LARP_MESHVS` counts, never with the switch off.
+    meshvs: OnceLock<Arc<crate::meshvs::Counts>>,
+    /// The filter's word on its vertex form, for the current filter (`crate::meshvs::verdict`).
+    meshvs_filter: std::sync::atomic::AtomicU32,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// The names of a pipeline's programs as their containers carry them (without the group), each
+/// with its hash: what the limit-study probes match (`crate::perfprobe`).
+fn probe_names(p: &Pipeline) -> String {
+    census_names(&p.shaders)
+}
+
+/// The names of `shaders`' programs as the census gives them ([`probe_names`]).
+pub(crate) fn census_names(shaders: &[Arc<Shader>]) -> String {
+    let name = |s: &Arc<Shader>| {
+        let n = crate::cullfirst::program_name(&s.container).map_or(s.stage, |n| n.rsplit(':').next().unwrap_or(n));
+        format!("{n}[{}]", s.hash)
+    };
+    shaders.iter().map(name).collect::<Vec<_>>().join(" ")
+}
+
+/// What the current limit-study probe does with a draw (`kind`: `crate::perfprobe::DRAW`...) of
+/// the title's pipeline `this`: `crate::perfprobe`'s bits.
+pub(crate) fn probe(this: This, kind: u8) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    let p = pipeline(this);
+    crate::perfprobe::verdict(&p.probe, kind, || probe_names(p))
+}
+
+/// Counts a host draw or dispatch call of the title's pipeline `this` (`LARP_PERF_CENSUS`).
+pub(crate) fn census(this: This, kind: u8, work: u64) {
+    if !this.is_null() {
+        let p = pipeline(this);
+        p.census.get_or_init(|| crate::perfprobe::entry(kind, probe_names(p))).count(work);
+    }
+}
+
+/// The counts of the mesh calls of the title's pipeline `this` (`LARP_MESHVS`, asked only
+/// while it counts): named as the probes name it, with its first stage's container, the
+/// mesh program a dump classifies.
+pub(crate) fn meshvs_counts<'a>(this: This) -> Option<&'a Arc<crate::meshvs::Counts>> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    Some(p.meshvs.get_or_init(|| {
+        crate::meshvs::entry(probe_names(p), p.shaders.first().map_or_else(Vec::new, |s| s.container.clone()))
+    }))
+}
 /// [`Pipeline::skip`]: a shader of it is listed in `LARP_SKIP_PIPELINES`.
 const SKIP_LISTED: u8 = 1;
 /// [`Pipeline::skip`]: it holds the depth-of-field blend ([`DEPTH_OF_FIELD`]).
@@ -724,6 +950,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// The host pipeline of a title pipeline if it is made, without asking for
+/// it ([`host_pipeline`] queues it and may wait): for the drain diet, which
+/// looks before the command's own ask (`crate::draindiet::glue`).
+pub(crate) fn host_pipeline_made<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::made(&pipeline(this).host)
+}
+
 /// The hashes of title pipeline `this`'s shaders ([`Shader`]'s), in
 /// description order; its host pipeline is not asked for (`crate::hudless`).
 pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> + Clone {
@@ -742,6 +978,25 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// The vertex-form variant of a title mesh pipeline's host pipeline, or with `quad` of its
+/// quad mask variant (`LARP_MESHVS=1`, asked only then): queued on first use, behind the
+/// mesh form the draw already has. While it is being made, or if there is none, the draw
+/// takes the mesh form ([`vertex::State`] says which).
+pub(crate) fn vertex_pipeline<'a>(this: This, quad: bool) -> vertex::State<'a> {
+    if this.is_null() {
+        return vertex::State::Refused;
+    }
+    let p = pipeline(this);
+    vertex::ready(p.vertex[usize::from(quad)].get_or_init(|| vertex::of(&p.host, quad)))
+}
+
+/// Whether the filter of `LARP_MESHVS=1` lets the title pipeline `this`, whose mesh program is
+/// of `class`, be drawn in vertex form, or why not (`crate::meshvs::verdict`).
+pub(crate) fn meshvs_passes(this: This, class: char) -> Result<(), crate::meshvs::Why> {
+    let p = pipeline(this);
+    crate::meshvs::verdict(&p.meshvs_filter, class, || probe_names(p))
 }
 
 /// Host pipelines queued and not made yet.
@@ -1018,6 +1273,11 @@ fn hand_out(
         skip,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        probe: std::sync::atomic::AtomicU32::new(0),
+        census: OnceLock::new(),
+        vertex: [const { OnceLock::new() }; 2],
+        meshvs: OnceLock::new(),
+        meshvs_filter: std::sync::atomic::AtomicU32::new(0),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -1254,16 +1514,21 @@ mod worker_stack_tests {
 }
 
 pub(crate) mod blobs;
+/// `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands.
+mod chunks;
 pub(crate) mod compiler_guard;
+pub(crate) mod dedup;
 mod created;
 mod drawn;
 pub(crate) mod host;
 mod make;
 mod names;
 
+pub(crate) use make::{CardWaitFeed, card_wait_feeds};
 pub(crate) use make::{glass_prepass_left_out, set_glass_safe_device};
 pub(crate) mod samplers;
 mod seed;
+pub(crate) mod vertex;
 
 /// `larp variant-bench`: the host's creation times of listed pipelines.
 pub use host::variant_bench;
@@ -1300,6 +1565,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands
+/// (`chunks`); `title` the BLAKE3 of the exe (hex) mapped at `base`.
+pub fn chunks_install(base: usize, title: &str) {
+    chunks::install(base, title);
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
@@ -1333,8 +1604,10 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    crate::heapfeed::end();
     blobs::end();
     blobs::save_created();
+    chunks::save();
 }
 
 pub use make::Prepared;

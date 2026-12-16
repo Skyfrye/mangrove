@@ -197,11 +197,12 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-pub(crate) const OPTIONS: [(&str, &str, &str); 21] = [
+pub(crate) const OPTIONS: [(&str, &str, &str); 22] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
     ("console", "ask", "the console the launcher window starts with: ask (the one suggested for this PC), x (Xbox Series X) or s (Xbox Series S)"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
     ("resolution", "default", "default (the game's own setting) or 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720"),
+    ("ultrawide", "default", "21:9 and 32:9 screens: default (settings.ini's ultrawide, F10's Picture page, decides; off unless set there), auto (only on a screen wider than 16:9 with resolution at default), on or off (LARP_ULTRAWIDE)"),
     ("stream_budget", "default", "default (the console's own) or a number of MB, lower, for a card with less memory"),
     ("licenses", "all", "the add-ons you own: all, none, or ultimate,vcp"),
     ("mods_off", "", "the mods of the Mangrove folder's mods\\ that are off, their names there separated by | (the Mods page and Menyoo's Mods submenu write it)"),
@@ -1391,6 +1392,11 @@ fn switches(f: &StartFrom, opt: &Options) -> (Vec<(String, String)>, crate::auto
     let resolution = opt.lower("resolution");
     if resolution != "default" && !resolution.is_empty() {
         put("LARP_RESOLUTION", &resolution);
+    }
+    // Ultrawide (`crate::ultrawide`): only when chosen here; default leaves settings.ini's (F10's).
+    let ultrawide = opt.lower("ultrawide");
+    if matches!(ultrawide.as_str(), "auto" | "on" | "off") {
+        put("LARP_ULTRAWIDE", &ultrawide);
     }
     put("LARP_DLSS_PATH", &f.bin.join("dlss").to_string_lossy());
     put("LARP_FSR_PATH", &f.bin.join("fsr").to_string_lossy());

@@ -313,6 +313,7 @@ impl Segment {
             let host = fresh_list()?;
             let mut state = spare_state();
             let Batch { start, ops, mut side } = *batch;
+            let ops = sort_piece(ops, &side, &start);
             lap(0, &mut at, &mut spent);
             let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 state.prime(&start, &host);
@@ -653,6 +654,54 @@ pub(super) fn barrier_groups(this: This, count: u32, groups: *const u8) -> bool 
     true
 }
 
+/// [`barrier_groups`] of a call copied already (the drain diet's, which
+/// held it back): kept in its place among the calls kept, or given back.
+pub(super) fn barrier_groups_owned(
+    this: This,
+    owned: crate::barriers::OwnedGroups,
+) -> Result<(), crate::barriers::OwnedGroups> {
+    let Some(c) = capture(this) else { return Err(owned) };
+    let b = c.batch();
+    b.ops.push(Op::Barriers(b.side.barriers.len() as u32));
+    b.side.barriers.push(owned);
+    Ok(())
+}
+
+/// For the tests of `super::dd_tests`: the calls of list `this` are kept
+/// from here (false: deferred recording is off in this process).
+#[cfg(test)]
+pub(super) fn keep_for_test(this: This) -> bool {
+    if !on() {
+        return false;
+    }
+    list_of(this).defer.capture =
+        Some(Box::new(Capture { prime: Prime::default(), open: None, draws: 0, segments: Vec::new(), kept: 0, indirect: 0 }));
+    true
+}
+
+/// For the tests of `super::dd_tests`: the keeping of list `this` ends
+/// with nothing recorded; the calls kept that record, in order: a barrier
+/// call (`Ok`) or the name of anything else. No piece went to the pool.
+#[cfg(test)]
+pub(super) fn kept_for_test(this: This) -> Vec<Result<crate::barriers::OwnedGroups, &'static str>> {
+    let Some(mut capture) = list_of(this).defer.capture.take() else { return Vec::new() };
+    assert!(capture.segments.is_empty(), "a piece went to the pool");
+    let Some(batch) = capture.open.take() else { return Vec::new() };
+    batch
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::Barriers(i) => Some(Ok(batch.side.barriers[i as usize].clone())),
+            Op::Draw(..) | Op::DrawIndexed(..) | Op::Mesh(_) => Some(Err("draw")),
+            Op::Dispatch(..) => Some(Err("dispatch")),
+            Op::Indirect { .. } => Some(Err("indirect")),
+            Op::SyncWait => Some(Err("sync")),
+            Op::Call(_) => Some(Err("call")),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn sync_wait(this: This) -> bool {
     let Some(c) = capture(this) else { return false };
     c.push(Op::SyncWait);
@@ -721,6 +770,470 @@ fn apply(op: Op, side: &mut Side, list: &crate::host::HostList, s: &mut crate::d
             }
         }
     }
+}
+
+// Depth-only draws ordered by pipeline (`LARP_DEPTH_SORT`).
+//
+// The title draws in its own order and often goes back to a pipeline it has
+// just left. Draws that write depth alone, with one compare that keeps the
+// nearest (or the farthest), leave the same depth in any order. Within one
+// piece, a run of such draws is recorded pipeline by pipeline: each draw
+// with exactly what the title had set for it, and after the run the state
+// is the title's again.
+
+/// `LARP_DEPTH_SORT`, read once: unset (or anything else) nothing is looked
+/// at; `count` the runs and the pipeline changes are counted, nothing is
+/// moved; `1` the runs are reordered (and counted).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortMode {
+    Off,
+    Count,
+    Reorder,
+}
+
+fn sort_mode_of(value: Option<&str>) -> SortMode {
+    match value.map(str::trim) {
+        Some("1") => SortMode::Reorder,
+        Some("count") => SortMode::Count,
+        _ => SortMode::Off,
+    }
+}
+
+fn sort_mode() -> SortMode {
+    static MODE: OnceLock<SortMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = sort_mode_of(std::env::var("LARP_DEPTH_SORT").ok().as_deref());
+        match mode {
+            SortMode::Off => {}
+            SortMode::Count => tracing::info!(
+                "depth-only draws of a piece of deferred recording: pipeline changes counted in the title's order and \
+                 ordered by pipeline, recorded as before (LARP_DEPTH_SORT=count)"
+            ),
+            SortMode::Reorder => tracing::info!(
+                "depth-only draws of a piece of deferred recording are recorded pipeline by pipeline (LARP_DEPTH_SORT=1)"
+            ),
+        }
+        mode
+    })
+}
+
+/// A part of the title's state one kept call sets whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Key {
+    Pipeline,
+    QuadMask,
+    Topology,
+    Viewports,
+    Scissors,
+    Blend,
+    Stencil,
+    DepthBounds,
+    Heaps,
+    Index,
+    /// Root parameter (compute, slot).
+    Root(bool, u32),
+    /// The vertex buffers from this slot on.
+    Vertex(u32),
+}
+
+/// What the calls at a [`Key`] must share to stand for one another: a root
+/// parameter's kind (and a constants call's words), a vertex call's count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Plain,
+    Table,
+    View,
+    Constants(u32, u32),
+    Vertex(u32),
+    /// Calls of several shapes came: none stands for another.
+    Mixed,
+}
+
+/// A key's value in a snapshot: the kept call that set it last (its index),
+/// or one of these two.
+/// Nothing in the piece that can be recorded again set it: it is as the
+/// title had it before, or as a call left it that depends on what was there.
+const UNSET: u32 = u32::MAX;
+/// The quad mask as a pipeline set leaves it.
+const RESET: u32 = u32::MAX - 1;
+
+/// What [`sort_plan`] counted in one piece.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct SortCounts {
+    /// Runs of two qualifying draws or more, and their draws.
+    runs: u64,
+    draws: u64,
+    /// Host pipelines set for those draws in the title's order, and ordered
+    /// by pipeline.
+    title_sets: u64,
+    sorted_sets: u64,
+    /// Runs ended early at a call whose key has no call to record again.
+    cuts: u64,
+    /// Runs recorded in another order.
+    moved: u64,
+}
+
+/// A run of qualifying draws being gathered.
+struct Run {
+    /// The first kept call that may be part of it.
+    start: usize,
+    /// The state where it starts, by key.
+    entry: Vec<u32>,
+    /// Its draws: the call, its host pipeline.
+    draws: Vec<(u32, u64)>,
+    /// The state at each draw, `keys` values a draw.
+    snaps: Vec<u32>,
+    /// The depth compare its draws share.
+    func: u8,
+}
+
+/// Looks for runs of depth-only draws in a piece's kept calls and counts the
+/// host pipelines set for them in the title's order and ordered by pipeline.
+/// With `reorder`, gives the calls with those runs recorded pipeline by
+/// pipeline (none if no run gains by it).
+///
+/// `pipeline` and `mask` are what the title had set where the piece begins.
+/// `info` says of a title pipeline and quad mask whether a draw with them
+/// qualifies, with the host pipeline's identity and its depth compare
+/// (`crate::pipeline::host::HostPipeline::depth_sort`).
+///
+/// A run is made of draws, indexed draws, mesh dispatches and indirect
+/// executions of those, each qualifying with the same compare, and the
+/// state calls between them. It ends at anything else: a compute dispatch,
+/// barriers, a pipeline sync, another kept call (copies, clears, value
+/// writes), new targets, a viewport or scissor that differs, a draw that
+/// does not qualify. It also ends before a state call whose key no call of
+/// the piece can set again as it was ([`UNSET`]).
+///
+/// In the new order each draw is preceded by the calls that set what
+/// differs between the draw recorded before it and itself, so it runs with
+/// the state it had; after the last, the calls that set what the title's
+/// last draw of the run had.
+fn sort_plan(
+    ops: &[Op],
+    side: &Side,
+    (mut pipeline, mut mask): (usize, Option<u64>),
+    reorder: bool,
+    info: &mut dyn FnMut(usize, Option<u64>) -> Option<(u64, u8)>,
+) -> (Option<Vec<Op>>, SortCounts) {
+    let mut counts = SortCounts::default();
+    let mut keys: Vec<(Key, Shape)> = vec![(Key::Pipeline, Shape::Plain), (Key::QuadMask, Shape::Plain)];
+    let mut now: Vec<u32> = vec![UNSET; 2];
+    // The vertex slots by the start of the call that set them (+1), and
+    // whether calls overlapped: then none stands for another.
+    let mut vertex_owner = [0u8; 32];
+    let mut vertex_mixed = false;
+    let (mut viewports, mut scissors): (Option<(u32, u32)>, Option<(u32, u32)>) = (None, None);
+    let mut out: Option<Vec<Op>> = None;
+    let mut copied = 0;
+    let mut run = Run { start: 0, entry: now.clone(), draws: Vec::new(), snaps: Vec::new(), func: 0 };
+    let range = |at: u32, n: u32| at as usize..(at + n) as usize;
+
+    for (i, &op) in ops.iter().enumerate() {
+        // The key of a state call, with its shape; none for a call that ends a run.
+        let mut keyed = match op {
+            Op::Pipeline(_) => Some((Key::Pipeline, Shape::Plain)),
+            Op::QuadMask(_) => Some((Key::QuadMask, Shape::Plain)),
+            Op::Topology(_) => Some((Key::Topology, Shape::Plain)),
+            Op::Viewports(..) => Some((Key::Viewports, Shape::Plain)),
+            Op::Scissors(..) => Some((Key::Scissors, Shape::Plain)),
+            Op::Blend(_) => Some((Key::Blend, Shape::Plain)),
+            Op::Stencil(_) => Some((Key::Stencil, Shape::Plain)),
+            Op::DepthBounds(..) => Some((Key::DepthBounds, Shape::Plain)),
+            Op::Heaps(_) => Some((Key::Heaps, Shape::Plain)),
+            Op::Index(_) => Some((Key::Index, Shape::Plain)),
+            Op::Table { compute, slot, .. } => Some((Key::Root(compute, slot), Shape::Table)),
+            Op::View { compute, slot, .. } => Some((Key::Root(compute, slot), Shape::View)),
+            Op::Constants { compute, slot, offset, count, .. } => {
+                Some((Key::Root(compute, slot), Shape::Constants(offset, count)))
+            }
+            Op::Vertex { start, count, .. } => Some((Key::Vertex(start), Shape::Vertex(count))),
+            _ => None,
+        };
+        // Whether the call can be recorded again later with the same effect, and whether a run
+        // may go on over it.
+        let mut again = true;
+        let mut same = true;
+        match op {
+            // A table bound with no fill noted keeps or asks anew by what the slot had.
+            Op::Table { noted: None, .. } => again = false,
+            Op::Vertex { start, count, .. } => {
+                for slot in vertex_owner.iter_mut().skip(start as usize).take(count as usize) {
+                    vertex_mixed |= *slot != 0 && u32::from(*slot) != start + 1;
+                    *slot = (start + 1).min(255) as u8;
+                }
+                vertex_mixed |= start >= 255;
+                again = !vertex_mixed;
+            }
+            Op::Viewports(at, n) => {
+                same = viewports.is_some_and(|(a, m)| side.viewports[range(a, m)] == side.viewports[range(at, n)]);
+                viewports = Some((at, n));
+            }
+            Op::Scissors(at, n) => {
+                same = scissors.is_some_and(|(a, m)| side.rects[range(a, m)] == side.rects[range(at, n)]);
+                scissors = Some((at, n));
+            }
+            _ => {}
+        }
+        let k = keyed.map(|(key, shape)| {
+            let k = keys.iter().position(|&(have, _)| have == key).unwrap_or_else(|| {
+                keys.push((key, shape));
+                now.push(UNSET);
+                keys.len() - 1
+            });
+            if keys[k].1 != shape {
+                keys[k].1 = Shape::Mixed;
+            }
+            again &= keys[k].1 != Shape::Mixed;
+            k
+        });
+        if !(again && same) {
+            keyed = None;
+        }
+
+        let draw = match op {
+            Op::Draw(..) | Op::DrawIndexed(..) | Op::Mesh(..) => true,
+            Op::Indirect { kind, .. } => matches!(kind, 0 | 1 | 10),
+            _ => false,
+        };
+        let qualified = if draw { info(pipeline, mask) } else { None };
+
+        // Where the run gathered so far ends, if here: before this call's draw group (the state
+        // calls since the last draw stay where they are, in front of the next run), or for good.
+        let cut = match (keyed, k, qualified) {
+            (Some(_), Some(k), _) => !run.draws.is_empty() && now[k] == UNSET,
+            (None, _, Some((_, func))) => !run.draws.is_empty() && func != run.func,
+            _ => false,
+        };
+        let ends = keyed.is_none() && qualified.is_none();
+        if cut || ends {
+            counts.cuts += u64::from(cut && run.draws.len() >= 2);
+            let last = sort_close(ops, &run, reorder, &mut out, &mut copied, &mut counts);
+            // What the next run starts from: after a cut, the state at the last draw.
+            run.entry = match last {
+                Some(at) if cut => run.snaps[at * run_width(&run)..].to_vec(),
+                _ => Vec::new(),
+            };
+            run.start = if cut { run.draws.last().map_or(run.start, |d| d.0 as usize + 1) } else { i + 1 };
+            run.draws.clear();
+            run.snaps.clear();
+        }
+
+        // The call's effect on the state followed.
+        match (keyed, k) {
+            (Some((key, _)), Some(k)) => {
+                now[k] = i as u32;
+                match (key, op) {
+                    (Key::Pipeline, Op::Pipeline(p)) => {
+                        now[1] = RESET;
+                        (pipeline, mask) = (p, None);
+                    }
+                    (Key::QuadMask, Op::QuadMask(m)) => mask = Some(m),
+                    _ => {}
+                }
+            }
+            // A state call that ends a run: a viewport or scissor that differs can be recorded
+            // again, the others leave their key with no call for it.
+            (None, Some(k)) => {
+                now[k] = if again { i as u32 } else { UNSET };
+                if vertex_mixed && matches!(op, Op::Vertex { .. }) {
+                    for (at, (key, _)) in keys.iter().enumerate() {
+                        if matches!(key, Key::Vertex(_)) {
+                            now[at] = UNSET;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Op::VertexClear { .. } = op {
+            vertex_mixed = true;
+            for (at, (key, _)) in keys.iter().enumerate() {
+                if matches!(key, Key::Vertex(_)) {
+                    now[at] = UNSET;
+                }
+            }
+        }
+        if ends {
+            run.entry.clone_from(&now);
+        }
+        if let Some((host, func)) = qualified {
+            if run.draws.is_empty() {
+                run.func = func;
+                // (keys met since the run began: as the title had them)
+                run.entry.resize(keys.len(), UNSET);
+            }
+            run.draws.push((i as u32, host));
+            run.snaps.extend_from_slice(&now);
+        }
+    }
+    sort_close(ops, &run, reorder, &mut out, &mut copied, &mut counts);
+    if let Some(out) = &mut out {
+        out.extend_from_slice(&ops[copied..]);
+    }
+    (out, counts)
+}
+
+/// The keys in each of a run's snapshots.
+fn run_width(run: &Run) -> usize {
+    run.snaps.len() / run.draws.len().max(1)
+}
+
+/// Ends `run`: counts it and, with `reorder`, writes its calls to `out` in
+/// the new order if that sets fewer pipelines (with the calls before it not
+/// yet copied). The place of its last draw among its draws, if it has one.
+fn sort_close(
+    ops: &[Op],
+    run: &Run,
+    reorder: bool,
+    out: &mut Option<Vec<Op>>,
+    copied: &mut usize,
+    counts: &mut SortCounts,
+) -> Option<usize> {
+    let n = run.draws.len();
+    let last = n.checked_sub(1)?;
+    if n < 2 {
+        return Some(last);
+    }
+    let width = run_width(run);
+    // The host pipelines in the order they first come, and each draw's place among them.
+    let mut hosts: Vec<u64> = Vec::new();
+    let rank: Vec<usize> = run
+        .draws
+        .iter()
+        .map(|&(_, host)| {
+            hosts.iter().position(|&h| h == host).unwrap_or_else(|| {
+                hosts.push(host);
+                hosts.len() - 1
+            })
+        })
+        .collect();
+    let title_sets = 1 + run.draws.windows(2).filter(|w| w[0].1 != w[1].1).count() as u64;
+    let sorted_sets = hosts.len() as u64;
+    counts.runs += 1;
+    counts.draws += n as u64;
+    counts.title_sets += title_sets;
+    counts.sorted_sets += sorted_sets;
+    if !reorder || sorted_sets >= title_sets {
+        return Some(last);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&d| rank[d]);
+    let end = run.draws[last].0 as usize + 1;
+    let to = out.get_or_insert_with(|| Vec::with_capacity(ops.len() + ops.len() / 2));
+    let mark = to.len();
+    to.extend_from_slice(&ops[*copied..run.start]);
+    let snap = |d: usize| &run.snaps[d * width..(d + 1) * width];
+    let mut entry = run.entry.clone();
+    entry.resize(width, UNSET);
+    let mut before: &[u32] = &entry;
+    let mut whole = true;
+    for &d in &order {
+        whole &= sort_step(ops, before, snap(d), to);
+        to.push(ops[run.draws[d].0 as usize]);
+        before = snap(d);
+    }
+    whole &= sort_step(ops, before, snap(last), to);
+    if !whole {
+        // (not met: a key with no call to record again differs within a run)
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("depth sort: a run's state could not be set again; it is recorded in the title's order (said once)"));
+        to.truncate(mark);
+        to.extend_from_slice(&ops[*copied..end]);
+    } else {
+        counts.moved += 1;
+    }
+    *copied = end;
+    Some(last)
+}
+
+/// Writes to `to` the calls that take the state from `before` to `after`
+/// (snapshots by key). False if a key that differs has no call for it.
+fn sort_step(ops: &[Op], before: &[u32], after: &[u32], to: &mut Vec<Op>) -> bool {
+    let mut whole = true;
+    let mut call = |at: u32, to: &mut Vec<Op>| match ops.get(at as usize) {
+        Some(&op) => to.push(op),
+        None => whole = false,
+    };
+    // The pipeline first: its set puts the quad mask back.
+    let mut mask = before[1];
+    if after[0] != before[0] || (after[1] == RESET && mask != RESET) {
+        call(after[0], to);
+        mask = RESET;
+    }
+    if after[1] != mask {
+        call(after[1], to);
+    }
+    for k in 2..after.len() {
+        if after[k] != before[k] {
+            call(after[k], to);
+        }
+    }
+    whole
+}
+
+/// [`sort_plan`]'s `info` in the game: the host pipeline of title pipeline
+/// `pipeline` if it is made, its draws are not left out, it is one whose
+/// draws may be recorded in another order, and `mask` leaves it whole.
+fn sort_info(pipeline: usize, mask: Option<u64>) -> Option<(u64, u8)> {
+    let this = pipeline as This;
+    if this.is_null()
+        || crate::perfprobe::active()
+        || crate::pipeline::is_skipped(this)
+        || crate::pipeline::is_builder(this)
+    {
+        return None;
+    }
+    let p = crate::pipeline::host_pipeline(this)?;
+    if p.depth_sort == 0 || mask.is_some_and(|m| !crate::draw::State::quad_whole(m, p)) {
+        return None;
+    }
+    Some((windows::core::Interface::as_raw(&p.pso) as u64, p.depth_sort))
+}
+
+/// Since the report's last line: pieces looked at, then [`SortCounts`]'s six.
+static SORT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The frame the counts in [`SORT`] began at.
+static SORT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// A piece's calls before they are recorded: counted, and with
+/// `LARP_DEPTH_SORT=1` given back in the new order.
+fn sort_piece(ops: Vec<Op>, side: &Side, start: &Prime) -> Vec<Op> {
+    let mode = sort_mode();
+    if mode == SortMode::Off {
+        return ops;
+    }
+    let _ = SORT_FRAME.compare_exchange(0, crate::frame::current(), Relaxed, Relaxed);
+    let (new, c) = sort_plan(&ops, side, start.pipeline_and_quad_mask(), mode == SortMode::Reorder, &mut sort_info);
+    for (i, n) in [1, c.runs, c.draws, c.title_sets, c.sorted_sets, c.cuts, c.moved].into_iter().enumerate() {
+        SORT[i].fetch_add(n, Relaxed);
+    }
+    new.unwrap_or(ops)
+}
+
+/// [`report`]'s line of the depth sort, per frame.
+fn sort_report() {
+    let mode = sort_mode();
+    if mode == SortMode::Off {
+        return;
+    }
+    let frame = crate::frame::current();
+    let frames = frame.saturating_sub(SORT_FRAME.swap(frame, Relaxed)).max(1) as f64;
+    let [pieces, runs, draws, title, sorted, cuts, moved] = std::array::from_fn(|i| SORT[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "depth sort (LARP_DEPTH_SORT={}), per frame: {:.1} pieces looked at, {:.1} runs of depth-only draws with {:.0} \
+         draws; host pipelines set for them {:.0} in the title's order, {:.0} ordered by pipeline, {:.0} saved; {:.1} \
+         runs ended early at state from before the piece; {:.1} runs recorded in the new order",
+        if mode == SortMode::Reorder { "1" } else { "count" },
+        pieces,
+        runs,
+        draws,
+        title,
+        sorted,
+        title - sorted,
+        cuts,
+        moved
+    );
 }
 
 /// Why a list's keeping ended, for the counts.
@@ -802,6 +1315,11 @@ pub(super) fn drain(this: This, why: Why) {
         ONCE.call_once(|| tracing::warn!("deferred recording: no host list after the pieces; they are dropped (said once)"));
         return;
     };
+    // (`LARP_HEAP_PASS_HELPER`: the open host list moves below; a heap pass
+    // handed over for it has ended first. Off, one load.)
+    if let Some(open) = list.host.as_ref() {
+        crate::heappasshelp::wait_list(std::ptr::from_ref(open) as usize);
+    }
     if let Some(before) = list.host.replace(tail.host) {
         before.close();
         let waits = std::mem::take(&mut list.gate);
@@ -1017,4 +1535,455 @@ fn report() {
         long as f64 / secs,
         top.join(" | ")
     );
+    sort_report();
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// The title's state as `crate::draw::State` and `Prime` keep it, in
+    /// plain values: what a draw runs with.
+    #[derive(Clone, PartialEq, Debug, Default)]
+    struct Model {
+        pipeline: usize,
+        mask: Option<u64>,
+        topology: Option<u32>,
+        viewports: Vec<String>,
+        scissors: Vec<String>,
+        blend: Option<String>,
+        stencil: Option<u32>,
+        bounds: Option<(u32, u32)>,
+        heaps: [usize; 2],
+        index: String,
+        /// Root arguments (compute, slot): a table, constants, a view.
+        roots: BTreeMap<(bool, u32), String>,
+        constants: BTreeMap<(bool, u32), Vec<u32>>,
+        /// What describes the table at (compute, slot): its handle, and a
+        /// fill's layout (1 and up) or 0 for "asked by the handle".
+        tables: BTreeMap<(bool, u32), (u64, u64)>,
+        vertex: BTreeMap<u32, String>,
+        targets: String,
+    }
+
+    impl Model {
+        fn apply(&mut self, op: Op, side: &Side) {
+            let slice = |at: u32, n: u32| at as usize..(at + n) as usize;
+            match op {
+                Op::Topology(t) => self.topology = Some(t),
+                Op::Viewports(at, n) => self.viewports = side.viewports[slice(at, n)].iter().map(|v| format!("{v:?}")).collect(),
+                Op::Scissors(at, n) => self.scissors = side.rects[slice(at, n)].iter().map(|v| format!("{v:?}")).collect(),
+                Op::Blend(f) => self.blend = Some(format!("{f:?}")),
+                Op::Stencil(r) => self.stencil = Some(r),
+                Op::DepthBounds(a, b) => self.bounds = Some((a.to_bits(), b.to_bits())),
+                Op::QuadMask(m) => self.mask = Some(m),
+                Op::Heaps(h) => self.heaps = h,
+                Op::Pipeline(p) => (self.pipeline, self.mask) = (p, None),
+                Op::Table { compute, slot, handle, noted } => {
+                    let at = self.tables.entry((compute, slot)).or_insert((0, u64::MAX));
+                    if let Some(layout) = noted {
+                        *at = (handle, layout);
+                    } else if at.0 != handle || at.1 == u64::MAX {
+                        *at = (handle, 0);
+                    }
+                    self.constants.remove(&(compute, slot));
+                    self.roots.insert((compute, slot), format!("table {handle}"));
+                }
+                Op::Constants { compute, slot, offset, at, count } => {
+                    let c = self.constants.entry((compute, slot)).or_default();
+                    let end = (offset + count) as usize;
+                    if c.len() < end {
+                        c.resize(end, 0);
+                    }
+                    c[offset as usize..end].copy_from_slice(&side.words[slice(at, count)]);
+                    self.roots.insert((compute, slot), "constants".to_owned());
+                }
+                Op::View { compute, slot, address, size } => {
+                    self.constants.remove(&(compute, slot));
+                    self.roots.insert((compute, slot), format!("view {address} {size}"));
+                }
+                Op::Index(v) => self.index = format!("{v:?}"),
+                Op::Vertex { start, at, count } => {
+                    for (i, v) in side.vertex[slice(at, count)].iter().enumerate() {
+                        if start as usize + i < 32 {
+                            self.vertex.insert(start + i as u32, format!("{v:?}"));
+                        }
+                    }
+                }
+                Op::VertexClear { start, count } => {
+                    for s in start..(start + count).min(32) {
+                        self.vertex.insert(s, format!("{:?}", VertexView::default()));
+                    }
+                }
+                Op::Targets { at, count, depth, .. } => self.targets = format!("{:?} {depth}", &side.handles[slice(at, count)]),
+                _ => {}
+            }
+        }
+    }
+
+    /// A name for a call that is not a state call (draws by their numbers).
+    fn name(op: Op) -> Option<String> {
+        Some(match op {
+            Op::Draw(a, ..) => format!("draw {a}"),
+            Op::DrawIndexed(a, ..) => format!("indexed {a}"),
+            Op::Mesh(a) => format!("mesh {a}"),
+            Op::Indirect { kind, address, .. } => format!("indirect {kind} {address}"),
+            Op::Dispatch(a, ..) => format!("dispatch {a}"),
+            Op::Barriers(a) => format!("barriers {a}"),
+            Op::SyncWait => "sync".to_owned(),
+            Op::Call(a) => format!("call {a}"),
+            Op::Targets { at, .. } => format!("targets {at}"),
+            _ => return None,
+        })
+    }
+
+    /// The test pipelines: 1 to 4 write depth alone with one compare, 5 with
+    /// another, the others do not qualify; nor does any with a quad mask
+    /// that is not all ones.
+    fn info(pipeline: usize, mask: Option<u64>) -> Option<(u64, u8)> {
+        if mask.is_some_and(|m| m != u64::MAX) {
+            return None;
+        }
+        match pipeline {
+            1..=4 => Some((100 + pipeline as u64, 2)),
+            5 => Some((105, 5)),
+            _ => None,
+        }
+    }
+
+    fn qualifies(op: Op, m: &Model) -> bool {
+        let draw = match op {
+            Op::Draw(..) | Op::DrawIndexed(..) | Op::Mesh(..) => true,
+            Op::Indirect { kind, .. } => kind != 2,
+            _ => false,
+        };
+        draw && info(m.pipeline, m.mask).is_some()
+    }
+
+    /// What recording `ops` does, as far as order may matter: each
+    /// qualifying draw with the state it ran with (by name), every other
+    /// named call in order with its state and the qualifying draws before
+    /// it, the state at the end, and the host pipelines set for qualifying
+    /// draws.
+    #[derive(PartialEq, Debug)]
+    struct Trace {
+        draws: BTreeMap<String, Model>,
+        others: Vec<(String, Model, Vec<String>)>,
+        end: Model,
+    }
+
+    fn trace(ops: &[Op], side: &Side, start: &Model) -> (Trace, Vec<String>, u64) {
+        let mut m = start.clone();
+        let mut t = Trace { draws: BTreeMap::new(), others: Vec::new(), end: Model::default() };
+        let mut order = Vec::new();
+        let (mut sets, mut host) = (0, None);
+        for &op in ops {
+            m.apply(op, side);
+            let Some(name) = name(op) else { continue };
+            if qualifies(op, &m) {
+                assert!(t.draws.insert(name.clone(), m.clone()).is_none(), "{name} twice");
+                order.push(name);
+                let h = info(m.pipeline, m.mask).map(|i| i.0);
+                sets += u64::from(host != h);
+                host = h;
+            } else {
+                let mut before: Vec<String> = t.draws.keys().cloned().collect();
+                before.sort();
+                t.others.push((name, m.clone(), before));
+                host = None;
+            }
+        }
+        t.end = m;
+        (t, order, sets)
+    }
+
+    fn start_of(pipeline: usize) -> Model {
+        Model { pipeline, ..Model::default() }
+    }
+
+    fn plan(ops: &[Op], side: &Side, pipeline: usize, reorder: bool) -> (Option<Vec<Op>>, SortCounts) {
+        sort_plan(ops, side, (pipeline, None), reorder, &mut info)
+    }
+
+    /// `ops` reordered: checked to do what `ops` does, and its draw order.
+    fn checked(ops: &[Op], side: &Side, pipeline: usize) -> (Vec<String>, SortCounts) {
+        let (new, counts) = plan(ops, side, pipeline, true);
+        let (was, order, sets) = trace(ops, side, &start_of(pipeline));
+        let Some(new) = new else {
+            assert_eq!(counts.moved, 0);
+            return (order, counts);
+        };
+        let (is, new_order, new_sets) = trace(&new, side, &start_of(pipeline));
+        assert_eq!(was, is);
+        assert!(counts.moved > 0);
+        // (a run's new last draw may differ from the next run's first where the old one did not)
+        assert!(new_sets <= sets, "{new_sets} sets against {sets}");
+        (new_order, counts)
+    }
+
+    fn table(slot: u32, handle: u64) -> Op {
+        Op::Table { compute: false, slot, handle, noted: Some(handle) }
+    }
+
+    fn names(n: &[u32]) -> Vec<String> {
+        n.iter().map(|a| format!("draw {a}")).collect()
+    }
+
+    /// Pipelines 1 and 2 in turn, `between` in the middle.
+    fn in_turn(between: &[Op]) -> Vec<Op> {
+        let mut ops = vec![
+            Op::Pipeline(1),
+            table(0, 10),
+            Op::Draw(1, 1, 0, 0),
+            Op::Pipeline(2),
+            table(0, 20),
+            Op::Draw(2, 1, 0, 0),
+        ];
+        ops.extend_from_slice(between);
+        ops.extend_from_slice(&[
+            Op::Pipeline(1),
+            table(0, 30),
+            Op::Draw(3, 1, 0, 0),
+            Op::Pipeline(2),
+            table(0, 40),
+            Op::Draw(4, 1, 0, 0),
+        ]);
+        ops
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_it_says_count_or_one() {
+        assert_eq!(sort_mode_of(None), SortMode::Off);
+        assert_eq!(sort_mode_of(Some("")), SortMode::Off);
+        assert_eq!(sort_mode_of(Some("0")), SortMode::Off);
+        assert_eq!(sort_mode_of(Some("true")), SortMode::Off);
+        assert_eq!(sort_mode_of(Some("count")), SortMode::Count);
+        assert_eq!(sort_mode_of(Some("1")), SortMode::Reorder);
+    }
+
+    #[test]
+    fn with_the_switch_unset_a_piece_s_calls_are_the_title_s_untouched() {
+        if std::env::var("LARP_DEPTH_SORT").is_ok() {
+            return;
+        }
+        let ops = in_turn(&[]);
+        let (at, was): (*const Op, Vec<String>) = (ops.as_ptr(), ops.iter().filter_map(|&op| name(op)).collect());
+        let out = sort_piece(ops, &Side::default(), &Prime::default());
+        // The same calls in the same memory, nothing counted.
+        assert_eq!(out.as_ptr(), at);
+        assert_eq!(out.iter().filter_map(|&op| name(op)).collect::<Vec<_>>(), was);
+        assert_eq!(out.len(), 12);
+        assert!(SORT.iter().all(|n| n.load(Relaxed) == 0));
+    }
+
+    #[test]
+    fn depth_only_draws_are_recorded_pipeline_by_pipeline_each_with_its_state() {
+        let side = Side::default();
+        let ops = in_turn(&[]);
+        let (order, counts) = checked(&ops, &side, 0);
+        assert_eq!(order, names(&[1, 3, 2, 4]));
+        assert_eq!(counts, SortCounts { runs: 1, draws: 4, title_sets: 4, sorted_sets: 2, cuts: 0, moved: 1 });
+    }
+
+    #[test]
+    fn count_mode_counts_the_same_and_moves_nothing() {
+        let side = Side::default();
+        let ops = in_turn(&[]);
+        let (new, counts) = plan(&ops, &side, 0, false);
+        assert!(new.is_none());
+        assert_eq!(counts, SortCounts { runs: 1, draws: 4, title_sets: 4, sorted_sets: 2, cuts: 0, moved: 0 });
+    }
+
+    #[test]
+    fn a_run_already_in_pipeline_order_is_left_as_it_is() {
+        let side = Side::default();
+        let ops = [Op::Pipeline(1), Op::Draw(1, 1, 0, 0), Op::Draw(2, 1, 0, 0), Op::Pipeline(2), Op::Draw(3, 1, 0, 0)];
+        let (new, counts) = plan(&ops, &side, 0, true);
+        assert!(new.is_none());
+        assert_eq!((counts.title_sets, counts.sorted_sets, counts.moved), (2, 2, 0));
+    }
+
+    #[test]
+    fn nothing_is_moved_across_a_call_that_is_not_a_depth_only_draw() {
+        let mut side = Side::default();
+        side.viewports.push(D3D12_VIEWPORT { Width: 1.0, ..Default::default() });
+        side.viewports.push(D3D12_VIEWPORT { Width: 2.0, ..Default::default() });
+        side.rects.push(RECT { right: 1, ..Default::default() });
+        side.rects.push(RECT { right: 2, ..Default::default() });
+        let indirect = |kind| Op::Indirect { signature: 0, kind, stride: 16, max: 1, address: 64, counter: None };
+        let cases: Vec<(&str, Vec<Op>)> = vec![
+            ("barriers", vec![Op::Barriers(0)]),
+            ("a pipeline sync", vec![Op::SyncWait]),
+            ("a copy, clear or value write", vec![Op::Call(0)]),
+            ("a compute dispatch", vec![Op::Dispatch(1, 1, 1, false)]),
+            ("an indirect dispatch", vec![indirect(2)]),
+            ("new targets", vec![Op::Targets { at: 0, count: 0, depth: 1, views: 0, views_count: 0, depth_view: None }]),
+            ("another viewport", vec![Op::Viewports(1, 1)]),
+            ("another scissor", vec![Op::Scissors(1, 1)]),
+            ("a draw that writes colour", vec![Op::Pipeline(6), Op::Draw(9, 1, 0, 0)]),
+            ("a draw with a quad mask that leaves pixels out", vec![Op::QuadMask(1), Op::Draw(9, 1, 0, 0)]),
+        ];
+        for (what, between) in cases {
+            let mut ops = vec![Op::Viewports(0, 1), Op::Scissors(0, 1)];
+            ops.extend(in_turn(&between));
+            let (order, counts) = checked(&ops, &side, 0);
+            assert_eq!(order.iter().filter(|n| n.as_str() != "draw 9").cloned().collect::<Vec<_>>(), names(&[1, 2, 3, 4]), "{what}");
+            assert_eq!(counts.moved, 0, "{what}");
+        }
+        // The same viewport and scissor set again, a mesh dispatch and an indirect draw do not end a run.
+        for between in [vec![Op::Viewports(0, 1), Op::Scissors(0, 1)], vec![Op::Mesh(7)], vec![indirect(1)]] {
+            let mut ops = vec![Op::Viewports(0, 1), Op::Scissors(0, 1)];
+            ops.extend(in_turn(&between));
+            let (_, counts) = checked(&ops, &side, 0);
+            assert_eq!((counts.runs, counts.moved), (1, 1));
+        }
+    }
+
+    #[test]
+    fn draws_with_another_depth_compare_are_a_run_of_their_own() {
+        let side = Side::default();
+        let ops = in_turn(&[Op::Pipeline(5), Op::Draw(9, 1, 0, 0), Op::Draw(8, 1, 0, 0)]);
+        let (order, counts) = checked(&ops, &side, 0);
+        assert_eq!(order, names(&[1, 2, 9, 8, 3, 4]));
+        assert_eq!(counts.moved, 0);
+    }
+
+    #[test]
+    fn state_from_before_the_piece_is_never_needed_again() {
+        // Draw 1 runs with the table the title bound before the piece; no call of the piece
+        // can bind it again, so the run begins after the draw that replaced it.
+        let side = Side::default();
+        let ops = [
+            Op::Draw(1, 1, 0, 0),
+            Op::Pipeline(2),
+            table(0, 20),
+            Op::Draw(2, 1, 0, 0),
+            Op::Pipeline(1),
+            table(0, 30),
+            Op::Draw(3, 1, 0, 0),
+            Op::Pipeline(2),
+            table(0, 40),
+            Op::Draw(4, 1, 0, 0),
+            Op::Pipeline(1),
+            Op::Draw(5, 1, 0, 0),
+        ];
+        let (order, counts) = checked(&ops, &side, 1);
+        assert_eq!(order, names(&[1, 2, 4, 3, 5]));
+        assert_eq!((counts.runs, counts.moved), (1, 1));
+    }
+
+    #[test]
+    fn a_table_bound_with_no_fill_noted_stays_where_the_title_bound_it() {
+        let side = Side::default();
+        let unnoted = Op::Table { compute: false, slot: 0, handle: 10, noted: None };
+        let ops = in_turn(&[unnoted]);
+        let (order, counts) = checked(&ops, &side, 0);
+        assert_eq!(order, names(&[1, 2, 3, 4]));
+        assert_eq!(counts.moved, 0);
+    }
+
+    #[test]
+    fn a_quad_mask_follows_its_pipeline_set() {
+        let side = Side::default();
+        let ops = [
+            Op::Pipeline(1),
+            Op::QuadMask(u64::MAX),
+            Op::Draw(1, 1, 0, 0),
+            Op::Pipeline(2),
+            Op::Draw(2, 1, 0, 0),
+            Op::Pipeline(1),
+            Op::Draw(3, 1, 0, 0),
+            Op::QuadMask(u64::MAX),
+            Op::Draw(4, 1, 0, 0),
+            Op::Pipeline(2),
+            Op::QuadMask(u64::MAX),
+            Op::Draw(5, 1, 0, 0),
+        ];
+        let (order, counts) = checked(&ops, &side, 0);
+        assert_eq!(order, names(&[1, 3, 4, 2, 5]));
+        assert_eq!(counts.moved, 1);
+    }
+
+    /// Made-up streams of every kept call: what the reordered stream does is what the title's does.
+    #[test]
+    fn made_up_streams_do_the_same_in_the_new_order() {
+        let mut side = Side::default();
+        for i in 0..3 {
+            side.viewports.push(D3D12_VIEWPORT { Width: (1 + i / 2) as f32, ..Default::default() });
+            side.rects.push(RECT { right: 1 + i / 2, ..Default::default() });
+        }
+        side.words.extend(0..64);
+        for i in 0..8u32 {
+            // SAFETY: a vertex view is sixteen bytes of plain numbers.
+            side.vertex.push(unsafe { std::mem::transmute::<[u64; 2], VertexView>([u64::from(i) * 256 + 256, 16]) });
+        }
+        side.handles.extend(0..4);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let (mut moved, mut cuts, mut saved) = (0, 0, 0);
+        for round in 0..3000 {
+            // Some rounds keep to calls that never end a run, so that long runs are met too.
+            let calm = round % 3 != 0;
+            let mut ops = Vec::new();
+            let mut id = 0;
+            for _ in 0..(8 + next(120)) {
+                id += 1;
+                let slot = next(3) as u32;
+                let compute = next(12) == 0;
+                let op = match next(if calm { 70 } else { 100 }) {
+                    0..=17 => Op::Pipeline(1 + next(if calm { 4 } else { 6 }) as usize),
+                    18..=35 => Op::Draw(id, 1, 0, 0),
+                    36..=39 => Op::DrawIndexed(id, 1, 0, 0, 0),
+                    40..=41 => Op::Mesh(id),
+                    42..=43 => Op::Indirect { signature: 0, kind: next(2) as u32, stride: 16, max: 1, address: u64::from(id), counter: None },
+                    44..=51 => Op::Table { compute, slot, handle: 8 * (1 + next(4)), noted: Some(1 + next(3)) },
+                    52..=55 => Op::View { compute, slot: 3 + slot, address: 4096 * (1 + next(4)), size: 256 },
+                    56..=59 => Op::Constants { compute, slot: 6 + slot, offset: 2, at: next(32) as u32, count: 4 },
+                    60..=62 => Op::Vertex { start: 2 * next(3) as u32, at: next(6) as u32, count: 2 },
+                    // SAFETY: an index view is plain numbers.
+                    63..=64 => Op::Index(Some(unsafe { std::mem::transmute::<[u64; 2], IndexView>([4096 * (1 + next(4)), 16]) })),
+                    65 => Op::Topology(next(3) as u32),
+                    66 => Op::Stencil(next(3) as u32),
+                    67 => Op::QuadMask(u64::MAX),
+                    68 => Op::Heaps([next(3) as usize, 7]),
+                    69 => Op::Viewports(0, 1),
+                    70..=71 => Op::Table { compute, slot, handle: 8 * (1 + next(4)), noted: None },
+                    72 => Op::View { compute, slot, address: 4096, size: 256 },
+                    73 => Op::Constants { compute, slot: 6 + slot, offset: next(3) as u32, at: next(32) as u32, count: 1 + next(5) as u32 },
+                    74 => Op::Constants { compute, slot, offset: 0, at: 0, count: 2 },
+                    75 => Op::Vertex { start: next(5) as u32, at: next(4) as u32, count: 1 + next(3) as u32 },
+                    76 => Op::VertexClear { start: next(4) as u32, count: 1 + next(3) as u32 },
+                    77 => Op::QuadMask(if next(2) == 0 { 1 } else { u64::MAX }),
+                    78..=79 => Op::Viewports(next(3) as u32, 1),
+                    80..=81 => Op::Scissors(next(3) as u32, 1),
+                    82 => Op::Blend(Some([next(2) as f32; 4])),
+                    83 => Op::DepthBounds(0.0, next(2) as f32),
+                    84 => Op::Index(None),
+                    85 => Op::Barriers(id),
+                    86 => Op::SyncWait,
+                    87 => Op::Call(id),
+                    88 => Op::Dispatch(id, 1, 1, false),
+                    89 => Op::Indirect { signature: 0, kind: 2, stride: 12, max: 1, address: u64::from(id), counter: None },
+                    90 => Op::Targets { at: next(3) as u32, count: 1, depth: next(2), views: 0, views_count: 0, depth_view: None },
+                    91 => Op::Indirect { signature: 0, kind: 10, stride: 12, max: 1, address: u64::from(id), counter: None },
+                    _ => Op::Draw(id, 1, 0, 0),
+                };
+                ops.push(op);
+            }
+            let start = 1 + next(6) as usize;
+            let (_, counts) = checked(&ops, &side, start);
+            let (none, counted) = plan(&ops, &side, start, false);
+            assert!(none.is_none());
+            assert_eq!(SortCounts { moved: 0, ..counts }, counted);
+            moved += counts.moved;
+            cuts += counts.cuts;
+            saved += counts.title_sets - counts.sorted_sets;
+        }
+        // (the streams do meet what they are made for)
+        assert!(moved > 500 && cuts > 100 && saved > 1000, "{moved} runs moved, {cuts} ended early, {saved} sets saved");
+    }
 }

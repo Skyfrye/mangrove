@@ -621,6 +621,62 @@ pub fn seat() -> Seat {
     seat
 }
 
+/// The vehicles' component table, as the peds' ([`PED_COMP_STRIDE`]): stride, map, pools.
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+
+/// The vehicle the local player sits in (any seat): the title image's base and the vehicle.
+/// `None` as [`seat`] has it: on foot, out of play, another build.
+pub(crate) fn player_vehicle() -> Option<(usize, u64)> {
+    let base = super::IMAGE.load(Ordering::Acquire);
+    if base == 0 || !switched_on() || super::title_paused().is_some() || super::map_active() {
+        return None;
+    }
+    // SAFETY: the image of [`super::BUILD`] (`IMAGE` is set only for it), each pointer checked
+    // before it is read through.
+    unsafe {
+        let player = ((base + super::LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !super::ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        vehicle_ped_is_in(base, player, handle).map(|veh| (base, veh & !0x0f))
+    }
+}
+
+/// Component `slot` of the vehicle with entity id `id`.
+///
+/// # Safety
+/// `base` is the image of [`super::BUILD`].
+pub(crate) unsafe fn vehicle_comp(base: usize, id: u32, slot: usize) -> Option<u64> {
+    if (id & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    // SAFETY: `.data` globals of the image.
+    unsafe {
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        ecs_slot_ptr((id & INVALID_HANDLE_IDX) as usize, stride, map, pools, slot)
+    }
+}
+
+/// The model hash and the vehicle type ([`VEH_MODEL_TYPE_OFF`]) of the vehicle at `veh`.
+///
+/// # Safety
+/// `veh` is a checked vehicle.
+pub(crate) unsafe fn model_of(veh: u64) -> Option<(u64, u32)> {
+    // SAFETY: the vehicle's model info, pointer-checked.
+    unsafe {
+        let info = ((veh + 0x20) as *const u64).read_unaligned();
+        if !super::ptr_ok(info) || ((info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE {
+            return None;
+        }
+        Some((((info + 0x60) as *const u64).read_unaligned(), ((info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned()))
+    }
+}
+
 /// # Safety
 /// `base` is the title image of [`super::BUILD`] (or a test arena covering its globals).
 unsafe fn seat_in(base: usize) -> Seat {

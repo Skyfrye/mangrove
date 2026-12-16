@@ -24,8 +24,14 @@ use std::time::Instant;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM,
+    DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM,
+    DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_UINT,
+    DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
@@ -59,13 +65,78 @@ const FORMATS: [DXGI_FORMAT; 4] = [
     DXGI_FORMAT_R10G10B10A2_UNORM,
 ];
 
+/// More formats, placed with `LARP_RT_PLACED_ALL=1` ([`more_formats`]):
+/// the other colour formats a render target view is made in as they stand
+/// (none typeless, none of depth), so [`Init::run`]'s view and clear hold
+/// for them as for [`FORMATS`]. Not measured in #3285.
+const MORE_FORMATS: [DXGI_FORMAT; 22] = [
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_UINT,
+    DXGI_FORMAT_R16G16B16A16_SNORM,
+    DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UINT,
+    DXGI_FORMAT_R8G8B8A8_SNORM,
+    DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16_UINT,
+    DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8_UINT,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_B8G8R8X8_UNORM,
+];
+
+/// `LARP_RT_PLACED_ALL` as set: on with `1` only.
+fn more_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `LARP_RT_PLACED_ALL=1` (off by default; a trial): render targets in
+/// [`MORE_FORMATS`] are placed too. The card's memory in no pool of the
+/// layer's grew from 1.79 to 2.65 GB in a tester's three hours on an RTX
+/// 5080 (build 49, 12-15), in step with the texture objects (3.15 to 4.07
+/// GB, both in the first hour; 0.92 correlated over 204 lines), and what
+/// #3285 measured for a committed render target of [`FORMATS`] on that
+/// driver is twice its size hidden so. Whether the other formats hide
+/// memory the same way is not measured: a run with this on shows it in the
+/// memory account's line ("on the card and in no pool"). Read once, said
+/// once.
+fn more_formats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = more_from(std::env::var("LARP_RT_PLACED_ALL").ok().as_deref());
+        if on {
+            tracing::info!(
+                "committed render targets of {} more colour formats (2D, one sample) placed in a heap of their own \
+                 too (LARP_RT_PLACED_ALL=1; a trial: watch \"on the card and in no pool\" in the memory line)",
+                MORE_FORMATS.len()
+            );
+        }
+        on
+    })
+}
+
 /// Whether a texture of host description `d` is placed ([`make`]) instead
-/// of committed: 2D, one sample, a render target, in one of [`FORMATS`].
+/// of committed: 2D, one sample, a render target, in one of [`FORMATS`], or
+/// of [`MORE_FORMATS`] with `LARP_RT_PLACED_ALL=1`.
 pub(crate) fn eligible(d: &D3D12_RESOURCE_DESC) -> bool {
+    eligible_with(d, more_formats())
+}
+
+/// [`eligible`] with `more`: whether [`MORE_FORMATS`] count.
+fn eligible_with(d: &D3D12_RESOURCE_DESC, more: bool) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.SampleDesc.Count == 1
         && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
-        && FORMATS.contains(&d.Format)
+        && (FORMATS.contains(&d.Format) || (more && MORE_FORMATS.contains(&d.Format)))
 }
 
 /// The size and alignment of the heap of a texture of allocation size and
@@ -567,30 +638,65 @@ mod tests {
         let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         for format in FORMATS {
-            assert!(eligible(&target(format, rt, 3840, 2160)), "{format:?}");
+            assert!(eligible_with(&target(format, rt, 3840, 2160), false), "{format:?}");
             assert!(
-                eligible(&target(format, rt | uav, 3840, 2160)),
+                eligible_with(&target(format, rt | uav, 3840, 2160), false),
                 "{format:?} with UAV"
             );
             assert!(
-                !eligible(&target(format, uav, 3840, 2160)),
+                !eligible_with(&target(format, uav, 3840, 2160), false),
                 "{format:?} not a target"
             );
             let mut d = target(format, rt, 3840, 2160);
             d.SampleDesc.Count = 4;
-            assert!(!eligible(&d), "{format:?} with 4 samples");
+            assert!(!eligible_with(&d, false), "{format:?} with 4 samples");
             d = target(format, rt, 3840, 2160);
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-            assert!(!eligible(&d), "{format:?} 3D");
+            assert!(!eligible_with(&d, false), "{format:?} 3D");
         }
         for format in [
             DXGI_FORMAT_R16G16B16A16_FLOAT,
             DXGI_FORMAT_R8G8B8A8_TYPELESS,
         ] {
-            assert!(!eligible(&target(format, rt, 3840, 2160)), "{format:?}");
+            assert!(!eligible_with(&target(format, rt, 3840, 2160), false), "{format:?}");
         }
         let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        assert!(!eligible(&target(DXGI_FORMAT_D32_FLOAT, depth, 3840, 2160)));
+        assert!(!eligible_with(&target(DXGI_FORMAT_D32_FLOAT, depth, 3840, 2160), false));
+    }
+
+    /// `LARP_RT_PLACED_ALL=1`: the other typed colour formats too, and still
+    /// no typeless format, no depth, nothing that is not a 2D target of one
+    /// sample.
+    #[test]
+    fn with_the_trial_the_other_typed_colour_targets_are_eligible_too() {
+        assert!(!more_from(None));
+        assert!(!more_from(Some("0")));
+        assert!(more_from(Some(" 1 ")));
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for format in MORE_FORMATS {
+            assert!(!FORMATS.contains(&format), "{format:?} is placed without the trial");
+            assert!(!eligible_with(&target(format, rt, 1920, 1080), false), "{format:?} off");
+            assert!(eligible_with(&target(format, rt, 1920, 1080), true), "{format:?}");
+            assert!(eligible_with(&target(format, rt | uav, 1920, 1080), true), "{format:?} with UAV");
+            assert!(!eligible_with(&target(format, uav, 1920, 1080), true), "{format:?} not a target");
+            let mut d = target(format, rt, 1920, 1080);
+            d.SampleDesc.Count = 4;
+            assert!(!eligible_with(&d, true), "{format:?} with 4 samples");
+            d = target(format, rt, 1920, 1080);
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            assert!(!eligible_with(&d, true), "{format:?} 3D");
+        }
+        for format in FORMATS {
+            assert!(eligible_with(&target(format, rt, 1920, 1080), true), "{format:?}");
+        }
+        assert!(!eligible_with(&target(DXGI_FORMAT_R8G8B8A8_TYPELESS, rt, 1920, 1080), true));
+        let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!eligible_with(&target(DXGI_FORMAT_D32_FLOAT, depth, 1920, 1080), true));
+        // No format twice.
+        for (i, a) in MORE_FORMATS.iter().enumerate() {
+            assert!(!MORE_FORMATS[i + 1..].contains(a), "{a:?} twice");
+        }
     }
 
     #[test]

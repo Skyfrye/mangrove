@@ -354,6 +354,15 @@ pub(crate) fn fed_written_direct(bytes: u64) {
     DIRECT_WRITES[1].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// As [`fed_written_direct`], for `writes` of them of `bytes` in all that
+/// the announcing threads counted for themselves first
+/// (`LARP_FEED_SNAPSHOT=1`, `crate::heapfeed`): added at the frame line, so
+/// [`copy_line`] may say them one line late.
+pub(crate) fn fed_written_direct_sum(writes: u64, bytes: u64) {
+    DIRECT_WRITES[0].fetch_add(writes, Ordering::Relaxed);
+    DIRECT_WRITES[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -3044,6 +3053,11 @@ pub(crate) fn fastest_adapter() -> Option<IDXGIAdapter1> {
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
+    // The 12-15 ports' switches that are otherwise read at their first use (a barrier, a
+    // dispatch over the limit, a readback object): read and said here, once, at the start.
+    let _ = crate::pixguards::get();
+    let _ = crate::aliasfresh::layouts_on();
+    let _ = crate::copyback::readbacks::snapshot_under_count();
     // And PIX's capture libraries hook its making.
     crate::pix::load();
     // And NVIDIA's Aftermath takes no device made before it was enabled.
@@ -3111,6 +3125,7 @@ fn create() -> windows::core::Result<Host> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before Streamline/NGX or anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
+        crate::sampler::probe_point_mip(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         crate::tdr::log();
@@ -3155,6 +3170,24 @@ fn create() -> windows::core::Result<Host> {
             larp_shader::emit::set_host_nvidia(is_nvidia);
             larp_shader::emit::set_host_amd(is_amd);
             larp_shader::emit::set_host_rdna2(rdna2);
+            // A card without DXR tier 1.1 cannot make the programs translated with ray
+            // queries: software ray tracing then (`larp_shader::emit::sites::soft_rt`, unless
+            // `LARP_SOFT_RT` says otherwise), set here before any translation or cache key.
+            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let tier = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+                .map_or(0, |()| o5.RaytracingTier.0);
+            if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+                larp_shader::emit::sites::set_host_without_queries(true);
+                tracing::warn!(
+                    tier = format_args!("{}.{}", tier / 10, tier % 10),
+                    soft_rt = larp_shader::emit::sites::soft_rt(),
+                    "host device: no DXR tier 1.1 (inline ray queries): the title's ray-tracing programs run their \
+                     own walks in shader code, which find no structure and miss (the title's miss path: no RT \
+                     shadows, reflections or GI hits), in place of dropping their dispatches and leaving their \
+                     targets stale (LARP_SOFT_RT=0: drop them as before)"
+                );
+            }
             if let (true, Some((_, id))) = (is_amd, ids) {
                 crate::pipeline::set_glass_safe_device(id);
                 crate::amd::say_measures(id, rdna2);
@@ -3525,11 +3558,17 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// How often: each such command and barrier counts one
+    /// (`crate::aliasfresh`; ported from larp-more-better v0.5.1 `host.rs`).
+    writes: u64,
+    /// As a view placed in another format: the source and the count of
+    /// its writes last copied into it.
+    alias_copy: crate::aliasfresh::AliasCopyState,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, writes: 0, alias_copy: Default::default() }
     }
 }
 
@@ -9108,7 +9147,19 @@ impl Host {
             // recorded before this list is not put in its place.)
             s.hosted.written();
         }
-        for (handle, hosted) in &shows {
+        // (`LARP_MIP_BATCH`) The exchanges published together: one hold of
+        // the registry's lock, each changed handle told once.
+        let batch = crate::texevents::batch_on();
+        if batch {
+            for (_, hosted) in &shows {
+                hosted.set_sent(number);
+            }
+            crate::texevents::handles_sent(&shows);
+            for (handle, _) in &shows {
+                self.helper_mips_sent(*handle);
+            }
+        }
+        for (handle, hosted) in shows.iter().filter(|_| !batch) {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
             // the handle's entry: it is the entry from here on, before the
@@ -9127,6 +9178,17 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        if batch {
+            // Each slot showing one of them made again once.
+            let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+            drop(shows);
+            let slots = crate::texevents::slots_showing_all(&handles);
+            crate::mips::remade(slots.len() as u64);
+            for slot in slots {
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+            return;
+        }
         for (handle, _) in shows {
             let mut slots = crate::texevents::slots_showing(handle);
             // Slots made null from its creation view (`LARP_MIP_CREATION_REMAKE`).
@@ -12367,6 +12429,9 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // (`LARP_HEAP_PASS_HELPER`: a heap pass handed over for this list has
+        // recorded its refreshes before the list closes; off, one load)
+        crate::heappasshelp::wait_list(std::ptr::from_ref(self) as usize);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12457,6 +12522,8 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        // (`LARP_HEAP_PASS_HELPER`: as at the close)
+        crate::heappasshelp::wait_list(std::ptr::from_ref(self) as usize);
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
@@ -12511,6 +12578,39 @@ impl HostList {
         }
     }
 
+    /// Whether view `alias`, placed in another format in `source`'s
+    /// memory, holds another state of `source` than the list last copied
+    /// into it, and the count of `source`'s writes in the list so far
+    /// (`crate::aliasfresh`): read ahead of the copy and given to
+    /// [`HostList::alias_refreshed`] behind it. (Ported from
+    /// larp-more-better v0.5.1 `host.rs`, `alias_write_epoch`.)
+    pub(crate) fn alias_write_count(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> (bool, u64) {
+        let source_key = std::sync::Arc::as_ptr(source) as usize;
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let writes = named.get(&source_key).map_or(0, |n| n.writes);
+        let stale = named
+            .get(&(std::sync::Arc::as_ptr(alias) as usize))
+            .is_none_or(|n| n.alias_copy.needs_refresh(source_key, writes));
+        (stale, writes)
+    }
+
+    /// The list copied `source`, written `writes` times so far, into view
+    /// `alias` ([`HostList::alias_write_count`]).
+    pub(crate) fn alias_refreshed(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+        writes: u64,
+    ) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let n = named.entry(std::sync::Arc::as_ptr(alias) as usize).or_insert_with(|| Named::of(alias));
+        n.alias_copy.refreshed(std::sync::Arc::as_ptr(source) as usize, writes);
+    }
+
     /// A command of the title's about to be recorded uses title texture
     /// `resource`, host copy `copy`, in a way that needs legacy state
     /// `wanted` (a target, a depth target read or written, a shader's read
@@ -12553,6 +12653,7 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            n.writes = n.writes.wrapping_add(u64::from(write));
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -12612,7 +12713,9 @@ impl HostList {
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            n.write |= written;
+            n.writes = n.writes.wrapping_add(u64::from(written));
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -12626,7 +12729,9 @@ impl HostList {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             for (copy, _, _, written) in items.clone() {
-                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+                let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+                n.write |= written;
+                n.writes = n.writes.wrapping_add(u64::from(written));
             }
         }
         {
@@ -12797,7 +12902,9 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
+            n.write = true;
+            n.writes = n.writes.wrapping_add(1);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
@@ -14685,21 +14792,74 @@ fn card_wait_bounded() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_CARD_WAIT_BOUNDED").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether the title's watchdog is fed during a long wait for the card
+/// ([`wait_event_bounded`]; `LARP_CARD_WAIT_FEED=0`: not fed, as before). On by default: a
+/// wait under 5 s never reaches it.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn card_wait_feed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_CARD_WAIT_FEED").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// How long a wait for the card lasts before the title's watchdog is fed for it
+/// ([`wait_event_bounded`]): past the frame times of a card that is merely busy.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const CARD_WAIT_FEED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long into a wait for the card the title's watchdog is fed at most: a card that has
+/// not ended by then is not coming back, and the watchdog's 30 s then end a run whose GPU
+/// timeout was raised far (or turned off).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const CARD_WAIT_FEED_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the title's watchdog is still to be fed `elapsed` into a wait for the card.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn card_wait_fed_at(elapsed: std::time::Duration) -> bool {
+    (CARD_WAIT_FEED_AFTER..CARD_WAIT_FEED_MOST).contains(&elapsed)
+}
+
 /// Waits for `event` in 1 s slices (60 at a time) and ends the run if the host device was
 /// removed or the wait failed; a live device is waited on for as long as it takes, with a line
-/// at 10 s and every 60 s after.
+/// at 10 s and every 60 s after. From [`CARD_WAIT_FEED_AFTER`] to [`CARD_WAIT_FEED_MOST`]
+/// into it the title's watchdog is fed ([`crate::pipeline::card_wait_feeds`]): its thread
+/// stands still behind this wait (`LARP_CARD_WAIT_FEED=0`: not fed, as before; ported from
+/// ka1qux/clancy-larp a3179326 and 52d92aae).
 ///
 /// Ported from larpcity/larp #3372 (11d75f2a, ce38c9cf; larping-clanker), GPL-3.0.
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 fn wait_event_bounded(event: HANDLE, what: &str) {
     let started = std::time::Instant::now();
     let mut warned = false;
+    // `fail` does not return, so a `feed` still held keeps the watchdog fed through the
+    // failure report (crash dumps): on purpose, so that report is not cut short.
+    let mut feed: Option<crate::pipeline::CardWaitFeed> = None;
+    let mut fed_once = false;
     loop {
         let outcome = wait_card_bounded(
             60,
             |slice| {
                 // SAFETY: an event of ours.
                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut {
+                    let elapsed = started.elapsed();
+                    if !fed_once && card_wait_fed_at(elapsed) && card_wait_feed() {
+                        fed_once = true;
+                        feed = crate::pipeline::card_wait_feeds();
+                        if feed.is_some() {
+                            tracing::warn!(
+                                what,
+                                most_s = CARD_WAIT_FEED_MOST.as_secs(),
+                                "card wait: not ended after 5 s; the title's watchdog is fed while it lasts"
+                            );
+                        }
+                    }
+                    // Checked each slice, not only at the end of 60: slices that end a little
+                    // early would otherwise leave the watchdog fed until the next 60.
+                    if feed.is_some() && elapsed >= CARD_WAIT_FEED_MOST {
+                        feed = None;
+                        tracing::warn!(what, "card wait: the title's watchdog is no longer fed for it");
+                    }
+                }
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14736,6 +14896,15 @@ fn wait_event_bounded(event: HANDLE, what: &str) {
 #[cfg(test)]
 mod card_wait_tests {
     use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+
+    #[test]
+    fn the_watchdog_is_fed_from_5_s_to_60_s_into_a_card_wait() {
+        use std::time::Duration;
+        assert!(!super::card_wait_fed_at(Duration::from_millis(4_999)));
+        assert!(super::card_wait_fed_at(Duration::from_secs(5)));
+        assert!(super::card_wait_fed_at(Duration::from_secs(33)));
+        assert!(!super::card_wait_fed_at(Duration::from_secs(60)));
+    }
 
     #[test]
     fn signals_without_checking_device_removal() {
@@ -15260,6 +15429,16 @@ struct Meter {
     plots: Plots,
 }
 
+/// Whether the read-back upload snapshot's counters (`LARP_READBACK_SNAPSHOT`,
+/// `crate::copyback::readbacks::upload_snapshots`) differ from those of the
+/// last call: their line is in the report only then, so a run in which no
+/// landing met an upload logs what a run without the snapshot does.
+fn readback_counts_moved(now: [u64; 4]) -> bool {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sum = now.iter().fold(0u64, |a, &n| a.wrapping_add(n));
+    LAST.swap(sum, std::sync::atomic::Ordering::Relaxed) != sum
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -15495,10 +15674,13 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::texwatch::second();
         crate::heapfeed::line(frames);
         crate::barriers::same_line(frames);
         crate::samestate::line(frames);
         crate::diet::line(frames);
+        crate::keptfast::line(frames);
+        crate::draindiet::line(frames);
         crate::submitzones::line(frames);
         crate::submitzones::record_line(frames);
         copy_line(frames);
@@ -15537,6 +15719,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::descriptor::bufindex::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -15649,7 +15832,7 @@ impl Meter {
             tracing::info!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}; \
+                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}{refused_why}; \
                  of the pass's ms: {:.2} finding the slots, {:.2} making views, {:.2} finding their copies, {:.2} \
                  refreshing; and {:.2} publishing the spans (lock, drops), {:.2} in the loop outside those (picks \
                  taken and put); inside the making: {:.2} waiting for the `made` lock, {:.2} making host copies",
@@ -15664,6 +15847,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                refused_why = crate::descriptor::host::refused_views_said(),
             );
             if pass_waits[0] > 0.0 {
                 tracing::info!(
@@ -15726,6 +15910,21 @@ impl Meter {
             crate::list::record_priority_line();
         crate::placedrt::second();
             crate::cardzones::report();
+            // `LARP_READBACK_SNAPSHOT`: here for the minimal log, which keeps
+            // this module's lines.
+            // SPDX-License-Identifier: GPL-3.0-or-later
+            // Ported from DropItLikeItsHot crates/larp-gpu/src/host/meter.rs (DILIH 1.4.2).
+            // (Only when a count moved since the last report: a run with
+            // no landing beside an upload has the log of before.)
+            if crate::copyback::readbacks::snapshot_under_count()
+                && readback_counts_moved(crate::copyback::readbacks::upload_snapshots())
+            {
+                let [retried, exhausted, unsettled, resent] = crate::copyback::readbacks::upload_snapshots();
+                tracing::info!(
+                    "readback uploads since the start: upload snapshot retried {retried}, exhausted {exhausted}, \
+                     unsettled {unsettled}, sent again at a close {resent}"
+                );
+            }
             // The driver's shader cache views out of the working set, from a
             // thread of its own (`crate::drivercache`, `LARP_DRIVER_CACHE_TRIM`).
             crate::drivercache::second();

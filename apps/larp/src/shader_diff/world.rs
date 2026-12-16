@@ -23,6 +23,10 @@ pub const LOOP_REPORT_SLOT: u32 = HEAP_SLOTS - 2;
 /// Bytes of a buffer behind a heap view, and of a root view (a root view has no bounds).
 const VIEW_BYTES: usize = 16 * 1024;
 const ROOT_BYTES: usize = 1 << 20;
+// (a probe of `shader-diff mesh` holds its loads from the title's buffers to so many bytes)
+const _: () = assert!(VIEW_BYTES >= larp_shader::emit::probe::HELD_BYTES as usize && ROOT_BYTES >= VIEW_BYTES);
+const _: () = assert!(CBV_BYTES >= larp_shader::emit::probe::CBV_BYTES as usize);
+const _: () = assert!(larp_shader::emit::probe::HELD_SLOT + larp_shader::emit::probe::HELD_SLOTS <= MEMORY_BASE_SLOT);
 const CBV_BYTES: usize = 64 * 1024;
 const SAMPLERS: u32 = 2048;
 
@@ -42,6 +46,8 @@ pub struct Res {
     pub uav: bool,
     /// Filled with zeros instead of random data.
     pub zero: bool,
+    /// Dwords set after the fill: (byte offset, value).
+    pub patch: Vec<(usize, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +90,70 @@ pub struct World {
     pub dispatch: [u32; 3],
     /// What the world could not give the program as it wants (reported, the run goes on).
     pub notes: Vec<String>,
+    /// The program is dispatched once for each log of a root UAV that holds several
+    /// (`shader-diff mesh`), bound at that log; else once.
+    pub logs: Option<Logs>,
+    /// Buffers are filled with the mix for mesh programs ([`mesh_bytes`]).
+    pub mesh_words: bool,
+}
+
+/// Logs in one root UAV buffer, one after the other ([`World::logs`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Logs {
+    /// The root UAV's slot.
+    pub slot: u8,
+    /// Bytes of one log.
+    pub bytes: u64,
+    pub count: u32,
+}
+
+/// Random data for a mesh program: as [`data_bytes`], with a share of dwords that read as a
+/// primitive's word (three vertex numbers below 128 in ten bits each, one in eight with the
+/// cull bit) and of dwords of four small bytes, so that primitives are live and name
+/// different corners whatever the program packs them from.
+pub fn mesh_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut r = Rng::new(seed);
+    let mut out = Vec::with_capacity(len + 4);
+    while out.len() < len {
+        if let Some(v) = edge_dword(&mut r) {
+            out.extend(v.to_le_bytes());
+            continue;
+        }
+        let v = match r.below(16) {
+            0..=3 => r.below(128) | r.below(128) << 10 | r.below(128) << 20 | if r.below(8) == 0 { 1 << 31 } else { 0 },
+            4..=5 => r.u32() & 0x7f7f_7f7f,
+            _ => r.data_dword(),
+        };
+        out.extend(v.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// An edge world's dword (`LARP_DIFF_EDGE`, a tool's switch; unset: none, the random worlds).
+/// `zero`, `one` (the integer), `unit` (1.0), `neg` (negative floats, with zeros), `big`
+/// (floats and integers at the ends of their ranges, with zeros and ones) or `mix` (one
+/// dword in two of those, the others the random world's).
+fn edge_dword(r: &mut Rng) -> Option<u32> {
+    static KIND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let pick = |r: &mut Rng, of: &[u32]| of[r.below(of.len() as u32) as usize];
+    let neg = [(-1.0f32).to_bits(), (-0.5f32).to_bits(), (-2.0f32).to_bits(), (-0.0f32).to_bits(), 0];
+    let big = [1.0e30f32.to_bits(), (-1.0e30f32).to_bits(), f32::MAX.to_bits(), f32::MIN_POSITIVE.to_bits(), 0x7fff_ffff, 0xffff_ffff, 0x8000_0000, 0, 1];
+    match KIND.get_or_init(|| std::env::var("LARP_DIFF_EDGE").unwrap_or_default()).as_str() {
+        "zero" => Some(0),
+        "one" => Some(1),
+        "unit" => Some(1.0f32.to_bits()),
+        "neg" => Some(pick(r, &neg)),
+        "big" => Some(pick(r, &big)),
+        "mix" => match r.below(8) {
+            0 => Some(0),
+            1 => Some(pick(r, &[1, 1.0f32.to_bits()])),
+            2 => Some(pick(r, &neg)),
+            3 => Some(pick(r, &big)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub fn data_bytes(seed: u64, len: usize, zero: bool) -> Vec<u8> {
@@ -93,7 +163,8 @@ pub fn data_bytes(seed: u64, len: usize, zero: bool) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
-        out.extend(r.data_dword().to_le_bytes());
+        let v = edge_dword(&mut r).unwrap_or_else(|| r.data_dword());
+        out.extend(v.to_le_bytes());
     }
     out.truncate(len);
     out
@@ -200,10 +271,12 @@ pub fn build(hash: &str, seed: u64, h: &HostShader, up: &UserPlan, analyses: &[&
         strides: vec![0; HEAP_SLOTS as usize],
         dispatch: [3, 2, 2],
         notes: Vec::new(),
+        logs: None,
+        mesh_words: false,
     };
     let mut add = |w: &mut World, name: String, kind: ResKind, uav: bool| -> usize {
         let seed = hs ^ super::plan::hash_str(&name);
-        w.resources.push(Res { name, kind, seed, uav, zero: false });
+        w.resources.push(Res { name, kind, seed, uav, zero: false, patch: Vec::new() });
         w.resources.len() - 1
     };
     for a in analyses {
@@ -432,11 +505,26 @@ fn realize_filler(w: &mut World, p: Props, hs: u64) -> Result<View, String> {
     realize(w, &name, p, hs, None)
 }
 
+/// A texture for each of a mesh probe's held textures (their `annotateHandle` properties),
+/// at the probe's held heap slots, in the world [`build`] made for `hash` and `seed`.
+pub fn hold_textures(w: &mut World, hash: &str, seed: u64, held: &[(u32, u32)]) -> Result<(), String> {
+    use larp_shader::emit::probe::{HELD_SLOT, HELD_SLOTS};
+    let hs = super::plan::hash_str(hash) ^ seed.wrapping_mul(0x9e37_79b9);
+    if held.len() > HELD_SLOTS as usize {
+        return Err("more textures than held slots".to_owned());
+    }
+    for (k, &(p0, p1)) in held.iter().enumerate() {
+        let name = format!("held texture {k}");
+        w.heap[HELD_SLOT as usize + k] = realize(w, &name, Props { p0, p1 }, hs, None)?;
+    }
+    Ok(())
+}
+
 /// The view (and its resource) for a site's demand.
 fn realize(w: &mut World, name: &str, p: Props, hs: u64, cbv_buffer: Option<usize>) -> Result<View, String> {
     let add = |w: &mut World, name: String, kind: ResKind, uav: bool| -> usize {
         let seed = hs ^ super::plan::hash_str(&name);
-        w.resources.push(Res { name, kind, seed, uav, zero: false });
+        w.resources.push(Res { name, kind, seed, uav, zero: false, patch: Vec::new() });
         w.resources.len() - 1
     };
     let uav = p.uav();
@@ -532,7 +620,10 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
     for r in &w.resources {
         match &r.kind {
             ResKind::Buffer { bytes } => {
-                let data = data_bytes(r.seed, *bytes, r.zero);
+                let mut data = if w.mesh_words && !r.zero { mesh_bytes(r.seed, *bytes) } else { data_bytes(r.seed, *bytes, r.zero) };
+                for &(at, v) in &r.patch {
+                    data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                }
                 if r.uav {
                     let res = warp::buffer(d, *bytes as u64, D3D12_HEAP_TYPE_DEFAULT)?;
                     let up = warp::buffer(d, *bytes as u64, D3D12_HEAP_TYPE_UPLOAD)?;
@@ -707,6 +798,7 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
         views.sort_unstable();
         views.dedup();
         let va = |r: &ID3D12Resource| warp::gpu_va(r);
+        let mut logs = None;
         for (k, &(slot, kind)) in views.iter().enumerate() {
             let idx = 1 + k as u32;
             match kind {
@@ -731,6 +823,9 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
                 _ => {
                     let r = w.root_uav.iter().find(|x| x.0 == slot).map(|x| &made[x.1].resource).ok_or("no root uav")?;
                     list.SetComputeRootUnorderedAccessView(idx, va(r));
+                    if let Some(l) = w.logs.filter(|l| l.slot == slot) {
+                        logs = Some((idx, va(r), l));
+                    }
                 }
             }
         }
@@ -739,7 +834,16 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
             list.SetComputeRootConstantBufferView(base + n as u32, va(&made[r].resource));
         }
         tr!("recorded to dispatch");
-        list.Dispatch(w.dispatch[0], w.dispatch[1], w.dispatch[2]);
+        match logs {
+            // (the logs are apart and the program writes nothing else: no barrier between the runs)
+            Some((idx, first, l)) => {
+                for k in 0..u64::from(l.count) {
+                    list.SetComputeRootUnorderedAccessView(idx, first + k * l.bytes);
+                    list.Dispatch(w.dispatch[0], w.dispatch[1], w.dispatch[2]);
+                }
+            }
+            None => list.Dispatch(w.dispatch[0], w.dispatch[1], w.dispatch[2]),
+        }
         // read back everything written
         let mut sizes: Vec<(usize, u64, u64)> = Vec::new();
         let mut total = 0u64;

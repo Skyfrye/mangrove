@@ -193,6 +193,8 @@ struct Job {
     gains: [f32; 2],
     output: *mut f32,
     ticket: u32,
+    /// When it was submitted (`LARP_AUDIO_TIMING=1`, `super::audiotime`).
+    sent: Option<std::time::Instant>,
 }
 
 // SAFETY: the stream outlives its blocks (a deactivation waits for
@@ -204,7 +206,7 @@ unsafe impl Send for Job {}
 fn workers() -> &'static [Mutex<Sender<Job>>] {
     static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        let count = super::apu::threads_for(larp_gpu::cpus::logical(), 8, 2);
+        let count = super::apu::threads_for(super::audiotime::logical(), 8, 2);
         (0..count)
             .filter_map(|i| {
                 let (tx, rx) = channel::<Job>();
@@ -549,7 +551,15 @@ pub extern "system" fn XDspSubmitCommand(
         block.extend_from_slice(raw);
         block
     });
-    let job = Job { stream: s, input, title_input: command.input, gains: command.gains, output: command.output, ticket: next };
+    let job = Job {
+        stream: s,
+        input,
+        title_input: command.input,
+        gains: command.gains,
+        output: command.output,
+        ticket: next,
+        sent: super::audiotime::stamp(),
+    };
     // SAFETY: the status block is read by title code on other threads.
     unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
     if !ticket.is_null() {
@@ -573,7 +583,9 @@ pub extern "system" fn XDspSubmitCommand(
 /// Computes one block ([`XDspSubmitCommand`]) and completes it: the output
 /// is written before the status says so.
 fn run(job: Job) {
-    let Job { stream, input, title_input, gains, output, ticket } = job;
+    let Job { stream, input, title_input, gains, output, ticket, sent } = job;
+    let start = std::time::Instant::now();
+    let path = if input.is_some() { super::audiotime::Path::DspThread } else { super::audiotime::Path::Dsp };
     // SAFETY: the stream outlives its blocks (a deactivation waits for `in_flight`).
     let s = unsafe { &*stream };
     let mut result = S_OK;
@@ -628,6 +640,7 @@ fn run(job: Job) {
         fence(Ordering::Release);
         std::ptr::write_volatile(&raw mut (*status).completed, ticket);
     }
+    super::audiotime::record(path, sent, start);
     if s.asynchronous {
         s.in_flight.fetch_sub(1, Ordering::Release);
     }

@@ -92,6 +92,10 @@ pub(super) enum Variant {
     Normal,
     /// [`super::translate_quad_masked`].
     Quad,
+    /// [`super::translate_vertex_form`]: a mesh program lowered as a vertex shader. It takes
+    /// nothing from the memo and leaves nothing there ([`take`]), so a translation of one
+    /// form never goes on with what another form's made.
+    Vertex,
 }
 
 impl Variant {
@@ -99,6 +103,7 @@ impl Variant {
         match self {
             Variant::Normal => 1,
             Variant::Quad => 2,
+            Variant::Vertex => 4,
         }
     }
 }
@@ -194,7 +199,7 @@ fn pixel_part(c: &Container) -> bool {
 pub(super) fn take(c: &Container, variant: Variant, reuse: bool) -> Taken<'static> {
     // (whether or not this one uses the memo: what no translation came for goes)
     MEMO.expire(Instant::now());
-    if !reuse || !pixel_part(c) || !structure::live_quads() {
+    if variant == Variant::Vertex || !reuse || !pixel_part(c) || !structure::live_quads() {
         return Taken::alone(variant);
     }
     MEMO.take(Key::of(c, super::host_uses_wave32()), variant, Instant::now())
@@ -752,6 +757,32 @@ mod tests {
         assert!(taken.memo.is_none());
     }
 
+    /// The vertex form of a mesh program (`Variant::Vertex`) never goes on with what a
+    /// normal translation made: not from the process's memo for any container (a pixel
+    /// program's included, which alone is kept), and not from an entry a normal translation
+    /// of the same container holds or left.
+    #[test]
+    fn the_vertex_variant_takes_no_normal_analysis() {
+        let container = pixel_container(&[0x7E00_0305, 0xBF81_0000]);
+        let c = crate::dxbc::Container::parse(&container).unwrap();
+        // (held by a normal translation, then kept for its variant)
+        let normal = super::take(&c, Variant::Normal, true);
+        assert!(normal.memo.is_some(), "the normal translation of a pixel program takes the memo");
+        let vertex = super::take(&c, Variant::Vertex, true);
+        assert!(vertex.memo.is_none());
+        assert!(!std::sync::Arc::ptr_eq(&vertex.made, &normal.made));
+        let held = normal.hold(|| Err(ShaderError::Malformed("made by the normal translation")), |_| true);
+        let vertex = super::take(&c, Variant::Vertex, true);
+        assert!(vertex.memo.is_none());
+        // it makes its own, and what it makes is not the normal translation's
+        let Held::Owned(own) = vertex.hold(|| Err(ShaderError::Malformed("made by the vertex form")), |_| true) else {
+            panic!("the vertex form's analysis is its own");
+        };
+        assert!(matches!(own, Err(ShaderError::Malformed("made by the vertex form"))));
+        drop(held);
+        assert_ne!(Variant::Vertex.bit() & (Variant::Normal.bit() | Variant::Quad.bit()), Variant::Vertex.bit());
+    }
+
     #[test]
     fn inside_without_live_quads_the_memo_is_not_taken() {
         let container = pixel_container(&[0x7E00_0305, 0xBF81_0000]);
@@ -838,6 +869,48 @@ mod tests {
 
     fn quad(container: &[u8], reuse: bool) -> Translated {
         super::super::lower::with_quad_mask(|| super::super::translate_as(container, Variant::Quad, reuse))
+    }
+
+    /// `LARP_SHADER_EXACT_HEAVY`: a program its list names is translated as with every
+    /// phase-4 switch at its last level, and its rules say so (without the list reaching
+    /// [`super::super::rules_for`] they would be none); with the list empty (the
+    /// switch off), or for a program the list does not name, the translation and the rules
+    /// are those of before.
+    #[test]
+    fn only_a_listed_program_takes_the_exact_passes() {
+        use super::super::phase4::{EXACT_HEAVY_FOR_TEST, PHASE4_FOR_TEST, Phase4};
+        use super::super::by_hash::{NO_RULES, rules_for};
+        let last = Phase4 { edge_blocks: 2, guard_runs: 2, shift_opt: 2, addr_fuse: 1, legacy_mul: 1, licm: 1 };
+        let levels = |p| PHASE4_FOR_TEST.with(|c| c.set(p));
+        let list = |l| EXACT_HEAVY_FOR_TEST.with(|c| c.set(l));
+        // `v_mul_legacy_f32 v0, v1, v1` (a product LEGACY_MUL makes plain), `exp mrt0 v0 x4 done vm`, `s_endpgm`
+        let listed = pixel_container(&[0x7E02_0202, 0x0E00_0301, 0xF800_180F, 0x0000_0000, 0xBF81_0000]);
+        // the same with `v_mul_legacy_f32 v0, v2, v2`
+        let other = pixel_container(&[0x7E04_0202, 0x0E00_0502, 0xF800_180F, 0x0000_0000, 0xBF81_0000]);
+        let hash = |c: &[u8]| super::super::by_hash::hash(&crate::dxbc::Container::parse(c).unwrap());
+        let names: &'static [u64] = Box::leak(Box::new([hash(&listed)]));
+        assert_ne!(hash(&listed), hash(&other));
+
+        levels(Some(Phase4::default()));
+        list(Some(&[]));
+        let base = (normal(&listed, false).unwrap(), quad(&listed, false).unwrap(), normal(&other, false).unwrap());
+        assert_eq!((rules_for(&listed), rules_for(&other)), (NO_RULES, NO_RULES));
+        // (the passes need not change a program this small: `phase4`'s test on the title's
+        // containers shows that they change the listed ones)
+        levels(Some(last));
+        let all = (normal(&listed, false).unwrap(), quad(&listed, false).unwrap());
+
+        levels(Some(Phase4::default()));
+        list(Some(names));
+        assert_eq!((normal(&listed, false).unwrap(), quad(&listed, false).unwrap()), all, "listed: as with every switch at its last level");
+        assert_eq!(normal(&other, false).unwrap(), base.2, "not listed: as before");
+        assert_ne!(rules_for(&listed), NO_RULES, "a listed program's key holds its levels");
+        assert_eq!(rules_for(&other), NO_RULES, "another's key is as before");
+        // (through the memo of the stages before the lowering too)
+        assert_eq!((normal(&listed, true).unwrap(), quad(&listed, true).unwrap()), all);
+
+        levels(None);
+        list(None);
     }
 
     #[test]

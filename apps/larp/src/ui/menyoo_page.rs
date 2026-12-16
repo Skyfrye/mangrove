@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
-use super::dialog::Dialog;
+use super::dialog::{Dialog, choose_from};
+use super::gdip::Rect;
 use super::kit::*;
 use super::pages::{Content, Ctx, Flow, ScrollPage};
 use super::theme::th;
@@ -38,6 +39,24 @@ const N_GAME: Wid = 11;
 const S_ABOUT: Wid = 12;
 const N_ABOUT: Wid = 13;
 const L_SITE: Wid = 14;
+const L_PERF_KEY: Wid = 15;
+const P_PERF_KEY: Wid = 16;
+const N_PERF_KEY: Wid = 17;
+
+/// Choices for Mangrove's performance monitoring overlay key (`settings.ini`:
+/// `perf_overlay_key`), shown here while Menyoo DX12 is on so the player can
+/// move the overlay off F9.
+const PERF_KEYS: [(&str, &str); 9] = [
+    ("f9", "F9 (default)"),
+    ("f8", "F8"),
+    ("f11", "F11"),
+    ("f12", "F12"),
+    ("insert", "Insert"),
+    ("end", "End"),
+    ("pause", "Pause"),
+    ("scroll lock", "Scroll Lock"),
+    ("off", "Off"),
+];
 
 enum Msg {
     Latest(Result<my::Latest, String>),
@@ -69,6 +88,23 @@ impl MenyooContent {
 
     fn run_dir(&self) -> Option<PathBuf> {
         self.pkg.run_dir()
+    }
+
+    fn perf_key_index(&self) -> usize {
+        let cur = crate::ui_logic::larp_settings::read(&self.pkg, "s:perf_overlay_key").unwrap_or_default();
+        let trimmed = cur.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return 0;
+        }
+        PERF_KEYS.iter().position(|(k, _)| k.eq_ignore_ascii_case(trimmed)).unwrap_or(0)
+    }
+
+    fn set_perf_key(&mut self, idx: usize) {
+        let Some(&(val, label)) = PERF_KEYS.get(idx) else { return };
+        match crate::ui_logic::larp_settings::write(&self.pkg, "s:perf_overlay_key", val) {
+            Ok(()) => self.say(&lf("Monitoring overlay key set to {0}.", &[&tr(label)]), Tone::Good),
+            Err(e) => self.say(&e, Tone::Bad),
+        }
     }
 
     fn say(&mut self, text: &str, tone: Tone) {
@@ -294,6 +330,16 @@ impl Content for MenyooContent {
             N_GAME,
             &tr("F7 opens Menyoo DX12, or RB + D-pad Down on a controller. Its other keys and settings are in menyooStuff\\keybinds.ini and menyooConfig.ini in the run folder; an update keeps them."),
         );
+        if on {
+            let items: Vec<String> = PERF_KEYS.iter().map(|(_, label)| tr(label)).collect();
+            let idx = self.perf_key_index();
+            f.option_row(L_PERF_KEY, &tr("Monitoring overlay key"), P_PERF_KEY, &items, idx);
+            f.scene.set_enabled(P_PERF_KEY, !busy);
+            f.note(
+                N_PERF_KEY,
+                &tr("Mangrove's monitoring overlay defaults to F9, which Menyoo also uses. Pick another key (or Off) here so Menyoo keeps F9. You can also change it live in F10."),
+            );
+        }
 
         f.section(S_ABOUT, &tr("ABOUT MENYOO DX12"));
         f.note(
@@ -304,7 +350,7 @@ impl Content for MenyooContent {
         f.end();
     }
 
-    fn event(&mut self, ev: Ev, ctx: &Ctx, _scene: &mut Scene) {
+    fn event(&mut self, ev: Ev, ctx: &Ctx, scene: &mut Scene) {
         match (ev.id, ev.what) {
             (B_INSTALL, What::Click) => self.install(ctx),
             (B_TOGGLE, What::Click) => self.toggle(),
@@ -315,6 +361,18 @@ impl Content for MenyooContent {
             }
             (B_REMOVE, What::Click) => self.remove(ctx),
             (L_SITE, What::Click) => crate::play::launcher::sys::open_text(my::PAGE),
+            (P_PERF_KEY, What::OpenPicker) => {
+                let Some(w) = scene.ws.iter().find(|w| w.id == P_PERF_KEY) else { return };
+                let anchor = Rect::new(ctx.origin.0 + w.r.x, ctx.origin.1 + w.r.y, w.r.w, w.r.h);
+                let items: Vec<String> = PERF_KEYS.iter().map(|(_, label)| tr(label)).collect();
+                let cur = scene.index(P_PERF_KEY) as i32;
+                scene.set_open(P_PERF_KEY, true);
+                let got = choose_from(ctx.hwnd, anchor, &items, cur, ctx.k);
+                scene.set_open(P_PERF_KEY, false);
+                if let Some(n) = got.filter(|&n| n < PERF_KEYS.len()) {
+                    self.set_perf_key(n);
+                }
+            }
             _ => {}
         }
     }
