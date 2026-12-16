@@ -13,7 +13,7 @@ builds and runs without them.
 You need Windows 10 or 11 (64-bit), a graphics card with 8 GB or more, and your own copy of the game (the
 folder that has `game_scarlett_master.exe`).
 
-1. Download the newest `mangrove-buildNN.zip` (build 48 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 52 now) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, choose **Extract All**, and open the extracted `mangrove` folder. Don't start it from
    inside the zip.
 3. Double-click `mangrove.exe`. The launcher opens; it finds the game's folder on your drives, or asks you to
@@ -22,52 +22,101 @@ folder that has `game_scarlett_master.exe`).
    then press **PLAY**. `series-x.cmd` and `series-s.cmd` start one or the other directly.
 5. At the first start, **Download them now** fetches DLSS, DLSS frame generation and FSR (about 200 MB). On NVIDIA cards Windows
    asks once for administrator rights for one driver setting; saying no still plays.
-6. The first start compiles the card's shaders behind the loading screen: 5-20 minutes. Later starts are fast.
+6. The first start compiles the shaders the game needs behind the loading screen. The rest are made while you play,
+   so the first sessions after an install or an update stutter more. **COMPILE** on the launcher's Library page makes
+   them all beforehand.
 
 In the game, **F10** opens Mangrove's settings (picture, upscaler, frame rate, keys), **F5** the Protagonist
-Swap and **V** first person. Keys can be changed in the launcher: **Settings > Edit Controls**. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
+Swap, **V** first person and **Home** the GPS menu. Keys can be changed in the launcher: **Settings > Edit Controls**. Saves are kept in `%LOCALAPPDATA%\mangrove\data`. With a problem, send
 `<game folder>\mangrove-logs\play.log`.
+
+## Why Mangrove
+
+Many forks share this base, and good ones; a lot of what is here came from them, with credit. What we put first:
+
+- **Numbers you can check.** The frame rates below are counted without generated frames, with the render size and
+  the console mode next to them (and the slowest 1% for build 52), and our bad results are in the table too. A big number from Series S
+  at a low render size with frame generation is not the same as native Series X.
+- **The Series X picture at native resolution.** The speed work goes into making the same picture in less time: in
+  build 52 our street view went from 23.2 to about 21.5 ms a frame at native 1440p with ray tracing on. Choices that
+  cost picture quality (Light mode, the low settings) are there, but they are yours to switch on.
+- **One program, few decisions.** `mangrove.exe` is the launcher and the game layer for both consoles. It reads the
+  card and memory and suggests the console and settings; **BEST PERFORMANCE** goes back to them in one press.
+- **Changes you can switch off.** The newer speed and stability changes sit behind one **Test fixes** switch, so a
+  wrong picture can be traced to one of them without going back a build. Each release says what was tested and what
+  was not.
+- **Fixes from everywhere.** We read what the other forks change and bring the fixes over by hand, about 60 from
+  larpcity alone in builds 35 to 48 and ten more from three forks in build 52.
+- **A lot built in.** Speedometer, GPS, first person, Protagonist Swap, vehicle camera views, ultrawide, a benchmark,
+  a mods page and full key rebinding, without hunting for separate downloads.
+
+**What we do not claim.** We have not benchmarked the other forks against Mangrove on the same PC and route, so we do
+not say it is the fastest. Our own testing is on one NVIDIA card (RTX 5080). For Linux, look at
+[vodka](https://github.com/skuza-oss/vodka), which supports it (experimentally); we don't. Radeon support here is
+ported from vodka-rdna and larp-amd, and we have no Radeon card to test it on.
 
 ## Frame rate: what to expect
 
-Taken from the `mangrove-logs\play.log` of real sessions, ours and testers', counted only once the game world
-is up. **Frame time** is the average time the game takes per frame (lower is better) and **fps** the same as a
-rate. **1% low** is the frame time of the slowest 1% of frames: the frame drops you feel. With DLSS frame
-generation the screen shows 2 or 3 times as many frames (**shown fps**, about). Testers' processors are not in
-their logs.
+**Frame time** is the average time per frame (lower is better) and **fps** the same as a rate. Generated frames are
+never counted.
 
-| Graphics card | Build | Console, output from render size | Frame gen | Frame time | fps | 1% low (frame drops) | Shown fps | Session |
-|---|---|---|---|---|---|---|---|---|
-| RTX 5080 16 GB (Ryzen 7 9800X3D) | 35 | Series S, 1440p from 1712x960, Ray Reconstruction | 3x | 23.0-25.0 ms | 40-43 | 31-34 ms (29-32 fps) | ~120-130 | three 4-min walks |
-| RTX 5080 16 GB | 35 | Series X, 1440p from 1488x832 (DLSS balanced) | 3x | 21.5-22.7 ms | 44-47 | 30-31 ms (32-33 fps) | ~130-140 | three 4-min walks |
-| RTX 5080 16 GB | 35 | Series X, native 1440p | off | 22.8-25.4 ms | 39-44 | 28-29 ms (35-36 fps) | 39-44 | five 4-min walks |
-| RTX 5080 16 GB | 34 | Series X, 1440p from 1488x832 | 3x | 23.8 ms | 42 | 32 ms (31 fps) | ~125 | 48 min of play |
-| RTX 4070 Ti 12 GB | 27 | Series S, 1080p from 1120x624 | 2x | 31.1 ms | 32 | 66 ms (15 fps) | ~64 | 5 min of play |
-| RTX 5050 Laptop 8 GB | 33 | Series S, 1080p from 640x368 | off | 31.6-33.3 ms | 30-32 | 56-63 ms (16-18 fps) | 30-32 | three 20-30 min plays |
-| RTX 5050 Laptop 8 GB | 28 | Series S, 1080p from 960x544 | 3x | 40.0 ms | 25 | 59 ms (17 fps) | ~75 | 24 min of play |
+### Build 52 on our PC
 
-The walks are the same scripted walk through the opening area; play sessions include driving and settings
-changes. 8 GB cards are the weak spot: the game fills the card and the frame drops are deep. Use Series S and
-Light mode (F10, Picture page) there. Send your `play.log` with your card and processor and we add your numbers.
+RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Series X, native 2560x1440, ray tracing on, no upscaler to a higher size, no
+frame generation. Standing camera, 10 seconds a view. The slowest 1% is the frame time that 1 frame in 100 exceeds.
 
-## What this fork adds
+| View | Build 51 | Build 52 | fps, build 52 | Slowest 1%, build 52 |
+|---|---|---|---|---|
+| Street, night | 23.2-23.4 ms | 21.3-21.8 ms | 46-47 | 22.6-23.8 ms |
+| Street, noon | 21.7 ms | 19.9 ms | 50 | 21.2 ms |
+| Water, night | 18.6-18.8 ms | 17.8-18.4 ms | 54-56 | 20.4-23.2 ms |
+| Water, noon | 18.3 ms | 17.6 ms | 57 | 19.9 ms |
 
-- One program for Series X and Series S, with a launcher ported from Ignition: game folder, console, upscaler
-  downloads, mods, saves, settings, key rebinding with combinations, a build chooser and play time.
-- Frame rate: card and submit work trimmed (constants read as root constant buffers, fewer state changes,
-  lock-free memory tracking), a swap chain of three buffers, caps of 90 and 120, pacing at the game's tick
-  for less input lag.
+Measured on 16 December 2026, just before the last merge of build 52; the published program itself was not timed again.
+Night rows are two starts of build 51 and four of build 52, noon rows one of each. One more night start of build 52
+made 430 more draw calls and took 23.0 ms at the street; it is left out of the row because build 51 has no like start.
+These are fixed views, not play: expect lower numbers in heavy traffic, and see the sessions below.
+
+### Real sessions, older builds
+
+From the `mangrove-logs\play.log` of our and testers' sessions, counted only once the game world is up. No tester has
+sent a build 52 log yet.
+
+| Graphics card | Build | Console, output from render size | Frame gen | Frame time | fps | Session |
+|---|---|---|---|---|---|---|
+| RTX 5080 16 GB | 34 | Series X, 1440p from 1488x832 | 3x | 23.8 ms | 42 | 48 min of play |
+| RTX 5080 16 GB | 35 | Series X, native 1440p | off | 22.8-25.4 ms | 39-44 | five 4-min walks |
+| RTX 5080 16 GB | 35 | Series S, 1440p from 1712x960, Ray Reconstruction | 3x | 23.0-25.0 ms | 40-43 | three 4-min walks |
+| RTX 4070 Ti 12 GB | 46 | Series X, native 1080p | 2x | 30.8 ms | 32 | 23 min of play |
+| RTX 4070 Ti 12 GB | 27 | Series S, 1080p from 1120x624 | 2x | 31.1 ms | 32 | 5 min of play |
+| RTX 4070 SUPER 12 GB, PCIe running at x1 | 42 | Series X, native 1440p | 2x | 77.5 ms | 13 | 60 min of play |
+| the same PC | 42 | Series X, 1440p from 1280x720, low settings | 2x | 57.2 ms | 17 | 165 min of play |
+| RTX 3070 Laptop 8 GB | 46 | Series S, 1080p from 960x544 | off | 24.8-27.7 ms | 36-40 | two plays, 2 min together |
+| RTX 5050 Laptop 8 GB (Core i7-14650HX) | 46 | Series S, 1080p from 960x544 | off | 26.3 ms | 38 | 5 min of play |
+| RTX 5050 Laptop 8 GB | 46 | Series S, 1080p from 960x544 | 3x | 32.8 ms | 30 | 107 min of play |
+| RTX 5050 Laptop 8 GB | 33 | Series S, 1080p from 640x368 | off | 31.6-33.3 ms | 30-32 | three 20-30 min plays |
+
+With frame generation the screen shows 2 to 3 times the fps given here. The 4070 SUPER's card was connected with one
+PCIe lane instead of sixteen, which is our best guess for its result: if your fps is far below this table, check that
+first (GPU-Z shows it). 8 GB cards are the weak spot, with the deepest frame drops: use Series S, and try Light mode
+(F10, Picture page). Send your `play.log` with your card and processor and we add your numbers.
+
+## What is in it
+
+- **Launcher** (ported from Ignition): game folder, console, upscaler downloads, mods, saves, settings, key rebinding,
+  a build chooser, play time, shader compiling and a **BENCHMARK** row that runs VIrage, a separate tool.
+- **Picture**: DLSS and FSR, frame generation (with a dynamic target on RTX 50 cards), DLSS Ray Reconstruction as a
+  Series S, Reflex, 21:9 and 32:9 screens (off by default; not yet seen on a real ultrawide screen).
+- **Driving**: a speedometer with its own gauge for cars, motorcycles, boats and aircraft (km/h, mph or off), the game's
+  own vehicle camera views on **V** (off by default), and x3GPS for more sensible routes.
+- **Keyboard and mouse**: separate bindings on foot, aiming, in vehicles, in aircraft and in menus, and key pictures in
+  the game that follow your own keys. Controllers work too.
+- **First person** (**V**), using the game's own view, and the **Protagonist Swap** mod (**F5**).
+- **Mods**: the launcher's Mods page lists community mods and installs some of them; `.dll` and `.asi` mods go in the
+  `mods` folder, each with an on/off switch. They are other people's code and we have not reviewed them.
+- **Stability**: fixes for multi-second stalls, memory growth, a collapse after changing graphics settings, a crash at
+  the start of the game, and a long list of card and memory guards.
 - Saves in `%LOCALAPPDATA%\mangrove\data`, carried over from earlier builds.
-- Getting into cars: hold D to move the carjack or hotwire with the mouse while the camera holds.
-- Shaders compiled behind the game's loading screen; shader translation with less CPU; relaunches reuse the cache.
-- Fixes: memory growth, multi-second stalls (memory made in 2 MiB pieces), a range allocator hang, blocky
-  smoke and fire, halos in fog, a settings page that showed no text and crashed.
-- Keyboard and mouse: a full PC layout with separate bindings on foot, aiming, in vehicles, in aircraft and in
-  menus; a driving camera that re-centres; key pictures in the game that follow the player's own keys.
-- F10 menu: picture and upscaler settings, and a **Keys** page to rebind every key and mouse button.
-- First person: V switches to the game's own built-in first-person view and back.
-- The Protagonist Swap mod built in (F5).
-- Off-by-default switches for the game's hidden settings rows (`LARP_FIRST_PERSON_ROWS=1`, `LARP_HIDDEN_ROWS=1`).
 
 ## Credits
 
@@ -112,6 +161,13 @@ Light mode (F10, Picture page) there. Send your `play.log` with your card and pr
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its contributors (GPL-3.0) is the source of
   the mouse and keyboard support: the bindings, the 1:1 look hook, the map and menu hooks and the passenger
   seat's mouse buttons.
+- **[vodka-evail](https://github.com/evaildev/vodka-evail)** by evaildev (GPL-3.0-or-later): the speedometer's gauges,
+  its vehicle list (from **CptnTrainer** by CptnMathh, GPL-3.0-or-later) and the places it reads gear and revs from.
+- **[x3GPS](https://github.com/Alexr03/x3GPS)** by Alexr03 (MIT): comes with the download in `mods\x3gps`, built from its
+  0.2.0 source.
+- **clancy-larp** by ka1qux and **funk-larp** by funkyraptorzz (GPL-3.0): five guards in build 52 for the card, the
+  watchdog and ray tracing.
+- **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** by outcome (MIT): the ultrawide patch lists.
 - **[Ignition](https://github.com/zro-zro-zro-zro/Ignition)** by zro (MIT, (c) 2026 zro) is the launcher: ported
   to Rust file by file and renamed Mangrove. Its key art is fetched from its repository at run time, not kept
   here.
@@ -126,6 +182,9 @@ Light mode (F10, Picture page) there. Send your `play.log` with your card and pr
   icons are made on the player's PC from their own game files (`larp pc-icons`); none are in this repository.
 
 ## Building
+
+The source in this repository is that of **build 48**. Builds 49 to 52 were published as downloads only, so what is new
+in them is not in this source yet.
 
 Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler, and `dxc` (the one
 `DXC` names, else the newest of the Windows Kits, else `dxc` on the path).
