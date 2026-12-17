@@ -11,7 +11,7 @@ shaders larp keeps in `shaders/replace/` are left out; the layer builds and runs
 
 Windows 10 or 11 (64-bit), a graphics card with 8 GB or more.
 
-1. Download the newest `mangrove-buildNN.zip` (build 57) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 58) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, **Extract All**, and open the `mangrove` folder. Don't run it from inside the zip.
 3. Double-click `mangrove.exe`. It finds the game folder, or asks you to pick it.
 4. Under **Console** choose **Xbox Series X** (10 GB+ cards) or **Xbox Series S** (8 GB cards), then **PLAY**.
@@ -88,20 +88,21 @@ For Linux, see [vodka](https://github.com/skuza-oss/vodka).
 
 ## Credits
 
-- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, via [larp](https://github.com/larpcity/larp) by CNF: the base (GPL-3.0-or-later).
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, via larp by CNF (its source releases): the base (GPL-3.0-or-later).
 - [larp](https://github.com/larpcity/larp) by larpcity and contributors (GPL-3.0): many fixes ported.
 - GIMZZY larp 2.0.0 (GPL-3.0-or-later, section 7(b) attribution kept): allocator, descriptor leak, sun shadow floor, driving camera, seat reading.
 - [vodka](https://github.com/skuza-oss/vodka) by skuza-oss and contributors (GPL-3.0): replacement shaders, ray-tracing structure, XMA, HDR, borderless, Radeon support; [mimalloc](https://github.com/microsoft/mimalloc) (MIT) as allocator.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0): mouse and keyboard support.
 - [Ignition](https://github.com/zro-zro-zro-zro/Ignition) by zro (MIT): the launcher, ported to Rust. Key art is fetched at run time, not kept here.
 - [Launcher do Rafa](https://github.com/RParagon/Launcher-do-rafa) by RParagon (MIT): launcher window design. No images or fonts included.
-- [Kerosene](https://github.com/ACDevkit/Kerosene) by ACDevkit (MIT) and [first-person-native](https://github.com/ChuangHoward902/first-person-native) by ChuangHoward902 (MIT): first person and the money menu.
+- [Kerosene](https://github.com/ACDevkit/Kerosene) by ACDevkit (MIT) and [first-person-native](https://github.com/ChuangHoward902/first-person-native) by ChuangHoward902 (MIT): first person and the money menu. Kerosene credits KillianG/gta6-mod-sdk and VISE (MIT).
+- GTA VI NativeDB (ScriptHook VI, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)): script native names. El1xr's VIctory fork notes (GPL-3.0): how natives are called.
 - [protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod) by Sweet-Victory (GPL-3.0-or-later).
-- [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) by joeplenty (MIT SDK, vendored). Its closed core is not included; the launcher downloads it on request.
+- [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) by joeplenty (MIT): its plugin SDK is vendored; the launcher downloads Menyoo on request.
 - [iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue) by neverresetbr: PC key icon design. Icons are made on your PC; none are shipped.
 - [x3GPS](https://github.com/Alexr03/x3GPS) by Alexr03 (MIT).
 - [vodka-evail](https://github.com/evaildev/vodka-evail) by evaildev (GPL-3.0-or-later) and CptnTrainer's vehicle list (GPL-3.0-or-later): speedometer.
-- [larp-more-better](https://github.com/larp-more-better/larp-more-better) (GPL-3.0-or-later), [Project Kovak](https://github.com/wagnur/Project-Kovak) (GPL-3.0-or-later), [DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (GPL-3.0-or-later), [zeldapkmn/larp](https://github.com/zeldapkmn/larp) (GPL-3.0-or-later), [MiniXS](https://github.com/Androtim/MiniXS) (GPL-3.0-or-later), [luna-emu](https://github.com/immutex/luna-emu) (GPL-3.0), SamHDQ's larp (GPL-3.0): guards, fixes and ports.
+- [larp-more-better](https://github.com/larp-more-better/larp-more-better) (GPL-3.0-or-later), [Project Kovak](https://github.com/wagnur/Project-Kovak) (GPL-3.0-or-later), [DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (GPL-3.0-or-later), [zeldapkmn/larp](https://github.com/zeldapkmn/larp) (GPL-3.0-or-later), [MiniXS](https://github.com/Androtim/MiniXS) (GPL-3.0-or-later), [luna-emu](https://github.com/immutex/luna-emu) (GPL-3.0), [SamHDQ/larp](https://github.com/SamHDQ/larp) (GPL-3.0), [larp-slopsoup](https://github.com/joojoooo/larp-slopsoup), gamingwithhomie, AMER and VIda: guards, fixes and ports.
 - [larp](https://github.com/rickestrickster/larp) by rickestrickster (GPL): DLSS Ray Reconstruction input.
 - clancy-larp by ka1qux and funk-larp by funkyraptorzz (GPL-3.0): card and watchdog guards.
 - [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by outcome (MIT): ultrawide patch lists.
