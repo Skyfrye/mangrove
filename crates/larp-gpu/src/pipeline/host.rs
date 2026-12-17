@@ -756,6 +756,72 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// How a host graphics pipeline completes console `RECTANGLES` (`TOPO(19)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RectMode {
+    /// Not a rectangle pipeline, or falls back to CPU vertex-buffer expansion.
+    None,
+    /// Completed in a host geometry stage (`larp_shader::emit::rect_list_gs`):
+    /// draws go out as 3 vertices per rectangle.
+    GeometryShader,
+    /// Completed directly in a zero-GS rewritten vertex shader (`LARP_ZERO_GS_RECT=1`):
+    /// no GS stage is attached and draws expand counts `3 -> 6` vertices per rectangle.
+    ExpandTriangles,
+}
+
+/// `LARP_ZERO_GS_RECT=1` (off by default): replace `rect_list_gs` with zero-GS vertex-shader
+/// rectangle expansion on compatible `SV_VertexID`-only `RECTANGLES` pipelines.
+pub(crate) fn zero_gs_rect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ZERO_GS_RECT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        if on {
+            tracing::info!("LARP_ZERO_GS_RECT=1: zero-GS rectangle-list vertex expansion enabled");
+        }
+        on
+    })
+}
+
+/// Whether the pixel stage (if present) is compatible with splitting each 3-vertex rectangle
+/// into two triangles in the vertex shader: rejects `SV_PrimitiveID` (sys_val 7),
+/// `SV_Barycentrics` (sys_val 23), and `AttributeAtVertex` (`SFI0` bit `0x2_0000`).
+fn ps_zero_gs_rect_compatible(ps_dxil: Option<&[u8]>) -> bool {
+    let Some(ps_bytes) = ps_dxil else {
+        return true;
+    };
+    let Ok(ps) = larp_shader::Container::parse(ps_bytes) else {
+        return false;
+    };
+    const D3D_SHADER_REQUIRES_BARYCENTRICS: u32 = 0x2_0000;
+    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
+        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return false;
+        };
+        if flags & D3D_SHADER_REQUIRES_BARYCENTRICS != 0 {
+            return false;
+        }
+    }
+    if let Some(isg) = ps.part(larp_shader::FourCC::ISG1) {
+        let u32_at = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(isg.data.get(at..at + 4)?.try_into().ok()?))
+        };
+        let Some(count) = u32_at(0).map(|v| v as usize) else { return false };
+        let Some(base) = u32_at(4).map(|v| v as usize) else { return false };
+        for i in 0..count {
+            let Some(at) = base.checked_add(32usize.checked_mul(i).unwrap_or(usize::MAX)) else {
+                return false;
+            };
+            let Some(sys_val) = u32_at(at + 12) else { return false };
+            if sys_val == 7 || sys_val == 23 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -1077,10 +1143,10 @@ pub(crate) struct HostPipeline {
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
-    /// Has the geometry stage that completes the console's rectangles
-    /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
-    /// as the title gives them, three vertices a rectangle.
-    pub(crate) rects: bool,
+    /// How this pipeline completes console rectangles (`RectMode::None`,
+    /// `RectMode::GeometryShader` via `rect_list_gs`, or `RectMode::ExpandTriangles`
+    /// via `LARP_ZERO_GS_RECT=1`).
+    pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -1246,6 +1312,10 @@ impl HostPipeline {
         fallback: bool,
         vertex: bool,
     ) -> Option<HostPipeline> {
+        // The queue left on a removed device is not made.
+        if crate::host::lost() {
+            return None;
+        }
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1518,6 +1588,7 @@ impl HostPipeline {
         }
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
+            Err(e) if crate::host::creation_lost(&e, "a root signature's creation") => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, table_cbvs, "host root signature: refused");
                 REFUSED.with(|r| r.set(true));
@@ -1560,6 +1631,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(e) if crate::host::creation_lost(&e, "a compute pipeline's creation") => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     REFUSED.with(|r| r.set(true));
@@ -1579,7 +1651,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1642,6 +1714,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
+                Err(e) if crate::host::creation_lost(&e, "a mesh pipeline's creation") => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     REFUSED.with(|r| r.set(true));
@@ -1666,7 +1739,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -1688,23 +1761,41 @@ impl HostPipeline {
             None
         };
 
-        // A pipeline the title makes for rectangles gets a geometry stage
-        // that completes each one from the three vertices the vertex
-        // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
+        // A pipeline the title makes for rectangles gets either zero-GS vertex expansion
+        // (`LARP_ZERO_GS_RECT=1`, off by default) when eligible, or the geometry stage that
+        // completes each one from the three vertices the vertex shader made. Without either
+        // (refused here or by the host) the draws fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
+        let mut zero_gs_vs: Option<&[u8]> = None;
         if g.topology.0 == RECTANGLES && !vertex {
             let ps = stages.get(1).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback));
-            let vs = &stage_translation(stages[0].0, false, fallback)?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            let ps_dxil = ps.map(|t| &t.host.dxil[..]);
+            if zero_gs_rect_enabled()
+                && g.inputs.is_empty()
+                && ps_zero_gs_rect_compatible(ps_dxil)
+                && let Ok(rvs) = stages[0].0.rect_vs_translated()
+            {
+                zero_gs_vs = Some(&rvs.host.dxil[..]);
+            }
+            if zero_gs_vs.is_none() {
+                let vs = &stage_translation(stages[0].0, false, fallback)?.host.dxil;
+                match larp_shader::emit::rect_list_gs(vs, ps_dxil) {
+                    Ok(gs) => rect_gs = Some(gs),
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+                }
             }
         }
+        let vs_code = match zero_gs_vs {
+            Some(bytes) => D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            None => code(0),
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
+            VS: vs_code,
             PS: code(1),
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
@@ -1739,19 +1830,25 @@ impl HostPipeline {
             Flags: form.flags,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>, state: &str| match gs {
-            Some(gs) => super::blobs::name(
+        // A pipeline with the geometry stage (or zero-GS rect expansion) has a name of its
+        // own on disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>, zgs: Option<&[u8]>, state: &str| match (gs, zgs) {
+            (Some(gs), _) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 state,
             ),
-            None if vertex => {
+            (None, Some(zvs)) => super::blobs::name(
+                "graphics rectangles zero-gs",
+                &root_blob,
+                &[zvs, &code_bytes(&code(1))],
+                state,
+            ),
+            (None, None) if vertex => {
                 super::blobs::name("graphics of a mesh program", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state)
             }
-            None => super::blobs::name("graphics", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state),
+            (None, None) => super::blobs::name("graphics", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1773,10 +1870,28 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref(), &state));
+        let mut made = make(&desc, &name(rect_gs.as_ref(), zero_gs_vs, &state));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
+        }
+        if made.is_err() && zero_gs_vs.is_some() {
+            // The host refused the zero-GS variant: fall back to normal VS + rect_list_gs (or none).
+            tracing::warn!(?shaders, "host pipeline: refused with zero-GS rect VS, falling back to rect_list_gs");
+            host.log_messages();
+            zero_gs_vs = None;
+            desc.VS = code(0);
+            let ps = stages.get(1).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback));
+            if let Some(vs) = stage_translation(stages[0].0, false, fallback)
+                && let Ok(gs) = larp_shader::emit::rect_list_gs(&vs.host.dxil, ps.map(|t| &t.host.dxil[..]))
+            {
+                desc.GS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: gs.as_ptr().cast(),
+                    BytecodeLength: gs.len(),
+                };
+                rect_gs = Some(gs);
+            }
+            made = make(&desc, &name(rect_gs.as_ref(), None, &state));
         }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
@@ -1784,7 +1899,7 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None, &state));
+            made = make(&desc, &name(None, None, &state));
         }
         if let Err(e) = &made
             && form.bias.is_some()
@@ -1798,13 +1913,14 @@ impl HostPipeline {
             state = g.host_text(&form, quad);
             desc.RasterizerState = form.rasterizer;
             desc.Flags = form.flags;
-            made = make(&desc, &name(rect_gs.as_ref(), &state));
+            made = make(&desc, &name(rect_gs.as_ref(), zero_gs_vs, &state));
             if made.is_err() && super::blobs::passed_over() {
                 return None;
             }
         }
         let pso = match made {
             Ok(pso) => pso,
+            Err(e) if crate::host::creation_lost(&e, "a graphics pipeline's creation") => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 REFUSED.with(|r| r.set(true));
@@ -1836,7 +1952,13 @@ impl HostPipeline {
             name: format!("{shaders:?}"),
             slots: if vertex { 0 } else { g.slots() },
             inputs: if vertex { Vec::new() } else { g.elements() },
-            rects: rect_gs.is_some(),
+            rects: if zero_gs_vs.is_some() {
+                RectMode::ExpandTriangles
+            } else if rect_gs.is_some() {
+                RectMode::GeometryShader
+            } else {
+                RectMode::None
+            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
@@ -2666,5 +2788,14 @@ mod replacement_retry_tests {
         assert!(!should_retry_without_replacement(true, false));
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(false, false));
+    }
+
+    #[test]
+    fn ps_zero_gs_rect_compatibility_checks() {
+        use super::ps_zero_gs_rect_compatible;
+        // No PS is always compatible.
+        assert!(ps_zero_gs_rect_compatible(None));
+        // Invalid DXBC bytes are rejected safely.
+        assert!(!ps_zero_gs_rect_compatible(Some(b"not a dxbc")));
     }
 }

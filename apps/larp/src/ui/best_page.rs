@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::pcscan::Scan;
+use crate::play::launcher::recommend_for;
 use crate::ui_logic::{Package, best, larp_settings};
 
 use super::controls::Canvas;
@@ -97,10 +98,27 @@ impl BestPage {
         self.section("RECOMMENDED");
         self.doc.add(Row::new("useall", Kind::Buttons(vec![Btn { text: lang::t("USE ALL OF THESE"), id: "useall".into(), primary: true }])));
         let picks = self.picks.clone();
+        let p_console = picks.first().is_some_and(|p| p.value == "s");
         for p in &picks {
             let now = larp_settings::read(&self.pkg, p.id).unwrap_or_default();
             let same = best::same(&now, p);
-            let how = if p.automatic { lang::t("the game sets it by itself at every start") } else { String::new() };
+            // Until a console is remembered, PLAY starts with the launcher's own recommendation.
+            let first = recommend_for(&scan, p_console).choices;
+            let at_play = series_s.is_none()
+                && (now.is_empty() || now.eq_ignore_ascii_case("default"))
+                && match p.id {
+                    "s:light_mode" => first.light,
+                    "s:frame_generation" => first.frame_gen.setting() == p.value,
+                    "s:upscaler_mode" => first.quality.setting() == p.value,
+                    _ => false,
+                };
+            let how = if p.automatic {
+                lang::t("the game sets it by itself at every start")
+            } else if at_play {
+                lang::t("PLAY uses it until you choose otherwise")
+            } else {
+                String::new()
+            };
             let head = if how.is_empty() { format!("{}: {}", lang::t(p.label), p.shown) } else { format!("{}: {} ({how})", lang::t(p.label), p.shown) };
             let text = format!("{head}. {}", lang::t(&p.why));
             if same || !p.settable {

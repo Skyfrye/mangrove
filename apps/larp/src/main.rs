@@ -28,6 +28,7 @@ macro_rules! eprintln {
 }
 
 mod agility;
+mod audiodry;
 mod autoset;
 mod bench;
 mod builds;
@@ -37,10 +38,13 @@ mod copyback;
 mod corpus;
 mod cpu_guard;
 mod first_person_fov;
+mod drawbuild_count;
+mod gamecode;
 mod heap_events;
 mod history;
 mod hooks;
 mod inspect;
+mod jobpool;
 mod menyoo;
 mod meshvs;
 mod mips;
@@ -50,6 +54,8 @@ mod pc_icons;
 mod pcscan;
 mod pcsetup;
 mod pieces;
+#[cfg(feature = "pgo-dump")]
+mod pgo;
 mod play;
 mod poolfix;
 mod prepare;
@@ -526,6 +532,8 @@ fn main() -> Result<()> {
             title_args,
         } => {
             larp_loader::dump_stacks_on_schedule();
+            #[cfg(feature = "pgo-dump")]
+            pgo::dump_on_schedule();
             // `LARP_MODS_DIR` is not read (one line says so; the
             // Mangrove folder's mods\ load in `run.rs` after Mangrove's
             // hooks). Then Menyoo DX12 when the launcher installed it
@@ -534,6 +542,13 @@ fn main() -> Result<()> {
                 mods::load_mods();
                 menyoo::load();
             }
+            // `LARP_CONSOLE=series-s|series-x` (a test switch): the console for a start whose
+            // command line its starter does not write (the second bench's runs).
+            let console = match std::env::var("LARP_CONSOLE").ok().as_deref().map(str::trim) {
+                Some("series-s" | "s" | "S") => Console::SeriesS,
+                Some("series-x" | "x" | "X") => Console::SeriesX,
+                _ => console,
+            };
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),

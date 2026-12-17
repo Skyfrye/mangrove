@@ -5,7 +5,7 @@
    "name": "Menyoo DX12",
    "author": "joeplenty",
    "category": "Trainer",
-   "summary": "A mod menu: spawning, world, weather, outfits, and Mangrove's Story characters plugin (Lucia or Jason plays as any story character). F7, or RB + D-pad Down. Its closed-source core is downloaded from its GitHub release on your PC when you install it, for personal use.",
+   "summary": "A mod menu: spawning, world, weather, outfits, and Mangrove's Story characters plugin (Lucia or Jason plays as any story character). F7, or RB + D-pad Down. It is open source (MIT); its official release is downloaded from GitHub on your PC when you install it.",
    "page": "https://github.com/joeplenty/menyoo-dx12",
    "github": "joeplenty/menyoo-dx12",
    "builtin": false,

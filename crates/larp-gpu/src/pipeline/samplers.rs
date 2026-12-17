@@ -269,7 +269,7 @@ mod tests {
             for (n, (w, compare)) in samplers.into_iter().enumerate() {
                 let mut s = StaticSampler::from_words(w);
                 if compare {
-                    s.filter |= 0x80;
+                    s.filter = larp_shader::emit::compared_filter(s.filter);
                 }
                 assert!(
                     TITLE.contains(&words(&s)),

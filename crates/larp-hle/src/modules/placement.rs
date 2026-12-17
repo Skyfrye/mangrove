@@ -839,6 +839,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// [`SetThreadPriority`] with `floor`.
 fn set_floored(thread: *mut c_void, priority: i32, floor: Option<i32>) -> i32 {
     let given = floored(priority, floor);
+    // SAFETY: the handle the title passed (a pseudo handle names the caller).
+    larp_gpu::jobprio::asked(unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) }, given);
     if given != priority {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

@@ -603,6 +603,43 @@ pub fn entry() -> Entry {
     now
 }
 
+/// The wheelchair Jason sits in at the hospital's discharge (chapter 1): the title seats him in it
+/// as a vehicle's driver (model hash at the model info's `+0x60`; nameless, vehicle type 0, its
+/// handling's top speed 14 km/h in the speedometer's log), but he shoots and aims from it as on
+/// foot: RT fires, LT aims, the left stick pushes the chair.
+pub(crate) const WHEELCHAIR_MODEL: u64 = 0x7f65_8022_2551_992e;
+
+/// `LARP_WHEELCHAIR_ON_FOOT=1`: in the wheelchair ([`WHEELCHAIR_MODEL`]) the keyboard and mouse
+/// use the on-foot bindings (the left button shoots, the right one aims, W A S D push the chair)
+/// instead of the driving ones, where the left button was the drive-by's RB and W the gas's RT
+/// (user 12-17: "i click on shooting nothing happen and sometime things happen").
+pub fn wheelchair_on_foot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_WHEELCHAIR_ON_FOOT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("vehicle: the wheelchair takes the on-foot keys and mouse buttons (LARP_WHEELCHAIR_ON_FOOT=1)");
+        }
+        on
+    })
+}
+
+/// Whether the local player sits in the wheelchair ([`WHEELCHAIR_MODEL`]).
+pub fn in_wheelchair() -> bool {
+    let Some((_, veh)) = player_vehicle() else {
+        return false;
+    };
+    // SAFETY: `player_vehicle` gives a checked vehicle of the title's image.
+    unsafe { is_wheelchair(veh) }
+}
+
+/// # Safety
+/// `veh` is a checked vehicle.
+unsafe fn is_wheelchair(veh: u64) -> bool {
+    // SAFETY: the caller's.
+    unsafe { model_of(veh) }.is_some_and(|(model, _)| model == WHEELCHAIR_MODEL)
+}
+
 /// Where the local player sits now: [`Seat::None`] on foot, out of play or on another build.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
@@ -1007,6 +1044,13 @@ mod tests {
         // SAFETY: `base` and the heap hold every field read above.
         let seat = || unsafe { seat_in(base) };
         assert_eq!(seat(), Seat::Driver);
+        // SAFETY: as above.
+        assert!(!unsafe { is_wheelchair((h + veh) as u64) }, "a car is no wheelchair");
+        put(h, model + 0x60, &WHEELCHAIR_MODEL.to_ne_bytes());
+        // SAFETY: as above.
+        assert!(unsafe { is_wheelchair((h + veh) as u64) }, "the wheelchair's model, read as the speedometer reads it");
+        assert_eq!(seat(), Seat::Driver, "seated in it as its driver: only the keys' context plays it as on foot");
+        put(h, model + 0x60, &0u64.to_ne_bytes());
         // Another ped in the driver's seat: a passenger.
         put(h, seat_comp + 0x40 + 0x44, &(0x0006_0000u32 | 2).to_ne_bytes());
         assert_eq!(seat(), Seat::Passenger);

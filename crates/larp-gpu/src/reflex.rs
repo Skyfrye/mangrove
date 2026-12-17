@@ -495,6 +495,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::perfprobe::study_spin("spintick");
     crate::frame::pace_tick();
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.

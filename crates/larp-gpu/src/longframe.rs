@@ -119,6 +119,39 @@ pub fn longest(item: Item, us: u64) {
     SPENT[item as usize].fetch_max(us, Relaxed);
 }
 
+/// `LARP_FLIGHT_WAIT_SUM=1` (off by default): a frame's wait for flights is
+/// the presenting thread's waits added up, where that is more than the
+/// longest single wait of any thread ([`Item::FlightWait`]). With the
+/// title's async compute (`LARP_ASYNC_COMPUTE=1`) its submit thread makes
+/// about 32 queue calls a frame instead of 9 (night street, second bench),
+/// so where the card is the limit its wait for the card is cut into many
+/// short waits, of which the longest alone was left out of the title's CPU
+/// time: the rest read as the title's (night street 8.2 -> 11.5 ms with
+/// async compute on, the processor-bound frame 15.9 -> 16.3).
+pub(crate) fn flight_wait_sum() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FLIGHT_WAIT_SUM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame times: the presenting thread's waits for flights are added up (LARP_FLIGHT_WAIT_SUM=1)");
+        }
+        on
+    })
+}
+
+/// The thread that called [`frame`] last (the presenting thread), and its
+/// waits for flights since, microseconds ([`flight_wait`]).
+static PRESENTER: AtomicU32 = AtomicU32::new(0);
+static PRESENTER_FLIGHTS: AtomicU64 = AtomicU64::new(0);
+
+/// A wait of `us` for flights to land, on the calling thread.
+pub(crate) fn flight_wait(us: u64) {
+    longest(Item::FlightWait, us);
+    if flight_wait_sum() && crate::host::thread_id() == PRESENTER.load(Relaxed) {
+        PRESENTER_FLIGHTS.fetch_add(us, Relaxed);
+    }
+}
+
 /// The sweep let go of `copies` idle copies in `us`.
 pub(crate) fn let_go(copies: usize, us: u64) {
     LET_GO[0].fetch_add(copies as u64, Relaxed);
@@ -441,7 +474,13 @@ fn book() -> std::sync::MutexGuard<'static, Option<Book>> {
 /// time for it has landed) if one is due.
 pub(crate) fn frame(us: u32, median_us: u32) {
     let idx = PRESENTS.fetch_add(1, Relaxed);
-    let spent: [u64; ITEMS] = std::array::from_fn(|i| SPENT[i].swap(0, Relaxed));
+    let mut spent: [u64; ITEMS] = std::array::from_fn(|i| SPENT[i].swap(0, Relaxed));
+    if flight_wait_sum() {
+        PRESENTER.store(crate::host::thread_id(), Relaxed);
+        let own = PRESENTER_FLIGHTS.swap(0, Relaxed);
+        let f = &mut spent[Item::FlightWait as usize];
+        *f = (*f).max(own);
+    }
     let let_go: [u64; 2] = std::array::from_fn(|i| LET_GO[i].swap(0, Relaxed));
     let extra_us = crate::pacesmooth::take_extra_us().min(u64::from(u32::MAX)) as u32;
     if us == 0 {

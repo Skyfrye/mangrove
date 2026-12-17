@@ -96,7 +96,10 @@ struct Member {
 struct Place {
     heap: usize,
     offset: u64,
+    size: u64,
     desc: D3D12_RESOURCE_DESC,
+    /// A host copy was asked for here.
+    asked: bool,
 }
 
 /// A reservation's layout.
@@ -107,6 +110,9 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// The heaps' bytes, and those of the physical pages under the members.
+    held: u64,
+    title_pages: u64,
 }
 
 #[derive(Default)]
@@ -314,7 +320,54 @@ const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_
 pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
     let mut size = 0u32;
     // SAFETY: a plain query on a live object; no data is asked for, only its size.
-    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size != 0
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    probe_held(&asked, size).unwrap_or_else(|| {
+        // Asked again with room for the one pointer [`hold`] keeps there.
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut size = std::mem::size_of_val(&raw) as u32;
+        // SAFETY: a plain query into a place of the size given.
+        let got = unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) };
+        if got.is_err() || raw.is_null() {
+            return false;
+        }
+        // SAFETY: the host took a reference for the caller with the pointer it gave.
+        drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+        true
+    })
+}
+
+/// What a size query of private data says for [`pooled`]: data found (`S_OK`
+/// or `DXGI_ERROR_MORE_DATA` with a size) or not; `None` where the runtime
+/// wants a buffer to answer (`E_INVALIDARG` for a null one, or "more data"
+/// with no size), as Wine's and some drivers' do: taken as "not pooled", a
+/// pooled resource kept what other members left in its memory (ported from
+/// larpcity/larp 9d15af77).
+fn probe_held(asked: &windows::core::Result<()>, size: u32) -> Option<bool> {
+    use windows::Win32::Foundation::E_INVALIDARG;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    match asked {
+        Ok(()) => Some(size != 0),
+        Err(e) if e.code() == DXGI_ERROR_MORE_DATA => (size != 0).then_some(true),
+        Err(e) if e.code() == E_INVALIDARG => None,
+        Err(_) => Some(false),
+    }
+}
+
+#[cfg(test)]
+mod probe_held_tests {
+    use super::probe_held;
+    use windows::Win32::Foundation::E_INVALIDARG;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    #[test]
+    fn a_size_query_is_read_by_either_answer_and_asked_again_where_refused() {
+        assert_eq!(probe_held(&Ok(()), 8), Some(true));
+        assert_eq!(probe_held(&Ok(()), 0), Some(false));
+        assert_eq!(probe_held(&Err(DXGI_ERROR_MORE_DATA.into()), 8), Some(true));
+        assert_eq!(probe_held(&Err(DXGI_ERROR_MORE_DATA.into()), 0), None);
+        assert_eq!(probe_held(&Err(E_INVALIDARG.into()), 0), None);
+        assert_eq!(probe_held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0), Some(false));
+    }
 }
 
 /// `resource`, placed in `heap` of `placement`, holds it until the host
@@ -441,8 +494,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64,
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
+    let layout = s.layouts.iter_mut().find(|l| l.range == range && l.placement == placement)?;
+    let Some(place) = layout.places.get_mut(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
     };
@@ -450,7 +503,50 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64,
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
+    place.asked = true;
     Some((layout.heaps[place.heap].clone(), place.offset, placement))
+}
+
+/// The pool's layouts now (`LARP_MEM_DETAIL=1`): their heaps, the physical
+/// pages the title has under them, and what of the heaps lies under a member
+/// that a host copy was asked for (the part a use can have touched).
+pub(crate) fn memory_detail() -> String {
+    let g = state();
+    let Some(s) = g.as_ref() else { return "alias pool: not shared".to_owned() };
+    let (mut held, mut pages, mut members, mut own, mut asked, mut asked_own, mut covered) = (0, 0, 0, 0, 0, 0, 0);
+    for l in &s.layouts {
+        held += l.held;
+        pages += l.title_pages;
+        members += l.places.len();
+        let mut spans: Vec<(usize, u64, u64)> = Vec::new();
+        for p in l.places.values() {
+            own += p.size;
+            if p.asked {
+                asked += 1;
+                asked_own += p.size;
+                spans.push((p.heap, p.offset, p.offset + p.size));
+            }
+        }
+        spans.sort_unstable();
+        let mut top = (0, 0);
+        for (heap, from, to) in spans {
+            if heap != top.0 {
+                top = (heap, 0);
+            }
+            covered += to.saturating_sub(from.max(top.1));
+            top.1 = top.1.max(to);
+        }
+    }
+    format!(
+        "alias pool: {} layouts, heaps {}, title's physical pages under the members {}, {members} members of {} with \
+         memory of their own each; host copies asked for {asked} of {} ({} MB of the heaps lies under one)",
+        s.layouts.len(),
+        held >> 20,
+        pages >> 20,
+        own >> 20,
+        asked_own >> 20,
+        covered >> 20,
+    )
 }
 
 enum Why {
@@ -468,6 +564,112 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     } else {
         1
     }
+}
+
+/// `LARP_ALIAS_PACK=1` (off): the layout is also packed lowest first
+/// ([`pack_lowest_first`]) and the smaller of the two taken. On the 644
+/// members of the title's pool as a Series S: 366 MB against 462 (the
+/// title's own physical pages under them: 271).
+fn pack_tight() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_PACK").as_deref() == Ok("1"));
+    *ON
+}
+
+/// What the packing knows of a member.
+struct Item {
+    size: u64,
+    alignment: u64,
+    heap: usize,
+}
+
+/// Where each member lies, and by heap what lies where (from, to, member).
+struct Packing {
+    offsets: Vec<u64>,
+    placed: Vec<Vec<(u64, u64, usize)>>,
+}
+
+impl Packing {
+    /// The bytes the heaps come to.
+    fn bytes(&self, items: &[Item]) -> u64 {
+        self.placed
+            .iter()
+            .map(|there| {
+                let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64);
+                top.next_multiple_of(there.iter().map(|p| items[p.2].alignment).max().unwrap_or(PAGE as u64))
+            })
+            .sum()
+    }
+}
+
+/// Largest first, each at the lowest offset (0, or the end of one placed)
+/// where everything placed that it would overlap shares a page with it.
+fn pack_largest_first(items: &[Item], shares: &[Vec<bool>], heaps: usize) -> Packing {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].size));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps];
+    let mut offsets = vec![0u64; items.len()];
+    for &i in &order {
+        let one = &items[i];
+        let there = &mut placed[one.heap];
+        let at = ends[one.heap]
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .unwrap_or(0);
+        offsets[i] = at;
+        there.push((at, at + one.size, i));
+        let end = at + one.size;
+        let ends = &mut ends[one.heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    Packing { offsets, placed }
+}
+
+/// Again and again the member that can lie lowest is placed there; of those
+/// that can lie as low, the one that shares pages with the fewest members
+/// (it has the fewest it may lie over later), then the largest.
+fn pack_lowest_first(items: &[Item], shares: &[Vec<bool>], heaps: usize) -> Packing {
+    let n = items.len();
+    let sharers: Vec<usize> = shares.iter().map(|s| s.iter().filter(|&&x| x).count()).collect();
+    // By heap, in the order of `from`.
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+    let mut offsets = vec![0u64; n];
+    // The lowest offset each may lie at among those placed: it only rises.
+    let mut low = vec![0u64; n];
+    let mut left: Vec<usize> = (0..n).collect();
+    while let Some(k) = (0..left.len()).min_by_key(|&k| {
+        let i = left[k];
+        (low[i], sharers[i], std::cmp::Reverse(items[i].size), i)
+    }) {
+        let i = left.swap_remove(k);
+        let (at, end) = (low[i], low[i] + items[i].size);
+        offsets[i] = at;
+        let there = &mut placed[items[i].heap];
+        let spot = there.partition_point(|p| p.0 <= at);
+        there.insert(spot, (at, end, i));
+        for &j in &left {
+            let one = &items[j];
+            if one.heap != items[i].heap || shares[j][i] || low[j] >= end || at >= low[j] + one.size {
+                continue;
+            }
+            let mut up = low[j];
+            for &(from, to, m) in &placed[one.heap] {
+                if to <= up || shares[j][m] {
+                    continue;
+                }
+                if from >= up + one.size {
+                    break;
+                }
+                up = to.next_multiple_of(one.alignment);
+            }
+            low[j] = up;
+        }
+    }
+    Packing { offsets, placed }
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -529,6 +731,25 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
+    if std::env::var("LARP_MEM_DETAIL").as_deref() == Ok("2") {
+        let mut pages_of: Vec<Vec<usize>> = vec![Vec::new(); ones.len()];
+        for (page, there) in by_page.values().enumerate() {
+            for &i in there {
+                pages_of[i].push(page);
+            }
+        }
+        for (one, mut under) in ones.iter().zip(pages_of) {
+            under.sort_unstable();
+            tracing::info!(
+                "aliasdump {} {} {} {} {}",
+                one.size,
+                one.alignment,
+                kind(&one.desc),
+                one.address,
+                under.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            );
+        }
+    }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
@@ -537,31 +758,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+    let items: Vec<Item> = ones.iter().map(|o| Item { size: o.size, alignment: o.alignment, heap: o.heap }).collect();
+    let mut packing = pack_largest_first(&items, &shares, heaps_n);
+    if pack_tight() {
+        let tight = pack_lowest_first(&items, &shares, heaps_n);
+        let (before, after) = (packing.bytes(&items), tight.bytes(&items));
+        tracing::info!(
+            "alias pool: packed lowest first (LARP_ALIAS_PACK=1): {} MB, {} MB largest first",
+            after >> 20,
+            before >> 20
+        );
+        if after < before {
+            packing = tight;
         }
     }
+    let Packing { offsets, placed } = packing;
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -623,9 +835,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], size: o.size, desc: o.desc, asked: false }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    let title_pages = (by_page.len() * PAGE) as u64;
+    Ok(Layout { range, placement, heaps, places, held, title_pages })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -682,6 +895,48 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::{Item, Packing, pack_largest_first, pack_lowest_first};
+
+    /// No two members that share no page overlap, and each lies on its
+    /// alignment, whatever the sizes and the sharing.
+    #[test]
+    fn members_that_share_no_page_never_overlap() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..50 {
+            let items: Vec<Item> = (0..60)
+                .map(|_| Item { size: (1 + next(40)) << 16, alignment: 1 << (16 + 4 * next(2)), heap: next(2) as usize })
+                .collect();
+            let mut shares = vec![vec![false; items.len()]; items.len()];
+            for i in 0..items.len() {
+                for j in 0..i {
+                    let both = next(4) == 0;
+                    shares[i][j] = both;
+                    shares[j][i] = both;
+                }
+            }
+            for pack in [pack_largest_first, pack_lowest_first] {
+                let Packing { offsets, placed } = pack(&items, &shares, 2);
+                assert_eq!(placed.iter().map(Vec::len).sum::<usize>(), items.len());
+                for (i, a) in items.iter().enumerate() {
+                    assert_eq!(offsets[i] % a.alignment, 0);
+                    for (j, b) in items.iter().enumerate().take(i) {
+                        let apart = offsets[i] + a.size <= offsets[j] || offsets[j] + b.size <= offsets[i];
+                        assert!(a.heap != b.heap || shares[i][j] || apart, "members {i} and {j} overlap");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

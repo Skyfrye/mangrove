@@ -101,6 +101,11 @@ impl<const TALLIES: usize> Board<TALLIES> {
         (slot < SLOTS).then_some(slot)
     }
 
+    /// How many slots have been given out (may pass [`SLOTS`]).
+    pub(super) fn claimed(&self) -> usize {
+        self.claimed.load(Ordering::SeqCst)
+    }
+
     /// The thread that owns `slot` begins to read: what is shown, held
     /// until the answer is dropped; nothing if a section of the feed's lock
     /// runs or nothing is to be shown (the caller then goes the gate's

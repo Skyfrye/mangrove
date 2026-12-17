@@ -1318,6 +1318,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     if id == FRAME_BEGINS {
         MOVED.store(0, Ordering::Relaxed);
+        study_take();
     }
     if TRACE_ON.load(Ordering::Relaxed)
         && let Some(slot) = PHASE_FN.get(id as usize)
@@ -1331,6 +1332,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         pin_recorder(id);
     }
     larp_loader::profile_thread();
+    larp_gpu::pathstamps::phase_begins();
     let begun = PHASE_TIMES.get().map(|t| t.elapsed().as_nanos() as u64);
     if id == FRAME_BEGINS
         && let Some(begun) = begun
@@ -1339,6 +1341,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         trace_frame_begins(begun);
     }
     let result = original(phase);
+    larp_gpu::pathstamps::phase_ends();
     if let Some(begun) = begun {
         phase_timed(id, begun);
         trace_phase(id, begun);
@@ -1590,6 +1593,13 @@ static PHASE_QUEUE: std::sync::OnceLock<(usize, usize, usize)> = std::sync::Once
 /// lighter ones queued ahead of it (`LARP_PHASE_ORDER_US`; default 8000, the
 /// value port-gellhorn measured with on its PC).
 static HEAVY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8000);
+/// 12-17 (cpupath agent, idle=all and real street stop at night, 1280x720
+/// render one third, tester profile): with the default bar, two moves a
+/// frame take phase 11 (+0x1258ad0, 4-5 ms; taken in the run's order at
+/// 9-10.5 ms, it ended the recording in nearly every traced frame) early
+/// too: idle frame -0.75 ms owner PC, -0.55 second bench, -0.9 owner PC on
+/// 8 threads; with `LARP_JOB_PRIORITY=1` real street 16.54 -> 15.55 (owner
+/// PC), 15.03 -> 14.64 (second bench). Three moves measured no better.
 /// The most jobs moved to the front a frame (`LARP_PHASE_ORDER_MOVES`, 1 to
 /// 4; default 2, port-gellhorn's). Never without a limit: a phase job can
 /// wait inside for the work of a job queued before it (title +0x527b80
@@ -1598,6 +1608,19 @@ static HEAVY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 /// recording threads waited on jobs still queued and the title's own
 /// watchdog ended the game ("GPU Loc Sig", title +0x23cf683).
 static MOST_MOVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+/// Study words of a bench stop (`flag=moves2`, `flag=heavy3000`): the
+/// most jobs moved a frame and the bar, for this stop only, so one start
+/// compares them; the run's own values when no word is there. Read at
+/// each frame's first phase.
+fn study_take() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static BASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let &(moves, heavy) = BASE.get_or_init(|| (MOST_MOVES.load(Relaxed), HEAVY_US.load(Relaxed)));
+    let word = |p: &str| larp_gpu::perfprobe::word_num(p).and_then(|n| u32::try_from(n).ok());
+    MOST_MOVES.store(word("moves").map_or(moves, |n| n.min(8)), Relaxed);
+    HEAVY_US.store(word("heavy").map_or(heavy, |n| n.clamp(500, 20_000)), Relaxed);
+}
+
 /// Jobs moved to the front since the frame's first phase began, and in all
 /// since the last phase line.
 static MOVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2284,8 +2307,12 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::TickCall);
+    larp_gpu::jobprio::update_thread();
     larp_hle::reflex::tick_begin();
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::Tick);
     let result = original(state);
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::TickEnd);
     larp_hle::reflex::tick_end();
     result
 }
@@ -2303,6 +2330,9 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::Token);
+    larp_gpu::jobprio::render_thread();
+    larp_gpu::perfprobe::study_spin("spintoken");
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     larp_hle::settings::render_frame_begins();

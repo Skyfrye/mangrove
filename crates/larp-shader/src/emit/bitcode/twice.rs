@@ -86,6 +86,10 @@ pub(crate) struct Plan<'a> {
     pub output: &'a dyn Fn(&Module, &str, &[V]) -> Kind,
     /// Run a companion before each pass, for a console wave of `1 << bits` lanes.
     pub companion: Option<u32>,
+    /// Where the vertex pass's thread is in the primitive pass's wave, take what the first
+    /// companion kept and do not run the second (`LARP_MESHVS_ONE_COMPANION`): both run
+    /// the body at the same lane, so they keep the same values.
+    pub one_companion: bool,
 }
 
 /// What [`Module::two_pass`] made.
@@ -487,7 +491,7 @@ impl Module {
     ///   for each marker, the one of its last run, and a loop's rounds may read different
     ///   ones.
     pub(crate) fn two_pass(&mut self, plan: Plan<'_>) -> Result<Passes, &'static str> {
-        let Plan { vertex, corner_of, nan_block, output, companion } = plan;
+        let Plan { vertex, corner_of, nan_block, output, companion, one_companion } = plan;
         let marks = self.markers();
         if marks.prims.is_empty() {
             return Err("no primitive export");
@@ -623,6 +627,9 @@ impl Module {
         let mut copies = 0;
         // The primitive pass and its word.
         let (firsts, cur) = before(self, entry, thread, &mut copies);
+        // (the entries whose value is not the choice the passes copy: what the companion
+        // ran and kept, computed where every later block has passed)
+        let first_kept = firsts.clone();
         let (copy, join) = pass(self, cur, thread, &firsts, false);
         copies += 1;
         let ran: Vec<(usize, V)> = marks.prims.iter().map(|&(b, _)| (copy.block(b), yes)).collect();
@@ -640,7 +647,33 @@ impl Module {
         let go = self.new_block();
         self.terminate(join, Term::CondBr(skip, nan, go));
         // The vertex pass.
-        let (firsts, cur) = before(self, go, corner, &mut copies);
+        let (firsts, cur) = match companion {
+            Some(bits) if one_companion && !first_kept.is_empty() => {
+                let mask = self.i32(!(1u32.checked_shl(bits).unwrap_or(0).wrapping_sub(1)));
+                let prim_wave = self.bin(go, Bin::And, thread, mask);
+                let corner_wave = self.bin(go, Bin::And, corner, mask);
+                let same = self.cmp(go, super::pred::EQ, prim_wave, corner_wave);
+                let other = self.new_block();
+                let (own, ran) = before(self, other, corner, &mut copies);
+                let merged = self.new_block();
+                self.terminate(go, Term::CondBr(same, merged, other));
+                self.terminate(ran, Term::Br(merged));
+                let mut kept = Vec::with_capacity(own.len());
+                for (&(from, first), &(_, second)) in first_kept.iter().zip(&own) {
+                    let v = if first == second {
+                        first
+                    } else {
+                        let ty = self.type_of(first);
+                        let phi = self.phi(merged, ty);
+                        self.set_phi(phi, vec![(first, go), (second, ran)]);
+                        phi
+                    };
+                    kept.push((from, v));
+                }
+                (kept, merged)
+            }
+            _ => before(self, go, corner, &mut copies),
+        };
         let (copy, join) = pass(self, cur, corner, &firsts, true);
         copies += 1;
         let stored: Vec<(usize, V)> = positions.iter().map(|&b| (copy.block(b), yes)).collect();

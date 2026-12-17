@@ -310,7 +310,7 @@ impl Segment {
                 spent[step] += now.duration_since(*at).as_nanos() as u64;
                 *at = now;
             };
-            let host = fresh_list()?;
+            let host = fresh_list(false)?;
             let mut state = spare_state();
             let Batch { start, ops, mut side } = *batch;
             let ops = sort_piece(ops, &side, &start);
@@ -325,10 +325,12 @@ impl Segment {
                         lap(step, &mut at, &mut spent);
                         counted[step] += 1;
                     }
+                    state.flush_multidraw(&host);
                 } else {
                     for op in &ops {
                         apply(*op, &mut side, &host, &mut state);
                     }
+                    state.flush_multidraw(&host);
                 }
             }));
             if timed {
@@ -446,7 +448,13 @@ fn drawn_as(this: This, indirect: bool) {
     list.defer.stats.immediate += 1;
     list.defer.stats.indirect += u32::from(indirect);
     list.defer.draws += if indirect { ei_weight() } else { 1 };
-    if list.defer.draws < start_draws() || list.defer.capture.is_some() || !matches!(list.kind, 0 | 2) {
+    // (Not a compute list that records into compute host lists
+    // (`LARP_ASYNC_COMPUTE=1`): its pieces are direct host lists.)
+    if list.defer.draws < start_draws()
+        || list.defer.capture.is_some()
+        || !matches!(list.kind, 0 | 2)
+        || crate::queues::compute_list(list.kind)
+    {
         return;
     }
     let Some(host) = list.host.as_ref() else { return };
@@ -761,10 +769,15 @@ fn apply(op: Op, side: &mut Side, list: &crate::host::HostList, s: &mut crate::d
             super::indirect_outcome(outcome, signature as This, stride, max, Some(address), counter.is_some());
         }
         Op::Barriers(i) => {
+            s.flush_multidraw(list);
             crate::barriers::title_groups_owned(list, &side.barriers[i as usize]);
         }
-        Op::SyncWait => crate::barriers::sync_wait(list),
+        Op::SyncWait => {
+            s.flush_multidraw(list);
+            crate::barriers::sync_wait(list);
+        }
         Op::Call(i) => {
+            s.flush_multidraw(list);
             if let Some(call) = side.calls[i as usize].take() {
                 call(list);
             }
@@ -1302,7 +1315,7 @@ pub(super) fn drain(this: This, why: Why) {
             list.defer.closed = true;
             Some(last)
         }
-        None => fresh_list().map(|host| {
+        None => fresh_list(crate::queues::compute_list(list.kind)).map(|host| {
             let mut fresh = spare_state();
             fresh.prime(&capture.prime, &host);
             Out { host, state: fresh }
@@ -1423,6 +1436,8 @@ fn pool() -> &'static Pool {
                         windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
                     );
                 }
+                // `LARP_DEFER_PRIORITY=<n>` (-2 to 2; unset: ABOVE_NORMAL as above).
+                crate::host::thread_priority_from("LARP_DEFER_PRIORITY", "deferred recording");
                 if let Some(start) = ON_THREAD.get() {
                     start();
                 }

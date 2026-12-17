@@ -73,6 +73,9 @@ pub(crate) struct Shader {
     /// A mesh program's vertex form, or why it has none ([`Shader::vertex_translated`]):
     /// never asked for without `LARP_MESHVS=1`.
     vertex: OnceLock<Result<VertexTranslated, String>>,
+    /// A vertex program's zero-GS rectangle-list expansion (`LARP_ZERO_GS_RECT=1`),
+    /// never asked for when unset.
+    rect_vs: OnceLock<Result<Translated, String>>,
     /// Claimed by the pipeline maker that makes the translation, and the
     /// quad mask variant's ([`Shader::busy_elsewhere`]).
     claimed: [std::sync::atomic::AtomicBool; 2],
@@ -85,6 +88,14 @@ pub(crate) struct Shader {
     /// A pixel program of one of the title's one-time passes, by its name
     /// (`crate::onetime`).
     pub(crate) once: bool,
+    /// Its name says it draws or reads the title's shadows ([`names_shadows`]).
+    pub(crate) shadow: bool,
+}
+
+/// Whether the title's name of the program in `container` has `Shadow` in it
+/// (`MS_VS_CascadeShadows_draw`, the cached, local and tiled ones).
+fn names_shadows(container: &[u8]) -> bool {
+    crate::cullfirst::program_name(container).is_some_and(|n| n.contains("Shadow"))
 }
 
 impl std::fmt::Debug for Shader {
@@ -134,6 +145,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 cull: crate::cullfirst::of_container(stage, bytes, &hash),
                 once: crate::onetime::of_container(stage, bytes, &hash),
+                shadow: names_shadows(bytes),
                 hash,
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
@@ -141,6 +153,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 unreplaced: OnceLock::new(),
                 depth: OnceLock::new(),
                 vertex: OnceLock::new(),
+                rect_vs: OnceLock::new(),
                 claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
                 translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
             })
@@ -494,6 +507,38 @@ impl Shader {
             .as_ref()
             .map_err(String::as_str)
     }
+    /// Zero-GS rectangle-list expansion of a vertex shader (`LARP_ZERO_GS_RECT=1`),
+    /// made on first use for `RECTANGLES` pipelines without vertex-buffer inputs.
+    pub(crate) fn rect_vs_translated(&self) -> Result<&Translated, &str> {
+        self.rect_vs
+            .get_or_init(|| {
+                if self.stage != "vertex" {
+                    return Err("not a vertex program".to_owned());
+                }
+                match self.translated() {
+                    None => return Err("the program does not translate".to_owned()),
+                    Some(t) if t.replaced => return Err("the program's code is a replacement's".to_owned()),
+                    Some(_) => {}
+                }
+                let _zone = larp_tracy::zone!("shader translation (zero-gs rect)", "{}", self.hash);
+                translate_rect_vs_cached(&self.container)
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+}
+
+/// Zero-GS rectangle-list expansion of `container` ([`Shader::rect_vs_translated`]).
+fn translate_rect_vs_cached(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::rect_vs(container)?;
+    Ok(native_half(host, programs))
 }
 
 /// The vertex form of the mesh program in `container` ([`Shader::vertex_translated`]).
@@ -631,10 +676,12 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         unreplaced: OnceLock::new(),
         depth: OnceLock::new(),
         vertex: OnceLock::new(),
+        rect_vs: OnceLock::new(),
         claimed: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
         translation_ms: [const { std::sync::atomic::AtomicU32::new(0) }; 2],
         cull: false,
         once: false,
+        shadow: first.shadow,
     }))
 }
 
@@ -1736,5 +1783,16 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod shadow_name_tests {
+    #[test]
+    fn shadow_programs_are_known_by_the_title_s_name() {
+        assert!(super::names_shadows(b"\0\x07MS_VS_CascadeShadows_draw_0123456789abcdef_Wrapped\0rest"));
+        assert!(super::names_shadows(b"a:PS_LocalShadowTiles_0123_Wrapped"));
+        assert!(!super::names_shadows(b"\0PS_DeferredLighting_0123_Wrapped\0Shadow"));
+        assert!(!super::names_shadows(b"no name here: Shadow"));
     }
 }

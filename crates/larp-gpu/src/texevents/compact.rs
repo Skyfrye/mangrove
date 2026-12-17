@@ -133,10 +133,24 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether the heaps are compacted while a card's idle step runs although
+/// [`on`] says no (`LARP_PRESSURE_IDLE=1`, `crate::cardmem::pressure_idle_on`):
+/// only in give-back mode with the use over its goal, never at other times,
+/// so a card of more than 10 GB pays for no copy while it has room.
+/// `LARP_TEXHEAP_COMPACT=0` and the recorder keep it off.
+fn idle_step() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cardmem::pressure_idle_on()
+            && !std::env::var("LARP_TEXHEAP_COMPACT").is_ok_and(|v| v.trim() == "0")
+            && !std::env::var("LARP_ASYNC_TEX_RECORD").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 /// Whether textures are tracked by heap: [`on`], or `LARP_TEXHEAP_LOG=1`.
 fn tracking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() || std::env::var("LARP_TEXHEAP_LOG").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| on() || idle_step() || std::env::var("LARP_TEXHEAP_LOG").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A heap's tracked textures.
@@ -300,7 +314,8 @@ pub(crate) fn tick(number: u64) -> Vec<Planned> {
         crate::host::retire(t);
     }
     line();
-    let planned = if on() { plan(number) } else { Vec::new() };
+    let planned =
+        if on() || (idle_step() && crate::cardmem::give_back_urgent()) { plan(number) } else { Vec::new() };
     let us = began.elapsed().as_micros() as u64;
     with_state(|s| s.busy_us += us);
     planned
@@ -482,6 +497,31 @@ fn max_live(free: u64, block: u64) -> u64 {
     }
 }
 
+/// With `LARP_TEXHEAP_TRIM=1` (off by default, read once) the compaction
+/// keeps the heaps closer to what they hold: without it only heaps at most
+/// three quarters live are ever emptied, and only with three heaps' worth
+/// free, so a use spread evenly over heaps stays spread. A tester's RTX 5050
+/// laptop (build 54) held 100 to 440 MB free in the streamed textures'
+/// heaps with compaction on. The pace of the copies is as before.
+fn trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TEXHEAP_TRIM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("texheap compaction: heaps up to seven eighths live are emptied too (LARP_TEXHEAP_TRIM=1)");
+        }
+        on
+    })
+}
+
+/// [`MIN_FREE_HEAPS`] with [`trim_on`].
+const TRIM_MIN_FREE_HEAPS: u64 = 2;
+
+/// [`max_live`] with [`trim_on`].
+fn trim_max_live(free: u64, block: u64) -> u64 {
+    if free >= block * 3 / 2 { block * 7 / 8 } else { 0 }
+}
+
 /// The heap to empty: of `heaps` (heap, pool, live bytes), one of a pool
 /// with a limit in `limit` (by pool, [`max_live`]), not empty, under its
 /// limit, whose live bytes fit the pool's free space outside it with a
@@ -507,8 +547,11 @@ fn select(heaps: &[(u64, u8, u64)], active: Option<u64>, limit: [u64; 3], free: 
 fn plan(_number: u64) -> Vec<Planned> {
     let now = Instant::now();
     let urgent = crate::cardmem::give_back_urgent();
+    let trim = !urgent && trim_on();
     let (every, in_flight_bytes, in_flight_count, min_free) = if urgent {
         (URGENT_PLAN_EVERY, URGENT_IN_FLIGHT_BYTES, URGENT_IN_FLIGHT_COUNT, URGENT_MIN_FREE_HEAPS)
+    } else if trim {
+        (PLAN_EVERY, IN_FLIGHT_BYTES, IN_FLIGHT_COUNT, TRIM_MIN_FREE_HEAPS)
     } else {
         (PLAN_EVERY, IN_FLIGHT_BYTES, IN_FLIGHT_COUNT, MIN_FREE_HEAPS)
     };
@@ -536,6 +579,8 @@ fn plan(_number: u64) -> Vec<Planned> {
             0
         } else if urgent {
             block - 1
+        } else if trim {
+            trim_max_live(free[p], block)
         } else {
             max_live(free[p], block)
         }
@@ -723,9 +768,17 @@ fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{max_live, select};
+    use super::{max_live, select, trim_max_live};
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn trim_takes_fuller_heaps() {
+        const B: u64 = 32 << 20;
+        assert_eq!(trim_max_live(B, B), 0);
+        assert_eq!(trim_max_live(B * 2, B), B * 7 / 8);
+        assert!(trim_max_live(B * 3, B) > max_live(B * 3, B));
+    }
 
     #[test]
     fn max_live_scales_with_free_space() {

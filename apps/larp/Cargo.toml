@@ -93,6 +93,10 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Timed profile writes (`src/pgo.rs`, `LARP_PGO_DUMP_SECS`) for the instrumented
+# build of a profile-guided release; never in a plain build (the symbols exist
+# only with `-Cprofile-generate`).
+pgo-dump = []
 
 [lints]
 workspace = true

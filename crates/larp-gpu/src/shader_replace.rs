@@ -1337,7 +1337,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
         if compare {
-            s.filter |= 0x80;
+            // (with LARP_CMP_SAMPLER_FIX=1 the comparison reduction in place of the sampler's own)
+            s.filter = larp_shader::emit::compared_filter(s.filter);
         }
         host.samplers.push(words);
         host.static_samplers.push(s);

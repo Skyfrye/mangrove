@@ -184,6 +184,21 @@ pub struct Subrender {
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
     pub async_queue: AsyncQueue,
+    /// Where the recording threads' contexts are made, once, in
+    /// `frame_run_render_phases`: the call that makes a thread's async
+    /// compute context (`desc` in rcx; null when none is left), and the
+    /// `jne` taken when it gave none while async compute is on (the title
+    /// then keeps as many threads as got one). An async context takes a
+    /// bit of its own byte mask (six: the render thread's and five) and
+    /// queue slot 5 + its bit.
+    pub async_context: crate::mips::CallSite,
+    pub async_context_none: Site,
+    /// `frame_async_allowed(feature bit) -> bool`, which a phase asks
+    /// before it records a pass's compute into the thread's async context
+    /// (the TLS block's pointer at `async_context_at`, set by the recording
+    /// loop, not tested by the phase).
+    pub async_allowed: usize,
+    pub async_context_at: usize,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
     /// is made; a context without one indexes with -1. The mask is a byte,
@@ -223,6 +238,101 @@ pub struct Subrender {
     pub index_at: usize,
     /// The index bytes of the threads that can be added, in order.
     pub added: &'static [u8],
+    /// More track slots than the build's twelve (`LARP_TRACK_SLOTS`).
+    pub wide_track: WideTrack,
+}
+
+/// What gives the title more track slots (an open context's `ctx+0x12190`)
+/// than the twelve its build has, so that every recording thread can keep
+/// an async compute context. Every context takes a slot when it is made and
+/// keeps it until it is destroyed: the render thread's graphics context and
+/// each recording thread's graphics and async contexts (the render thread
+/// has no async context), eleven in the build, seventeen with eight threads.
+/// Read from the build (12-10): a slot indexes, besides the bit it takes of
+/// the mask,
+/// - twelve static arrays of twelve elements (`arrays`: rva, length, the
+///   instructions that address each), all in `.bss`;
+/// - in a texture's state record (`tex_alloc_state_track`, `count`
+///   subresources): an epoch per slot at +0x50 (twelve dwords, the count's
+///   word at +0x80 behind them) and the entries {state, epoch} at
+///   +0x84 + (slot * count + sub) * 8, slot-major, then the clear value (16
+///   bytes, at +0x84 + count * 96).
+/// No code of the build loops over the twelve (searched: loads of the slot
+/// followed through registers and calls to every indexed address).
+#[derive(Debug, Clone, Copy)]
+pub struct WideTrack {
+    /// `mov word [mask], 0xFFF`: the slots free at the start.
+    pub mask: Site,
+    /// The mask's offset in the image. Its next two bytes are free (no
+    /// instruction addresses them): with more than sixteen slots it is a
+    /// dword, the high word set by the layer before the title runs.
+    pub mask_at: usize,
+    /// Where a context takes a slot (`ctx_track_slot_take`: `mov dx, [mask]`,
+    /// `lock cmpxchg [mask], r9w`, `cmp dx, ax`, `movzx eax, r8w`) and where
+    /// it gives it back (`lock or [mask], ax`): made dword operations for
+    /// more than sixteen slots, at the same lengths.
+    pub mask_load: Site,
+    pub mask_swap: Site,
+    pub mask_cmp: Site,
+    pub mask_bit: Site,
+    pub mask_release: Site,
+    /// `mov byte [mask], 0x3F`: a bit for each async context, which only
+    /// recording threads have (the build's five use five of the six).
+    pub async_mask: Site,
+    /// `mov dl, 0xC`: an async context's queue slot is 0xC - (7 - bit),
+    /// five and on, where an added thread's graphics context has its own;
+    /// and `add al, 0xFB` where the context gives its bit back (slot - 5).
+    pub async_queue_slot: Site,
+    pub async_release: Site,
+    /// A static array by queue slot (eleven qwords: five graphics contexts'
+    /// and six async ones', each one's low dword set to -1 at the device's
+    /// making, unrolled): rva, length, instructions.
+    pub queue_array: (u32, u32, u32),
+    /// Two static arrays by queue slot (eleven qwords each: a command
+    /// allocator and a command list per slot, made for slots 0 to 4 at the
+    /// device's making and the last ones copied into 5 to 10; only the
+    /// second is read by slot, `lea rdx, [lists]` then `[rdx + slot*8]`;
+    /// the first only there and in the unrolled release at the device's
+    /// end). The pools of command lists lie right behind them
+    /// (title+0x75E7360, +0x75E7370): slot 12 of the second is the first.
+    /// rva, length, instructions; the slots of ours get copies of slot 10.
+    pub queue_lists: [(u32, u32, u32); 2],
+    pub arrays: &'static [(u32, u32, u32)],
+    /// The record's size, from `lea eax, [rdi*4]` to the `cmove` (count * 96
+    /// + 0x84, 0x94 for targets; rdi the count, rbx the size): made
+    /// count * slots * 8 + 0x94 + (slots - 12) * 4 for every record (the
+    /// entries of every slot, the clear value, then the epochs of slots 12
+    /// and on).
+    pub size: Site,
+    /// The state written to every entry at the record's making: `lea rdx,
+    /// [r8 + r8*2]` and its `shl edx, 5` (count * 96 bytes).
+    pub fill: [Site; 2],
+    /// `lea reg, [reg + reg*2]; shl reg32, 5`: the clear value's offset.
+    pub clear: [Site; 5],
+    /// The six instructions that address a slot's epoch at +0x50: in
+    /// `gctx_record_first_use` its load into ebx and store from esi (record
+    /// r13, slot rbp); in `gctx_worker_xrec_get_or_alloc` its load into r13d
+    /// and store from ebp (record r14, slot r15); in the function that
+    /// stamps a slot's epoch on two lists of records (title+0x15331D0) its
+    /// stores from edx (records r10 and r8, slot rax).
+    pub epochs: [Site; 6],
+    /// The async queue object's rows by async queue slot (`qword_1475E7088`
+    /// +24: 528 bytes each, 64 qwords of `row_fill` then -1 and 0, made in
+    /// its constructor for six slots from five): `mov ecx, 0xC60` before
+    /// the rows' allocation, `mov byte [rsi+0x20], 5` (the first slot) and
+    /// `mov dword [rsi+0x24], 6` (the count). A row is found as
+    /// `528 * (slot - first)`, so an async context's queue slot past the
+    /// six writes behind the block (12-17: it overwrote the command-list
+    /// pool's entries beside it, the fault at title+0x2474CCE).
+    pub async_rows: Site,
+    pub async_rows_first: Site,
+    pub async_rows_count: Site,
+    pub row_bytes: usize,
+    pub row_fill: usize,
+    /// `cmp ecx, 0xA` in `0x144E8A3E0`: a context's queue slot 1 to 10 takes
+    /// a marker index per frame as it needs one, 11 and on index slot - 9
+    /// (fixed). Async contexts' slots up to 15 must stay "as needed".
+    pub marker_slots: Site,
 }
 
 use crate::mips::CallSite;
@@ -245,6 +355,10 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    async_context: CallSite { rva: 0x43C_39A3, bytes: [0xE8, 0x38, 0x50, 0x55, 0x01] },
+    async_context_none: Site { rva: 0x43C_3935, old: &[0x0F, 0x85, 0x80, 0x00, 0x00, 0x00] },
+    async_allowed: 0x522_DDA0,
+    async_context_at: 0x1108,
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
@@ -328,4 +442,64 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // and of six lie back to back: two index bytes 5, 6, 7, 10, 12 or 14
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
+    wide_track: WideTrack {
+        mask: Site { rva: 0x247_116E, old: &[0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0x0F] },
+        mask_at: 0x75E_7EB8,
+        mask_load: Site { rva: 0x5EB_21B0, old: &[0x66, 0x8B, 0x15, 0x01, 0x5D, 0x73, 0x01] },
+        mask_swap: Site { rva: 0x5EB_21C4, old: &[0x66, 0xF0, 0x44, 0x0F, 0xB1, 0x0D, 0xEA, 0x5C, 0x73, 0x01] },
+        mask_cmp: Site { rva: 0x5EB_21CE, old: &[0x66, 0x39, 0xC2] },
+        mask_bit: Site { rva: 0x5EB_21D5, old: &[0x41, 0x0F, 0xB7, 0xC0] },
+        mask_release: Site { rva: 0x247_51D0, old: &[0x66, 0xF0, 0x09, 0x05, 0xE0, 0x2C, 0x17, 0x05] },
+        async_mask: Site { rva: 0x247_1140, old: &[0xC6, 0x05, 0xCE, 0x6A, 0x17, 0x05, 0x3F] },
+        async_queue_slot: Site { rva: 0x1C2_B7DA, old: &[0xB2, 0x0C] },
+        async_release: Site { rva: 0x247_53C4, old: &[0x04, 0xFB] },
+        queue_array: (0x75D_F050, 0x58, 13),
+        queue_lists: [(0x75E_72A0, 0x58, 24), (0x75E_7300, 0x58, 25)],
+        arrays: &[
+            (0x75E_7EC0, 0x60, 2),
+            (0x75E_7F20, 0x60, 2),
+            (0x75E_8F34, 0x30, 5),
+            (0x75E_8F80, 0x600, 5),
+            // 480 bytes of constants by slot, addressed by `imul reg, slot,
+            // 0x1E0` and a `lea` of the base (12-17: missing from the 12-10
+            // table, its slot 12 is title+0x75EAD08, read as a pointer).
+            (0x75E_9580, 0x1680, 5),
+            (0x766_3CF0, 0x1E60, 2),
+            (0x918_8C70, 0x60, 3),
+            (0x91A_C980, 0x60, 8),
+            (0x9AB_3B80, 0x30, 92),
+            (0x9AB_3BB0, 0x30, 81),
+            (0x9AB_3BE0, 0x30, 80),
+            (0x9AB_3C10, 0x60, 78),
+        ],
+        size: Site {
+            rva: 0x48_D845,
+            old: &[
+                0x8D, 0x04, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x04, 0x40, 0x48, 0x8D, 0x14, 0xC5, 0x84, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x04,
+                0xC5, 0x87, 0x00, 0x00, 0x00, 0x48, 0x21, 0xC3, 0x48, 0x83, 0xCB, 0x10, 0x40, 0xF6, 0xC6, 0x60, 0x48, 0x0F, 0x44, 0xDA,
+            ],
+        },
+        fill: [Site { rva: 0x48_D9B4, old: &[0x4B, 0x8D, 0x14, 0x40] }, Site { rva: 0x48_D9BB, old: &[0xC1, 0xE2, 0x05] }],
+        clear: [
+            Site { rva: 0x16_4EA3, old: &[0x48, 0x8D, 0x14, 0x52, 0xC1, 0xE2, 0x05] },
+            Site { rva: 0x193_E0A5, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x193_E0DA, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_62BA, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_6468, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+        ],
+        epochs: [
+            Site { rva: 0x4DB_D748, old: &[0x41, 0x8B, 0x5C, 0xAD, 0x50] },
+            Site { rva: 0x4DB_D7F2, old: &[0x41, 0x89, 0x74, 0xAD, 0x50] },
+            Site { rva: 0x4DB_E4EA, old: &[0x47, 0x8B, 0x6C, 0xBE, 0x50] },
+            Site { rva: 0x4DB_E584, old: &[0x43, 0x89, 0x6C, 0xBE, 0x50] },
+            Site { rva: 0x153_31EE, old: &[0x41, 0x89, 0x54, 0x82, 0x50] },
+            Site { rva: 0x153_3215, old: &[0x41, 0x89, 0x54, 0x80, 0x50] },
+        ],
+        async_rows: Site { rva: 0x247_A6E1, old: &[0xB9, 0x60, 0x0C, 0x00, 0x00] },
+        async_rows_first: Site { rva: 0x247_AA53, old: &[0xC6, 0x46, 0x20, 0x05] },
+        async_rows_count: Site { rva: 0x247_AA57, old: &[0xC7, 0x46, 0x24, 0x06, 0x00, 0x00, 0x00] },
+        row_bytes: 528,
+        row_fill: 0x615_C220,
+        marker_slots: Site { rva: 0x4E8_A3EF, old: &[0x83, 0xF9, 0x0A] },
+    },
 };

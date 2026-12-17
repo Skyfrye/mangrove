@@ -93,8 +93,22 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Gives back the decoded blocks under resource pressure
+/// (`ERROR_NO_SYSTEM_RESOURCES` on a read). Copies in flight own their
+/// `Arc`s and keep them. Each shard's map is dropped outside its lock.
+#[cold]
+pub(super) fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let old = std::mem::take(&mut *shard.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(old);
+        }
+    }
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {

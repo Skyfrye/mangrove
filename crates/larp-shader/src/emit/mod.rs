@@ -105,6 +105,12 @@ pub(crate) mod by_hash;
 /// `LARP_HELPER_REDUCE`: a pixel helper lane's own value from a wave reduction.
 #[cfg(test)]
 mod helper_reduce_tests;
+/// `LARP_QUAD_BRANCHES`: a pixel program's branches around its samples taken by the quad.
+#[cfg(test)]
+mod quad_branches_tests;
+/// `LARP_GATHER_BORDER`: a gather at a level takes its sampler's border and level range.
+#[cfg(test)]
+mod gather_border_tests;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
@@ -139,11 +145,44 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+
+/// A static sampler's filter as a comparison sampler: the comparison reduction (0x80) in place
+/// of its own. ORed in, a minimum reduction (0x100) would become a maximum one (0x180).
+pub fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
+}
+
+/// `LARP_CMP_SAMPLER_FIX=1` (read once; off by default): a comparison sampler of a replacement
+/// shader takes [`comparison_filter`]'s form instead of ORing 0x80 in. Only where the filter
+/// had a min/max reduction does the picture differ. (Not applied to the translator's own
+/// samplers: they are part of a cached translation, whose key has no marker for it.)
+pub fn cmp_sampler_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CMP_SAMPLER_FIX").is_some_and(|v| v == "1"))
+}
+
+/// The filter of a comparison sampler as the host makes it: [`comparison_filter`]'s with
+/// [`cmp_sampler_fix`], else 0x80 ORed in as before.
+pub fn compared_filter(filter: u32) -> u32 {
+    if cmp_sampler_fix() { comparison_filter(filter) } else { filter | 0x80 }
+}
+
+#[test]
+fn a_comparison_sampler_takes_the_comparison_reduction_in_place_of_its_own() {
+    // Linear (0x15): plain, minimum (0x100), maximum (0x180); anisotropic (0x55).
+    assert_eq!(comparison_filter(0x15), 0x95);
+    assert_eq!(comparison_filter(0x115), 0x95);
+    assert_eq!(comparison_filter(0x195), 0x95);
+    assert_eq!(comparison_filter(0x155), 0xd5);
+    assert_eq!(comparison_filter(0x95), 0x95);
+    // The old form: a minimum reduction became a maximum one.
+    assert_eq!(0x115 | 0x80, 0x195);
+}
 pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use lower::{mesh_own_counts, mesh_own_counts_report};
-pub use lower::helper_reduce;
+pub use lower::{gather_border, helper_reduce, helper_waterfall, quad_branches};
 pub use lower::{heap_first_lane_enabled, host_is_amd, host_is_rdna2, no_live_quads_enabled, set_host_amd, set_host_rdna2};
-pub use rect::rect_list_gs;
+pub use rect::{rect_list_gs, translate_rect_vs};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_CBV_BIAS, TABLE_CBV_SPACE, TABLE_CBV_END,
@@ -282,8 +321,12 @@ thread_local! {
     pub(crate) static RAW_LOAD_OPT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`rounded_point`] for the tests on this thread, in place of the environment's.
     pub(crate) static ROUNDED_POINT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`makeup_mirror_fix`] for the tests on this thread, in place of the environment's.
+    pub(crate) static MAKEUP_MIRROR_FIX_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`fast_flags`] for the tests on this thread, in place of the environment's.
     pub(crate) static FAST_FLAGS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`plain_mul`] for the tests on this thread, in place of the environment's.
+    pub(crate) static PLAIN_MUL_FOR_TEST: std::cell::Cell<Option<PlainMul>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_RAW_OPT=0` disables raw buffer load optimizations (on by
@@ -342,6 +385,23 @@ pub fn rounded_point() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHADER_ROUNDED_POINT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `LARP_MAKEUP_MIRROR_FIX=1` (off by default; on in the tester profile): the two parts of
+/// the fix for the face that turns dark, glossy and blotched at the bathroom makeup mirror.
+/// Pixel exports numbered densely over the enabled render targets go to those targets' rows
+/// (`lower::color_outputs`, by `CB_SHADER_MASK`), and the decoration blur's scalar reads of
+/// its table's buffer view stop at the title's view (`by_hash::BOUNDED_SCALAR_READS`). Not
+/// one of [`crate::SWITCHES`]: on, the programs it can change get keys of their own
+/// ([`rules_for`]); off, every key stays as it was. Ported from skuza-oss/vodka cde79c7
+/// (larp #3260, #3261).
+pub fn makeup_mirror_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = MAKEUP_MIRROR_FIX_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MAKEUP_MIRROR_FIX").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `LARP_SHADER_FAST_FLAGS=1`: the heavy programs of `by_hash::FAST_FLAGS` get the `fast`
 /// flags on their floating-point add, subtract, multiply and divide that reach no decision
 /// (`bitcode::fast`: no compare, no condition, no kill, no position or depth, no conversion to
@@ -359,17 +419,55 @@ pub fn fast_flags() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHADER_FAST_FLAGS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `LARP_SHADER_PLAIN_MUL=1`: the programs of `by_hash::PLAIN_MUL` multiply plainly where the
-/// console gives zero for a zero factor. Not bit-exact (see the list). Off unless set. Not one
-/// of [`crate::SWITCHES`]: the entry, in or out, is in the listed programs' own keys
-/// ([`rules_for`]), and no other program's translation reads it.
-pub fn plain_mul() -> bool {
+/// Which programs multiply plainly under `LARP_SHADER_PLAIN_MUL` (`by_hash::plain_mul_of`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlainMul {
+    /// Off (default): every program keeps the console's `0 * x = 0` guard.
+    #[default]
+    Off,
+    /// `=1`: the original 774 heaviest non-keep-listed programs (`by_hash::PLAIN_MUL`).
+    Base,
+    /// `=2` or `=trim`: `Base` plus stateless evaluators, resolves and spatial filters moved out
+    /// of the keep-list (`by_hash::PLAIN_MUL_TRIM`); genuine temporal/history/cache/exposure
+    /// programs stay guarded.
+    Trim,
+    /// `=3` or `=all`: all 1,000 heaviest programs (`Base` + `Trim` + `by_hash::PLAIN_MUL_KEEP`),
+    /// for ceiling comparison.
+    All,
+}
+
+/// Parses `LARP_SHADER_PLAIN_MUL`: `1` -> [`PlainMul::Base`], `2`/`trim` -> [`PlainMul::Trim`],
+/// `3`/`all` -> [`PlainMul::All`], anything else or unset -> [`PlainMul::Off`].
+pub(crate) fn parse_plain_mul(value: Option<&str>) -> PlainMul {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") => PlainMul::Base,
+        Some("2" | "trim") => PlainMul::Trim,
+        Some("3" | "all") => PlainMul::All,
+        _ => PlainMul::Off,
+    }
+}
+
+/// `LARP_SHADER_PLAIN_MUL`:
+/// - unset / `0`: off (every program keeps the console's `0 * x = 0` guard);
+/// - `1`: `by_hash::PLAIN_MUL` (774 programs, byte-identical to Build 53);
+/// - `2` or `trim`: adds stateless resolves/evaluators/filters (`by_hash::PLAIN_MUL_TRIM`);
+/// - `3` or `all`: all 1,000 heaviest programs (also `by_hash::PLAIN_MUL_KEEP`).
+///
+/// Not bit-exact (see the lists). Not one of [`crate::SWITCHES`]: whether plain multiply is on
+/// for a program is in that program's own cache key (`rules_for`, tag 17), so programs whose
+/// setting did not change keep their cached entries and `larp-gpu`'s `pipeline::names` hashes
+/// `LARP_SHADER_PLAIN_MUL` by value.
+pub fn plain_mul() -> PlainMul {
     #[cfg(test)]
-    return false;
+    if let Some(mode) = PLAIN_MUL_FOR_TEST.with(std::cell::Cell::get) {
+        return mode;
+    }
+    #[cfg(test)]
+    return PlainMul::Off;
     #[cfg(not(test))]
     {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("LARP_SHADER_PLAIN_MUL").is_ok_and(|v| v.trim() == "1"))
+        static MODE: std::sync::OnceLock<PlainMul> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| parse_plain_mul(std::env::var("LARP_SHADER_PLAIN_MUL").ok().as_deref()))
     }
 }
 
@@ -731,8 +829,10 @@ pub struct HostShader {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names, with their switch on) needs its
+    /// bounds for a scalar buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
@@ -1256,7 +1356,60 @@ fn translate_structured(
     let res = stages.res.as_ref().map_err(ShaderError::clone)?;
     let io = form.io(native).as_ref().map_err(ShaderError::clone)?;
     let st = stages.st.as_ref().map_err(ShaderError::clone)?;
+    // [from zeldapkmn/larp d4a104da, `LARP_QUAD_BRANCHES=1`] A pixel program whose samples with
+    // implicit derivatives sit behind per-lane branches: those branches taken by each quad
+    // together, as whole-quad mode brings the quad to the console's sampler. (The resources stay
+    // tracked on the per-lane form, as [`widen`]'s can be: the code is the same, and a lane
+    // outside EXEC in such a branch is masked off there.) The per-lane form where that does not
+    // translate.
+    if native.stage == HwStage::Ps
+        && lower::quad_branches()
+        && let Some((together, wide)) = quads_together(&form.program, st)
+    {
+        lower::take_quad_wide();
+        let r = lower::with_quad_form(&wide, || emit_in(c, native, &form.program, &together, io, res, facts, false));
+        let n = lower::take_quad_wide();
+        if let Ok(shader) = r {
+            QUADS_TOGETHER.with(|q| q.set(q.get() + n));
+            return Ok(shader);
+        }
+    }
     emit_in(c, native, &form.program, st, io, res, facts, true)
+}
+
+thread_local! {
+    /// [`quad_branches_taken`].
+    static QUADS_TOGETHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The branches the translations on this thread since the last call had each quad take
+/// together ([`quads_together`], `LARP_QUAD_BRANCHES=1`); taken once.
+pub fn quad_branches_taken() -> u32 {
+    QUADS_TOGETHER.take()
+}
+
+/// The structure of the pixel program `p` (per-lane: `st`) with its per-lane branches around
+/// samples with implicit derivatives taken wave-wide ([`lower::branches_apart_quads`],
+/// [`structure::structure_wide`]), widened round by round as the outer ones bring the inner
+/// ones together, and those branches; the lowering takes them by the quad
+/// ([`lower::with_quad_form`]). None when there is no such branch, or it cannot be made.
+/// From zeldapkmn/larp d4a104da.
+fn quads_together(
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Option<(structure::Structured, std::collections::HashSet<usize>)> {
+    let mut wide = std::collections::HashSet::new();
+    let mut made: Option<structure::Structured> = None;
+    for _ in 0..32 {
+        let at = made.as_ref().unwrap_or(st);
+        let more: Vec<usize> = lower::branches_apart_quads(p, at)?.into_iter().filter(|b| !wide.contains(b)).collect();
+        if more.is_empty() {
+            break;
+        }
+        wide.extend(more);
+        made = Some(structure::structure_wide(p, &wide).ok()?);
+    }
+    made.map(|m| (m, wide))
 }
 
 /// Emits a program whose earlier stages already ran.

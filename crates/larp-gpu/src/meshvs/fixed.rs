@@ -188,6 +188,24 @@ impl Fixed {
         unsafe { list.ExecuteIndirect(&self.signature, MOST_GROUPS, records, 0, count, count_offset) };
     }
 
+    /// Coalesced multi-draw execution (`LARP_MULTIDRAW_PROBE=1`): executes `count` consecutive
+    /// `D3D12_DRAW_ARGUMENTS` records stored contiguously at `draws + offset` in one
+    /// `ExecuteIndirect` call.
+    ///
+    /// # Safety
+    /// `list` is recording with a compatible vertex-form pipeline bound; `draws` holds at least
+    /// `count * 16` bytes from `offset` in the indirect-argument state.
+    pub(crate) unsafe fn execute_batch(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        count: u32,
+        draws: &ID3D12Resource,
+        offset: u64,
+    ) {
+        // SAFETY: by the caller.
+        unsafe { list.ExecuteIndirect(&self.signature, count, draws, offset, None, 0) };
+    }
+
     #[cfg(test)]
     /// [`Fixed::draw`] on a list with nothing of ours set: the list's topology and its
     /// vertex buffer 0 are ours after it.

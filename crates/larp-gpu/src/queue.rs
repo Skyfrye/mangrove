@@ -374,12 +374,49 @@ fn present_forces_presenter() -> bool {
     })
 }
 
+/// Set when a speculative `release_held` call (`LARP_RELEASE_BG=1`) skips
+/// blocking on [`RELEASING`]; the active holder re-checks before finishing so
+/// no wakeup is ever lost.
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
 fn release_held_forcing(force_by: Force, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let _one = releasing(by);
+    let nonblocking = crate::host::release_bg()
+        && force_by == Force::None
+        && !matches!(by, Releaser::Fence | Releaser::Present);
+    let mut guard = if nonblocking {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        }
+    } else {
+        releasing(by)
+    };
+    let mut pass_force = force_by;
+    loop {
+        if crate::host::release_bg() {
+            RECHECK.store(false, Ordering::SeqCst);
+        }
+        drain_held(pass_force);
+        drop(guard);
+        if !crate::host::release_bg() || !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        match RELEASING.try_lock() {
+            Ok(g) => {
+                guard = g;
+                pass_force = Force::None;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn drain_held(force_by: Force) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -601,6 +638,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "queues: command queue made");
+    crate::queues::made(desc.kind);
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -664,12 +702,16 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed_held::<Queue, _>(this, || {
+    let refs = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
         (one, waiting)
-    })
+    });
+    if crate::host::release_bg() && RECHECK.load(Ordering::SeqCst) {
+        release_held(false, Releaser::Queue);
+    }
+    refs
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -716,6 +758,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            crate::queues::title_submit(queue(this).kind, lists.iter().map(|&l| crate::list::title_kind(l)));
             submit_cut(this, lists);
             return;
         }
@@ -1030,6 +1073,9 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::perfprobe::study_spin("spinpresent");
+    crate::pathstamps::mark(crate::pathstamps::Point::Present);
+    crate::jobprio::at_present();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

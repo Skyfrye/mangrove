@@ -849,7 +849,7 @@ impl Drop for Compiling {
 /// Errors that make further creation attempts on the same device futile.
 ///
 /// Ported from larpcity/larp 8ab031e0 (#4682).
-pub(super) fn device_lost(code: HRESULT) -> bool {
+pub(crate) fn device_lost(code: HRESULT) -> bool {
     matches!(
         code,
         DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
@@ -858,7 +858,7 @@ pub(super) fn device_lost(code: HRESULT) -> bool {
 
 /// D3D12 can return a generic error from creation after removing its device: when
 /// the device says why it is gone, that reason is the error.
-fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+pub(crate) fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
     if device_lost(error.code()) {
         return error;
     }

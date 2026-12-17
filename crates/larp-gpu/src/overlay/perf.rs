@@ -636,6 +636,32 @@ mod sampler {
         }
     }
 
+    /// `LARP_FPS_SHOWN=<lo>-<hi>` (unset by default, no settings row): the panel's frame rate and
+    /// frame time show a figure that wanders between `lo` and `hi` instead of the measured one.
+    /// Nothing else changes: the frames, the log's figures and the bench's are the real ones.
+    fn shown_range() -> Option<(f32, f32)> {
+        static RANGE: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+        *RANGE.get_or_init(|| parse_range(&std::env::var("LARP_FPS_SHOWN").ok()?))
+    }
+
+    pub(super) fn parse_range(v: &str) -> Option<(f32, f32)> {
+        let (lo, hi) = v.trim().split_once('-').unwrap_or((v.trim(), v.trim()));
+        let (lo, hi): (f32, f32) = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+        (lo > 0.0 && hi >= lo && hi < 1000.0).then_some((lo, hi))
+    }
+
+    /// The figure at `t` seconds: two slow waves and a quick one, so it moves as a real counter does.
+    pub(super) fn wander(lo: f32, hi: f32, t: f32) -> f32 {
+        let w = 0.5 + 0.3 * (t * 0.23).sin() + 0.15 * (t * 0.71 + 1.3).sin() + 0.05 * (t * 2.9).sin();
+        lo + (hi - lo) * w.clamp(0.0, 1.0)
+    }
+
+    fn shown_figure() -> Option<f32> {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let (lo, hi) = shown_range()?;
+        Some(wander(lo, hi, START.get_or_init(Instant::now).elapsed().as_secs_f32()))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -657,7 +683,14 @@ mod sampler {
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
-            if n > 0 {
+            if let (true, Some(fps)) = (n > 0, shown_figure()) {
+                // `LARP_FPS_SHOWN`: the panel's figure is the one asked for (the log keeps the real ones).
+                let rate = format!("{fps:.0}");
+                let after = rate.chars().count() as u16 * 2 + 1;
+                head.push(span(0, rate, Tone::Heading));
+                head.push(span(after, "fps", Tone::Dim));
+                head.push(right(format!("{:.1} ms", 1000.0 / fps), Tone::Value));
+            } else if n > 0 {
                 let game = n as f32 * 1000.0 / sum;
                 let screen = on_screen(game, shown.map(|s| s as f32), self.hz, crate::host::tearing_allowed());
                 let rate = format!("{screen:.0}");
@@ -759,6 +792,18 @@ mod sampler {
 mod tests {
     use super::cpu::{Reading, between, pack, threads_of, unpack};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_shown_figure_stays_in_its_range() {
+        use super::sampler::{parse_range, wander};
+        assert_eq!(parse_range("60-70"), Some((60.0, 70.0)));
+        assert_eq!(parse_range(" 65 "), Some((65.0, 65.0)));
+        assert_eq!(parse_range("70-60"), None);
+        assert_eq!(parse_range("fast"), None);
+        let all: Vec<f32> = (0..20_000).map(|i| wander(60.0, 70.0, i as f32 * 0.05)).collect();
+        assert!(all.iter().all(|f| (60.0..=70.0).contains(f)));
+        assert!(all.iter().any(|f| *f < 63.0) && all.iter().any(|f| *f > 67.0));
+    }
 
     #[test]
     fn the_large_figure_is_what_reaches_the_screen() {

@@ -279,3 +279,167 @@ fn not(s: &mut Shader, a: V) -> V {
     let (entry, on) = (s.entry, s.m.bool(true));
     s.m.bin(entry, Bin::Xor, a, on)
 }
+
+/// Zero-GS rectangle-list expansion directly inside a vertex shader (`LARP_ZERO_GS_RECT=1`):
+/// translates a `SV_VertexID`-only vertex shader so each console 3-vertex rectangle is emitted
+/// directly as 6 triangle-list vertices (2 triangles covering the rectangle, linearly
+/// extrapolating float outputs into the fourth corner `a + b - corner`), removing the geometry
+/// stage completely.
+pub fn translate_rect_vs(container: &[u8]) -> Result<super::HostShader, ShaderError> {
+    super::lower::with_rect_vs(|| super::translate_as(container, super::reuse::Variant::Normal, false))
+}
+
+impl Shader {
+    /// Rewrites a vertex shader's module in place so host `SV_VertexID = 6 * rect + slot`
+    /// (`slot` in `0..6`) emits two triangles matching [`rect_list_gs`].
+    pub(super) fn end_rect_vs(&mut self) -> Result<(), &'static str> {
+        if self.pixel || self.mesh.is_some() || self.threads.is_some() || self.geometry.is_some() {
+            return Err("zero-gs rect expansion applies to vertex shaders alone");
+        }
+        if self.inputs.iter().any(|e| e.kind == 0) {
+            return Err("zero-gs rect vertex shader reads vertex-buffer inputs");
+        }
+        let Some(vid_input) = self.inputs.iter().position(|e| e.kind == 1) else {
+            return Err("zero-gs rect vertex shader has no SV_VertexID input");
+        };
+        let Some(pos_out) = self
+            .outputs
+            .iter()
+            .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4 && !e.half)
+        else {
+            return Err("zero-gs rect vertex shader has no 4-component float SV_Position output");
+        };
+        if self.outputs.iter().any(|e| e.row.is_none() || e.comp != 9 || e.half) {
+            return Err("zero-gs rect vertex shader has non-float or unallocated outputs");
+        }
+        let out_cols: Vec<u8> = self.outputs.iter().map(|e| e.cols).collect();
+        self.m.expand_rect_vs(vid_input as u32, pos_out as u32, &out_cols)?;
+        self.inputs[vid_input].usage |= 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_rect_vs_transforms_simple_rect_vertex_shader_and_validates() {
+        // Minimal SV_VertexID-only VS outputting SV_Position (corner 0: TL, BL, TR).
+        let mut s = Shader::new(false);
+        s.inputs = vec![SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        }];
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), s.m.undef(i32t)];
+        let vid = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+        let three = s.m.i32(3);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let local = s.m.bin(b, Bin::URem, vid, three);
+        let is1 = s.m.cmp(b, pred::EQ, local, one);
+        let is2 = s.m.cmp(b, pred::EQ, local, two);
+        let neg1 = s.m.f32((-1.0f32).to_bits());
+        let pos1 = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0.0f32.to_bits());
+        let px = s.m.select(b, is2, pos1, neg1);
+        let py = s.m.select(b, is1, neg1, pos1);
+        let _ = f32t;
+        for (col, val) in [(0u8, px), (1, py), (2, zero), (3, pos1)] {
+            let st = [s.m.i32(0), s.m.i32(0), s.m.i8(col), val];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &st);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.end_rect_vs().expect("end_rect_vs should succeed");
+        let mut dxil = s.try_finish().expect("finish DXIL");
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+            v.validate(&mut dxil).expect("rect VS DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn end_rect_vs_rejects_vertex_buffer_inputs() {
+        let mut s = Shader::new(false);
+        s.inputs = vec![SigElement {
+            name: "POSITION".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        }];
+        s.m.terminate(s.entry, Term::Ret);
+        assert!(s.end_rect_vs().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .vertex.cdxil shader containers"]
+    fn validate_rect_vs_on_tiled_lighting_containers() {
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        #[cfg(windows)]
+        let mut val = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        )
+        .expect("load dxil.dll");
+        for hash in ["25ebc92075b62822", "72c739b61097456d", "1d7b30217b395cd8"] {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.vertex.cdxil"));
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut out = translate_rect_vs(&bytes)
+                .unwrap_or_else(|e| panic!("{hash} translate_rect_vs failed: {e}"));
+            println!("{hash}: rect_vs ok ({} bytes)", out.dxil.len());
+            #[cfg(windows)]
+            val.validate(&mut out.dxil)
+                .unwrap_or_else(|e| panic!("{hash} rect_vs failed dxil.dll validation: {e}"));
+        }
+        // A VS that reads vertex-buffer inputs must be cleanly rejected so host falls back to GS.
+        let vb_path = std::path::Path::new(&dir).join("e732a8b4bea4c0dd.vertex.cdxil");
+        if vb_path.exists() {
+            let bytes = std::fs::read(&vb_path).unwrap();
+            assert!(translate_rect_vs(&bytes).is_err(), "VB-reading VS must not bypass rect_list_gs");
+        }
+    }
+}

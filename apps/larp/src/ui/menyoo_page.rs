@@ -1,6 +1,6 @@
 //! Mods > Menyoo DX12: installs, updates, turns on or off and removes Menyoo DX12, joeplenty's mod
 //! menu, in the game's run folder (`ui_logic::menyoo`), and says what Mangrove's Story characters
-//! plugin in it does. Its closed-source core is downloaded from the repository's GitHub release on
+//! plugin in it does. Its official release (open source, MIT, since v4.3.1) is downloaded from GitHub on
 //! the player's PC when the player presses INSTALL or UPDATE, never shipped with Mangrove. Built
 //! like the ReShade page (`reshade_page.rs`), from the same pieces (`Flow`); the Mods page shows
 //! it under its "Menyoo DX12" pill and its catalog card opens it.
@@ -142,7 +142,7 @@ impl MenyooContent {
         }
         let update = my::installed(&run);
         let body = lf(
-            "Mangrove downloads the latest release of Menyoo DX12 (about 21 MB) from github.com/{0} on this PC and puts it in {1}, in trainer mode. Its core is closed-source, made by joeplenty, for your personal use. It loads the next time the game starts; F7 opens it.",
+            "Mangrove downloads the latest release of Menyoo DX12 (about 21 MB) from github.com/{0} on this PC and puts it in {1}, in trainer mode. It is made by joeplenty and open source (MIT). It loads the next time the game starts; F7 opens it.",
             &[&my::REPO, &crate::play::RUN_FOLDER],
         );
         let title = tr(if update { "Update Menyoo DX12?" } else { "Install Menyoo DX12?" });
@@ -344,7 +344,7 @@ impl Content for MenyooContent {
         f.section(S_ABOUT, &tr("ABOUT MENYOO DX12"));
         f.note(
             N_ABOUT,
-            &lf("Menyoo DX12 is a mod menu by joeplenty and isn't part of Mangrove. Its core is closed-source: INSTALL downloads the official release from its GitHub page on this PC, for your personal use, and Mangrove never ships it. It goes into {0} in trainer mode (no co-op, no firewall rule), loaded by the game at its start. REMOVE deletes exactly the files the install put there. Its plugin SDK, which the Story characters plugin is built with, is MIT.", &[&folder]),
+            &lf("Menyoo DX12 is a mod menu by joeplenty and isn't part of Mangrove. It is open source (MIT): INSTALL downloads the official release from its GitHub page on this PC, and Mangrove never ships it. It goes into {0} in trainer mode (no co-op, no firewall rule), loaded by the game at its start. REMOVE deletes exactly the files the install put there. Its plugin SDK, which the Story characters plugin is built with, is MIT.", &[&folder]),
         );
         f.link(L_SITE, "github.com/joeplenty/menyoo-dx12", LinkLook::Blue, false, 9.75, 1.0, 0.0, 8.0);
         f.end();

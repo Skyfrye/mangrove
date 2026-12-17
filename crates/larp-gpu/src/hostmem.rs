@@ -168,6 +168,31 @@ static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] };
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Of [`IN_HEAPS`] on the card, by pool (for `LARP_HEAP_FILL_LOG`'s line).
+static CARD_PIECES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+/// The pieces of the card's heaps of placed buffers by pool, in MB, and the
+/// bytes of the host copies' own heaps beside the copies alive in them.
+fn card_pieces_words() -> String {
+    let pools: Vec<String> = POOLS
+        .iter()
+        .filter_map(|&p| {
+            let b = CARD_PIECES[p as usize].load(Ordering::Relaxed);
+            (b > 0).then(|| format!("{} {}", p.name(), b >> 20))
+        })
+        .collect();
+    let (owned, owned_kept) = crate::ownedslab::counts();
+    let (objects, objects_kept) = crate::ownedslab::object_counts();
+    let [.., released] = crate::heaps::counts();
+    format!(
+        "{released} heaps released since the start; pieces in those heaps, MB: {}; owned copies {} MB in {} MB of heaps of their own, buffer objects' {} in {}",
+        pools.join(", "),
+        owned >> 20,
+        owned_kept >> 20,
+        objects >> 20,
+        objects_kept >> 20
+    )
+}
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 /// Counted objects and pieces alive by pool and place (for the memory
@@ -304,6 +329,9 @@ pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
     add(pool, place, bytes);
     OBJECTS[pool as usize][place as usize].fetch_add(1, Ordering::Relaxed);
     IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    if place == Place::Card {
+        CARD_PIECES[pool as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// A piece [`piece`] counted was given back.
@@ -314,6 +342,9 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
     OBJECTS[pool as usize][place as usize].fetch_sub(1, Ordering::Relaxed);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    if place == Place::Card {
+        CARD_PIECES[pool as usize].fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
@@ -525,10 +556,22 @@ pub(crate) fn second() {
     line(groups, passed, info_ms.is_some() || asked || passed);
 }
 
+/// `LARP_MEM_DETAIL=1` (off): beside the account's line, what ray tracing's
+/// memory and the alias pool's heaps are made of (`=2`: also each member of the
+/// alias pool's layout with the pages under it, `crate::poolheap`).
+fn detail_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_MEM_DETAIL").is_ok_and(|v| v == "1" || v == "2"));
+    *ON
+}
+
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
+    if detail_on() {
+        tracing::info!("memory detail, MB: {}; {}", crate::rt::memory_detail(), crate::poolheap::memory_detail());
+    }
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -602,6 +645,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
         if let Some(fill) = crate::heaps::fill_line() {
             tracing::info!("{fill}");
+            tracing::info!("{}", card_pieces_words());
         }
         if crate::pieces::census_on()
             && let Some(c) = crate::pieces::census()

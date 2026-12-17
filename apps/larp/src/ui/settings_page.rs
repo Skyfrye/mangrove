@@ -193,7 +193,7 @@ impl SettingsPage {
         self.note(&lang::t("Mangrove's window is a Rust port of Ignition by zro (MIT, (c) 2026 zro). Its logic runs on Mangrove's own files: options.ini, settings.ini and bindings.ini."));
         self.note(&lang::t("Window design ported from Launcher do Rafa by RParagon (MIT)."));
         self.section("MOD CREDITS");
-        self.note(&lang::t("Menyoo DX12 is a mod menu by joeplenty: the Mods page downloads its closed-source core from its GitHub release on this PC, for personal use. Mangrove's Story characters plugin is built with its plugin SDK (MIT). The character swap engine and its roster are the Protagonist Swap mod by Sweet-Victory (GPL-3.0-or-later), built in from its source."));
+        self.note(&lang::t("Menyoo DX12 is a mod menu by joeplenty: open source (MIT); the Mods page downloads its official release from GitHub on this PC. Mangrove's Story characters plugin is built with its plugin SDK (MIT). The character swap engine and its roster are the Protagonist Swap mod by Sweet-Victory (GPL-3.0-or-later), built in from its source."));
         self.section("FONT");
         self.note(&format!("{}. {}", th().d.style.font.map_or("Helvetica Now if installed, else Arial", |f| f), lang::t("The design picks its own fonts.")));
 

@@ -1,10 +1,10 @@
-# Vendored from joeplenty/menyoo-dx12 (commit 032049e, release v4.1.2): crates/menyoo-plugin-sdk,
-# MIT licensed (LICENSE beside this file, section 2). src/lib.rs is the upstream file unchanged.
-# Only the SDK is here: Menyoo DX12's core (dxgi.dll) is closed-source and is never part of this
-# repository or of Mangrove's packages (the launcher downloads the official release on the player's PC).
+# Vendored from joeplenty/menyoo-dx12 (commit b84e453, release v4.3.1): crates/menyoo-plugin-sdk,
+# MIT licensed (LICENSE beside this file). src/lib.rs is the upstream file unchanged (line ends LF).
+# Since v4.3.1 the whole Menyoo DX12 workspace is open source under MIT; only the SDK is vendored here.
+# The launcher downloads the official release's core on the player's PC.
 [package]
 name = "menyoo-plugin-sdk"
-version = "4.1.2"
+version = "4.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

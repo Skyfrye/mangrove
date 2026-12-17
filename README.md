@@ -111,7 +111,7 @@ For Linux, see [vodka](https://github.com/skuza-oss/vodka).
 
 ## Building
 
-Source is that of **build 53**. Needs Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler and `dxc`.
+Source is that of **build 58**. Needs Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler and `dxc`.
 
 ```powershell
 cargo build --release -p larp

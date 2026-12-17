@@ -407,6 +407,15 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`), with
+/// `LARP_MAKEUP_MIRROR_FIX=1` ([`super::makeup_mirror_fix`]): each such entry is taken as a
+/// slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
 /// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
 /// console's own is not measured), so the host reads the texel that grid rounds to at an edge
@@ -433,6 +442,30 @@ const FAST_FLAGS: &[u64] = include!("by_hash/fast_flags.rs");
 /// frame reads again are left out by name, so a NaN cannot start in one of them. Sorted.
 const PLAIN_MUL: &[u64] = include!("by_hash/plain_mul.rs");
 
+/// Stateless evaluators, resolves and spatial filters moved out of the conservative keep-list
+/// under `LARP_SHADER_PLAIN_MUL=2` (or `trim`): added on top of [`PLAIN_MUL`]. Sorted.
+const PLAIN_MUL_TRIM: &[u64] = include!("by_hash/plain_mul_trim.rs");
+
+/// Genuine temporal-history accumulators, persistent caches, exposure/luma/bloom, sky/cloud
+/// caches, simulations, feedback and LUT programs kept guarded under `=1` and `=2`/`trim`;
+/// enabled only under `LARP_SHADER_PLAIN_MUL=3` (or `all`) for ceiling comparison. Sorted.
+const PLAIN_MUL_KEEP: &[u64] = include!("by_hash/plain_mul_keep.rs");
+
+fn plain_mul_of(h: u64, mode: super::PlainMul) -> bool {
+    match mode {
+        super::PlainMul::Off => false,
+        super::PlainMul::Base => PLAIN_MUL.binary_search(&h).is_ok(),
+        super::PlainMul::Trim => {
+            PLAIN_MUL.binary_search(&h).is_ok() || PLAIN_MUL_TRIM.binary_search(&h).is_ok()
+        }
+        super::PlainMul::All => {
+            PLAIN_MUL.binary_search(&h).is_ok()
+                || PLAIN_MUL_TRIM.binary_search(&h).is_ok()
+                || PLAIN_MUL_KEEP.binary_search(&h).is_ok()
+        }
+    }
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -458,6 +491,8 @@ pub(super) struct Lowering {
     pub fast_flags: bool,
     /// [`PLAIN_MUL`], with its switch on.
     pub plain_mul: bool,
+    /// [`BOUNDED_SCALAR_READS`], with its switch on.
+    pub bounded_scalar_reads: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -477,7 +512,8 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && super::rounded_point(),
         fast_flags: super::fast_flags() && FAST_FLAGS.contains(&h),
-        plain_mul: super::plain_mul() && PLAIN_MUL.binary_search(&h).is_ok(),
+        plain_mul: plain_mul_of(h, super::plain_mul()),
+        bounded_scalar_reads: super::makeup_mirror_fix() && BOUNDED_SCALAR_READS.contains(&h),
     }
 }
 
@@ -496,6 +532,7 @@ thread_local! {
             rounded_points: false,
             fast_flags: false,
             plain_mul: false,
+            bounded_scalar_reads: false,
         }) };
 }
 
@@ -670,6 +707,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             rounded_points,
             fast_flags,
             plain_mul,
+            bounded_scalar_reads,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -699,6 +737,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // (likewise, tag 17: a program of [`PLAIN_MUL`] with its switch on)
         if plain_mul {
             f.u64(17);
+            f.0.update(crate::sources_digest().as_bytes());
+        }
+        // (likewise, tag 18: a program of [`BOUNDED_SCALAR_READS`] with its switch on)
+        if bounded_scalar_reads {
+            f.u64(18);
             f.0.update(crate::sources_digest().as_bytes());
         }
         any = true;
@@ -756,7 +799,74 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if super::helper_reduce() {
         any |= feed_helper_reduce(&mut f, super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ps));
     }
+    if super::gather_border() {
+        // every program: which ones gather at a level is known only once lowered
+        any |= feed_marker(&mut f, 22, true);
+    }
+    if super::helper_waterfall() {
+        any |= feed_marker(&mut f, 21, super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ps));
+    }
+    if super::quad_branches() {
+        any |= feed_quad_branches(&mut f, super::translated_program(&c).is_ok_and(|p| p.stage == crate::native::HwStage::Ps));
+    }
+    if super::makeup_mirror_fix() {
+        any |= feed_compact_exports(&mut f, super::translated_program(&c).is_ok_and(|p| super::lower::exports_may_compact(&p.io)));
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// [`rules_for`]'s part of the export routing of `LARP_MAKEUP_MIRROR_FIX`
+/// (`lower::color_outputs`), asked only when it is on: its own marker, for the pixel programs
+/// whose routing it can change (`lower::exports_may_compact`), so every other key, and every
+/// key with it off, stays as it was. Whether anything was fed.
+fn feed_compact_exports(f: &mut Feed, may_compact: bool) -> bool {
+    if may_compact {
+        // 19: 18 is the bounded scalar reads' (the same switch)
+        f.u64(19);
+        // and, as for tags 12 to 18, the translator's sources
+        f.0.update(crate::sources_digest().as_bytes());
+    }
+    may_compact
+}
+
+#[cfg(test)]
+mod makeup_mirror_tests {
+    use super::*;
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds,
+    /// and only with the switch on.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only_and_follow_the_switch() {
+        let on = |v| crate::emit::MAKEUP_MIRROR_FIX_FOR_TEST.with(|c| c.set(v));
+        on(Some(true));
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let only = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), only, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        on(Some(false));
+        for &h in BOUNDED_SCALAR_READS {
+            assert_eq!(lowering_of(h), Lowering::default(), "{h:016x}: switch off");
+        }
+        on(None);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The export routing is in the key of the programs it can change, and of no other.
+    #[test]
+    fn compact_exports_are_in_the_key_only_where_they_can_apply() {
+        let key = |may| {
+            let mut f = Feed(blake3::Hasher::new());
+            let any = feed_compact_exports(&mut f, may);
+            (any, *f.0.finalize().as_bytes())
+        };
+        let (any, off) = key(false);
+        assert!(!any);
+        assert_eq!(off, *blake3::Hasher::new().finalize().as_bytes(), "nothing fed");
+        let (any, on) = key(true);
+        assert!(any);
+        assert_ne!(on, off);
+    }
 }
 
 /// [`rules_for`]'s part of `LARP_HELPER_REDUCE` (`lower::helper_reduce`), asked only when it
@@ -771,6 +881,25 @@ fn feed_helper_reduce(f: &mut Feed, pixel: bool) -> bool {
         f.0.update(crate::sources_digest().as_bytes());
     }
     pixel
+}
+
+/// [`rules_for`]'s part of `LARP_QUAD_BRANCHES` (`lower::quad_branches`), asked only when it
+/// is on: its own marker, for pixel programs alone, so every other key, and every key with it
+/// off, stays as it was. Whether anything was fed.
+fn feed_quad_branches(f: &mut Feed, pixel: bool) -> bool {
+    // 20: 19 is the compact exports' (`LARP_MAKEUP_MIRROR_FIX`)
+    feed_marker(f, 20, pixel)
+}
+
+/// A switch's own marker `tag` (and, as for tags 12 to 19, the translator's sources: its
+/// output version is checked with every switch unset) where `fed`. Tags: 20
+/// `LARP_QUAD_BRANCHES`, 21 `LARP_HELPER_WATERFALL`, 22 `LARP_GATHER_BORDER`. Whether anything was fed.
+fn feed_marker(f: &mut Feed, tag: u64, fed: bool) -> bool {
+    if fed {
+        f.u64(tag);
+        f.0.update(crate::sources_digest().as_bytes());
+    }
+    fed
 }
 
 #[cfg(test)]
@@ -790,6 +919,10 @@ mod helper_reduce_tests {
         assert!(!off.0 && !other.0 && pixel.0);
         assert_eq!(off.1, other.1);
         assert_ne!(off.1, pixel.1);
+        // `LARP_QUAD_BRANCHES`' marker is a pixel program's too, and not this one
+        let mut quad = Feed(blake3::Hasher::new());
+        assert!(super::feed_quad_branches(&mut quad, true));
+        assert_ne!(*quad.0.finalize().as_bytes(), pixel.1);
         let mut mesh = Feed(blake3::Hasher::new());
         feed_mesh_own_counts(&mut mesh, true);
         assert_ne!(*mesh.0.finalize().as_bytes(), pixel.1);
@@ -955,7 +1088,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 18] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -967,10 +1100,13 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("FAST_FLAGS", FAST_FLAGS.to_vec()),
             ("PLAIN_MUL", PLAIN_MUL.to_vec()),
+            ("PLAIN_MUL_TRIM", PLAIN_MUL_TRIM.to_vec()),
+            ("PLAIN_MUL_KEEP", PLAIN_MUL_KEEP.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1004,5 +1140,96 @@ mod tests {
                 "1691 IDLE_LDS_READS entry {h:016x} must be off by default"
             );
         }
+    }
+
+    #[test]
+    fn plain_mul_levels_and_base_774() {
+        use crate::emit::{PLAIN_MUL_FOR_TEST, PlainMul, parse_plain_mul};
+
+        // Env parsing for all documented forms and fallback to Off.
+        assert_eq!(parse_plain_mul(None), PlainMul::Off);
+        assert_eq!(parse_plain_mul(Some("")), PlainMul::Off);
+        assert_eq!(parse_plain_mul(Some("0")), PlainMul::Off);
+        assert_eq!(parse_plain_mul(Some("1")), PlainMul::Base);
+        assert_eq!(parse_plain_mul(Some(" 2 ")), PlainMul::Trim);
+        assert_eq!(parse_plain_mul(Some("trim")), PlainMul::Trim);
+        assert_eq!(parse_plain_mul(Some("TRIM")), PlainMul::Trim);
+        assert_eq!(parse_plain_mul(Some("3")), PlainMul::All);
+        assert_eq!(parse_plain_mul(Some("all")), PlainMul::All);
+        assert_eq!(parse_plain_mul(Some("ALL")), PlainMul::All);
+        assert_eq!(parse_plain_mul(Some("other")), PlainMul::Off);
+
+        // Exact sizes, strict sort (required by binary_search), and pairwise disjointness.
+        assert_eq!(PLAIN_MUL.len(), 774, "level 1 must stay the original 774 programs");
+        assert_eq!(PLAIN_MUL.len() + PLAIN_MUL_TRIM.len() + PLAIN_MUL_KEEP.len(), 1000);
+        for (name, slice) in [
+            ("PLAIN_MUL", PLAIN_MUL),
+            ("PLAIN_MUL_TRIM", PLAIN_MUL_TRIM),
+            ("PLAIN_MUL_KEEP", PLAIN_MUL_KEEP),
+        ] {
+            assert!(slice.windows(2).all(|w| w[0] < w[1]), "{name} must be strictly sorted");
+        }
+        for &h in PLAIN_MUL_TRIM {
+            assert!(PLAIN_MUL.binary_search(&h).is_err(), "{h:016x} in both PLAIN_MUL and TRIM");
+            assert!(PLAIN_MUL_KEEP.binary_search(&h).is_err(), "{h:016x} in both TRIM and KEEP");
+        }
+        for &h in PLAIN_MUL_KEEP {
+            assert!(PLAIN_MUL.binary_search(&h).is_err(), "{h:016x} in both PLAIN_MUL and KEEP");
+        }
+
+        // Key stateless evaluators moved into level 2 (Trim), while genuine temporal/exposure
+        // shaders stay in Keep until level 3 (All).
+        for &h in &[
+            0x87e1_b24c_2ba5_f304u64, // PS_ResolveWaterSurface
+            0x2de5_53a0_8b3f_5873,    // PS_ResolveDeferred_0
+            0x982f_3ccc_d5c0_4294,    // CS_ReconstructRaymarchClassifiedNoAlpha
+            0x5a51_983c_7d66_607b,    // CS_IrradianceCache_ShadeVerify
+            0xa53a_7977_fe76_2268,    // CS_IrradianceCache_Shade
+            0x2fe0_7814_6e70_45ff,    // CS_Primary_Shade
+            0xba8d_7e91_86d1_3c60,    // CS_Primary_ShadeVerify
+            0x8cb2_7ccf_2d50_c606,    // CS_ScreenProbes_RadianceSpatialFilter
+            0xa5dc_db5a_b74b_eaeb,    // CS_RaytracingResolve_*
+        ] {
+            assert!(PLAIN_MUL_TRIM.binary_search(&h).is_ok(), "{h:016x} expected in PLAIN_MUL_TRIM");
+        }
+        for &h in &[
+            0x34fb_51b8_a031_2e82u64, // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
+            0x7188_3e40_620a_567a,    // CS_TemporalResolve2_Opaque_FrameStatistics
+            0x00fa_e014_69d3_945d,    // PS_CalculateExposure
+        ] {
+            assert!(PLAIN_MUL_KEEP.binary_search(&h).is_ok(), "{h:016x} expected in PLAIN_MUL_KEEP");
+        }
+
+        let set = |m| PLAIN_MUL_FOR_TEST.with(|c| c.set(m));
+
+        // Level 0 (Off): none enabled.
+        set(Some(PlainMul::Off));
+        assert!(PLAIN_MUL.iter().all(|&h| !lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_TRIM.iter().all(|&h| !lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_KEEP.iter().all(|&h| !lowering_of(h).plain_mul));
+
+        // Level 1 (Base): exact original 774 only.
+        set(Some(PlainMul::Base));
+        assert!(PLAIN_MUL.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_TRIM.iter().all(|&h| !lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_KEEP.iter().all(|&h| !lowering_of(h).plain_mul));
+        assert!(!lowering_of(0).plain_mul);
+
+        // Level 2 (Trim): Base + Trim; Keep still guarded.
+        set(Some(PlainMul::Trim));
+        assert!(PLAIN_MUL.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_TRIM.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_KEEP.iter().all(|&h| !lowering_of(h).plain_mul));
+        assert!(!lowering_of(0).plain_mul);
+
+        // Level 3 (All): all 1,000 enabled; unlisted still off.
+        set(Some(PlainMul::All));
+        assert!(PLAIN_MUL.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_TRIM.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(PLAIN_MUL_KEEP.iter().all(|&h| lowering_of(h).plain_mul));
+        assert!(!lowering_of(0).plain_mul);
+
+        set(None);
+        assert_eq!(crate::emit::plain_mul(), PlainMul::Off, "off by default");
     }
 }

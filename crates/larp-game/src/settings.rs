@@ -594,7 +594,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "light_mode",
         page: Page::Picture,
         label: "Light mode (low-end PCs)",
-        about: "Fewer people and cars (about half), objects' detail distance at three quarters, slightly more small objects culled and vehicles' detail distance at three quarters; the card time it frees goes to a larger render size (render_scale_floor). People and cars change at once; the distances and the render size from the next start.",
+        about: "Fewer people and cars (about half), objects' detail distance at half, slightly more small objects culled and vehicles' detail distance at three quarters; the card time it frees goes to a larger render size (render_scale_floor). People and cars change at once; the distances and the render size from the next start.",
         target: Target::LightMode,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,

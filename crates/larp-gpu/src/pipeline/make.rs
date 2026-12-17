@@ -574,7 +574,14 @@ impl Pending {
     /// while its pipeline is made can stay out of a shadow map the title
     /// does not draw again every frame.
     fn lasting(&self) -> bool {
-        self.lasting_besides_depth() || (self.depth_only() && depth_wait_on())
+        self.lasting_besides_depth() || (self.depth_only() && depth_wait_on()) || self.lasting_shadow()
+    }
+
+    /// Lasting by name ([`shadow_wait`]): a shadow program's draws that write
+    /// more than depth (those of depth alone wait already). A quad mask
+    /// variant is not: its base draws meanwhile.
+    fn lasting_shadow(&self) -> bool {
+        self.base.is_none() && shadow_wait() && !self.depth_only() && self.shaders.iter().any(|s| s.shadow)
     }
 
     /// [`Self::lasting`] for a reason other than writing depth alone.
@@ -3479,6 +3486,23 @@ fn skip_on() -> bool {
              after a short wait in its first frame (LARP_PIPELINE_SKIP=0: waits as before; dispatches and lasting \
              draws wait)"
         );
+        on
+    })
+}
+
+/// `LARP_SHADOW_WAIT=1` (off): a draw of a program the title names for shadows
+/// whose pipeline is still being made waits for it instead of being skipped:
+/// a shadow map drawn once and kept (the far cascades) otherwise lacks its
+/// casters until it is drawn again (ported from ka1qux/clancy-larp 88df4480
+/// and funkyraptorzz/funk-larp ae014fd9). The cost is a short wait the first
+/// time such a pipeline is not ready.
+fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SHADOW_WAIT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("pipelines in the world: shadow programs' draws wait for their pipeline (LARP_SHADOW_WAIT)");
+        }
         on
     })
 }

@@ -172,18 +172,45 @@ impl Marks {
     }
 }
 
+/// `LARP_GC_WRITEBACK_NOFLUSH=1` (off by default): the title's cache
+/// write-back loop (`clwb` a line) is not run for the ranges heard here. The
+/// card's copy of the heap is written by the CPU from the CPU's own view of
+/// title memory, which the processor keeps coherent; the loop is what the
+/// console's card needed, and it may put lines out of the cache just before
+/// they are read for the copy.
+fn no_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GC_WRITEBACK_NOFLUSH").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
+    if crate::drawbuild_count::in_build() {
+        return crate::drawbuild_count::write_back(address, len, || written_back_plain(address, len));
+    }
+    written_back_plain(address, len)
+}
+
+fn written_back_plain(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let function: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let original = |address, len| crate::drawbuild_count::title(|| function(address, len));
     if !heapfeed::on() {
         return original(address, len);
     }
+    let original = |address: usize, len: usize| {
+        if no_flush() {
+            // What the function answers: the range's last byte.
+            address.wrapping_add(len).wrapping_sub(1) as u64
+        } else {
+            original(address, len)
+        }
+    };
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
+        if len > 0 && !build_batch::kept(address, len) {
             heapfeed::written(address, len, Event::WriteBack);
         }
         let f = &t.frame_heaps;
@@ -205,11 +232,18 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::Flip);
+    if crate::drawbuild_count::on() {
+        crate::drawbuild_count::frame_ended();
+    }
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    larp_gpu::perfprobe::study_spin("spinflip");
     if !heapfeed::on() {
         return original();
     }
+    // `LARP_GC_WRITEBACK_DEFER=1`: what the ending frame's builds put off.
+    heapfeed::drain_deferred();
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
@@ -220,6 +254,7 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::FlipDone);
     original()
 }
 
@@ -1168,21 +1203,66 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
+/// Rebuilds the 48-byte record pool could not give a record to ([`record_rebuilt`]).
+static RECORDS_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// In the record pool's descriptor: the word whose low 17 bits are the head
+/// of its free list (`0x1FFFF`: the end mark, no free record). Read in the
+/// title's pop function (`sub_144F3FAD0`: `*(qword_148F237C8 + 24)`).
+const RECORD_POOL_HEAD_AT: usize = 0x18;
+
+/// Whether the record pool's free-list head is the end mark `0x1FFFF` (the
+/// title's allocator's own empty test).
+fn record_pool_head_empty(head: u64) -> bool {
+    head & 0x1_FFFF == 0x1_FFFF
+}
+
+/// Whether the record pool whose descriptor's pointer is at `pool` has no
+/// free record. False while the pool is not made.
+///
+/// # Safety
+/// `pool` is the title's global for the record pool's descriptor.
+unsafe fn record_pool_empty(pool: usize) -> bool {
+    // SAFETY: by the contract; the descriptor lives as long as the title once made.
+    unsafe {
+        let descriptor: usize = global(pool);
+        descriptor != 0 && record_pool_head_empty(load::<u64>(descriptor + RECORD_POOL_HEAD_AT))
+    }
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
+///
+/// When the 48-byte record pool is empty, the title's allocator returns 0
+/// and the function writes the new record at address 0. Then the set keeps
+/// its record for now: its rebuild word stays negative, so a later call
+/// rebuilds it once a record is freed. Always on (a fault guard; with a
+/// record free nothing differs), also with the heap feed off.
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
-    if !heapfeed::on() {
-        return original(set);
-    }
     let Some((t, image)) = TABLE.get() else {
         return original(set);
     };
     let r = &t.record_pool;
     // SAFETY: the set the title passed, alive for this call.
     let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
+    // SAFETY: the pool's descriptor, a title global read only when not 0.
+    if writes && unsafe { record_pool_empty(image + r.pool) } {
+        let kept = RECORDS_KEPT.fetch_add(1, Ordering::Relaxed);
+        if kept == 0 || kept.is_power_of_two() {
+            tracing::warn!(
+                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record instead of a write at address 0 ({} so far)",
+                kept + 1
+            );
+        }
+        // SAFETY: as above.
+        return unsafe { load::<u64>(set + r.rebuild_at) } & r.index_mask;
+    }
+    if !heapfeed::on() {
+        return original(set);
+    }
     let result = original(set);
     if writes {
         // SAFETY: the title's global, the pool's descriptor (read only when
@@ -1202,25 +1282,112 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     result
 }
 
+/// `LARP_GC_WRITEBACK_FAST=1`: the write-backs of the draw record build
+/// under way on this thread, kept until the build returns. Their ranges
+/// are final at the write-back and the build's caller reads none of them
+/// through the card before the build returns, so they are announced then,
+/// with the build's record, together (`heapfeed::written_batch`); the
+/// bytes are read from title memory at that time.
+mod build_batch {
+    use super::{Event, heapfeed};
+    use std::cell::Cell;
+
+    /// Write-backs kept, at most: the build makes two.
+    const MOST: usize = 3;
+
+    thread_local! {
+        /// Whether a build is under way on this thread, and how many of
+        /// its write-backs are kept.
+        static OPEN: Cell<(bool, usize)> = const { Cell::new((false, 0)) };
+        static KEPT: [Cell<(usize, usize)>; MOST] = const { [const { Cell::new((0, 0)) }; MOST] };
+    }
+
+    /// A build begins on this thread: true if its write-backs are kept
+    /// from now on (false inside another build: nothing changes).
+    pub(super) fn open() -> bool {
+        OPEN.with(|o| {
+            let fresh = !o.get().0;
+            if fresh {
+                o.set((true, 0));
+            }
+            fresh
+        })
+    }
+
+    /// A write-back of `[address, address + len)`: true if it is kept for
+    /// the build under way on this thread (false with none, or with
+    /// [`MOST`] kept: the caller announces it now).
+    pub(super) fn kept(address: usize, len: usize) -> bool {
+        OPEN.with(|o| {
+            let (open, n) = o.get();
+            if !open || n == MOST {
+                return false;
+            }
+            KEPT.with(|k| k[n].set((address, len)));
+            o.set((true, n + 1));
+            true
+        })
+    }
+
+    /// The build that [`open`]ed returns: its kept write-backs, in their
+    /// order, and then its `record` are announced.
+    pub(super) fn close(record: Option<(usize, usize)>) {
+        let (_, n) = OPEN.with(|o| o.replace((false, 0)));
+        let mut ranges = [(0, 0, Event::WriteBack); MOST + 1];
+        KEPT.with(|k| {
+            for (range, kept) in ranges.iter_mut().zip(&k[..n]) {
+                let (address, len) = kept.get();
+                *range = (address, len, Event::WriteBack);
+            }
+        });
+        let mut all = n;
+        if let Some((address, len)) = record {
+            ranges[n] = (address, len, Event::WriteBack);
+            all += 1;
+        }
+        if heapfeed::writeback_defer() {
+            heapfeed::put_off(&ranges[..all]);
+        } else {
+            heapfeed::written_batch(&ranges[..all]);
+        }
+    }
+}
+
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
 /// stack, passed on there): the function, then the item's 92-byte draw
 /// record, which it writes on every path after its write-backs.
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
-    if !heapfeed::on() {
-        return original(item, model, a, b, e);
+    let counted = crate::drawbuild_count::on();
+    if counted {
+        crate::drawbuild_count::enter();
     }
+    // `LARP_GC_WRITEBACK_FAST=1`: the function's write-backs are kept
+    // until it returns and announced with the record, in one go.
+    // `LARP_GC_WRITEBACK_DEFER=1`: and put off to the next submission.
+    let batched = (heapfeed::writeback_fast() || heapfeed::writeback_defer()) && heapfeed::on() && build_batch::open();
     let result = original(item, model, a, b, e);
-    if item != 0
+    let built = if counted { crate::drawbuild_count::tsc() } else { 0 };
+    let mut record = None;
+    if heapfeed::on()
+        && item != 0
         && let Some((t, _)) = TABLE.get()
     {
         // SAFETY: the item the title passed; its caller uses it after the
         // call, so it is alive at the return.
-        let record: usize = unsafe { load(item + t.draw_record_at) };
-        if record != 0 {
-            heapfeed::written(record, t.draw_record, Event::WriteBack);
+        let at: usize = unsafe { load(item + t.draw_record_at) };
+        if at != 0 {
+            record = Some((at, t.draw_record));
         }
+    }
+    if batched {
+        build_batch::close(record);
+    } else if let Some((at, len)) = record {
+        heapfeed::written(at, len, Event::WriteBack);
+    }
+    if counted {
+        crate::drawbuild_count::leave(item, model, a, b, built);
     }
     result
 }
@@ -1570,4 +1737,17 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod record_pool_tests {
+    use super::record_pool_head_empty;
+
+    #[test]
+    fn record_pool_head_marks_the_end_of_its_free_list() {
+        assert!(record_pool_head_empty(0x1_FFFF));
+        assert!(record_pool_head_empty(0xABC0_0000_0001_FFFF));
+        assert!(!record_pool_head_empty(0));
+        assert!(!record_pool_head_empty(0x1_FFFE));
+    }
 }

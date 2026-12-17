@@ -101,12 +101,17 @@ fn output(m: &Module, name: &str, args: &[V]) -> Kind {
 }
 
 fn passes(m: &mut Module, companion: Option<u32>) -> Result<Passes, &'static str> {
+    passes_as(m, companion, false)
+}
+
+fn passes_as(m: &mut Module, companion: Option<u32>, one_companion: bool) -> Result<Passes, &'static str> {
     m.two_pass(Plan {
         vertex: &mut vertex,
         corner_of: &mut corner_of,
         nan_block: &mut nan_block,
         output: &output,
         companion,
+        one_companion,
     })
 }
 
@@ -330,14 +335,21 @@ fn calls(m: &Module, prefix: &str) -> usize {
 
 /// Builds the body twice, turns one into passes and compares them over the vertex ids of
 /// `lanes` primitives, as made and after the clean-up. Returns the marked body, the cleaned
-/// module and what the passes are.
+/// module and what the passes are. With a companion, also with `one_companion`.
 fn proven(build: &dyn Fn(&mut Module), companion: Option<u32>, lanes: u32) -> (Module, Module, Passes) {
+    if companion.is_some() {
+        proven_as(build, companion, lanes, true);
+    }
+    proven_as(build, companion, lanes, false)
+}
+
+fn proven_as(build: &dyn Fn(&mut Module), companion: Option<u32>, lanes: u32, one: bool) -> (Module, Module, Passes) {
     let mut marked = module();
     build(&mut marked);
     assert!(!marked.no_markers_left());
     let mut made = module();
     build(&mut made);
-    let did = passes(&mut made, companion).expect("passes");
+    let did = passes_as(&mut made, companion, one).expect("passes");
     for cleaned in [false, true] {
         if cleaned {
             made.optimise(opt::ALL, &Extra::default());
@@ -347,7 +359,7 @@ fn proven(build: &dyn Fn(&mut Module), companion: Option<u32>, lanes: u32) -> (M
         made.write().expect("bitcode");
         for vid in 0..lanes * 3 {
             let got = stands(&run(&made, vid, None).stores);
-            assert_eq!(got, meant(&marked, vid, companion), "vertex {vid}, cleaned: {cleaned}");
+            assert_eq!(got, meant(&marked, vid, companion), "vertex {vid}, cleaned: {cleaned}, one: {one}");
         }
     }
     (marked, made, did)
@@ -907,7 +919,7 @@ fn the_passes_validate_as_a_vertex_shader() {
         let args = [m.i32(id), m.i32(0), m.i8(col), v];
         dx(m, block, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
     };
-    let build = |companion: Option<u32>| {
+    let build = |companion: Option<u32>, one_companion: bool| {
         let mut s = Shader::new(false);
         s.inputs.push(element("SV_VertexID", 1, 5, 0, 0, 1));
         s.outputs.push(element("SV_Position", 3, 9, 4, 0, 4));
@@ -951,12 +963,13 @@ fn the_passes_validate_as_a_vertex_shader() {
                 },
                 output: &output,
                 companion,
+                one_companion,
             })
             .unwrap();
         assert_eq!(did, Passes { copies: if companion.is_some() { 4 } else { 2 }, position_tested: true });
         s.try_finish().expect("a container")
     };
-    let mut containers = vec![build(None), build(Some(6))];
+    let mut containers = vec![build(None, false), build(Some(6), false), build(Some(6), true), build(Some(1), true)];
     assert!(containers[1].len() > containers[0].len());
     #[cfg(windows)]
     {

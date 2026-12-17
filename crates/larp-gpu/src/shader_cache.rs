@@ -566,6 +566,76 @@ impl<F: Fn(&[u8]) -> Result<VertexForm, String> + Send + Sync> Converter for Tra
 }
 
 const VERTEX_MAGIC: &[u8; 4] = b"LVF1";
+const RECT_VS_MAGIC: &[u8; 4] = b"LRV1";
+
+/// Zero-GS rectangle-list vertex shader (`LARP_ZERO_GS_RECT=1`,
+/// `larp_shader::emit::translate_rect_vs`), cached under its own converter ID so it never
+/// collides with the normal vertex shader cache entry.
+pub(crate) fn rect_vs(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_rect_vs(c).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    let sources = blake3::hash(larp_shader::sources_digest().as_bytes());
+    let input = [
+        &build()[..],
+        &sources.as_bytes()[..],
+        &[u8::from(larp_shader::emit::host_uses_wave32())],
+        &larp_shader::emit::rules_for(container)[..],
+        container,
+    ]
+    .concat();
+    let converter = TranslateRectVs { translate };
+    let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+    match std::fs::read(&path).ok().and_then(|b| decode_rect_vs(&b)) {
+        Some(entry) => entry,
+        None => {
+            tracing::debug!(path = %path.display(), "shader cache: rect_vs entry unreadable, translated again");
+            let _ = std::fs::remove_file(&path);
+            (converter.translate)(container)
+        }
+    }
+}
+
+struct TranslateRectVs<F> {
+    translate: F,
+}
+
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for TranslateRectVs<F> {
+    fn id(&self) -> &'static str {
+        "shader-rect-vs.dxil"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(encode_rect_vs(&(self.translate)(&input[VERTEX_KEYED..])))
+    }
+}
+
+fn encode_rect_vs(form: &Result<HostShader, String>) -> Vec<u8> {
+    let mut out = RECT_VS_MAGIC.to_vec();
+    match form {
+        Err(why) => {
+            out.push(0);
+            out.extend(why.as_bytes());
+        }
+        Ok(host) => {
+            out.push(1);
+            out.extend(encode(host));
+        }
+    }
+    out
+}
+
+fn decode_rect_vs(bytes: &[u8]) -> Option<Result<HostShader, String>> {
+    let rest = bytes.strip_prefix(RECT_VS_MAGIC)?;
+    match *rest.first()? {
+        0 => Some(Err(String::from_utf8(rest[1..].to_vec()).ok()?)),
+        1 => Some(Ok(decode(rest.get(1..)?)?)),
+        _ => None,
+    }
+}
 
 /// A vertex form's entry: the tag; then 0 and the reason there is none, or 1, the vertices
 /// of a group, the class and the shader as every translation's entry holds it ([`encode`]).

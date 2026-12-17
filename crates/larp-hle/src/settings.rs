@@ -1248,7 +1248,9 @@ pub unsafe fn applying(block: *mut u8) {
         } else {
             // Light mode's value where neither the file nor the environment sets the option; else
             // the Series X look's floor ([`x_look_floor`]) where it is above the title's value.
-            o.written()
+            // `LARP_LOD_SCALE` first for the object detail distance (`crate::light`).
+            (if o.def.key == "lod_scale" { crate::light::lod_switch() } else { None })
+                .or_else(|| o.written())
                 .or_else(|| crate::light::field(o.def.key))
                 .or_else(|| x_look(o.def.key).filter(|&v| v > was))
                 .or_else(|| low_look(o.def.key).filter(|&v| v < was))
@@ -1844,18 +1846,20 @@ fn thread() -> String {
 /// 48-minute Series X play on build 34 with these values (12-11): "this build play was good",
 /// 42 fps before frame generation on an RTX 5080 at 1440p, frame-to-frame change p95 4 ms. The
 /// console's Series X values left water reflections at 512x256 and fog ray-marched at a
-/// reduced size ("water still look like smudged", "fog still looks weird"). `LARP_X_LOOK=0`
-/// leaves the title's values. `LARP_X_LOOK=all` gives the same values to a Series S too (its
+/// reduced size ("water still look like smudged", "fog still looks weird"). Since 12-17 off by
+/// default, the title's values ("nothing should be above the console", the user); `LARP_X_LOOK=1`
+/// asks for it on a Series X. `LARP_X_LOOK=all` gives the same values to a Series S too (its
 /// water reflection 512x256 and fog at the console's lowest), for cards with room for them.
 fn x_look(key: &str) -> Option<f64> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
         let asked = std::env::var("LARP_X_LOOK").ok();
         let mode = asked.as_deref().map(str::trim);
+        // Off unless asked for since 12-17 (the user: "nothing should be above the console").
         let consoles = match mode {
-            Some("0") => false,
             Some(m) if m.eq_ignore_ascii_case("all") => true,
-            _ => crate::console::current() == crate::console::Console::SeriesX,
+            Some("1" | "water" | "fog") => crate::console::current() == crate::console::Console::SeriesX,
+            _ => false,
         };
         let on = consoles && !crate::light::at_start();
         if on && crate::console::current() == crate::console::Console::SeriesS {

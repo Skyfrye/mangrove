@@ -976,6 +976,12 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // press another button: ignored until let go.
     let menu = ui != UiMode::None || crate::mouselook::title_paused().is_some() || crate::mouselook::map_active();
     let seat = if menu { Seat::None } else { crate::mouselook::vehicle::seat() };
+    // The wheelchair: seated as its driver, played as on foot (`LARP_WHEELCHAIR_ON_FOOT`).
+    let seat = if seat == Seat::Driver && crate::mouselook::vehicle::wheelchair_on_foot() && crate::mouselook::vehicle::in_wheelchair() {
+        Seat::None
+    } else {
+        seat
+    };
     let mut poll = poll_state();
     if RELOADED.swap(false, Relaxed) {
         poll.swallowed = pressed.clone();

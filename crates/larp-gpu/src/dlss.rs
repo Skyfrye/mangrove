@@ -542,7 +542,9 @@ fn scale_for(scale: f64, height: i32) -> f64 {
         return scale;
     }
     if crate::console::current() == crate::console::Console::SeriesS {
-        return if roomy_card() { SERIES_S_ROOMY_SCALE } else { SERIES_S_SCALE };
+        // Half on every card since 12-17: two thirds on cards of 11.5 GB or more (12-11 to 12-17)
+        // was above the console's own ("nothing should be above the console", the user).
+        return SERIES_S_SCALE;
     }
     (f64::from(CONSOLE_RENDER_HEIGHT) / f64::from(height.max(1))).min(1.0)
 }
@@ -556,35 +558,6 @@ fn scale_for(scale: f64, height: i32) -> f64 {
 /// before. The user took half back (12-10); the Upscaler mode setting has
 /// quality (two thirds) for a card with room.
 const SERIES_S_SCALE: f64 = 0.5;
-
-/// The Series S's render size on a card with room ([`roomy_card`]): two thirds
-/// of each side, DLSS's quality. crisp1 (12-11, RTX 5080, Series S at 1440p):
-/// clearly sharper water and far detail than half, 22.15 ms against 21.99, and
-/// with Ray Reconstruction ([`crate::rr::by_default`]) the grain on water
-/// glints gone at 21.83 ms. The user made it the default on such cards (12-11).
-const SERIES_S_ROOMY_SCALE: f64 = 2.0 / 3.0;
-
-/// A card's own memory from which it counts as having room: 11.5 GiB, so every
-/// 12 GB card (about 11.99 GiB as the adapter reports it) and none of 10 GB.
-const ROOMY_CARD_BYTES: u64 = 11_776 << 20;
-
-/// Whether the card has [`ROOMY_CARD_BYTES`] of its own memory or more. Asked
-/// of the host once it is made; false before (and not kept then).
-pub(crate) fn roomy_card() -> bool {
-    static ROOMY: AtomicU32 = AtomicU32::new(0);
-    match ROOMY.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => match crate::host::host() {
-            Some(h) => {
-                let roomy = h.adapter_memory() >= ROOMY_CARD_BYTES;
-                ROOMY.store(if roomy { 2 } else { 1 }, Relaxed);
-                roomy
-            }
-            None => false,
-        },
-    }
-}
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
@@ -978,7 +951,7 @@ fn rtx_generation(name: &str) -> u32 {
 }
 
 /// This card's RTX generation ([`rtx_generation`] of the host's adapter).
-fn card_generation() -> u32 {
+pub(crate) fn card_generation() -> u32 {
     static GEN: OnceLock<u32> = OnceLock::new();
     *GEN.get_or_init(|| {
         let name = crate::host::host().and_then(|h| h.adapter_name()).unwrap_or_default();
@@ -1220,6 +1193,28 @@ struct Feature {
     /// Ray Reconstruction's matrices, world to view then view to clip:
     /// NGX is given pointers into them and reads them in the evaluation.
     matrices: Mutex<[f32; 32]>,
+    /// When this feature last evaluated, in [`crate::host::now_us`]'s microseconds; 0 before
+    /// its first evaluation ([`gap_resets`]).
+    last_evaluation_us: AtomicU64,
+}
+
+/// The longest gap between two evaluations of a feature whose history is kept
+/// (`LARP_DLSS_GAP_RESET=1`): a pause or a load can sit between two dispatches while
+/// the title still reports a normal frame time.
+const MAX_HISTORY_GAP_US: u64 = 1_000_000;
+
+/// `LARP_DLSS_GAP_RESET=1` (read once; off by default): a DLSS evaluation more than a second
+/// after the feature's last restarts its history, as the title's own reset flag would.
+/// Off, only the title's flag does.
+fn gap_reset_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DLSS_GAP_RESET").is_some_and(|v| v == "1"))
+}
+
+/// Whether an evaluation at `now_us` comes more than [`MAX_HISTORY_GAP_US`] after the one at
+/// `last_us` (0: none yet, a new feature has no history to restart).
+fn gap_resets(last_us: u64, now_us: u64) -> bool {
+    last_us != 0 && now_us.saturating_sub(last_us) > MAX_HISTORY_GAP_US
 }
 
 impl Drop for Feature {
@@ -1670,6 +1665,7 @@ fn make_feature(
         rr,
         preset: if rr { 0 } else { preset },
         matrices: Mutex::new([0.0; 32]),
+        last_evaluation_us: AtomicU64::new(0),
     })
 }
 
@@ -1739,6 +1735,30 @@ fn bias_mask() -> Option<BiasMask> {
         "composition" => Some(BiasMask::Composition),
         _ => Some(BiasMask::Reactive),
     })
+}
+
+/// Whether an upscaler can be given a dispatch of these sizes: none of the
+/// render or output sides is zero (a minimised window, a load, a resolution
+/// change). A dispatch with one records nothing: the runtimes' answer to it
+/// is not known.
+pub(crate) fn sizes_usable(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    !render.contains(&0) && !upscale.contains(&0)
+}
+
+/// A dispatch left out for its sizes ([`sizes_usable`], `crate::fsr`'s limit),
+/// said once; the caller counts it with those that recorded nothing. The
+/// output keeps what it had.
+pub(crate) fn refuse_sizes(upscaler: &str, render: [u32; 2], upscale: [u32; 2]) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            upscaler,
+            render = format_args!("{}x{}", render[0], render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            "upscaler: a dispatch of sizes the upscaler cannot take recorded nothing, and the output keeps what it had \
+             (said once; counted)"
+        );
+    }
 }
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
@@ -1843,6 +1863,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // Before anything is recorded and before the feature is looked for: a side
+    // of zero refuses this dispatch only. Answered as the FidelityFX API
+    // answers a bad parameter, which the title handles.
+    if !sizes_usable(render, upscale) {
+        SKIPPED.fetch_add(1, Relaxed);
+        refuse_sizes("DLSS", render, upscale);
+        return FFX_PARAMETER;
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1953,6 +1981,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
+        // A long gap since this feature's last evaluation restarts its history (off by default).
+        // The stamp is taken on every evaluation, the title's own resets included.
+        let now_us = crate::host::now_us().max(1);
+        let last_us = feature.last_evaluation_us.swap(now_us, Relaxed);
+        let reset = reset || (gap_reset_on() && gap_resets(last_us, now_us));
         // The colour before transparency, where taken (`crate::rr`).
         let before = if guides.is_some() { crate::rr::before_transparency_for(color) } else { None };
         // Ray Reconstruction's colour with the gaps in foliage held, and in a
@@ -2346,5 +2379,19 @@ mod preset_tests {
         ] {
             assert_eq!(rtx_generation(name), generation, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{MAX_HISTORY_GAP_US, gap_resets};
+
+    #[test]
+    fn a_gap_over_one_second_resets_and_a_first_evaluation_does_not() {
+        assert!(!gap_resets(0, 5_000_000), "no evaluation yet");
+        assert!(!gap_resets(1, 1 + 16_000));
+        assert!(!gap_resets(1_000, 1_000 + MAX_HISTORY_GAP_US), "exactly one second");
+        assert!(gap_resets(1_000, 1_000 + MAX_HISTORY_GAP_US + 1));
+        assert!(!gap_resets(2_000, 1_000), "a clock that went back");
     }
 }

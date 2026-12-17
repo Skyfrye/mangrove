@@ -1216,6 +1216,12 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// After the depth-of-field temporal resolve's dispatch on an RTX 50 card
+    /// (`LARP_BLACKWELL_DOF_BARRIER`): its history is read as a typed view.
+    BlackwellDofAfter,
+    /// After the window lights' culling dispatch (`LARP_WINDOW_LIGHTS_WAIT`):
+    /// later work reads its visibility list and draw arguments.
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1228,7 +1234,51 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `CS_SceneColorTemporalResolveDualOutputDOFAware`.
+const DOF_RESOLVE: &str = "c89f7bd38af4f529";
+
+/// `CS_DistanceWindowEmissivesCulling`.
+const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
+
+/// `LARP_WINDOW_LIGHTS_WAIT=1` (off): what the distant window lights' culling
+/// program writes is waited for before later work of the queue reads it, its
+/// indirect draw arguments too (ported from larpcity/larp e06dad52).
+fn window_lights_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WINDOW_LIGHTS_WAIT").as_deref() == Ok("1"))
+}
+
+/// `LARP_BLACKWELL_DOF_BARRIER=1` (off): on an RTX 50 card under Windows the
+/// depth-of-field temporal resolve's writes are waited for before later shaders
+/// read them (ported from ka1qux/clancy-larp dc046a0c).
+fn blackwell_dof_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_BLACKWELL_DOF_BARRIER").as_deref() == Ok("1");
+        let on = asked && dof_barrier_for(crate::dlss::card_generation(), crate::host::on_wine());
+        if asked {
+            tracing::info!(on, "LARP_BLACKWELL_DOF_BARRIER: a wait after the depth-of-field resolve (RTX 50, Windows)");
+        }
+        on
+    })
+}
+
+/// Whether a card of RTX `generation` needs the wait after the resolve.
+fn dof_barrier_for(generation: u32, wine: bool) -> bool {
+    generation == 50 && !wine
+}
+
 impl Wait {
+    /// The wait of the layer's own after a dispatch of the compute program
+    /// `hash`, if it needs one.
+    pub(crate) fn after_compute(hash: &str) -> Option<Self> {
+        match hash {
+            DOF_RESOLVE => blackwell_dof_barrier().then_some(Self::BlackwellDofAfter),
+            WINDOW_CULLING => window_lights_wait().then_some(Self::WindowVisibility),
+            _ => None,
+        }
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -1248,6 +1298,14 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::BlackwellDofAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1260,6 +1318,8 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::BlackwellDofAfter => "after the depth-of-field resolve (RTX 50)",
+            Wait::WindowVisibility => "after the window lights' culling",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1271,6 +1331,8 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::BlackwellDofAfter => stats::SITE_BLACKWELL_DOF_AFTER,
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -2021,6 +2083,68 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // SAFETY: a plain query of our list.
+    if crate::queues::real_compute()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+    {
+        let globals: Vec<Global> = globals
+            .iter()
+            .map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) })
+            .collect();
+        let textures: Vec<Texture> = textures
+            .iter()
+            .filter(|t| {
+                let legal = t.layout.iter().all(|&l| compute_layout(l));
+                if !legal {
+                    crate::queues::compute_refused("a texture barrier from or to a layout of the graphics stages");
+                }
+                legal
+            })
+            .map(|t| Texture { sync: t.sync.map(compute_sync), access: t.access.map(compute_access), ..*t })
+            .collect();
+        if globals.is_empty() && textures.is_empty() {
+            return;
+        }
+        return record_on(list7, &globals, &textures);
+    }
+    record_on(list7, globals, textures);
+}
+
+/// D3D12_BARRIER_SYNC bits of the graphics stages: draw, index input,
+/// vertex and pixel shading, depth, render target, resolve.
+const SYNC_GRAPHICS: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
+/// D3D12_BARRIER_ACCESS bits of the graphics stages: vertex and index
+/// buffers, render target, depth, stream output, resolve, shading rate.
+const ACCESS_GRAPHICS: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x10000;
+
+/// A sync scope as a compute list may state it: the graphics stages'
+/// bits (no such work runs on the compute queue) become all shading where
+/// nothing else is left.
+fn compute_sync(sync: u32) -> u32 {
+    if sync & SYNC_GRAPHICS == 0 {
+        return sync;
+    }
+    let left = sync & !SYNC_GRAPHICS;
+    if left == SYNC_NONE { SYNC_ALL_SHADING } else { left }
+}
+
+/// An access as a compute list may state it: the graphics stages' bits
+/// left out (none left: the common access, any the layout holds).
+fn compute_access(access: u32) -> u32 {
+    if access & ACCESS_NO_ACCESS != 0 || access & ACCESS_GRAPHICS == 0 {
+        return access;
+    }
+    access & !ACCESS_GRAPHICS
+}
+
+/// Whether a compute queue's list may take a texture from or to `layout`:
+/// the common layouts both queues hold, the compute queue's own, or
+/// undefined.
+pub(crate) fn compute_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNDEFINED | 0 | 1 | 3 | 6 | 7 | 8 | 24..=29)
+}
+
+fn record_on(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2965,7 +3089,9 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_BLACKWELL_DOF_AFTER: usize = 34;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -3133,7 +3259,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after the depth-of-field resolve, {:.1} after window culling; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -3143,10 +3269,41 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_BLACKWELL_DOF_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod after_compute_tests {
+    use super::*;
+
+    #[test]
+    fn the_resolve_wait_is_for_rtx_50_under_windows_only() {
+        assert!(dof_barrier_for(50, false));
+        assert!(!dof_barrier_for(50, true));
+        assert!(!dof_barrier_for(40, false));
+        assert!(!dof_barrier_for(0, false));
+    }
+
+    #[test]
+    fn the_resolve_wait_is_a_global_barrier_the_host_takes() {
+        let g = Wait::BlackwellDofAfter.global();
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert!(g.global_takes() && g.known());
+        assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    #[test]
+    fn the_window_culling_wait_orders_indirect_arguments_too() {
+        let g = Wait::WindowVisibility.global();
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert!(g.global_takes() && g.known() && g.orders_indirect());
     }
 }
 

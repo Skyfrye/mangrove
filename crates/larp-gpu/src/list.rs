@@ -645,6 +645,13 @@ fn reached(this: This, at: &'static std::panic::Location<'static>) {
     }
 }
 
+/// Flushes any pending `LARP_MULTIDRAW_PROBE=1` batch on `this` before a raw host command.
+fn flush_multidraw_if_active(this: This) {
+    if crate::draw::multidraw_probe_enabled() {
+        with_state(this, |host, state| state.flush_multidraw(host));
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[track_caller]
@@ -722,6 +729,7 @@ fn recorded(this: This, f: impl FnOnce(&crate::host::HostList) + Send + 'static)
     if let Err(f) = defer::call(this, f)
         && let Some(list) = host_list(this)
     {
+        flush_multidraw_if_active(this);
         f(list);
     }
 }
@@ -851,10 +859,13 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one is kept:
+/// a compute one for `compute` (`crate::queues::compute_list`), else a
+/// direct one.
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.compute() == compute)?;
+    let Idle(list, bytes) = idle.0.swap_remove(at);
     if idle.0.len() < IDLE_MOST.0 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -864,13 +875,13 @@ fn idle_list() -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok()),
     }
 }
 
@@ -878,8 +889,8 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(compute).ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -965,7 +976,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -974,6 +985,9 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     // The title's queries open here go on in the next part.
+    if crate::draw::multidraw_probe_enabled() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_multidraw(current);
+    }
     let open = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1061,7 +1075,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1073,6 +1087,9 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     };
     // The title's queries open here go on in the next part.
+    if crate::draw::multidraw_probe_enabled() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_multidraw(current);
+    }
     let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
@@ -1107,6 +1124,16 @@ fn waits_in(list: &List) -> bool {
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
+/// The kind (`D3D12_COMMAND_LIST_TYPE`) a title list was made as
+/// (`u32::MAX` for none).
+pub(crate) fn title_kind(this: This) -> u32 {
+    if this.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: one of our lists; its kind is set once at its making.
+    unsafe { (*this.cast::<List>()).kind }
+}
+
 pub(crate) fn cut_list(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -1155,7 +1182,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(crate::queues::compute_list(title_kind(this))) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1250,7 +1277,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(crate::queues::compute_list(title_kind(this))) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1365,7 +1392,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::compute_list(kind)) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
@@ -1422,6 +1449,7 @@ extern "system" fn close(this: This) -> HRESULT {
         return S_OK;
     }
     if let Some(host) = host_list(this) {
+        flush_multidraw_if_active(this);
         host.close();
     }
     S_OK
@@ -2000,6 +2028,7 @@ extern "system" fn copy_texture_region(
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
+    flush_multidraw_if_active(this);
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
@@ -2319,6 +2348,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    flush_multidraw_if_active(this);
     let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
@@ -2481,6 +2511,7 @@ extern "system" fn resolve(
         copy_seen(this, crate::draindiet::Kind::Other, copy_side(dst, None), copy_side(src, None));
     }
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    flush_multidraw_if_active(this);
     if let Some(list) = host_list(this)
         && let (Some(to_copy), Some(from_copy)) = (crate::resource::host_copy(dst), crate::resource::host_copy(src))
     {
@@ -2488,7 +2519,7 @@ extern "system" fn resolve(
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src) || list.refuse("a resolve") {
             return;
         }
         let (to, from) = (&to_copy.texture, &from_copy.texture);
@@ -2572,6 +2603,9 @@ extern "system" fn clear_rtv(
 
 /// [`clear_rtv`] into host list `list`.
 fn clear_rtv_on(list: &crate::host::HostList, record: crate::descriptor::RtvRecord, color: &[f32; 4], rects: Option<&[Rect]>) {
+    if list.refuse("a clear of a render target") {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let count = rects.map_or(0, <[Rect]>::len);
     let (Some(texture), Some(host)) = (
@@ -2653,6 +2687,9 @@ fn clear_dsv_on(
     rects: Option<&[Rect]>,
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    if list.refuse("a clear of a depth texture") {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let count = rects.map_or(0, <[Rect]>::len);
     let (Some(texture), Some(host)) = (
@@ -2701,6 +2738,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         copy_seen(this, crate::draindiet::Kind::Copy, side(dst), side(src));
     }
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    flush_multidraw_if_active(this);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2781,6 +2819,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     let _dd = announce(this, const { class(28) });
+    flush_multidraw_if_active(this);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2789,6 +2828,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     let _dd = announce(this, const { class(29) });
+    flush_multidraw_if_active(this);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2920,6 +2960,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         return;
     }
     if let Some(list) = host_list(this) {
+        flush_multidraw_if_active(this);
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -3767,6 +3808,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        flush_multidraw_if_active(this);
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

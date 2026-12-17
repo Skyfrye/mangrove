@@ -35,10 +35,52 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute is turned off by the title's own switch (unless
+//! `LARP_ASYNC_COMPUTE=1`, which keeps the title's five): each recording
+//! thread would have a second context for it, and every context the title
+//! makes keeps one of its twelve track slots for its life (the render
+//! thread's graphics context and the five threads' two each are eleven; the
+//! render thread has no async context). An open context takes a bit of a
+//! 16-bit mask that starts at 0xFFF (`mov word [mask], 0xFFF`,
+//! title+0x247116E); a context that finds it empty gets slot -1 and the
+//! first state record it touches faults.
+//!
+//! With `LARP_SUBRENDER_ASYNC=1` it stays on. With the build's twelve
+//! slots only as many threads get an async context as the slots leave room
+//! for (11 - threads, three with eight), and that faults: the title uses a
+//! recording thread's async context untested on paths of its own
+//! (title+0x1258B6C asks for it with `mov ecx, 1`, title+0x6C65D4 reads it
+//! directly), so a thread without one reads null + 0x12190 (title+0x4E6B097,
+//! +0x4FE9CBF; walks aq7-aq9, 12-10). A thread without one is told async
+//! compute is not allowed (`async_allowed`), which covers the phases only.
+//!
+//! `LARP_TRACK_SLOTS=20` (or 16, 18, 24) gives the title that many slots,
+//! so that every recording thread keeps its async context (seventeen with
+//! eight threads: 16 is one short): the mask is made a dword where more
+//! than sixteen are asked (the instructions that take and give back a slot
+//! rewritten at the same lengths, the high word set before the title
+//! runs), the twelve static arrays by slot are moved with room for every
+//! slot, a texture's state record gets entries for every slot (its size,
+//! the fill and the clear value's offset rewritten) and the epochs of slots
+//! 12 and on behind its clear value (six instructions called out to
+//! routines of ours), and the async contexts' queue slots lie behind the
+//! threads' graphics contexts' (three arrays by queue slot of sixteen).
+//!
+//! FIXED (12-17): the 12-10 faults had two causes. The twelfth array by
+//! track slot, title+0x75E9580 (12 x 0x1E0, five lea sites), was not moved:
+//! that is the 0x3F800012 read at title+0x5CD89C. And the async queue object
+//! (title+0x75E7088, built at title+0x247A670) has rows for six async queue
+//! slots only (5..10, 528 bytes each): queue slots past 10 wrote over the
+//! heap behind it, the direct command-list pool among it (the garbage list
+//! at title+0x2474CCE). With more async contexts the rows are allocated for
+//! every queue slot and filled as the title fills its own, the queue-marker
+//! test at title+0x4E8A3EF counts the added slots as per-frame ones, and a
+//! graphics context's cross-queue cell and its async partner's first-use
+//! cell stay one cell, as in the title (`track_cell`).
+//!
+//! `LARP_ASYNC_RECORDERS=6..8` with `LARP_ASYNC_COMPUTE=1` asks for that
+//! many recording threads with async compute kept on (16 or 20 track
+//! slots, so the title's 0x14A943959 is no longer cleared).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -107,13 +149,25 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; CELLS]>>> = std::sync::RwLock::new(None);
+
+/// Three cells for each recording thread (`track_cell`): its graphics
+/// context's first use, the cross record its graphics context shares with
+/// its async context, and the async context's own cross record.
+const CELLS: usize = 24;
+
+/// The recording threads, and whether their async contexts' queue slots lie
+/// behind the graphics contexts' (`LARP_TRACK_SLOTS` with async compute):
+/// `track_cell` then pairs each async context with its thread's graphics
+/// context as the build's slot + 5 does.
+static TRACK_THREADS: AtomicUsize = AtomicUsize::new(BUILT);
+static TRACK_PAIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const TRACK_TLS_SLOTS: usize = 512;
 const SHADOW_TLS_SLOTS: usize = 64;
 
 thread_local! {
-    static TRACK_TLS: std::cell::RefCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SLOTS]> =
+    static TRACK_TLS: std::cell::RefCell<[(usize, *const [std::sync::atomic::AtomicU64; CELLS]); TRACK_TLS_SLOTS]> =
         const { std::cell::RefCell::new([(0, std::ptr::null()); TRACK_TLS_SLOTS]) };
     static SHADOW_TLS: std::cell::RefCell<[((usize, usize, usize), usize); SHADOW_TLS_SLOTS]> =
         const { std::cell::RefCell::new([((0, 0, 0), 0); SHADOW_TLS_SLOTS]) };
@@ -135,9 +189,25 @@ fn shadow_slot(key: (usize, usize, usize)) -> usize {
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
-/// (5 to 7).
+/// (five and on; the build's own below five are its own code's).
+///
+/// The build lays a record's two pointers out by queue slot q: `[q]` and
+/// `[q + 5]`. Its graphics contexts have slots 0 to 4 and the async ones 5
+/// to 9, one for each thread in the same order, so thread k's graphics
+/// context's second pointer (`[k + 5]`) is its async context's first: the
+/// two share it. With the async contexts' slots behind the graphics
+/// contexts' (`TRACK_PAIRED`), a slot is taken back to its thread and role
+/// so that they still share it: in the record itself for the build's five
+/// threads, in a cell of ours for an added one. An async context's second
+/// pointer (the build's `[q + 5]` past its ten) is a cell of ours.
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let threads = TRACK_THREADS.load(Ordering::Relaxed);
+    let (k, role) = if TRACK_PAIRED.load(Ordering::Relaxed) && slot >= threads { (slot - threads, kind + 1) } else { (slot, kind) };
+    if role == 1 && k < BUILT && TRACK_PAIRED.load(Ordering::Relaxed) {
+        // The build's own cell `[k + 5]` of the record.
+        return (entry + (k + BUILT) * 8) as *const std::sync::atomic::AtomicU64;
+    }
+    let at = (k * 3 + role).min(CELLS - 1);
     let idx = track_slot(entry);
     if let Some(cells) = TRACK_TLS.with_borrow(|cache| {
         let (cached_entry, ptr) = cache[idx];
@@ -146,14 +216,14 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
         // SAFETY: `TRACK` stores leaked `'static` arrays that are never removed or relocated.
         return unsafe { &(*cells)[at] };
     }
-    let ptr: *const [std::sync::atomic::AtomicU64; 6] = {
+    let ptr: *const [std::sync::atomic::AtomicU64; CELLS] = {
         let guard = TRACK.read().unwrap_or_else(|e| e.into_inner());
         if let Some(cells) = guard.as_ref().and_then(|map| map.get(&entry)) {
             std::ptr::from_ref(*cells)
         } else {
             drop(guard);
             let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-            let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+            let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; CELLS])));
             std::ptr::from_ref(cells)
         }
     };
@@ -229,7 +299,130 @@ unsafe extern "C" {
     fn larp_track_load_second();
     fn larp_track_store_second();
     fn larp_track_clear_first();
+    fn larp_epoch_load_ebx();
+    fn larp_epoch_store_esi();
+    fn larp_epoch_load_r13d();
+    fn larp_epoch_store_ebp();
+    fn larp_epoch_store_edx_r10();
+    fn larp_epoch_store_edx_r8();
 }
+
+// `LARP_TRACK_SLOTS`: a state record's epoch of track slot 12 and on,
+// which its twelve at +0x50 have no room for, lies behind the clear value
+// (+0x94 + count * TRACK_STRIDE, the count the word at +0x80): one routine
+// for each of the six instructions (`WideTrack::epochs`), called in its
+// place, the instruction itself below slot 12. They keep the flags and
+// every other register.
+std::arch::global_asm!(
+    "
+    .globl larp_epoch_load_ebx
+larp_epoch_load_ebx:
+    pushfq
+    cmp ebp, 12
+    jae 1f
+    mov ebx, [r13 + rbp*4 + 0x50]
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r13 + 0x80]
+    imul eax, dword ptr [rip + {stride}]
+    add rax, r13
+    mov ebx, [rax + rbp*4 + 0x64]
+    pop rax
+    popfq
+    ret
+
+    .globl larp_epoch_store_esi
+larp_epoch_store_esi:
+    pushfq
+    cmp ebp, 12
+    jae 1f
+    mov [r13 + rbp*4 + 0x50], esi
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r13 + 0x80]
+    imul eax, dword ptr [rip + {stride}]
+    add rax, r13
+    mov [rax + rbp*4 + 0x64], esi
+    pop rax
+    popfq
+    ret
+
+    .globl larp_epoch_load_r13d
+larp_epoch_load_r13d:
+    pushfq
+    cmp r15d, 12
+    jae 1f
+    mov r13d, [r14 + r15*4 + 0x50]
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r14 + 0x80]
+    imul eax, dword ptr [rip + {stride}]
+    add rax, r14
+    mov r13d, [rax + r15*4 + 0x64]
+    pop rax
+    popfq
+    ret
+
+    .globl larp_epoch_store_ebp
+larp_epoch_store_ebp:
+    pushfq
+    cmp r15d, 12
+    jae 1f
+    mov [r14 + r15*4 + 0x50], ebp
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r14 + 0x80]
+    imul eax, dword ptr [rip + {stride}]
+    add rax, r14
+    mov [rax + r15*4 + 0x64], ebp
+    pop rax
+    popfq
+    ret
+
+    .globl larp_epoch_store_edx_r10
+larp_epoch_store_edx_r10:
+    pushfq
+    cmp eax, 12
+    jae 1f
+    mov [r10 + rax*4 + 0x50], edx
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r10 + 0x80]
+    imul r11d, dword ptr [rip + {stride}]
+    add r11, r10
+    mov [r11 + rax*4 + 0x64], edx
+    pop r11
+    popfq
+    ret
+
+    .globl larp_epoch_store_edx_r8
+larp_epoch_store_edx_r8:
+    pushfq
+    cmp eax, 12
+    jae 1f
+    mov [r8 + rax*4 + 0x50], edx
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r8 + 0x80]
+    imul r11d, dword ptr [rip + {stride}]
+    add r11, r8
+    mov [r11 + rax*4 + 0x64], edx
+    pop r11
+    popfq
+    ret
+    ",
+    stride = sym TRACK_STRIDE,
+);
+
+/// The bytes a state record has for each subresource: eight for each track
+/// slot (96 in the build, more with `LARP_TRACK_SLOTS`).
+static TRACK_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(96);
 
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
@@ -497,7 +690,12 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    larp_gpu::perfprobe::study_spin("spinrpb");
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::Phases);
+    let result = original(list, b, c, d);
+    larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::PhasesEnd);
+    larp_gpu::perfprobe::study_spin("spinrp");
+    result
 }
 
 /// The function of `reset` as it was.
@@ -653,8 +851,178 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        // Rows by async queue slot past the build's six (`WideTrack`):
+        // filled as the constructor fills its own.
+        let rows = ASYNC_ROWS.load(Ordering::Relaxed);
+        if rows > 6 {
+            let t = &live.table.wide_track;
+            let block = ((this + 24) as *const usize).read();
+            let fill = ((live.base + t.row_fill) as *const u64).read();
+            for row in 6..rows {
+                let at = (block + row * t.row_bytes) as *mut u64;
+                for i in 0..64 {
+                    at.add(i).write(fill);
+                }
+                at.add(64).write(u64::MAX);
+                at.add(65).write(0);
+            }
+        }
         result
     }
+}
+
+/// The rows the async queue object has by async queue slot: the build's
+/// six, or one for each thread (`WideTrack::async_rows`).
+static ASYNC_ROWS: AtomicUsize = AtomicUsize::new(6);
+
+/// `LARP_SUBRENDER_ASYNC=1`: the title's async compute stays on with
+/// added threads, the build's five threads keeping their async contexts.
+fn keep_async() -> bool {
+    std::env::var("LARP_SUBRENDER_ASYNC").is_ok_and(|v| v.trim() == "1") || async_recorders().is_some()
+}
+
+/// `LARP_ASYNC_RECORDERS=6`, `7` or `8` with `LARP_ASYNC_COMPUTE=1`: that
+/// many recording threads, each with its async compute context, in more
+/// track slots than the build's twelve (`wide_slots`). Without it
+/// `LARP_ASYNC_COMPUTE=1` keeps the title's five.
+fn async_recorders() -> Option<usize> {
+    if !std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let text = std::env::var("LARP_ASYNC_RECORDERS").ok()?;
+    match text.trim().parse::<usize>() {
+        Ok(n) if (BUILT + 1..=8).contains(&n) => Some(n),
+        Ok(n) if n == BUILT => None,
+        _ => {
+            tracing::warn!("recording threads: LARP_ASYNC_RECORDERS={text} is not {BUILT} to 8; the title keeps its {BUILT}");
+            None
+        }
+    }
+}
+
+/// The async contexts the recording threads' maker asked for so far, and
+/// how many it gets.
+static ASYNC_ASKED: AtomicUsize = AtomicUsize::new(0);
+static ASYNC_CONTEXTS: AtomicUsize = AtomicUsize::new(BUILT);
+
+/// The async contexts the threads get: what fits the track slots (twelve,
+/// or `LARP_TRACK_SLOTS`) beside the render thread's graphics context and
+/// the `threads` recording ones, or `LARP_SUBRENDER_ASYNC_CONTEXTS`. With
+/// the build's twelve, five at most (the async mask's queue slots lie
+/// behind the build's five threads' only when they are moved).
+fn async_contexts(threads: usize) -> usize {
+    let (slots, most) = match wide_slots() {
+        Some(n) => (n, threads),
+        None => (12, BUILT),
+    };
+    let fits = (slots - 1).saturating_sub(threads).min(most);
+    match std::env::var("LARP_SUBRENDER_ASYNC_CONTEXTS").ok().and_then(|t| t.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(most),
+        None => fits,
+    }
+}
+
+/// `LARP_TRACK_SLOTS=16`, `18`, `20` or `24`: that many track slots instead
+/// of the build's twelve (`WideTrack`), with added threads. Each context
+/// keeps one for its life: the render thread's graphics context and each
+/// recording thread's two, seventeen with eight threads (20 is the first
+/// with room to spare). A state record grows by eight bytes per
+/// subresource for each slot.
+fn wide_slots() -> Option<usize> {
+    let Ok(text) = std::env::var("LARP_TRACK_SLOTS") else {
+        // `LARP_ASYNC_RECORDERS`: the render thread's context and two for
+        // each thread; sixteen keep the build's word mask.
+        return async_recorders().map(|n| if 1 + 2 * n <= 16 { 16 } else { 20 });
+    };
+    match text.trim().parse::<usize>() {
+        Ok(n) if [16, 18, 20, 24].contains(&n) => Some(n),
+        Ok(12) => None,
+        _ => {
+            tracing::warn!("recording threads: LARP_TRACK_SLOTS={text} is not 16, 18, 20 or 24; the build's twelve");
+            None
+        }
+    }
+}
+
+/// The queue slots of ours: the recording threads' graphics contexts' and
+/// their async ones' (the build has eleven).
+const QUEUE_SLOTS: usize = 16;
+
+/// Where the moved arrays of command allocators and lists by queue slot
+/// are (`WideTrack::queue_lists`), 0 without `LARP_TRACK_SLOTS`.
+static QUEUE_LISTS: AtomicUsize = AtomicUsize::new(0);
+static QUEUE_LISTS_2: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the call that makes a recording thread's async compute
+/// context (the threads are made in order, once): the call for the
+/// build's five, none for an added one.
+extern "system" fn async_context(desc: usize, b: usize, c: usize, d: usize) -> usize {
+    let Some(live) = LIVE.get() else { return 0 };
+    let n = ASYNC_ASKED.fetch_add(1, Ordering::Relaxed);
+    if n == 0 {
+        // The device is made: the command allocators and lists of the
+        // queue slots of ours are the title's last ones, as its 5 to 10 are
+        // copies of 4.
+        for at in [QUEUE_LISTS.load(Ordering::Relaxed), QUEUE_LISTS_2.load(Ordering::Relaxed)] {
+            if at != 0 {
+                // SAFETY: a moved array of ours with `QUEUE_SLOTS` qwords.
+                unsafe {
+                    let last = ((at + 10 * 8) as *const usize).read();
+                    for slot in 11..QUEUE_SLOTS {
+                        ((at + slot * 8) as *mut usize).write(last);
+                    }
+                }
+            }
+        }
+    }
+    if n >= ASYNC_CONTEXTS.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let site = &live.table.async_context;
+    let rel = i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
+    let target = (live.base + site.rva + 5).wrapping_add_signed(rel as isize);
+    // SAFETY: the function the title's call names, with its arguments.
+    unsafe {
+        let make: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
+        make(desc, b, c, d)
+    }
+}
+
+/// The title's TLS index (`LARP_SUBRENDER_ASYNC`).
+static TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ASYNC_ALLOWED: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_async_allowed(feature)`: its answer, except "no" on
+/// a recording thread that has no async context.
+extern "system" fn async_allowed(feature: usize, b: usize, c: usize, d: usize) -> usize {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(ASYNC_ALLOWED.load(Ordering::Acquire)) };
+    let answer = original(feature, b, c, d);
+    if answer & 0xFF == 0 {
+        return answer;
+    }
+    let (Some(live), tls) = (LIVE.get(), TLS_INDEX.load(Ordering::Relaxed)) else { return answer };
+    if tls == usize::MAX {
+        return answer;
+    }
+    let s = live.table;
+    // SAFETY: the thread's TLS array and the title's block in it (every
+    // thread that runs title code has one); bytes and a pointer the title
+    // keeps in that block.
+    unsafe {
+        let array: usize;
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags));
+        let block = *(array as *const usize).add(tls);
+        if block == 0 {
+            return answer;
+        }
+        let flag = *((block + s.flag_at) as *const u8);
+        let context = *((block + s.async_context_at) as *const usize);
+        if flag != 0 && context == 0 {
+            return 0;
+        }
+    }
+    answer
 }
 
 /// `mov byte [rax + flag], 1` as the title has it, then the index byte:
@@ -683,6 +1051,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
+    // `LARP_ASYNC_COMPUTE=1`: the title keeps its async compute, which needs
+    // its five (an added thread's async context would take a track slot past
+    // the title's twelve; tries of 12-10 with more slots faulted).
+    if std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1") {
+        if let Some(n) = async_recorders() {
+            tracing::info!("recording threads: {n}, each with its async compute context (LARP_ASYNC_COMPUTE=1 LARP_ASYNC_RECORDERS={n})");
+            return Some(n);
+        }
+        tracing::info!("recording threads: the title keeps its {BUILT} and its async compute (LARP_ASYNC_COMPUTE=1)");
+        return None;
+    }
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         return (most > BUILT).then_some(most);
     };
@@ -716,11 +1095,27 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // 1. The arrays.
-    let moved: Vec<larp_loader::Moved> = s
+    let mut moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
         .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
+    // More track slots: the arrays by slot get the added elements (after
+    // the tables, which `homes` names by their number).
+    let wide = wide_slots();
+    if let Some(n) = wide {
+        moved.extend(s.wide_track.arrays.iter().map(|&(rva, len, sites)| larp_loader::Moved { rva, len, room: len / 12 * n as u32, sites, extra: &[], fields: &[] }));
+        // The array by queue slot: sixteen, the title's eleven set by the
+        // title at the device's making, the rest by us below.
+        // The command allocators and lists by queue slot: sixteen, the
+        // slots of ours copied from the title's last when the first async
+        // context is made (`async_context`).
+        for &(rva, len, sites) in &s.wide_track.queue_lists {
+            moved.push(larp_loader::Moved { rva, len, room: QUEUE_SLOTS as u32 * 8, sites, extra: &[], fields: &[] });
+        }
+        let (rva, len, sites) = s.wide_track.queue_array;
+        moved.push(larp_loader::Moved { rva, len, room: QUEUE_SLOTS as u32 * 8, sites, extra: &[], fields: &[] });
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
     let homes = match unsafe { larp_loader::move_data(base, &moved) } {
@@ -732,6 +1127,19 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
+    if wide.is_some() {
+        let (_, len, _) = s.wide_track.queue_array;
+        // As the title sets its own: the low dword -1, the high one 0.
+        // SAFETY: the last range moved, `QUEUE_SLOTS` qwords of ours.
+        for slot in len as usize / 8..QUEUE_SLOTS {
+            unsafe { ((homes[homes.len() - 1] + slot * 8) as *mut u64).write(0xFFFF_FFFF) };
+        }
+    }
+    if wide.is_some() {
+        let n = homes.len();
+        QUEUE_LISTS.store(homes[n - 3], Ordering::Relaxed);
+        QUEUE_LISTS_2.store(homes[n - 2], Ordering::Relaxed);
+    }
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
@@ -740,9 +1148,25 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
+    let async_on = keep_async();
+    if async_on && async_contexts(threads) < threads {
+        tracing::warn!(
+            "recording threads: LARP_SUBRENDER_ASYNC=1 with async contexts for {} of {threads} threads is known to fault (see subrender.rs; LARP_TRACK_SLOTS=20)",
+            async_contexts(threads)
+        );
+    }
+    match place(s, base, tls, threads, async_on, wide) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; {}",
+            if async_on {
+                format!(
+                    "async compute on, async contexts for {} of them (LARP_SUBRENDER_ASYNC=1), {} track slots",
+                    ASYNC_CONTEXTS.load(Ordering::Relaxed),
+                    wide.unwrap_or(12)
+                )
+            } else {
+                "async compute off".to_owned()
+            }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -750,7 +1174,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, async_on: bool, wide: Option<usize>) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -852,9 +1276,139 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if async_on {
+        // An added thread's async context is none: the title takes that
+        // for no more async contexts left and would keep fewer threads.
+        TLS_INDEX.store(tls as usize, Ordering::Relaxed);
+        ASYNC_CONTEXTS.store(async_contexts(threads), Ordering::Relaxed);
+        detour("frame_async_allowed", s.async_allowed, async_allowed as *const () as usize, &ASYNC_ALLOWED)?;
+        let none = &s.async_context_none;
+        patch("the recording threads' check of their async contexts", none.rva, none.old, &vec![0x90; none.old.len()])?;
+        unsafe { larp_loader::call_site(base + s.async_context.rva, &s.async_context.bytes, async_context as *const () as usize) }
+            .map_err(|e| format!("the async contexts' maker call not replaced: {e}"))?;
+    } else {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
+    if let Some(n) = wide {
+        let t = &s.wide_track;
+        // Eight bytes per slot and subresource: `mul << shift`, with mul 1, 3,
+        // 5 or 9 (a `lea reg, [reg + reg*scale]`, none for 1).
+        let stride = n as u32 * 8;
+        let shift = stride.trailing_zeros();
+        let mul = stride >> shift;
+        let scale: u8 = match mul {
+            1 => 0,
+            3 => 1,
+            5 => 2,
+            9 => 3,
+            _ => return Err(format!("{n} track slots: {stride} bytes per subresource is no lea and shift")),
+        };
+        TRACK_STRIDE.store(stride, Ordering::Relaxed);
+        // `LARP_TRACK_SLOTS_FROM=k` (a test): only slots k and on are free,
+        // so that few contexts already take the added ones.
+        let from = std::env::var("LARP_TRACK_SLOTS_FROM").ok().and_then(|t| t.trim().parse::<usize>().ok()).filter(|&k| k < n).unwrap_or(0);
+        let free = ((1u64 << n) - 1) & !((1u64 << from) - 1);
+        if n > 16 {
+            // A dword mask: the high word set here (the title's start sets
+            // the low one), and the instructions that take and give back a
+            // slot made dword ones at the same lengths: `mov edx, [mask]`
+            // (a plain REX for the 0x66), `lock cmpxchg [mask], r9d` and
+            // `lock or [mask], eax` (a DS override, ignored, for the 0x66),
+            // `cmp edx, eax`, `mov eax, r8d; nop`.
+            // SAFETY: two bytes of the image's `.bss` behind the mask, which
+            // no instruction addresses; no title code runs yet.
+            unsafe { ((base + t.mask_at + 2) as *mut u16).write((free >> 16) as u16) };
+            let prefixed = |site: &larp_game::subrender::Site, prefix: u8| -> Vec<u8> {
+                let mut new = site.old.to_vec();
+                new[0] = prefix;
+                new
+            };
+            patch("the track slots' mask", t.mask_load.rva, t.mask_load.old, &prefixed(&t.mask_load, 0x40))?;
+            patch("the track slots' mask", t.mask_swap.rva, t.mask_swap.old, &prefixed(&t.mask_swap, 0x3E))?;
+            patch("the track slots' mask", t.mask_cmp.rva, t.mask_cmp.old, &prefixed(&t.mask_cmp, 0x40))?;
+            patch("the track slots' mask", t.mask_bit.rva, t.mask_bit.old, &[0x44, 0x89, 0xC0, 0x90])?;
+            patch("the track slots' mask", t.mask_release.rva, t.mask_release.old, &prefixed(&t.mask_release, 0x3E))?;
+        }
+        patch("the track slots' mask", t.mask.rva, t.mask.old, &with_last(&t.mask, &(free as u16).to_le_bytes()))?;
+        if from > 0 {
+            tracing::info!("recording threads: track slots {from} to {} free at the start (LARP_TRACK_SLOTS_FROM)", n - 1);
+        }
+        // A bit for each recording thread's async context.
+        patch("the async contexts' mask", t.async_mask.rva, t.async_mask.old, &with_last(&t.async_mask, &[((1u32 << threads) - 1) as u8]))?;
+        // Async contexts' queue slots from `threads` on, behind the graphics
+        // contexts' (0 to threads - 1): 0xC - (7 - bit) becomes threads + bit.
+        patch("the async contexts' queue slot", t.async_queue_slot.rva, t.async_queue_slot.old, &[0xB2, (threads + 7) as u8])?;
+        patch("the async contexts' bit given back", t.async_release.rva, t.async_release.old, &[0x04, (threads as u8).wrapping_neg()])?;
+        // The async queue object's rows: one for each thread's async
+        // context, from the slot of the first (the threads' count).
+        let rows = threads as u32 * t.row_bytes as u32;
+        let mut alloc = t.async_rows.old[..1].to_vec();
+        alloc.extend(rows.to_le_bytes());
+        patch("the async queue's rows", t.async_rows.rva, t.async_rows.old, &alloc)?;
+        patch("the async queue's first row", t.async_rows_first.rva, t.async_rows_first.old, &with_last(&t.async_rows_first, &[threads as u8]))?;
+        let mut count = t.async_rows_count.old[..3].to_vec();
+        count.extend((threads as u32).to_le_bytes());
+        patch("the async queue's row count", t.async_rows_count.rva, t.async_rows_count.old, &count)?;
+        ASYNC_ROWS.store(threads, Ordering::Relaxed);
+        // Queue slots to fifteen take a marker index as they need one.
+        patch("the contexts' marker index", t.marker_slots.rva, t.marker_slots.old, &[0x83, 0xF9, 0x0F])?;
+        TRACK_THREADS.store(threads, Ordering::Relaxed);
+        TRACK_PAIRED.store(true, Ordering::Relaxed);
+        // rbx = count * stride + 0x94 + (n - 12) * 4 for every record:
+        // `imul eax, edi, stride; lea rbx, [rax + size]`, the rest nops.
+        let mut size = vec![0x69, 0xC7];
+        size.extend(stride.to_le_bytes());
+        size.extend([0x48, 0x8D, 0x98]);
+        size.extend((0x94 + (n as u32 - 12) * 4).to_le_bytes());
+        size.extend(nops(t.size.old.len() - size.len()));
+        patch("the state record's size", t.size.rva, t.size.old, &size)?;
+        // The entries' bytes: `lea rdx, [r8 + r8*mul]` (`mov edx, r8d; nop`
+        // for 1), and its `shl edx, shift`.
+        let fill: Vec<u8> = if mul == 1 { vec![0x44, 0x89, 0xC2, 0x90] } else { vec![0x4B, 0x8D, 0x14, scale << 6] };
+        patch("the state record's fill", t.fill[0].rva, t.fill[0].old, &fill)?;
+        patch("the state record's fill", t.fill[1].rva, t.fill[1].old, &[0xC1, 0xE2, shift as u8])?;
+        for c in &t.clear {
+            // The same `lea` with the scale (`shl` alone and a 4-byte nop
+            // for 1), the same `shl` by the shift.
+            let new: Vec<u8> = if mul == 1 {
+                vec![0xC1, c.old[5], shift as u8, 0x0F, 0x1F, 0x40, 0x00]
+            } else {
+                vec![c.old[0], c.old[1], c.old[2], (c.old[3] & 0x3F) | scale << 6, c.old[4], c.old[5], shift as u8]
+            };
+            patch("the clear value's offset", c.rva, c.old, &new)?;
+        }
+        let epochs: [unsafe extern "C" fn(); 6] =
+            [larp_epoch_load_ebx, larp_epoch_store_esi, larp_epoch_load_r13d, larp_epoch_store_ebp, larp_epoch_store_edx_r10, larp_epoch_store_edx_r8];
+        for (site, routine) in t.epochs.iter().zip(epochs) {
+            let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
+            stub.extend((routine as usize as u64).to_le_bytes());
+            unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
+                .map_err(|e| format!("a state record's epoch at title+{:#x} not patched: {e}", site.rva))?;
+        }
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+/// `len` bytes of no-ops, nine at most each.
+fn nops(len: usize) -> Vec<u8> {
+    const NOPS: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0F, 0x1F, 0x00],
+        &[0x0F, 0x1F, 0x40, 0x00],
+        &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let k = (len - out.len()).min(9);
+        out.extend_from_slice(NOPS[k - 1]);
+    }
+    out
 }
 
 #[cfg(test)]

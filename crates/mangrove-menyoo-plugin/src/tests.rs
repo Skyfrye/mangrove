@@ -134,6 +134,11 @@ extern "C" fn caps(_: *mut u8, _: usize) -> usize {
     0
 }
 
+extern "C" fn header(_: *const c_char) -> bool {
+    false
+}
+extern "C" fn no_header() {}
+
 /// Menyoo's table as a host of SDK `version` with `size` bytes gives it.
 fn host(version: u32, size: usize) -> &'static MenyooPluginApi {
     Box::leak(Box::new(MenyooPluginApi {
@@ -172,6 +177,8 @@ fn host(version: u32, size: usize) -> &'static MenyooPluginApi {
         get_trainer_feature: get_feature,
         invoke_trainer_action_u64: act64,
         list_trainer_capabilities: caps,
+        set_custom_header_png: header,
+        clear_custom_header_png: no_header,
     }))
 }
 

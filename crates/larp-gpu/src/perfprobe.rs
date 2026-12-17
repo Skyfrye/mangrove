@@ -45,6 +45,8 @@ static EPOCH: AtomicU32 = AtomicU32::new(0);
 static RULES: RwLock<Vec<Rule>> = RwLock::new(Vec::new());
 static NODLSS: AtomicBool = AtomicBool::new(false);
 static FEEDSERIAL: AtomicBool = AtomicBool::new(false);
+/// Every `flag` word of the current probe (for [`word`]).
+static WORDS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 struct Rule {
     /// The action's bit, 0 for `keep`.
@@ -72,6 +74,7 @@ pub fn set(text: &str) {
     let mut rules = Vec::new();
     let mut nodlss = false;
     let mut feedserial = false;
+    let mut words: Vec<String> = Vec::new();
     for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (action, terms) = part.split_once('=').unwrap_or((part, ""));
         let bit = match action {
@@ -83,6 +86,7 @@ pub fn set(text: &str) {
             "flag" => {
                 nodlss |= terms.split('+').any(|t| t == "nodlss");
                 feedserial |= terms.split('+').any(|t| t == "feedserial");
+                words.extend(terms.split('+').filter(|t| !t.is_empty()).map(str::to_owned));
                 continue;
             }
             _ => {
@@ -104,6 +108,7 @@ pub fn set(text: &str) {
     *RULES.write().unwrap_or_else(|e| e.into_inner()) = rules;
     NODLSS.store(nodlss, Relaxed);
     FEEDSERIAL.store(feedserial, Relaxed);
+    *WORDS.write().unwrap_or_else(|e| e.into_inner()) = words;
     let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
     tracing::warn!("perf probe {epoch}: `{text}` ({count} terms; a measurement, the picture is wrong while one is set)");
 }
@@ -113,6 +118,37 @@ pub fn set(text: &str) {
 /// (`crate::heapfeed`), so one run measures both ways.
 pub(crate) fn feedserial() -> bool {
     FEEDSERIAL.load(Relaxed)
+}
+
+/// Whether the current probe has the `flag` word `name` (a study switch turned on inside one
+/// start, base and lever in turn). False, with one load, while no probe was ever set.
+pub(crate) fn word(name: &str) -> bool {
+    if EPOCH.load(Relaxed) == 0 {
+        return false;
+    }
+    WORDS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w == name)
+}
+
+/// The number after `prefix` in a `flag` word of the current probe (`spinflip500`: 500), if one
+/// is there.
+pub fn word_num(prefix: &str) -> Option<u64> {
+    if EPOCH.load(Relaxed) == 0 {
+        return None;
+    }
+    WORDS.read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|w| w.strip_prefix(prefix)?.parse().ok())
+}
+
+/// Study words `<prefix><us>` (`spintick`, `spinflip`, `spinrp`, `spinpresent`): a spin of that
+/// many microseconds where the caller stands, on that thread. Whether time added to one thread's
+/// work there is added to the frame tells whether that work is on the path that ends the frame
+/// (the slope test). Nothing while no probe is set.
+pub fn study_spin(prefix: &str) {
+    if let Some(us) = word_num(prefix).filter(|&us| us > 0 && us < 20_000) {
+        let end = std::time::Instant::now() + std::time::Duration::from_micros(us);
+        while std::time::Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// The `flag=nodlss` word of the current probe.

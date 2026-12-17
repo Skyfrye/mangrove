@@ -104,6 +104,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    bool expand_rect = (has_count & 16u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -135,6 +136,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // vertices in one list).
         if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
+        }
+        if (expand_rect && rkind == 0) {
+            want.x = (want.x / 3u) * 6u;
         }
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
@@ -285,7 +289,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
         for (uint off = 2u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+            uint w = src_args[src_at + off];
+            if (expand_rect && rkind == 0 && off == 2u) {
+                w = (w / 3u) * 6u;
+            }
+            dst_args[dst_at + off] = w;
         }
     } else {
         if (over) {
@@ -472,11 +480,183 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Scales a console rectangle-list vertex count (3 vertices per rectangle) to a host
+/// triangle-list vertex count (6 vertices per rectangle) for `LARP_ZERO_GS_RECT=1`.
+pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
+    (count / 3).saturating_mul(6)
+}
+
+/// Records, in `list`, the non-destructive clamp + `3 -> 6` vertex expansion of indirect
+/// `DRAW` (kind 0) records for a `LARP_ZERO_GS_RECT=1` (`RectMode::ExpandTriangles`) pipeline.
+pub(crate) fn bound_rect_expand(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    max: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (0u32, stride, max);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    crate::cardzones::title_op(list, || "layer: indirect rectangle draws expanded 3->6".to_owned());
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, EXPAND_RECT).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Expand `DRAW` (kind 0) `VertexCountPerInstance` and `StartVertexLocation` from 3->6 per rect.
+const EXPAND_RECT: u32 = 16;
+
+/// Compute shader for `LARP_MULTIDRAW_PROBE=1`: gathers `count` per-draw group counts from
+/// `src_args` at word offsets `word_offsets[0..count]` and writes `count` contiguous
+/// `D3D12_DRAW_ARGUMENTS { vertices, groups, 0, 0 }` records into `dst_draws`.
+const MULTIDRAW_SOURCE: &str = r#"
+cbuffer Batch : register(b0) {
+    uint vertices;
+    uint count;
+    uint src_words_limit;
+    uint most_groups;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> word_offsets : register(t1);
+RWStructuredBuffer<uint> dst_draws : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x;
+    if (idx >= count) return;
+    uint off = word_offsets[idx];
+    uint g = (off < src_words_limit) ? src_args[off] : 0u;
+    if (g > most_groups) g = 0u;
+    uint at = idx * 4u;
+    dst_draws[at + 0u] = vertices;
+    dst_draws[at + 1u] = g;
+    dst_draws[at + 2u] = 0u;
+    dst_draws[at + 3u] = 0u;
+}
+"#;
+
+fn multidraw_gather() -> Option<&'static Clamp> {
+    static GATHER: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    GATHER
+        .get_or_init(|| {
+            let device = &host()?.device;
+            match make_multidraw_for(device) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "multidraw probe: gather shader refused");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn make_multidraw_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: static source & names; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(
+            MULTIDRAW_SOURCE.as_ptr().cast(),
+            MULTIDRAW_SOURCE.len(),
+            s!("multidraw"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: blob owns its bytes.
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
+            tracing::warn!("multidraw probe: shader did not compile: {}", String::from_utf8_lossy(text));
+        }
+        return Err(e);
+    }
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(4, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: blob owns its bytes; root signature live.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok(Clamp { root, pso })
+    }
+}
+
+/// Gathers `word_offsets.len()` per-draw group counts from `src_buf` into a contiguous
+/// `D3D12_DRAW_ARGUMENTS` slice in `list`'s indirect scratch buffer for `LARP_MULTIDRAW_PROBE=1`.
+/// Emits `Wait::ClampAfter` before returning `(dst_resource, dst_byte_offset)`.
+pub(crate) fn gather_multidraw(
+    list: &HostList,
+    vertices: u32,
+    src_buf: &ID3D12Resource,
+    src_width: u64,
+    word_offsets: &[u32],
+) -> Option<(ID3D12Resource, u64)> {
+    let count = u32::try_from(word_offsets.len()).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let c = multidraw_gather()?;
+    let dst_bytes = u64::from(count).checked_mul(16)?;
+    let (dst, dst_at) = list.indirect_slot(dst_bytes)?;
+    let off_bytes = u64::from(count).checked_mul(4)?;
+    let (off_gpu, off_cpu) = list.scratch(off_bytes)?;
+    // SAFETY: live D3D12 resources; `off_cpu` is uniquely owned upload scratch of `off_bytes`.
+    let (src_gpu, dst_gpu) = unsafe {
+        std::ptr::copy_nonoverlapping(word_offsets.as_ptr(), off_cpu.cast::<u32>(), word_offsets.len());
+        (src_buf.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress().checked_add(dst_at)?)
+    };
+    if !src_gpu.is_multiple_of(4) || !off_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        return None;
+    }
+    let src_words_limit = (src_width / 4).min(u64::from(u32::MAX)) as u32;
+    let constants = [vertices, count, src_words_limit, crate::meshvs::MOST_GROUPS];
+    // SAFETY: open list; our root signature & PSO; live buffers with verified 4-byte alignment.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, off_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.Dispatch(count.div_ceil(64), 1, 1);
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    Some((dst, dst_at))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -1155,5 +1335,44 @@ mod list_tests {
         ] {
             assert_eq!(super::bounded(h), None, "{h}");
         }
+    }
+
+    #[test]
+    fn expand_rect_vertices_scales_three_to_six() {
+        assert_eq!(super::expand_rect_vertices(0), 0);
+        assert_eq!(super::expand_rect_vertices(1), 0);
+        assert_eq!(super::expand_rect_vertices(2), 0);
+        assert_eq!(super::expand_rect_vertices(3), 6);
+        assert_eq!(super::expand_rect_vertices(6), 12);
+        assert_eq!(super::expand_rect_vertices(9), 18);
+        assert_eq!(super::expand_rect_vertices(300), 600);
+        assert_eq!(super::expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn multidraw_gather_shader_compiles() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static HLSL source and entry-point names.
+        let r = unsafe {
+            D3DCompile(
+                super::MULTIDRAW_SOURCE.as_ptr().cast(),
+                super::MULTIDRAW_SOURCE.len(),
+                s!("multidraw"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(r.is_ok(), "MULTIDRAW_SOURCE failed D3DCompile: {r:?}");
+        assert!(code.is_some());
     }
 }

@@ -376,7 +376,13 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Only a heap that was registered changes the list: each change leaves a
+        // published copy for the run, so a heap that is not shader visible (most of
+        // them) must not leak one on its drop.
+        let registered = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(_, _, h)| h == at);
+        if registered {
+            shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        }
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse (#1836). Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {

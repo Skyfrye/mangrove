@@ -43,6 +43,10 @@ use super::{Attr, Bin, Module, Op, Term, V, for_each_operand, map_operands, pred
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stages {
     pub mesh: bool,
+    /// Broad matcher for mesh equal-value loops (`LARP_SHADER_LANE_LOOP=mesh2`): also collapses
+    /// read-only waterfall loops whose first-lane read feeds body instructions (such as dynamic
+    /// register-index select chains) once directly proven equal to its operand by the loop test.
+    pub mesh2: bool,
     pub compute: bool,
 }
 
@@ -51,13 +55,17 @@ impl Stages {
         self.mesh || self.compute
     }
 
-    /// `mesh`, `compute`, `mesh+compute` (also joined by `,`), `1` for `mesh`; anything
-    /// else names nothing.
+    /// `mesh`, `mesh2`, `compute`, `mesh+compute`, `mesh2+compute` (also joined by `,`), `1`
+    /// for `mesh`; anything else names nothing.
     pub fn parse(text: &str) -> Stages {
         let mut s = Stages::default();
         for word in text.split(['+', ',']).map(str::trim) {
             match word {
                 "1" | "mesh" => s.mesh = true,
+                "mesh2" => {
+                    s.mesh = true;
+                    s.mesh2 = true;
+                }
                 "compute" => s.compute = true,
                 _ => {}
             }
@@ -107,10 +115,12 @@ pub fn lane_loop() -> Stages {
 /// `LARP_SHADER_LANE_LOOP`'s text for the shader cache's key: empty when no stage is named.
 pub fn lane_loop_key() -> &'static str {
     match lane_loop() {
-        Stages { mesh: true, compute: true } => "mesh+compute",
-        Stages { mesh: true, compute: false } => "mesh",
-        Stages { mesh: false, compute: true } => "compute",
-        Stages { mesh: false, compute: false } => "",
+        Stages { mesh: true, mesh2: true, compute: true } => "mesh2+compute",
+        Stages { mesh: true, mesh2: true, compute: false } => "mesh2",
+        Stages { mesh: true, mesh2: false, compute: true } => "mesh+compute",
+        Stages { mesh: true, mesh2: false, compute: false } => "mesh",
+        Stages { mesh: false, compute: true, .. } => "compute",
+        Stages { mesh: false, compute: false, .. } => "",
     }
 }
 
@@ -188,7 +198,7 @@ impl Module {
     ///   a new one in the round in which they are;
     /// - nothing in the block writes: no store, no atomic, no call that is not declared
     ///   as reading only.
-    pub(crate) fn lane_loops(&mut self, dry: bool) -> LaneLoops {
+    pub(crate) fn lane_loops(&mut self, dry: bool, broad: bool) -> LaneLoops {
         let mut out = LaneLoops::default();
         let mut users: Option<Vec<Vec<u32>>> = None;
         for b in 0..self.blocks.len() {
@@ -211,14 +221,19 @@ impl Module {
                 }
                 users = Some(made);
             }
-            match self.lane_loop(b, go, t == b, &reads, users.as_deref().unwrap_or(&[])) {
+            match self.lane_loop(b, go, t == b, &reads, users.as_deref().unwrap_or(&[]), broad) {
                 Ok(_) if dry => out.taken += 1,
                 Ok(limit) if lane_loop_rounds() != 0 => {
                     // the measuring form: the loop stays, with the limit asked for
                     if let Some(test) = limit {
                         let rounds = self.i32(lane_loop_rounds());
-                        if let Op::Cmp(_, _, k) = &mut self.insts[test as usize].op {
-                            *k = rounds;
+                        let k_is_right = matches!(self.insts[test as usize].op, Op::Cmp(_, _, k) if self.int_value(k).is_some());
+                        if let Op::Cmp(_, l, r) = &mut self.insts[test as usize].op {
+                            if k_is_right {
+                                *r = rounds;
+                            } else {
+                                *l = rounds;
+                            }
                         }
                     }
                     out.taken += 1;
@@ -254,7 +269,7 @@ impl Module {
     /// Whether the block `b`, which leaves by `go` (to itself when `go` is `stays`), is a
     /// loop over lanes of equal value: [`Module::lane_loops`]'s list.
     /// Returns the limit's test, if the loop has a limit.
-    fn lane_loop(&self, b: usize, go: V, stays: bool, reads: &[(u32, V)], users: &[Vec<u32>]) -> Result<Option<u32>, &'static str> {
+    fn lane_loop(&self, b: usize, go: V, stays: bool, reads: &[(u32, V)], users: &[Vec<u32>], broad: bool) -> Result<Option<u32>, &'static str> {
         let block = &self.blocks[b];
         let inside: HashSet<u32> = block.phis.iter().chain(&block.body).copied().collect();
         let is_read = |v: V| matches!(v, V::Inst(i) if reads.iter().any(|(r, _)| *r == i));
@@ -270,48 +285,97 @@ impl Module {
                 _ => {}
             }
         }
-        // the reads: of values from outside, used for the tests alone
+        // the reads: of values from outside, used for the tests (or in `broad` mode, also used
+        // in pure body instructions inside the loop once directly proven equal to their operand)
         let mut tests: Vec<u32> = Vec::new();
         for &(r, x) in reads {
             if matches!(x, V::Inst(i) if inside.contains(&i)) {
                 return Err("a read of a value the loop makes");
             }
-            let mut stack = vec![r];
-            let mut seen = HashSet::new();
-            while let Some(v) = stack.pop() {
-                if !seen.insert(v) {
-                    continue;
+            if !broad {
+                let mut stack = vec![r];
+                let mut seen = HashSet::new();
+                while let Some(v) = stack.pop() {
+                    if !seen.insert(v) {
+                        continue;
+                    }
+                    if users[v as usize].is_empty() {
+                        return Err("a read that nothing tests");
+                    }
+                    for &u in &users[v as usize] {
+                        if !inside.contains(&u) {
+                            return Err("a read used outside the loop");
+                        }
+                        match &self.insts[u as usize].op {
+                            Op::Cmp(p, ..) if *p == pred::EQ => {
+                                if !tests.contains(&u) {
+                                    tests.push(u);
+                                }
+                            }
+                            Op::Cast(..) | Op::Bin(Bin::Or | Bin::Shl, ..) => stack.push(u),
+                            _ => return Err("a read used for more than a test of equality"),
+                        }
+                    }
                 }
-                if users[v as usize].is_empty() {
+            } else {
+                if users[r as usize].is_empty() {
                     return Err("a read that nothing tests");
                 }
-                for &u in &users[v as usize] {
-                    if !inside.contains(&u) {
-                        return Err("a read used outside the loop");
+                let mut stack = vec![r];
+                let mut seen = HashSet::new();
+                let mut used_in_body = false;
+                let mut direct_eq = false;
+                let mut tested_packed = false;
+                while let Some(v) = stack.pop() {
+                    if !seen.insert(v) {
+                        continue;
                     }
-                    match &self.insts[u as usize].op {
-                        Op::Cmp(p, ..) if *p == pred::EQ => {
-                            if !tests.contains(&u) {
-                                tests.push(u);
-                            }
+                    for &u in &users[v as usize] {
+                        if !inside.contains(&u) {
+                            return Err("a read used outside the loop");
                         }
-                        Op::Cast(..) | Op::Bin(Bin::Or | Bin::Shl, ..) => stack.push(u),
-                        _ => return Err("a read used for more than a test of equality"),
+                        match &self.insts[u as usize].op {
+                            Op::Cmp(p, l, rhs) if *p == pred::EQ => {
+                                if self.same_but_reads(*l, *rhs, reads, 8) {
+                                    if !tests.contains(&u) {
+                                        tests.push(u);
+                                    }
+                                    if (*l == V::Inst(r) && *rhs == x) || (*rhs == V::Inst(r) && *l == x) {
+                                        direct_eq = true;
+                                    } else {
+                                        tested_packed = true;
+                                    }
+                                } else {
+                                    used_in_body = true;
+                                }
+                            }
+                            Op::Cast(..) | Op::Bin(Bin::Or | Bin::Shl, ..) => stack.push(u),
+                            _ => used_in_body = true,
+                        }
                     }
+                }
+                if used_in_body {
+                    if !direct_eq {
+                        return Err("a read used in the loop without a direct equality test");
+                    }
+                } else if !direct_eq && !tested_packed {
+                    return Err("a read that nothing tests");
                 }
             }
         }
         if tests.is_empty() || tests.len() > TESTS {
             return Err("too many tests of equality");
         }
-        for &t in &tests {
-            let Op::Cmp(_, l, r) = self.insts[t as usize].op else { unreachable!() };
-            if !self.same_but_reads(l, r, reads, 8) {
-                return Err("a test of a read against something else than its own operand");
+        if !broad {
+            for &t in &tests {
+                let Op::Cmp(_, l, r) = self.insts[t as usize].op else { unreachable!() };
+                if !self.same_but_reads(l, r, reads, 8) {
+                    return Err("a test of a read against something else than its own operand");
+                }
             }
         }
         // the limit: the tests of the branch that are no test of equality
-        let mut limit: Option<(u32, u32, u32)> = None; // (the test, the sum, the count)
+        let mut limit: Option<(u32, u32, u32, bool)> = None; // (the test, the sum, the count, below_val)
         let mut stack = vec![go];
         let mut seen = HashSet::new();
         while let Some(v) = stack.pop() {
@@ -330,22 +394,32 @@ impl Module {
             match &self.insts[i as usize].op {
                 Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, c) => stack.extend([*a, *c]),
                 Op::Select(a, c, d) => stack.extend([*a, *c, *d]),
-                Op::Cmp(p, V::Inst(sum), k) if *p == pred::IULT && limit.is_none() => {
-                    if self.int_value(*k).is_none_or(|k| k < LANES) {
+                Op::Cmp(p, lhs, rhs) if limit.is_none() => {
+                    let matched = match (*p, *lhs, *rhs) {
+                        (p, V::Inst(sum), k) if p == pred::IULT => Some((sum, k, true)),
+                        (p, V::Inst(sum), k) if broad && p == pred::IUGE => Some((sum, k, false)),
+                        (p, k, V::Inst(sum)) if broad && p == pred::IUGT => Some((sum, k, true)),
+                        (p, k, V::Inst(sum)) if broad && p == pred::IULE => Some((sum, k, false)),
+                        _ => None,
+                    };
+                    let Some((sum, k, below_val)) = matched else {
+                        return Err("a branch on more than the tests and a limit");
+                    };
+                    if self.int_value(k).is_none_or(|k| k < LANES) {
                         return Err("a limit of fewer rounds than a wave has lanes");
                     }
-                    let count = match &self.insts[*sum as usize].op {
+                    let count = match &self.insts[sum as usize].op {
                         Op::Bin(Bin::Add, V::Inst(n), one) | Op::Bin(Bin::Add, one, V::Inst(n)) if self.int_value(*one) == Some(1) => *n,
                         _ => return Err("a limit that is no count of rounds"),
                     };
                     let from_zero = match &self.insts[count as usize].op {
-                        Op::Phi(inc) if block.phis.contains(&count) && inc.len() == 2 => inc.iter().all(|&(v, from)| if from == b { v == V::Inst(*sum) } else { self.int_value(v) == Some(0) }),
+                        Op::Phi(inc) if block.phis.contains(&count) && inc.len() == 2 => inc.iter().all(|&(v, from)| if from == b { v == V::Inst(sum) } else { self.int_value(v) == Some(0) }),
                         _ => false,
                     };
-                    if !from_zero || users[count as usize] != [*sum] || !users[*sum as usize].iter().all(|u| *u == i || *u == count) {
+                    if !from_zero || users[count as usize] != [sum] || !users[sum as usize].iter().all(|u| *u == i || *u == count) {
                         return Err("a limit that is no count of rounds");
                     }
-                    limit = Some((i, *sum, count));
+                    limit = Some((i, sum, count, below_val));
                 }
                 _ => return Err("a branch on more than the tests and a limit"),
             }
@@ -355,17 +429,18 @@ impl Module {
         let keeps: Vec<(u32, V)> = block
             .phis
             .iter()
-            .filter(|&&p| limit.is_none_or(|(_, _, count)| count != p))
+            .filter(|&&p| limit.is_none_or(|(_, _, count, _)| count != p))
             .map(|&p| match &self.insts[p as usize].op {
                 Op::Phi(inc) => inc.iter().find(|(_, from)| *from == b).map(|&(v, _)| (p, v)).ok_or("a phi without the loop's own edge"),
                 _ => Err("a phi that is none"),
             })
             .collect::<Result<_, _>>()?;
-        let mut takes = Vec::new();
+        let mut takes: Vec<(V, bool)> = Vec::new();
         for &(p, v) in &keeps {
             match v {
                 V::Inst(s) if inside.contains(&s) => match self.insts[s as usize].op {
-                    Op::Select(c, _, old) if old == V::Inst(p) => takes.push(c),
+                    Op::Select(c, _, old) if old == V::Inst(p) => takes.push((c, true)),
+                    Op::Select(c, old, _) if broad && old == V::Inst(p) => takes.push((c, false)),
                     _ => return Err("a value carried round that is not kept until the lane's round"),
                 },
                 _ => return Err("a value carried round that is not kept until the lane's round"),
@@ -373,8 +448,8 @@ impl Module {
         }
         for outcome in 0..1u32 << tests.len() {
             let all = outcome == (1 << tests.len()) - 1;
-            let value = |v: V| self.truth(v, &tests, outcome, limit.map(|l| l.0), 16);
-            // (below the limit: the limit's test is true)
+            let value = |v: V| self.truth(v, &tests, outcome, limit.map(|l| (l.0, l.3)), 16);
+            // (below the limit: the limit's test has `below_val`)
             match value(go) {
                 Some(g) if g == stays => {
                     if all {
@@ -388,8 +463,9 @@ impl Module {
                 }
                 None => return Err("a branch this pass cannot work out"),
             }
-            for &c in &takes {
-                if value(c) != Some(all) {
+            for &(c, want_all) in &takes {
+                let want = if want_all { all } else { !all };
+                if value(c) != Some(want) {
                     return Err("a value taken in another round than the lane's");
                 }
             }
@@ -421,14 +497,17 @@ impl Module {
         }
     }
 
-    /// The truth of `v` when test `tests[k]` is bit `k` of `outcome` and `limit` is true.
-    fn truth(&self, v: V, tests: &[u32], outcome: u32, limit: Option<u32>, depth: u32) -> Option<bool> {
+    /// The truth of `v` when test `tests[k]` is bit `k` of `outcome` and `limit`'s test has
+    /// its below-limit value.
+    fn truth(&self, v: V, tests: &[u32], outcome: u32, limit: Option<(u32, bool)>, depth: u32) -> Option<bool> {
         let V::Inst(i) = v else { return self.int_value(v).map(|k| k & 1 != 0) };
         if let Some(k) = tests.iter().position(|t| *t == i) {
             return Some(outcome >> k & 1 != 0);
         }
-        if limit == Some(i) {
-            return Some(true);
+        if let Some((lim, below)) = limit
+            && lim == i
+        {
+            return Some(below);
         }
         if depth == 0 {
             return None;
@@ -542,10 +621,10 @@ mod tests {
         let (mut m, lp, reads, _) = build(Odd::Nothing);
         assert_eq!(reads_left(&m, lp), 2);
         // counted without a change
-        assert_eq!(m.lane_loops(true), LaneLoops { taken: 1, left: Vec::new() });
+        assert_eq!(m.lane_loops(true, false), LaneLoops { taken: 1, left: Vec::new() });
         assert_eq!(reads_left(&m, lp), 2);
         // taken: no read is left, and each test compares a value with itself
-        assert_eq!(m.lane_loops(false), LaneLoops { taken: 1, left: Vec::new() });
+        assert_eq!(m.lane_loops(false, false), LaneLoops { taken: 1, left: Vec::new() });
         assert_eq!(reads_left(&m, lp), 0);
         for &i in &m.blocks[lp].body {
             let mut names = false;
@@ -558,7 +637,7 @@ mod tests {
             }
         }
         // nothing more to take
-        assert_eq!(m.lane_loops(false), LaneLoops::default());
+        assert_eq!(m.lane_loops(false, false), LaneLoops::default());
     }
 
     #[test]
@@ -571,7 +650,79 @@ mod tests {
             (Odd::NotKept, "a value carried round that is not kept until the lane's round"),
         ] {
             let (mut m, lp, _, _) = build(odd);
-            assert_eq!(m.lane_loops(false), LaneLoops { taken: 0, left: vec![why] });
+            assert_eq!(m.lane_loops(false, false), LaneLoops { taken: 0, left: vec![why] });
+            assert_eq!(reads_left(&m, lp), 2, "{why}");
+        }
+    }
+
+    #[test]
+    fn broad_mode_takes_body_read_and_uge_limit_while_strict_leaves_it() {
+        // Matches the far-tree `v_movrels_b32` waterfall shape: `%f = first(%x)` is directly
+        // tested against `%x` and also compared against constant register indices in the body,
+        // exiting on `same || (n + 1 >= 256)`.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let (before, lp, after) = (m.new_block(), m.new_block(), m.new_block());
+        let thread = {
+            let f = m.dx_op("flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, i32t, &[]);
+            let code = m.i32(96);
+            m.call(before, f, vec![code])
+        };
+        let k3 = m.i32(3);
+        let x = m.bin(before, Bin::And, thread, k3);
+        let v0 = m.i32(11);
+        let v1 = m.i32(22);
+        let v2 = m.i32(33);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        m.terminate(before, Term::Br(lp));
+        let n = m.phi(lp, i32t);
+        let kept = m.phi(lp, i32t);
+        let f_op = m.dx_op("waveReadLaneFirst.i32", Attr::ReadNone, i32t, i32t, &[x]);
+        let code118 = m.i32(118);
+        let r = m.call(lp, f_op, vec![code118, x]);
+        let same = m.cmp(lp, pred::EQ, r, x);
+        let is0 = m.cmp(lp, pred::EQ, r, zero);
+        let s0 = m.select(lp, is0, v0, zero);
+        let is1 = m.cmp(lp, pred::EQ, r, one);
+        let s1 = m.select(lp, is1, v1, s0);
+        let is2 = m.cmp(lp, pred::EQ, r, two);
+        let s2 = m.select(lp, is2, v2, s1);
+        let take = m.select(lp, same, s2, kept);
+        let n1 = m.bin(lp, Bin::Add, n, one);
+        let lim_k = m.i32(256);
+        let at_limit = m.cmp(lp, pred::IUGE, n1, lim_k);
+        let leave = m.bin(lp, Bin::Or, same, at_limit);
+        m.set_phi(n, vec![(zero, before), (n1, lp)]);
+        m.set_phi(kept, vec![(zero, before), (take, lp)]);
+        m.terminate(lp, Term::CondBr(leave, after, lp));
+        m.terminate(after, Term::Ret);
+
+        // Strict mode (`mesh`) must leave it untouched.
+        assert_eq!(m.lane_loops(true, false).taken, 0);
+        assert_eq!(reads_left(&m, lp), 1);
+
+        // Broad mode (`mesh2`) takes it and replaces every use of `r` with `x`.
+        assert_eq!(m.lane_loops(false, true), LaneLoops { taken: 1, left: Vec::new() });
+        assert_eq!(reads_left(&m, lp), 0);
+        for &i in &m.blocks[lp].body {
+            let mut has_r = false;
+            for_each_operand(&m.insts[i as usize].op, |v| has_r |= v == r);
+            assert!(!has_r, "read must be replaced in both test and body selects");
+        }
+    }
+
+    #[test]
+    fn broad_mode_still_refuses_writes_and_short_limit() {
+        for (odd, why) in [
+            (Odd::ShortLimit, "a limit of fewer rounds than a wave has lanes"),
+            (Odd::LeavesEarly, "a lane leaves before the round of its own value"),
+            (Odd::Writes, "the loop writes memory"),
+            (Odd::NotKept, "a value carried round that is not kept until the lane's round"),
+        ] {
+            let (mut m, lp, _, _) = build(odd);
+            assert_eq!(m.lane_loops(false, true), LaneLoops { taken: 0, left: vec![why] });
             assert_eq!(reads_left(&m, lp), 2, "{why}");
         }
     }
@@ -581,9 +732,82 @@ mod tests {
         assert_eq!(Stages::parse(""), Stages::default());
         assert_eq!(Stages::parse("0"), Stages::default());
         assert_eq!(Stages::parse("pixel"), Stages::default());
-        assert_eq!(Stages::parse("1"), Stages { mesh: true, compute: false });
-        assert_eq!(Stages::parse("compute"), Stages { mesh: false, compute: true });
-        assert_eq!(Stages::parse("mesh+compute"), Stages { mesh: true, compute: true });
-        assert_eq!(Stages::parse("mesh, compute"), Stages { mesh: true, compute: true });
+        assert_eq!(Stages::parse("1"), Stages { mesh: true, mesh2: false, compute: false });
+        assert_eq!(Stages::parse("mesh"), Stages { mesh: true, mesh2: false, compute: false });
+        assert_eq!(Stages::parse("mesh2"), Stages { mesh: true, mesh2: true, compute: false });
+        assert_eq!(Stages::parse("compute"), Stages { mesh: false, mesh2: false, compute: true });
+        assert_eq!(Stages::parse("mesh+compute"), Stages { mesh: true, mesh2: false, compute: true });
+        assert_eq!(Stages::parse("mesh2+compute"), Stages { mesh: true, mesh2: true, compute: true });
+        assert_eq!(Stages::parse("mesh, compute"), Stages { mesh: true, mesh2: false, compute: true });
+    }
+
+    #[test]
+    fn mesh2_has_distinct_cache_key() {
+        let k_off = with_lane_loop(Stages::default(), lane_loop_key);
+        let k_mesh = with_lane_loop(Stages::parse("mesh"), lane_loop_key);
+        let k_mesh2 = with_lane_loop(Stages::parse("mesh2"), lane_loop_key);
+        let k_both = with_lane_loop(Stages::parse("mesh2+compute"), lane_loop_key);
+        assert_eq!(k_off, "");
+        assert_eq!(k_mesh, "mesh");
+        assert_eq!(k_mesh2, "mesh2");
+        assert_eq!(k_both, "mesh2+compute");
+        assert_ne!(k_mesh, k_mesh2);
+    }
+
+    #[test]
+    #[ignore = "requires LARP_TEST_CONTAINERS pointing at .mesh.cdxil shader containers"]
+    fn validate_mesh2_on_far_tree_containers() {
+        use super::super::super::{Classes, FirstLane, LaneClass, VertexOptions, mesh_lane_class, translate, translate_vertex_form};
+        let dir = std::env::var("LARP_TEST_CONTAINERS").expect("set LARP_TEST_CONTAINERS");
+        #[cfg(windows)]
+        let mut val = super::super::super::validator::Validator::load(
+            super::super::super::validator::Validator::default_path().as_deref(),
+        )
+        .expect("load dxil.dll");
+        let opts = VertexOptions { classes: Classes::Ab, first: FirstLane::Console };
+        // Far trees: promoted from Class C (LaneGuarded) to Class B (Companion) vertex forms.
+        for hash in ["c89489afd89ee7f0", "45f081396c2c59ba"] {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.mesh.cdxil"));
+            assert!(path.exists(), "missing container {}", path.display());
+            let bytes = std::fs::read(&path).unwrap();
+            let (cls_mesh, _) = with_lane_loop(Stages::parse("mesh"), || mesh_lane_class(&bytes).expect("mesh class"));
+            let (cls_mesh2, _) = with_lane_loop(Stages::parse("mesh2"), || mesh_lane_class(&bytes).expect("mesh2 class"));
+            let mut vf = with_lane_loop(Stages::parse("mesh2"), || translate_vertex_form(&bytes, opts))
+                .unwrap_or_else(|e| panic!("{hash} vertex form failed under mesh2: {e}"));
+            let mut mesh_out = with_lane_loop(Stages::parse("mesh2"), || translate(&bytes))
+                .unwrap_or_else(|e| panic!("{hash} mesh form failed under mesh2: {e}"));
+            println!("{hash}: mesh={cls_mesh:?} -> mesh2={cls_mesh2:?}, vertex_form=ok ({} bytes)", vf.shader.dxil.len());
+            assert_eq!(cls_mesh, LaneClass::LaneGuarded, "{hash} should remain LaneGuarded under strict mesh");
+            assert!(
+                matches!(cls_mesh2, LaneClass::Plain | LaneClass::Companion),
+                "{hash} should promote to Plain/Companion under mesh2, got {cls_mesh2:?}"
+            );
+            #[cfg(windows)]
+            {
+                val.validate(&mut vf.shader.dxil)
+                    .unwrap_or_else(|e| panic!("{hash} vertex form failed dxil.dll validation: {e}"));
+                val.validate(&mut mesh_out.dxil)
+                    .unwrap_or_else(|e| panic!("{hash} mesh form failed dxil.dll validation: {e}"));
+            }
+        }
+        // Fire trees: have a separate lane ballot (not eligible for vertex form), but their 3
+        // equal-value loops still collapse under mesh2 and pass dxil.dll validation.
+        for hash in ["63083c777948927a", "0bd4d80ad23b106b"] {
+            let path = std::path::Path::new(&dir).join(format!("{hash}.mesh.cdxil"));
+            assert!(path.exists(), "missing container {}", path.display());
+            let bytes = std::fs::read(&path).unwrap();
+            let before = lane_loop_counts();
+            let mut mesh_out = with_lane_loop(Stages::parse("mesh2"), || translate(&bytes))
+                .unwrap_or_else(|e| panic!("{hash} mesh form failed under mesh2: {e}"));
+            let after = lane_loop_counts();
+            let taken = after.0 - before.0;
+            let left = after.1 - before.1;
+            println!("{hash}: mesh2 taken={taken}, left={left}, dxil={} bytes", mesh_out.dxil.len());
+            assert_eq!(taken, 3, "{hash} should collapse all 3 equal-value loops under mesh2");
+            assert_eq!(left, 0, "{hash} should leave 0 loops under mesh2");
+            #[cfg(windows)]
+            val.validate(&mut mesh_out.dxil)
+                .unwrap_or_else(|e| panic!("{hash} mesh form failed dxil.dll validation: {e}"));
+        }
     }
 }

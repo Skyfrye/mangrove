@@ -7,9 +7,9 @@
 //! into the game's run folder `<game>\mangrove-run` ([`install_zip`]), in Menyoo's mods-folder
 //! mode and trainer mode: `mods\MenyooDX12.dll` (the release's trainer build of its core), and
 //! `menyooStuff\` with the release's data, `install_mode.txt = trainer` and `version.txt`. No
-//! firewall rule, no co-op, no dxgi.dll proxy, none of the release's scripts. Menyoo's core is
-//! closed-source (personal use of official releases; no redistribution): it is never part of
-//! Mangrove's packages or repository, only downloaded here. The game loads it at its start
+//! firewall rule, no co-op, no dxgi.dll proxy, none of the release's scripts. Menyoo is open
+//! source (MIT) since v4.3.1; its official release is still never part of Mangrove's packages or
+//! repository, only downloaded here. The game loads it at its start
 //! (`crate::menyoo`) while `LARP_MENYOO` (options.ini's switches) is not `0`.
 //!
 //! Every file and folder the install made is listed in `menyooStuff\mangrove-installed.txt`;
@@ -140,7 +140,7 @@ pub fn version(run_dir: &Path) -> Option<String> {
     std::fs::read_to_string(run_dir.join(STUFF).join("version.txt")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// Whether `tag` is newer than `mine` (`v4.1.2` against `v4.1.1`; numbers compared).
+/// Whether `tag` is newer than `mine` (`v4.3.1` against `v4.1.1`; numbers compared).
 pub fn newer(tag: &str, mine: &str) -> bool {
     let nums = |s: &str| s.trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     nums(tag) > nums(mine)
@@ -228,8 +228,13 @@ fn package_root(a: &Archive) -> Result<String, String> {
 fn plan(a: &Archive) -> Result<Plan, String> {
     let root = package_root(a)?;
     let find = |rel: &str| a.entries.iter().find(|e| e.name == format!("{root}{rel}"));
-    // The trainer build when the release has one per mode (`bins\trainer\dxgi.dll`), else the one.
-    let core = find("bins/trainer/dxgi.dll").or_else(|| find("dxgi.dll")).ok_or("the zip has no dxgi.dll")?;
+    // The trainer build for the mods folder when the release has one (`bins\trainer\MenyooDX12.dll`,
+    // v4.3.1's single-role builds: no DXGI or version.dll exports), else the trainer proxy build
+    // (`bins\trainer\dxgi.dll`, which v4.3.1 ships), else the one at the top.
+    let core = find("bins/trainer/MenyooDX12.dll")
+        .or_else(|| find("bins/trainer/dxgi.dll"))
+        .or_else(|| find("dxgi.dll"))
+        .ok_or("the zip has no dxgi.dll")?;
     let dll = a.read(core)?;
     if dll.len() < MIN_DLL || !dll.starts_with(b"MZ") {
         return Err(format!("the zip's {} is not a whole Windows library ({} bytes)", core.name, dll.len()));
@@ -486,25 +491,25 @@ mod tests {
     use crate::play::launcher::zip::Writer;
     use crate::ui_logic::temp;
 
-    const LATEST: &str = r#"{"tag_name":"v4.1.2","html_url":"https://github.com/joeplenty/menyoo-dx12/releases/tag/v4.1.2","assets":[{"name":"Menyoo-DX12-v4.1.2-Windows-x64.zip","size":22446080,"browser_download_url":"https://github.com/joeplenty/menyoo-dx12/releases/download/v4.1.2/Menyoo-DX12-v4.1.2-Windows-x64.zip"}]}"#;
+    const LATEST: &str = r#"{"tag_name":"v4.3.1","html_url":"https://github.com/joeplenty/menyoo-dx12/releases/tag/v4.3.1","assets":[{"name":"Menyoo-DX12-v4.3.1-Windows-x64.zip","size":22446080,"browser_download_url":"https://github.com/joeplenty/menyoo-dx12/releases/download/v4.3.1/Menyoo-DX12-v4.3.1-Windows-x64.zip"}]}"#;
 
     #[test]
     fn the_latest_release_is_pinned_to_the_repository() {
         let l = parse_latest(LATEST).unwrap();
-        assert_eq!((l.tag.as_str(), l.size), ("v4.1.2", 22446080));
-        assert!(l.url.starts_with("https://github.com/joeplenty/menyoo-dx12/releases/download/v4.1.2/"));
+        assert_eq!((l.tag.as_str(), l.size), ("v4.3.1", 22446080));
+        assert!(l.url.starts_with("https://github.com/joeplenty/menyoo-dx12/releases/download/v4.3.1/"));
         for bad in [
             LATEST.replace("https://github.com/joeplenty", "https://evil.example/joeplenty"),
-            LATEST.replace("releases/download/v4.1.2/", "releases/download/v4.1.1/"),
+            LATEST.replace("releases/download/v4.3.1/", "releases/download/v4.1.1/"),
             LATEST.replace("https://", "http://"),
         ] {
             assert!(parse_latest(&bad).unwrap_err().contains("not one of"), "{bad}");
         }
         assert!(parse_latest(&LATEST.replace("Windows-x64.zip\",\"size", "Windows-x64.exe\",\"size")).unwrap_err().contains("has no"));
-        assert!(parse_latest(&LATEST.replace("\"v4.1.2\",\"html", "\"..\\\\x\",\"html")).is_err());
+        assert!(parse_latest(&LATEST.replace("\"v4.3.1\",\"html", "\"..\\\\x\",\"html")).is_err());
         assert!(parse_latest(r#"{"message":"API rate limit exceeded for 1.2.3.4"}"#).unwrap_err().contains("stopped answering"));
         assert!(is_release_zip("Menyoo-DX12-v10.0.21-Windows-x64.zip") && !is_release_zip("Menyoo-DX12-v4.1-Windows-x64.zip"));
-        assert!(newer("v4.1.2", "v4.1.1") && newer("v4.10.0", "v4.9.9") && !newer("v4.1.2", "v4.1.2"));
+        assert!(newer("v4.3.1", "v4.1.1") && newer("v4.10.0", "v4.9.9") && !newer("v4.3.1", "v4.3.1"));
     }
 
     /// A made-up release of the documented layout (no real Menyoo file anywhere): a top folder,
@@ -529,15 +534,34 @@ mod tests {
         w.add(&format!("{top}config/keybinds.example.ini"), b"; F7 is protected\r\n");
         w.add(&format!("{top}config/languages/en-US.json"), b"{\"old\":1}");
         w.add(&format!("{top}config/languages/fr-FR.json"), b"{}");
-        let z = dir.join("Menyoo-DX12-v4.1.2-Windows-x64.zip");
+        let z = dir.join("Menyoo-DX12-v4.3.1-Windows-x64.zip");
         w.finish(&z).unwrap();
         z
     }
 
     #[test]
+    fn the_single_role_mods_folder_build_is_taken_when_there() {
+        let d = temp("menyoo-asi");
+        let mut w = Writer::new();
+        let core = |tag: u8| {
+            let mut b = vec![tag; MIN_DLL + 10];
+            b[..2].copy_from_slice(b"MZ");
+            b
+        };
+        w.add("dxgi.dll", &core(1));
+        w.add("bins/trainer/dxgi.dll", &core(2));
+        w.add("bins/trainer/MenyooDX12.dll", &core(4));
+        w.add("config/menyooConfig.example.ini", b"[settings]\r\n");
+        let z = d.join("Menyoo-DX12-v4.3.2-Windows-x64.zip");
+        w.finish(&z).unwrap();
+        let p = plan(&Archive::open(&z).unwrap()).unwrap();
+        assert_eq!((p.files[0].0.as_str(), p.files[0].1[2]), (DLL, 4));
+    }
+
+    #[test]
     fn install_update_and_remove_touch_exactly_their_own_files() {
         let d = temp("menyoo-install");
-        let z = fake_release(&d, "Menyoo-DX12-v4.1.2/");
+        let z = fake_release(&d, "Menyoo-DX12-v4.3.1/");
         let run = d.join("mangrove-run");
         std::fs::create_dir_all(&run).unwrap();
         // the game's own files in the run folder stay
@@ -546,14 +570,14 @@ mod tests {
         std::fs::write(&plugin, b"MZ plugin 1").unwrap();
         assert!(!installed(&run) && remove(&run).is_err());
 
-        let done = install_zip(&z, &run, "v4.1.2", Some(&plugin)).unwrap();
+        let done = install_zip(&z, &run, "v4.3.1", Some(&plugin)).unwrap();
         assert_eq!(done.kept, 0);
         assert!(installed(&run) && ours(&run));
         assert_eq!(std::fs::read(dll_path(&run)).unwrap()[2], 2, "the trainer build of the core");
         assert!(!run.join("dxgi.dll").exists() && !run.join("version.dll").exists(), "no proxy");
         let stuff = run.join("menyooStuff");
         assert_eq!(std::fs::read_to_string(stuff.join("install_mode.txt")).unwrap().trim(), "trainer");
-        assert_eq!(version(&run).as_deref(), Some("v4.1.2"));
+        assert_eq!(version(&run).as_deref(), Some("v4.3.1"));
         assert_eq!(std::fs::read(stuff.join("languages").join("en-US.json")).unwrap(), b"{}", "menyooStuff's own wins over config's");
         assert!(stuff.join("languages").join("fr-FR.json").is_file() && stuff.join("Cards").join("a.png").is_file());
         assert!(stuff.join("menyooConfig.ini").is_file() && stuff.join("keybinds.example.ini").is_file());
@@ -571,10 +595,10 @@ mod tests {
         assert_eq!(std::fs::read(stuff.join("plugins").join(PLUGIN)).unwrap(), b"MZ plugin 2");
 
         // update: the player's settings stay
-        let again = install_zip(&z, &run, "v4.1.3", Some(&plugin)).unwrap();
+        let again = install_zip(&z, &run, "v4.3.2", Some(&plugin)).unwrap();
         assert_eq!(again.kept, 1);
         assert_eq!(std::fs::read_to_string(stuff.join("menyooConfig.ini")).unwrap(), "[settings]\r\nopen_key = F8\r\n");
-        assert_eq!(version(&run).as_deref(), Some("v4.1.3"));
+        assert_eq!(version(&run).as_deref(), Some("v4.3.2"));
 
         // the switch, in options.ini's switches
         std::fs::write(d.join("options.ini"), "; mine\nswitches = LARP_X=1\n").unwrap();
@@ -623,7 +647,7 @@ mod tests {
         // a Menyoo already there that Mangrove didn't install
         std::fs::create_dir_all(run.join("mods")).unwrap();
         std::fs::write(dll_path(&run), b"MZ theirs").unwrap();
-        assert!(install_zip(&z2, &run, "v4.1.2", None).unwrap_err().contains("left alone"));
+        assert!(install_zip(&z2, &run, "v4.3.1", None).unwrap_err().contains("left alone"));
         assert!(remove(&run).unwrap_err().contains("leaves it alone"));
         assert_eq!(std::fs::read(dll_path(&run)).unwrap(), b"MZ theirs");
         let _ = std::fs::remove_dir_all(&d);

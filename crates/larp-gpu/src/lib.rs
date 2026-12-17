@@ -41,6 +41,7 @@ macro_rules! eprintln {
 
 mod submitzones;
 mod background;
+mod ballast;
 mod amd;
 pub mod cpus;
 pub mod framewaits;
@@ -59,6 +60,8 @@ pub mod nvprofile;
 pub mod swapprobe;
 mod perf_flags;
 mod pixguards;
+pub mod jobprio;
+pub mod pathstamps;
 pub mod perfprobe;
 pub mod meshvs;
 mod pix;

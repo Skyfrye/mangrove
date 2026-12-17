@@ -131,15 +131,41 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
+/// default [`POOL_MB`], or [`POOL_MB_ROOM`] with `LARP_RT_POSITIONS_ROOM=1`. The triangles
+/// alive are not known before a run counts them; the report says the pool's most used.
 fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
+    let room = std::env::var("LARP_RT_POSITIONS_ROOM").as_deref() == Ok("1");
+    asked_pool_mb().unwrap_or(if room { POOL_MB_ROOM } else { POOL_MB }) << 20
+}
+
+/// `LARP_RT_POSITIONS_MB`, where set and in range.
+fn asked_pool_mb() -> Option<u64> {
+    std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
-    mb << 20
+}
+
+/// `LARP_RT_POSITIONS_ROOM=1` (off): the size where the pool is a reserved buffer ([`Sparse`]).
+/// Only the chunks a run's triangles use hold card memory, and the hidden structure level
+/// (the title's `bvh_quality` ultra and up) then does not run out of [`POOL_MB`], which drops
+/// structures without a word in a release build (ported from funkyraptorzz/funk-larp 828a8164).
+const POOL_MB_ROOM: u64 = 2048;
+
+/// The pool's size where no reserved buffer can be made: the whole of it is card memory, so
+/// [`POOL_MB`] in place of the room's larger default, unless a size was asked for.
+fn whole_pool_bytes(size: u64, asked: Option<u64>) -> u64 {
+    if asked.is_none() { size.min(POOL_MB << 20) } else { size }
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    #[test]
+    fn a_whole_pool_keeps_the_small_default() {
+        assert_eq!(super::whole_pool_bytes(2048 << 20, None), 512 << 20);
+        assert_eq!(super::whole_pool_bytes(512 << 20, None), 512 << 20);
+        assert_eq!(super::whole_pool_bytes(1024 << 20, Some(1024)), 1024 << 20);
+    }
 }
 
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
@@ -149,6 +175,26 @@ const POOL_MB: u64 = 512;
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
+
+/// [`POOL_CHUNK`], or `LARP_RT_POSITIONS_CHUNK_KB` (64 to 4096, a multiple of 64): a smaller
+/// chunk keeps less mapped beside the copies in use (as a Series S with 1 MiB chunks: 122 MB
+/// mapped for 82 in use).
+fn pool_chunk() -> u64 {
+    std::env::var("LARP_RT_POSITIONS_CHUNK_KB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&kb| (64..=4096).contains(&kb) && kb % 64 == 0)
+        .map_or(POOL_CHUNK, |kb| kb << 10)
+}
+
+/// `LARP_RT_POSITIONS=0` (on unless set): no copy of any bottom level's triangle positions is
+/// made, so the pool holds the instance arrays only. The replacements that read a hit's
+/// triangle then find no copy and leave out what they do with it (the facing test of
+/// `shaders/replace`): a change of the picture, for a card with no room.
+fn copies_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_POSITIONS").as_deref() != Ok("0"))
+}
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -341,7 +387,8 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let sparse = Sparse::new(size, pool_chunk(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let size = if sparse.is_none() { whole_pool_bytes(size, asked_pool_mb()) } else { size };
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
@@ -764,9 +811,15 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Copies refused because the host bytes of the source and the destination meet
+/// ([`disjoint_copy`]).
+const C_COPY_OVERLAP: usize = 53;
+/// Compaction copies refused because the source, when the copy was recorded, was no longer
+/// compactable or had a larger compacted size than the destination was placed for.
+const C_COMPACT_CHANGED: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1072,6 +1125,46 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+
+/// Once a host sweep: a kept [`Live`] already out of date at the sweep before is let go. With
+/// no top level built for a while (ray tracing's passes not running), it held the positions'
+/// ranges, slab leases and sparse spans of bottom levels long gone; the next build makes a new
+/// one anyway (ported from skuza-oss/vodka 658fe2e9).
+pub(crate) fn trim_live_table() {
+    static BEFORE: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Relaxed), &BEFORE) {
+        crate::host::retire(old);
+    }
+}
+
+/// Takes `kept`'s value if it was made before the count of the sweep before (`previous`, which
+/// becomes `current`); left alone while the lock is held.
+fn take_stale<T>(kept: &Mutex<Option<(u64, T)>>, current: u64, previous: &AtomicU64) -> Option<T> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let mut kept = kept.try_lock().ok()?;
+    if kept.as_ref().is_some_and(|(made_at, _)| *made_at < cutoff) {
+        kept.take().map(|(_, value)| value)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod take_stale_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_goes_only_once_a_sweep_has_passed_since_it_was_out_of_date() {
+        let kept = Mutex::new(Some((5u64, 'a')));
+        let previous = AtomicU64::new(0);
+        assert_eq!(take_stale(&kept, 6, &previous), None);
+        assert_eq!(take_stale(&kept, 6, &previous), Some('a'));
+        assert_eq!(take_stale(&kept, 6, &previous), None);
+        *kept.lock().unwrap() = Some((9, 'b'));
+        assert_eq!(take_stale(&kept, 9, &previous), None);
+        assert_eq!(take_stale(&kept, 9, &previous), None);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
@@ -1404,6 +1497,21 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// The reserved buffer it is ([`slabs_sparse`]); `None` for a whole one.
+    sparse: Option<Arc<Sparse>>,
+}
+
+/// A slab where slabs are reserved buffers: the addresses cost nothing, memory is mapped
+/// where structures lie.
+const SPARSE_SLAB: u64 = 64 << 20;
+
+/// `LARP_RT_SLABS_SPARSE=1` (off): prebuilt structures lie in reserved buffers of
+/// [`SPARSE_SLAB`] bytes, mapped in chunks of [`BLOCK_CHUNK`] where they lie, in place of
+/// whole buffers of [`SLAB`] bytes, whose free ranges are memory held (as a Series S: 128 MB
+/// of slabs for 86 MB of structures).
+fn slabs_sparse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_SLABS_SPARSE").as_deref() == Ok("1"))
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -1444,6 +1552,8 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// Its bytes' memory in a reserved slab (let go after the range is given back).
+    _span: Option<Span>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1455,7 +1565,11 @@ impl Lease {
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let sparse_on = slabs_sparse();
+        // A structure has a slab of its own over this; a reserved slab takes all up to its
+        // size.
+        let own_over = if sparse_on { SPARSE_SLAB } else { SLAB_OWN };
+        let found = if len > own_over {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -1463,8 +1577,21 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
+                let reserved = sparse_on
+                    .then(|| {
+                        let whole = if len > SPARSE_SLAB { len.next_multiple_of(BLOCK_CHUNK) } else { SPARSE_SLAB };
+                        // (a host with no reserved buffers gives a whole one: not kept)
+                        structure_buffer(whole, "ray tracing prebuilt structures", true)
+                            .and_then(|(r, sparse)| Some((r, Some(sparse?), whole)))
+                    })
+                    .flatten();
+                let (resource, sparse, whole) = match reserved {
+                    Some(r) => r,
+                    None => {
+                        let whole = if len > SLAB_OWN { len } else { SLAB };
+                        (structure_buffer(whole, "ray tracing prebuilt structures", false)?.0, None, whole)
+                    }
+                };
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -1472,17 +1599,23 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, sparse });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
         };
         let b = s.by_id.get_mut(&id)?;
         b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+        let (resource, gpu, sparse) = (b.resource.clone(), b.gpu + at, b.sparse.clone());
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        let mut lease = Lease { slab: id, at, len, resource, gpu, _span: None };
+        if let Some(sparse) = sparse {
+            // (the span with the slabs' lock let go: a refused lease drops and takes it)
+            drop(s);
+            lease._span = Some(sparse.span(at, len)?);
+        }
+        Some(lease)
     }
 }
 
@@ -1503,7 +1636,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire((b.resource, b.sparse));
         }
     }
 }
@@ -1514,6 +1647,55 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.len != SLAB).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+/// What ray tracing's memory is made of now (`LARP_MEM_DETAIL=1`).
+pub(crate) fn memory_detail() -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let (positions_reserved, positions_held) = crate::sparse::held(Class::Positions);
+    let (structures_reserved, structures_held) = crate::sparse::held(Class::Structures);
+    let (used, most, copies, copy_bytes, triangles, array_bytes) = ranges()
+        .as_ref()
+        .map_or((0, 0, 0, 0, 0, 0), |p| (p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.array_bytes));
+    let (slab_count, slab_bytes, leased) = {
+        let s = slabs();
+        (s.by_id.len(), s.by_id.values().map(|b| b.len).sum::<u64>(), s.leased)
+    };
+    let (block_count, block_asked, whole) = {
+        let b = blocks();
+        (
+            b.by_gpu.len(),
+            b.by_gpu.values().map(|b| b.len).sum::<u64>(),
+            b.by_gpu.values().filter(|b| b.sparse.is_none()).map(|b| b.width).sum::<u64>(),
+        )
+    };
+    let (bottoms, bottom_bytes, tops, top_bytes) = map_read().as_ref().map_or((0, 0, 0, 0), |m| {
+        m.values().fold((0, 0, 0, 0), |(n, b, t, tb), s| {
+            if s.top { (n, b, t + 1, tb + s.size) } else { (n + 1, b + s.size, t, tb) }
+        })
+    });
+    format!(
+        "ray tracing: positions' pool mapped {:.1} of {:.0} reserved (in use {:.1}, at most {:.1}; {copies} copies of \
+         {:.1} MB, {triangles} triangles, instance arrays {:.1}); structure memory mapped {:.1} of {:.0} reserved in \
+         {block_count} blocks asked as {:.1} (made whole {:.1}); prebuilt structures' buffers {slab_count} of {:.1}{} \
+         (leased {:.1}); structures alive: {bottoms} bottom {:.1}, {tops} top {:.1}; layer's scratch at most {:.1} a call",
+        mb(positions_held),
+        mb(positions_reserved),
+        mb(used),
+        mb(most),
+        mb(copy_bytes),
+        mb(array_bytes),
+        mb(structures_held),
+        mb(structures_reserved),
+        mb(block_asked),
+        mb(whole),
+        mb(slab_bytes),
+        if slabs_sparse() { " reserved (their memory is in the structure memory mapped)" } else { "" },
+        mb(leased),
+        mb(bottom_bytes),
+        mb(top_bytes),
+        mb(SCRATCH_MOST.load(Ordering::Relaxed)),
+    )
 }
 
 // ---- the title's structure memory ----
@@ -2606,6 +2788,16 @@ fn rehydrate_recipe(job: &Job, inputs: u64, copies_from: usize) -> Option<[u8; 3
     Some(*h.finalize().as_bytes())
 }
 
+/// Whether `[source, source + source_len)` and `[dest, dest + dest_len)`, card addresses, share
+/// no byte: an empty range, or one that runs past the end of the address space, is taken to
+/// meet the other.
+fn disjoint_copy(source: u64, source_len: u64, dest: u64, dest_len: u64) -> bool {
+    let (Some(source_end), Some(dest_end)) = (source.checked_add(source_len), dest.checked_add(dest_len)) else {
+        return false;
+    };
+    source_len != 0 && dest_len != 0 && (source_end <= dest || dest_end <= source)
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
 /// compacted size the card has written compacts the host structure to that size; any other
@@ -2662,6 +2854,31 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // The destination was placed for the size read above, under another lock: a source
+        // built again since (no longer compactable, or a larger size) would have the card write
+        // its own compacted size past it. A smaller size still fits the range: an update landing
+        // between the two reads may shrink it, and that structure is kept.
+        if compact.is_some() && (!from.compactable || from.compacted_size().is_none_or(|n| Some(n) > compact)) {
+            C[C_COMPACT_CHANGED].fetch_add(1, Ordering::Relaxed);
+            gone(m, dest);
+            return;
+        }
+        // D3D12 asks a structure copy's source and destination not to overlap: the card would
+        // read bytes it has already written.
+        if !disjoint_copy(from.gpu, from.size, dest, size) {
+            C[C_COPY_OVERLAP].fetch_add(1, Ordering::Relaxed);
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    source = format_args!("{source:#x}"),
+                    dest = format_args!("{dest:#x}"),
+                    "host ray tracing: a structure copy whose source and destination meet; refused (the first 8 \
+                     are said)"
+                );
+            }
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -3640,7 +3857,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
-                let range = if triangles == 0 {
+                let range = if triangles == 0 || !copies_on() {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -3918,15 +4135,19 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
+        // With `LARP_RT_SKIP_UAV_BARRIER=1` the transition alone: the builds that wrote the
+        // buffer are behind the global UAV barrier `record_jobs` ends them with, and nothing
+        // is recorded on the list between that barrier and this call. (Not where
+        // `LARP_GPU_JOIN_BARRIERS=1` left that barrier out for this one.)
+        let alone = skip_uav_barrier() && crate::diet::JOIN_BARRIERS.mode() != crate::diet::Mode::Once;
+        let both =
+            [transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE), uav_barrier()];
         // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
+        unsafe { l.list.ResourceBarrier(&both[..if alone { 1 } else { 2 }]) };
         l.keep(&post.resource);
     }
+    // Sizes copied into title copies on the card below.
+    let mut copied = 0usize;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3966,11 +4187,53 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied += 1;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if sizes_need_barrier(skip_uav_barrier(), copied) {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
+/// `LARP_RT_SKIP_UAV_BARRIER=1` (off unset): [`give_sizes`] leaves out the global UAV barriers
+/// that order nothing: the one beside the post-build buffer's transition, and the one that
+/// ends it when it copied no size.
+fn skip_uav_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_SKIP_UAV_BARRIER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "host ray tracing: the global UAV barriers after a call's builds that order nothing are left out \
+                 (LARP_RT_SKIP_UAV_BARRIER=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether [`give_sizes`] ends with a global UAV barrier, having recorded `copied` copies of
+/// compacted sizes into title copies: always with the switch unset (`skip` false). With it,
+/// only after a copy: since the barrier that ends the builds those copies are the only
+/// writes on the list (the refreshes are queued for the submission, the answers into title
+/// memory are the CPU's), and with none there is nothing to order.
+fn sizes_need_barrier(skip: bool, copied: usize) -> bool {
+    !skip || copied > 0
+}
+
+#[cfg(test)]
+mod give_sizes_tests {
+    use super::sizes_need_barrier;
+
+    #[test]
+    fn only_copied_sizes_are_ordered_by_a_barrier_under_the_switch() {
+        assert!(sizes_need_barrier(false, 0));
+        assert!(sizes_need_barrier(false, 3));
+        assert!(!sizes_need_barrier(true, 0));
+        assert!(sizes_need_barrier(true, 1));
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -5593,7 +5856,9 @@ pub(crate) fn report(frames: f64) {
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
              ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
-             before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
+             before left another compacted size than its build's {:.2} (taken to be 0); copies refused: source and \
+             destination meet {:.2}, source built again with a larger compacted size before the recording {:.2} \
+             (both expected 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
@@ -5607,6 +5872,8 @@ pub(crate) fn report(frames: f64) {
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
             per(C_UPDATE_RESIZED),
+            per(C_COPY_OVERLAP),
+            per(C_COMPACT_CHANGED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),
             per(C_POST_GIVEN),
@@ -5813,6 +6080,27 @@ mod fast_trace_tests {
         // 2: every build, updates as their builds.
         assert_eq!(fast_trace_flags(2, false, BUILD | UPDATE), TRACE | UPDATE);
         assert_eq!(fast_trace_flags(2, false, BUILD | UPDATE | PERFORM), TRACE | UPDATE | PERFORM);
+    }
+}
+
+#[cfg(test)]
+mod copy_overlap_tests {
+    use super::disjoint_copy;
+
+    #[test]
+    fn a_structure_copy_whose_ranges_meet_is_not_disjoint() {
+        // Side by side, either way round.
+        assert!(disjoint_copy(0x1000, 0x400, 0x1400, 0x200));
+        assert!(disjoint_copy(0x1400, 0x200, 0x1000, 0x400));
+        // The same start, one inside the other, a shared tail.
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x1100, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x400, 0x0f00, 0x200));
+        // Empty ranges and ranges past the end of the address space.
+        assert!(!disjoint_copy(0x1000, 0, 0x2000, 0x100));
+        assert!(!disjoint_copy(0x1000, 0x100, 0x2000, 0));
+        assert!(!disjoint_copy(u64::MAX - 1, 2, 0x10, 0x10));
+        assert!(!disjoint_copy(0x10, 0x10, u64::MAX, 2));
     }
 }
 

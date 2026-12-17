@@ -306,7 +306,8 @@ fn on() -> bool {
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.sweep_outside_lock(true);
     let n = lists.len();
-    if n < 2 || !on() || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    // (Study word `sendwhole`: sent whole inside one start, as with `LARP_SENDPREP=0`.)
+    if n < 2 || !on() || crate::perfprobe::word("sendwhole") || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let (taken, order) = crate::list::detach(lists);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);

@@ -76,8 +76,12 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod claims;
+mod defer;
 mod meet;
 mod snap;
+
+pub use defer::{drain as drain_deferred, put_off, taken as deferred_taken, writeback_defer};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,10 +374,65 @@ static SHOWN: snap::Board<TALLIES> = snap::Board::new();
 /// into the card buffer and their bytes (`crate::host::fed_written_direct`),
 /// then its announcements that read the shown value and those that found
 /// nothing shown and went the gate's way ([`shown_line`]).
-const TALLIES: usize = 2 * EVENTS + 6;
+const TALLIES: usize = 2 * EVENTS + 6 + TIMES;
 const TALLY_DIRECT: usize = 2 * EVENTS + 2;
 const TALLY_READ: usize = 2 * EVENTS + 4;
 const TALLY_MISSED: usize = 2 * EVENTS + 5;
+/// With [`time_announcements`]: announcements timed, then their cycles: to
+/// the shown value held, the pieces worked out, waiting for stripes' locks,
+/// the copies, letting the locks go, in all; then the waits for a stripe's
+/// lock of over 2,000 cycles and the stripes' locks taken. Then, with
+/// [`writeback_fast`] (timed or not): batches copied under a claim, batches
+/// whose claim was refused, (timed) the cycles of the first, and those of
+/// the first that claimed more than once. Then the parts of a timed batch
+/// ([`batch_parts`]).
+const TIMES: usize = 13 + PARTS;
+const TALLY_TIMED: usize = 2 * EVENTS + 6;
+const TALLY_BATCH: usize = TALLY_TIMED + 9;
+const TALLY_PARTS: usize = TALLY_BATCH + 4;
+
+/// The counts of [`batch_parts`].
+pub const PARTS: usize = 10;
+
+/// With [`time_announcements`], the batches copied under a claim since the
+/// last ask: how many; their cycles to the shown value held with the pieces
+/// worked out, to the claim held, in the copies (of those not split), from
+/// there to the claim let go, and in the counting after; then how many had
+/// their copy split in two, the cycles of those reading title memory into a
+/// buffer of the thread's own, and writing the buffer into the card buffer;
+/// and the bytes of all of them.
+pub fn batch_parts() -> [u64; PARTS] {
+    std::array::from_fn(|i| SHOWN.taken(TALLY_PARTS + i))
+}
+
+/// A timed batch in this many has its copy split in two ([`batch_parts`]).
+const SPLIT_EVERY: u64 = 16;
+thread_local! {
+    static TIMED_BATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether announcements by the shown value are timed
+/// ([`time_announcements`]).
+static TIMED: AtomicBool = AtomicBool::new(false);
+
+/// The announcements that read the shown value count their cycles by part
+/// from now on, each thread for itself, said with [`shown_line`] (a count:
+/// about ten reads of the processor's counter an announcement).
+pub fn time_announcements() {
+    TIMED.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 processor has the counter.
+    #[allow(unused_unsafe)]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
 
 /// For [`shown_line`]: the frame of the last line, the sections of the
 /// feed's lock since (each takes the shown value away while it runs), and
@@ -399,6 +458,37 @@ fn shown_line() {
         per(SHOWN_LINE[2].swap(0, Ordering::Relaxed)),
         per(SHOWN_LINE[1].swap(0, Ordering::Relaxed)),
     );
+    if writeback_fast() {
+        let (claimed, refused, cycles) = (SHOWN.taken(TALLY_BATCH), SHOWN.taken(TALLY_BATCH + 1), SHOWN.taken(TALLY_BATCH + 2));
+        let again = SHOWN.taken(TALLY_BATCH + 3);
+        tracing::info!(
+            "the fed graphics heap's draw record builds (LARP_GC_WRITEBACK_FAST=1), per frame over the last {frames} frames: \
+             {:.1} copied under a claim of their bytes ({:.0} cycles each where timed), of them {:.2} after a claim that \
+             met another copy; {:.2} met one each time and went the stripes' way",
+            per(claimed),
+            cycles as f64 / claimed.max(1) as f64,
+            per(again),
+            per(refused),
+        );
+    }
+    if TIMED.load(Ordering::Relaxed) {
+        let t: Vec<u64> = (0..9).map(|i| SHOWN.taken(TALLY_TIMED + i)).collect();
+        let each = |v: u64| v as f64 / t[0].max(1) as f64;
+        tracing::info!(
+            "the fed graphics heap's announcements timed, cycles each over {} of them: all {:.0}: to the shown value held \
+             {:.0}, the pieces {:.0}, waiting for stripes' locks {:.0}, the copies {:.0}, letting the locks go {:.0}; \
+             stripes' locks taken {:.3} each, waits over 2,000 cycles {:.4} each",
+            t[0],
+            each(t[6]),
+            each(t[1]),
+            each(t[2]),
+            each(t[3]),
+            each(t[4]),
+            each(t[5]),
+            each(t[8]),
+            each(t[7]),
+        );
+    }
 }
 
 impl Feed {
@@ -509,6 +599,8 @@ fn written_parallel(at: usize, end: usize, event: Event) -> bool {
 /// feed's lock runs, or the heap is not fed directly) or this thread has
 /// no slot: the caller goes the gate's way.
 fn written_shown(at: usize, end: usize, event: Event) -> bool {
+    let timed = TIMED.load(Ordering::Relaxed);
+    let t0 = if timed { tsc() } else { 0 };
     let Some(slot) = snap::slot(&SHOWN) else {
         SHOWN_LINE[2].fetch_add(1, Ordering::Relaxed);
         return false;
@@ -520,8 +612,19 @@ fn written_shown(at: usize, end: usize, event: Event) -> bool {
     SHOWN.tally(slot, TALLY_READ, 1);
     let (from, to) = (at.max(shown.start), end.min(shown.end));
     if from < to {
+        let t1 = if timed { tsc() } else { 0 };
         let pieces = outside(from, to, &shown.cards_own);
+        if timed {
+            let t2 = tsc();
+            SHOWN.tally(slot, TALLY_TIMED + 1, t1 - t0);
+            SHOWN.tally(slot, TALLY_TIMED + 2, t2 - t1);
+        }
         copy_side_by_side(shown.start, from, to, pieces, shown.direct, shown.bytes, event, Some(slot));
+        if timed {
+            drop(shown);
+            SHOWN.tally(slot, TALLY_TIMED, 1);
+            SHOWN.tally(slot, TALLY_TIMED + 6, tsc() - t0);
+        }
     }
     true
 }
@@ -549,6 +652,14 @@ fn copy_side_by_side(
     };
     // `LARP_FEED_MEET=1`: the announcements that meet are counted ([`meet`]).
     let meeting = meet::on();
+    // With [`time_announcements`], for a thread with a slot: cycles
+    // waiting for the stripes' locks, copying and letting them go, the
+    // long waits, the locks taken.
+    let timed = slot.filter(|_| TIMED.load(Ordering::Relaxed));
+    // With [`writeback_fast`]: no claim touches a stripe while it is
+    // copied under its lock ([`claims`]).
+    let claims = writeback_fast();
+    let mut times = [0u64; 5];
     let mut kept = 0;
     for (a, b) in pieces {
         let (offset, len) = (a - start, b - a);
@@ -569,17 +680,35 @@ fn copy_side_by_side(
                 let stripe = (done - start) / STRIPE;
                 let upto = b.min(start + (stripe + 1) * STRIPE);
                 let slot = stripe % STRIPES.len();
-                let _stripe = if meeting {
+                let t0 = if timed.is_some() { tsc() } else { 0 };
+                let held_stripe = if meeting {
                     meet::lock(&STRIPES[slot], slot, offset, offset + len)
                 } else {
                     STRIPES[slot].lock().unwrap_or_else(|e| e.into_inner())
                 };
+                let t1 = if timed.is_some() { tsc() } else { 0 };
                 // (Dropped before the stripe's lock is let go.)
-                let _held = meeting.then(|| meet::Held::copying(slot, offset, offset + len));
+                let held = meeting.then(|| meet::Held::copying(slot, offset, offset + len));
                 // `[done, upto)` lies in the mapped buffer (checked above),
                 // which the feed holds for the run; written under its
                 // stripe's lock, and never read.
+                if claims {
+                    CLAIMS.lock_taken(slot, || SHOWN.claimed(), done, upto);
+                }
                 take(done, (direct + (done - start)) as *mut u8, upto - done);
+                if claims {
+                    CLAIMS.lock_left(slot);
+                }
+                let t2 = if timed.is_some() { tsc() } else { 0 };
+                drop(held);
+                drop(held_stripe);
+                if timed.is_some() {
+                    times[0] += t1 - t0;
+                    times[1] += t2 - t1;
+                    times[2] += tsc() - t2;
+                    times[3] += u64::from(t1 - t0 > 2000);
+                    times[4] += 1;
+                }
                 done = upto;
             }
             match slot {
@@ -598,6 +727,163 @@ fn copy_side_by_side(
         add(REFUSED, 1);
         add(REFUSED + 1, (to - from - kept) as u64);
     }
+    if let Some(slot) = timed {
+        for (i, t) in times.into_iter().enumerate() {
+            SHOWN.tally(slot, TALLY_TIMED + [3, 4, 5, 7, 8][i], t);
+        }
+    }
+}
+
+/// `LARP_GC_WRITEBACK_FAST=1` (off by default; works with
+/// `LARP_FEED_PARALLEL=1` and `LARP_FEED_SNAPSHOT=1`): the hooks hand the
+/// announcements of one draw record build over together
+/// ([`written_batch`]), and their bytes go into the card buffer under a
+/// claim of their ranges in place of the stripes' locks ([`claims`]).
+pub fn writeback_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GC_WRITEBACK_FAST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "the fed graphics heap: a draw record build's announcements are copied together under a claim of their \
+                 bytes, not each under its stripe's lock (LARP_GC_WRITEBACK_FAST=1; off by default)"
+            );
+        }
+        on
+    })
+}
+
+/// See [`claims`]: a claim per thread with a slot of [`SHOWN`], and a word
+/// per lock of [`STRIPES`].
+static CLAIMS: claims::Claims<{ snap::SLOTS }, STRIPE_LOCKS> = claims::Claims::new();
+
+/// The announcements `ranges` (address, length, what the announcement
+/// was), all of bytes final now, as [`written`] of each in turn would take
+/// them. With [`writeback_fast`], where the shown value can be read and no
+/// other copy meets them, in one go under a claim of their bytes; else
+/// each by [`written`].
+pub fn written_batch(ranges: &[(usize, usize, Event)]) {
+    if writeback_fast() && written_claimed(ranges) {
+        return;
+    }
+    for &(address, len, event) in ranges {
+        written(address, len, event);
+    }
+}
+
+/// [`written_batch`] under a claim. False, with nothing copied or counted,
+/// where that cannot be: the heap is not fed side by side by the shown
+/// value, a range is too long or outside the mapped buffer, or another
+/// copy meets the bytes.
+fn written_claimed(ranges: &[(usize, usize, Event)]) -> bool {
+    if !on() || !parallel_on() || !snap::on() || meet::on() || crate::perfprobe::feedserial() || ranges.len() > claims::MOST {
+        return false;
+    }
+    let timed = TIMED.load(Ordering::Relaxed);
+    let t0 = if timed { tsc() } else { 0 };
+    let Some(slot) = snap::slot(&SHOWN) else { return false };
+    let Some(shown) = SHOWN.enter(slot) else { return false };
+    // What of each announcement lies in the heap, and its pieces outside
+    // the card's own ranges.
+    let mut pieces = [(0usize, 0usize); claims::MOST];
+    let mut n = 0;
+    // Per announcement: the bytes in the heap, those kept, the pieces.
+    let mut sums = [(0usize, 0usize, 0u64); claims::MOST];
+    for (sum, &(address, len, _)) in sums.iter_mut().zip(ranges) {
+        let (from, to) = (address.max(shown.start), address.saturating_add(len).min(shown.end));
+        if from >= to {
+            continue;
+        }
+        sum.0 = to - from;
+        let mut keep = |a: usize, b: usize| {
+            if n == claims::MOST || !claims::claimable(a, b) || (b - shown.start) as u64 > shown.bytes {
+                return false;
+            }
+            pieces[n] = (a, b);
+            n += 1;
+            sum.1 += b - a;
+            sum.2 += 1;
+            true
+        };
+        let kept = if shown.cards_own.iter().any(|&(a, b)| a < to && b > from) {
+            outside(from, to, &shown.cards_own).into_iter().all(|(a, b)| keep(a, b))
+        } else {
+            keep(from, to)
+        };
+        if !kept {
+            return false;
+        }
+    }
+    let pieces = &pieces[..n];
+    let t1 = if timed { tsc() } else { 0 };
+    // Refused by a copy of the same bytes under way: again after a short
+    // pause (longer each time, and by the slot, so two threads do not go
+    // on refusing each other), a few times before the stripes' way.
+    let mut tries = 0;
+    while !CLAIMS.claim(slot, || SHOWN.claimed(), pieces, shown.start, STRIPE) {
+        if tries == 4 {
+            SHOWN.tally(slot, TALLY_BATCH + 1, 1);
+            return false;
+        }
+        for _ in 0..(1 + slot % 4) << tries {
+            std::hint::spin_loop();
+        }
+        tries += 1;
+    }
+    if tries > 0 {
+        SHOWN.tally(slot, TALLY_BATCH + 3, 1);
+    }
+    let t2 = if timed { tsc() } else { 0 };
+    let split = timed && TIMED_BATCHES.with(|c| c.replace(c.get() + 1)) % SPLIT_EVERY == 0;
+    for &(a, b) in pieces {
+        // In the mapped buffer (checked above), which the feed holds for
+        // the run; no other copy of these bytes runs while they are
+        // claimed, and the mapping is never read.
+        let to = (shown.direct + (a - shown.start)) as *mut u8;
+        if split && b - a <= 1024 {
+            let mut own = [0u8; 1024];
+            let r0 = tsc();
+            take(a, own.as_mut_ptr(), b - a);
+            std::hint::black_box(&mut own);
+            let r1 = tsc();
+            take(own.as_ptr() as usize, to, b - a);
+            let r2 = tsc();
+            SHOWN.tally(slot, TALLY_PARTS + 7, r1 - r0);
+            SHOWN.tally(slot, TALLY_PARTS + 8, r2 - r1);
+        } else {
+            take(a, to, b - a);
+        }
+    }
+    let t3 = if timed { tsc() } else { 0 };
+    CLAIMS.release(slot, n);
+    let t4 = if timed { tsc() } else { 0 };
+    // Counted as the announcements are one by one ([`written_shown`]).
+    SHOWN.tally(slot, TALLY_READ, ranges.len() as u64);
+    for (&(whole, kept, pieces), &(_, _, event)) in sums.iter().zip(ranges) {
+        if pieces > 0 {
+            SHOWN.tally(slot, TALLY_DIRECT, pieces);
+            SHOWN.tally(slot, TALLY_DIRECT + 1, kept as u64);
+            SHOWN.tally(slot, 2 * event as usize, pieces);
+            SHOWN.tally(slot, 2 * event as usize + 1, kept as u64);
+        }
+        if kept < whole {
+            SHOWN.tally(slot, REFUSED, 1);
+            SHOWN.tally(slot, REFUSED + 1, (whole - kept) as u64);
+        }
+    }
+    drop(shown);
+    SHOWN.tally(slot, TALLY_BATCH, 1);
+    if timed {
+        let t5 = tsc();
+        SHOWN.tally(slot, TALLY_BATCH + 2, t5 - t0);
+        SHOWN.tally(slot, TALLY_PARTS, 1);
+        for (i, t) in [t1 - t0, t2 - t1, if split { 0 } else { t3 - t2 }, t4 - t3, t5 - t4].into_iter().enumerate() {
+            SHOWN.tally(slot, TALLY_PARTS + 1 + i, t);
+        }
+        SHOWN.tally(slot, TALLY_PARTS + 6, u64::from(split));
+        SHOWN.tally(slot, TALLY_PARTS + 9, pieces.iter().map(|&(a, b)| (b - a) as u64).sum());
+    }
+    true
 }
 
 /// With `crate::staging::trim_on`, once a second: the fed heap's idle spare upload arenas

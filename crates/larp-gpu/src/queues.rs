@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,73 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The type of host queue [`COMPUTE`]. By default a second direct queue,
+/// which takes the host lists as they are made (all direct) and every
+/// resource state the layer moves textures to; NVIDIA runs two direct
+/// queues one after the other, so the title's async compute does not
+/// overlap its graphics. With [`real_compute`] a compute queue: the title's
+/// compute lists' host lists (`crate::host::HostList::compute`), their
+/// preludes and lists behind are made of that type, and what a compute list
+/// cannot hold is counted and left out ([`compute_refused`]). The waits
+/// between the queues are fence waits, which a compute queue takes as they
+/// are.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// `LARP_ASYNC_COMPUTE=1` (off by default; not with `LARP_ONE_QUEUE=1`):
+/// host queue [`COMPUTE`] is a compute queue, so that the card can run the
+/// title's async compute beside its graphics, as the console does. The
+/// same switch keeps the title's own async compute on (the recording
+/// threads stay at the build's five, `larp` `subrender`), without which
+/// the title submits nothing to its compute queues.
+pub(crate) fn real_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = async_asked() && !one();
+        if on {
+            tracing::info!(
+                "host queues: the compute host queue is a compute queue (LARP_ASYNC_COMPUTE=1); the title's compute \
+                 lists record into compute host lists"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `LARP_ASYNC_COMPUTE=1` is set (`larp` `subrender` reads it too).
+pub(crate) fn async_asked() -> bool {
+    std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1")
+}
+
+/// Whether a title list of `kind` records into compute host lists
+/// ([`real_compute`]).
+pub(crate) fn compute_list(kind: u32) -> bool {
+    kind == 2 && real_compute()
+}
+
+/// What compute host lists refused, by what.
+static REFUSED: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A compute host list was asked to record `what`, which a compute list
+/// cannot hold: counted (in [`stats_line`]; a warning the first time for
+/// each `what`), and left out by the caller.
+pub(crate) fn compute_refused(what: &'static str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    match refused.iter_mut().find(|(w, _)| *w == what) {
+        Some((_, n)) => *n += 1,
+        None => {
+            tracing::warn!("compute queue: a compute list was asked to record {what}, which it cannot hold; left out");
+            refused.push((what, 1));
+        }
+    }
+}
+
+/// The refusals so far, for the report.
+fn refused_text() -> String {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    refused.iter().map(|(w, n)| format!("{w}={n}")).collect::<Vec<_>>().join(", ")
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -448,5 +509,84 @@ pub(crate) fn line(frames: f64) {
         u[COMPUTE][1],
         u[GRAPHICS][2],
         u[COMPUTE][2],
+    );
+}
+
+/// `LARP_QUEUE_STATS=1`: an info line a second with the title's queues
+/// made and its submissions by the kind of queue they go to and the kind
+/// of title list in them, beside the card clock's waits between the host
+/// queues (release builds log at info at most).
+pub(crate) fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_QUEUE_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The title's queues made, by kind (kinds past 7 counted at 7).
+static MADE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Since the last line, by the kind of the title's queue: its
+/// `ExecuteCommandLists` calls, then the lists in them by the list's kind.
+static TITLE_SUBMITS: [[std::sync::atomic::AtomicU64; 9]; 8] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 9] }; 8];
+
+/// The title made a queue of `kind` ([`stats_on`]).
+pub(crate) fn made(kind: u32) {
+    if stats_on() {
+        MADE[(kind as usize).min(7)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(kind, "queue stats: the title made a queue");
+    }
+}
+
+/// The title submitted lists of `list_kinds` to a queue of `kind`
+/// ([`stats_on`]).
+pub(crate) fn title_submit(kind: u32, list_kinds: impl Iterator<Item = u32>) {
+    if !stats_on() {
+        return;
+    }
+    let row = &TITLE_SUBMITS[(kind as usize).min(7)];
+    row[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for k in list_kinds {
+        row[1 + (k as usize).min(7)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The line of [`stats_on`], per frame over `frames`.
+pub(crate) fn stats_line(frames: f64, waits: [f64; 2], both: f64) {
+    if !stats_on() {
+        return;
+    }
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for (kind, row) in TITLE_SUBMITS.iter().enumerate() {
+        let calls = row[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+        let lists: Vec<(usize, u64)> = row[1..]
+            .iter()
+            .enumerate()
+            .map(|(k, n)| (k, n.swap(0, std::sync::atomic::Ordering::Relaxed)))
+            .filter(|&(_, n)| n > 0)
+            .collect();
+        if calls == 0 && lists.is_empty() {
+            continue;
+        }
+        let _ = write!(text, " queue kind {kind}: {:.2} submissions a frame, lists by kind", calls as f64 / frames);
+        for (k, n) in lists {
+            let _ = write!(text, " {k}={:.2}", n as f64 / frames);
+        }
+        text.push(';');
+    }
+    let made: Vec<String> = MADE
+        .iter()
+        .enumerate()
+        .filter_map(|(k, n)| {
+            let n = n.load(std::sync::atomic::Ordering::Relaxed);
+            (n > 0).then(|| format!("{k}={n}"))
+        })
+        .collect();
+    tracing::info!(
+        "queue stats (LARP_QUEUE_STATS) per frame over {frames:.0} frames: title queues made by kind [{}];{text} \
+         host queues standing at a wait for the other: graphics {:.2} ms, compute {:.2} ms; both busy {both:.2} ms; compute lists' refusals so far [{}]",
+        made.join(" "),
+        waits[0],
+        waits[1],
+        refused_text()
     );
 }

@@ -592,7 +592,7 @@ pub fn run_one(warp: &Warp, mut validator: Option<&mut Validator>, hash: &str, b
     // `LARP_SHADER_LANE_LOOP=mesh`, against the mesh form without it (`--reference native`):
     // the two logs must be the same bytes.
     let loops = lane_loop_mode();
-    let mesh_on = larp_shader::emit::LaneLoopStages { mesh: true, compute: false };
+    let mesh_on = larp_shader::emit::LaneLoopStages { mesh: true, mesh2: false, compute: false };
     let made = if loops {
         larp_shader::emit::with_lane_loop(mesh_on, || probe::translate_probe(bytes, Probe::Mesh, how.options))
     } else {
@@ -733,6 +733,12 @@ fn read_list(list: &Path) -> Result<Vec<String>> {
     Ok(text.lines().map(|l| l.split_whitespace().next().unwrap_or("").to_owned()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
 }
 
+/// What one probe may wait for the adapter: 60 s, or a third of a program's time where
+/// `--timeout` gives it more than 180 s (slow compiles on the software adapter).
+fn probe_seconds(timeout: u64) -> u64 {
+    (timeout / 3).max(timeout.min(60))
+}
+
 /// Prints `CAPS`, then `START <hash>` and `RESULT <hash> <verdict> <detail>` lines.
 fn work(args: &MeshArgs) -> Result<()> {
     apply_settings();
@@ -763,7 +769,7 @@ fn work(args: &MeshArgs) -> Result<()> {
         println!("START\t{hash}");
         std::io::stdout().flush()?;
         let r = match std::fs::read(container(&args.containers, &hash)) {
-            Ok(bytes) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_one(&warp, validator.as_mut(), &hash, &bytes, &groups, args.seeds, how, args.timeout.min(60))))
+            Ok(bytes) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_one(&warp, validator.as_mut(), &hash, &bytes, &groups, args.seeds, how, probe_seconds(args.timeout))))
                 .unwrap_or_else(|_| outcome(Verdict::Blocked, "panic in the harness")),
             Err(e) => outcome(Verdict::Blocked, format!("no container: {e}")),
         };

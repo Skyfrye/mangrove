@@ -158,6 +158,18 @@ impl Drop for Runtime {
     }
 }
 
+/// The largest side of a 2D texture D3D12 makes
+/// (`D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION`): no input or output of the
+/// runtime's can be larger.
+const MAX_SIDE: u32 = 16384;
+
+/// Whether a context of these sizes, or a dispatch of them, can be given to
+/// the runtime: no side is zero ([`crate::dlss::sizes_usable`]) and none is
+/// past D3D12's limit.
+fn sizes_fit(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    crate::dlss::sizes_usable(render, upscale) && render.iter().chain(&upscale).all(|&side| side <= MAX_SIDE)
+}
+
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
@@ -229,6 +241,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
+    if !sizes_fit(title.max_render, title.max_upscale) {
+        return refused(
+            &format!(
+                "its maxima, render {}x{} and output {}x{}, have a side of zero or past {MAX_SIDE}",
+                title.max_render[0], title.max_render[1], title.max_upscale[0], title.max_upscale[1]
+            ),
+            ffx::PARAMETER,
+        );
+    }
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
@@ -341,6 +362,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
+    if !sizes_fit(title.render, title.upscale) {
+        SKIPPED.fetch_add(1, Relaxed);
+        crate::dlss::refuse_sizes("FSR", title.render, title.upscale);
+        return ffx::PARAMETER;
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -449,4 +475,26 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::sizes_fit;
+
+    #[test]
+    fn a_size_of_zero_or_past_d3d12s_limit_is_refused() {
+        assert!(sizes_fit([1920, 1080], [3840, 2160]));
+        assert!(sizes_fit([1, 1], [1, 1]));
+        assert!(sizes_fit([16384, 16384], [16384, 16384]));
+        assert!(!sizes_fit([0, 720], [2560, 1440]));
+        assert!(!sizes_fit([1280, 0], [2560, 1440]));
+        assert!(!sizes_fit([1280, 720], [0, 1440]));
+        assert!(!sizes_fit([1280, 720], [2560, 0]));
+        assert!(!sizes_fit([16385, 720], [2560, 1440]));
+        assert!(!sizes_fit([1280, 720], [2560, 16385]));
+        // DLSS refuses only a side of zero.
+        assert!(crate::dlss::sizes_usable([16385, 8640], [16385, 8640]));
+        assert!(!crate::dlss::sizes_usable([0, 0], [3840, 2160]));
+        assert!(!crate::dlss::sizes_usable([1280, 720], [3840, 0]));
+    }
 }

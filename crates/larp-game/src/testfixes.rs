@@ -73,6 +73,7 @@ pub const FIXES: &[Fix] = &[
     fix("LARP_ZERO_SYNC", "1", Group::Stability, "FLAGGED BY REVIEW (legality not proven, never run): our clears are waited for where the game states no wait"),
     fix("LARP_LAMP_MEAN", "1", Group::Picture, "lamp shadow filters store the mean of nine samples, not their sum"),
     fix("LARP_LAMP_TILE", "1", Group::Picture, "one lamp shadow filter keeps its side reads inside its own tile"),
+    fix("LARP_DLSS_RR_GBUFFER_RENDER", "1", Group::Picture, "under DLSS Ray Reconstruction, in front of a mirror the guides read the picture's G-buffer, not the mirror's"),
     fix("LARP_CLASSIFIER_WAVE_WIDE", "0", Group::Picture, "lamp shadows at Ray-tracing quality high and ultra: no black squares at night (one shadow program is run in its earlier two-half form)"),
     fix("LARP_KEPT_AGAIN", "1", Group::Performance, "a texture read again soon after it was dropped is not dropped first next time (cards under 10 GB)"),
     fix("LARP_SPILL_TRIM", "1", Group::Performance, "over the memory budget, empty heaps are let go before texture detail drops"),
@@ -83,6 +84,17 @@ pub const FIXES: &[Fix] = &[
     // The performance round.
     fix("LARP_FEED_PARALLEL", "1", Group::Performance, "game threads copy their graphics data side by side, not one at a time (street: about 9 ms measured)"),
     fix("LARP_FEED_SNAPSHOT", "1", Group::Performance, "with the one above: those copies read the heap's state with no lock"),
+    fix("LARP_GC_WRITEBACK_FAST", "1", Group::Performance, "with the two above: the game's draw record copies go up together under a claim, with no stripe lock (street CPU 14.3 -> 12.7 ms, 720p street 16.4 -> 15.5 ms)"),
+    fix("LARP_GC_WRITEBACK_NOFLUSH", "1", Group::Performance, "with the write-back claim: the title's cache flushes after its draw record copies are skipped (2.68 -> 2.23 processor ms a frame at the 720p street, frame 15.84 -> 15.24)"),
+    fix("LARP_SUBMIT_NO_HELD", "1", Group::Performance, "submissions skip gathering the copies their lists hold, which only diagnostic counts read (0.2-0.8 processor ms a frame on the submit thread; night street 17.20 -> 16.93 ms on the second bench)"),
+    fix("LARP_JOB_PRIORITY", "auto", Group::Performance, "on PCs with 8 logical processors or fewer the game's job threads run one step under its drawing threads, which end the frame (8-thread PC: street processor 13.8-15.5 -> 11.2-11.6 ms; 16-thread PC: about 1 ms slower, so off there)"),
+    fix("LARP_PHASE_ORDER_MOVES", "2", Group::Performance, "the two heaviest drawing jobs of a frame start first (with the row above: street about -0.4 to -1.0 ms)"),
+    fix("LARP_ALIAS_PACK", "1", Group::Performance, "cards under 10 GB: the shared pool of the title's render targets packed tighter, overlapping only where the title shares memory (Series S pool 462 -> 366 MB)"),
+    fix("LARP_RT_SLABS_SPARSE", "1", Group::Performance, "prebuilt ray-tracing structures mapped where they lie instead of whole 4 MB slabs (with the next row: night street ray tracing 193 -> 164 MB)"),
+    fix("LARP_RT_POSITIONS_CHUNK_KB", "64", Group::Performance, "the ray-tracing position copies' pool mapped in 64 KB chunks (less unused space)"),
+    fix("LARP_PRESSURE_IDLE", "1", Group::Performance, "a card of more than 8 GB that stays over its memory budget first gives back the free space in its part-filled heaps, before a texture level goes (the 12 GB card crash, 12-16)"),
+    fix("LARP_ASYNC_COMPUTE", "1", Group::Performance, "the title's own async compute (culls, volumetrics, particles, water, ray-tracing builds) runs on a compute queue beside the drawing (night street card 20.7 -> 20.0 ms, water 16.75 -> 16.2); costs processor time (5 recorders, not 8)"),
+    fix("LARP_ASYNC_RECORDERS", "8", Group::Performance, "with async compute: 8 recording threads instead of the title's 5 (night street processor 17.4 -> 15.6 ms on the second bench, 12.7 -> 12.4 here; frame 0.1-0.3 ms faster)"),
     fix("LARP_HEAP_FREE_BITMAP", "1", Group::Performance, "free space in the buffer heaps is found by a bitmap of pages (shorter stalls while streaming)"),
     fix("LARP_KEPT_FAST", "1", Group::Performance, "no lock when a slot already keeps the object it is given"),
     fix("LARP_BUFFER_INDEX_ATOMIC", "1", Group::Performance, "the buffer view index is updated without its lock"),
@@ -93,11 +105,18 @@ pub const FIXES: &[Fix] = &[
     fix("LARP_MESH_OWN_COUNTS", "1", Group::Performance, "mesh shaders tell the card their own output counts; kept instead of LARP_MESH_DEPTH_TRIM (never tried together)"),
     fix("LARP_MESHVS", "1", Group::Performance, "most mesh draws are sent to the card in vertex-shader form (less card work and power in the mesh draws)"),
     fix("LARP_SHADER_LANE_LOOP", "mesh", Group::Performance, "with LARP_MESHVS: about 200 more mesh programs (plants, people, their shadows) can take the vertex-shader form, because a loop that only repeats the same work is translated as one pass"),
+    fix("LARP_MESHVS_ONE_COMPANION", "1", Group::Performance, "with LARP_MESHVS: a pass of the vertex-shader form is not run again where it would repeat itself (same stills; night street: 0.18 ms less card time in the mesh draws by the per-draw timing, no frame time change on an RTX 5080)"),
     fix("LARP_KEPT_ROOM_MB", "256", Group::Performance, "card memory: kept textures are not dropped for the memory target while the texture heaps still have 256 MB free (texture churn on 8 and 12 GB cards)"),
-    fix("LARP_SHADER_PLAIN_MUL", "1", Group::Performance, "the heaviest shaders multiply plainly, without the console's rule that zero times anything is zero (not bit-exact; shaders that write a picture kept for later frames keep the rule)"),
+    fix("LARP_SHADER_PLAIN_MUL", "3", Group::Performance, "the 1,000 heaviest shaders multiply plainly, without the console's rule that zero times anything is zero (not bit-exact; since build 54 also those that write a picture kept for later frames: 0.2 to 0.6 ms at the night street, 0.2 to 0.3 at the water and at noon on an RTX 5080, same stills; set it back to 1 if a black patch stays on screen)"),
     fix("LARP_SHADER_PLAIN_MINMAX", "1", Group::Performance, "minimum and maximum without the patch for the two zeros: their order is left to the card"),
     fix("LARP_AUDIO_DECODER_PRIORITY", "15", Group::Stability, "the sound decoder runs ahead of the game's drawing threads (short sound gaps on processors with 4 to 8 threads; measured: no decoder block came late with it, not measured: that the gaps were heard, and Intel processors with two kinds of cores)"),
-    fix("LARP_X_LOOK", "water", Group::Performance, "on Series X keeps the 2048x1024 water reflections while leaving the fog ray-march clamped to the console's own value (about 1.0 to 1.3 ms faster at the street with no visible difference)"),
+    fix("LARP_AUDIO_DRY", "1", Group::Stability, "counts the sound blocks the game had not mixed in time (each is heard as a 10 ms gap), one line a minute in play.log; changes nothing"),
+    fix("LARP_AUDIO_MMCSS", "1", Group::Stability, "the thread that hands the sound to Windows runs in Windows' own class for sound, ahead of every other program (sound gaps on a busy PC)"),
+    fix("LARP_HELPER_PRIORITY", "2", Group::Performance, "the heap pass helper thread runs at the highest normal priority (with the two below: 0.7 ms at the night street, 0.3 at the water, processor-bound at 1280x720 on an 8-thread PC)"),
+    fix("LARP_DEFER_PRIORITY", "2", Group::Performance, "the deferred recording threads run at the highest normal priority, not above normal (with the rows around it)"),
+    fix("LARP_RELEASE_BG", "1", Group::Performance, "finished command lists and their held objects are let go on a background thread, not on the thread that submits (with the two above)"),
+    fix("LARP_WHEELCHAIR_ON_FOOT", "1", Group::Stability, "in the wheelchair of chapter 1 (the hospital discharge) the left mouse button shoots and the right one aims, as on foot (they were the driving keys: shooting did nothing)"),
+    fix("LARP_MAKEUP_MIRROR_FIX", "1", Group::Picture, "at the bathroom makeup mirror the face no longer turns dark, glossy and blotched (two shader translation fixes: colour outputs go to the enabled targets, and the makeup blur reads nothing past its weight table)"),
 ];
 
 /// `on`/`off` as settings.ini and the variable give it: `1`, `on`, `true`, `yes` or `0`, `off`,
@@ -275,7 +294,7 @@ mod tests {
 
     #[test]
     fn the_rows_taken_out_after_the_first_check_runs_stay_out() {
-        assert_eq!(FIXES.len(), 32);
+        assert_eq!(FIXES.len(), 51);
         for gone in ["LARP_FEED_MEET", "LARP_SUN_LEAF_ALPHA", "LARP_SHADER_EXACT_HEAVY", "LARP_RECORD_POOL", "LARP_FMA_SPLIT"] {
             assert!(!FIXES.iter().any(|f| f.name == gone), "{gone} is back in the table");
             assert!(!plan(true, &[], &[]).set.iter().any(|(k, _)| k == gone), "{gone} is set by the profile");

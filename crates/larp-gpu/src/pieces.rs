@@ -313,6 +313,10 @@ struct State {
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
+    /// Whether one of `copies` writes over a live piece's bytes again (a
+    /// vertex copy's fill, [`filled`]), which lists already sent may still
+    /// read ([`Taken::refills`]).
+    refills: bool,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -781,7 +785,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    go_up(address, id, system, len, 0, false);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -820,7 +824,8 @@ pub fn ended(object: usize, system: usize) {
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// `refill`: the piece's bytes went up before ([`filled`]).
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool) {
     if len == 0 {
         return;
     }
@@ -853,6 +858,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    s.refills |= refill;
     HAS_COPIES.store(true, Ordering::Release);
 }
 
@@ -915,16 +921,29 @@ mod room_tests {
     }
 }
 
+/// What [`take`] hands a submission.
+#[derive(Default)]
+pub(crate) struct Taken {
+    pub(crate) copies: Vec<crate::host::CopyUp>,
+    /// Whether a copy writes bytes of a live piece again (a vertex copy's
+    /// fill): host lists sent before may still read them, on either host
+    /// queue (`Host::pieces_behind_queues`). A piece's first bytes need no
+    /// such wait: its space is free only once the submissions started before
+    /// its last release have finished.
+    pub(crate) refills: bool,
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take() -> Taken {
     if !HAS_COPIES.load(Ordering::Acquire) && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1 {
-        return Vec::new();
+        return Taken::default();
     }
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
+    let Some(s) = g.as_mut() else { return Taken::default() };
     let settled = s.settle();
     let copies = std::mem::take(&mut s.copies);
+    let refills = std::mem::take(&mut s.refills);
     s.bytes = bytes_after_take(s.bytes, copies.iter().map(|c| c.len));
     HAS_COPIES.store(false, Ordering::Release);
     drop(g);
@@ -932,7 +951,7 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !copies.is_empty() {
         DRAINED.notify_all();
     }
-    copies
+    Taken { copies, refills }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -966,7 +985,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, true);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1288,7 +1307,8 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const HOST_WAITS: usize = 56;
+    pub(super) const COUNTS: usize = 57;
 }
 use at::*;
 
@@ -1306,6 +1326,12 @@ fn add(i: usize, n: u64) {
 /// buffers before a submission's copies (`Host::copies_behind_tiles`).
 pub(crate) fn copies_waited() {
     add(COPY_WAITS, 1);
+}
+
+/// The copy queue was told to wait for a host queue's lists before a
+/// submission's copies (`Host::pieces_behind_queues`).
+pub(crate) fn host_queue_waited() {
+    add(HOST_WAITS, 1);
 }
 
 /// The rectangle expansion found a piece's system copy gone at submission
@@ -1653,7 +1679,8 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}, for a host queue's lists ahead of fills {:.2}; since the \
+         start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1664,6 +1691,7 @@ pub(crate) fn report(frames: f64) {
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
+        per(HOST_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),

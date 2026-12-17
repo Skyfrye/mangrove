@@ -429,7 +429,7 @@ fn the_list_is_cut_into_parts_only_by_entry_points_that_cut() {
     }
     // (A list being cut into pieces for a recording by other threads is
     // no cut: the pieces replay what the title's thread decided.)
-    let fresh = source.matches("fresh_list()").count();
+    let fresh = source.matches("fresh_list(").count();
     assert_eq!(fresh, 3, "its definition, the wait's and the write's");
 }
 

@@ -15,6 +15,7 @@ pub mod lanes;
 pub mod opt;
 mod pairs;
 pub(crate) mod probe;
+mod rect_vs;
 // (called by the vertex form's lowering, a later part of `LARP_MESHVS`; by its tests until then)
 #[allow(dead_code)]
 pub(crate) mod twice;

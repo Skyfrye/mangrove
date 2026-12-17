@@ -121,6 +121,15 @@ pub(super) fn with_companion<R>(bits: Option<u32>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `LARP_MESHVS_ONE_COMPANION=1`: the vertex form's second companion pass runs only for a
+/// corner whose lane is in another console wave than the primitive's; else the first one's
+/// values are taken ([`super::bitcode::twice`]). The same results, less work a corner. One of
+/// [`crate::SWITCHES`]. Off unless set.
+pub(super) fn one_companion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESHVS_ONE_COMPANION").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The vertex form's inputs, by number.
 pub(super) const VERTEX_INPUT: u32 = 0;
 pub(super) const GROUP_INPUT: u32 = 1;
@@ -298,6 +307,7 @@ impl Shader {
                 }
             },
             companion: COMPANION.get(),
+            one_companion: one_companion(),
         });
         made?;
         self.inputs[VERTEX_INPUT as usize].usage |= 1;

@@ -139,6 +139,8 @@ impl Helper {
             // (the recorders' stack: a view's making may make a host copy)
             let spawned = crate::pipeline::worker_builder().name("larp heap pass helper".into()).spawn(move || {
                 HELPER_THREAD.with(|h| h.set(true));
+                // `LARP_HELPER_PRIORITY=<n>` (-2 to 2; unset: unchanged).
+                crate::host::thread_priority_from("LARP_HELPER_PRIORITY", "heap pass helper");
                 start();
                 helper.work();
             });

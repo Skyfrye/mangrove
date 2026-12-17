@@ -92,12 +92,47 @@ struct Heap {
     free: Free,
     /// Their bytes.
     free_bytes: u64,
+    /// The heap's own size ([`heap_size`]).
+    size: u64,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
+}
+
+/// The bytes of a heap of `kind` made this run: [`HEAP`], but for the
+/// card's with `LARP_BUFFER_HEAP_MB=<16|32|64>` (off by default, read
+/// once). A heap goes back to the system only when every piece of it is
+/// free, and ray tracing's structures, which are most of what the card's
+/// heaps hold, come and go one by one as the world streams: a tester's
+/// RTX 5050 laptop (build 54) held 150 to 415 MB free in these heaps.
+/// Smaller heaps empty sooner. A buffer larger than the heap is committed
+/// on its own.
+fn heap_size(kind: Kind) -> u64 {
+    static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if kind != Kind::Card {
+        return HEAP;
+    }
+    *CARD.get_or_init(|| {
+        let size = heap_size_from(std::env::var("LARP_BUFFER_HEAP_MB").ok().as_deref());
+        if size != HEAP {
+            tracing::info!(
+                "placed-buffer heaps: the card's are {} MB each (LARP_BUFFER_HEAP_MB); a larger buffer is committed",
+                size >> 20
+            );
+        }
+        size
+    })
+}
+
+/// [`heap_size`] of the card's for a value of `LARP_BUFFER_HEAP_MB`.
+fn heap_size_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| [16, 32, 64, 128].contains(mb))
+        .map_or(HEAP, |mb| mb << 20)
 }
 
 /// Whether a heap made from now on keeps its free pieces as a bitmap of
@@ -126,15 +161,17 @@ enum Free {
 
 impl Free {
     /// A new heap's, all free but its first `len` bytes.
-    fn whole_but(bits: bool, len: u64) -> Self {
+    fn whole_but(bits: bool, size: u64, len: u64) -> Self {
         if bits {
             let mut pages = Box::new(PageBits::whole());
+            // Pages past a heap smaller than [`HEAP`] are never free.
+            pages.set(PageBits::pages(size), PAGES - PageBits::pages(size), false);
             pages.set(0, PageBits::pages(len), false);
             return Self::Bits(pages);
         }
         let mut free = BTreeMap::new();
-        if HEAP > len {
-            free.insert(len, HEAP - len);
+        if size > len {
+            free.insert(len, size - len);
         }
         Self::Map(free)
     }
@@ -421,6 +458,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// ([`HeapCreation`]); a piece freed meanwhile is taken as ever.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let size = heap_size(kind);
+    if len > size {
+        return None;
+    }
     let attempt = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -444,7 +485,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         pool.creation.begin(Instant::now)?
     };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -463,6 +504,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
+        // Before the pools' lock: it may end the run.
+        if let Err(e) = &made
+            && crate::host::creation_lost(e, "a heap of placed buffers' creation")
+        {
+            return None;
+        }
         let error = made.err().map(|e| e.code());
         let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
         match notice {
@@ -480,15 +527,15 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap { heap: heap.clone(), free: Free::whole_but(free_bitmap(), len), free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free: Free::whole_but(free_bitmap(), size, len), free_bytes: size - len, size };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -576,7 +623,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -591,9 +638,9 @@ pub(crate) fn let_go_card_spares() -> u64 {
         let pool = &mut pools[Kind::Card as usize];
         pool.heaps.iter_mut().filter(|h| h.as_ref().is_some_and(Heap::empty)).filter_map(Option::take).collect()
     };
-    let bytes = gone.len() as u64 * HEAP;
+    let bytes = gone.iter().map(|h| h.size).sum();
     for h in gone {
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP);
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -662,6 +709,19 @@ impl Piece {
     }
 }
 
+/// The state a placed buffer of `kind` is created in where `asked` is wanted:
+/// `UPLOAD` `GENERIC_READ`, `READBACK` `COPY_DEST`, a ray-tracing structure on
+/// the card its own state, every other `COMMON`, which D3D12 gives a buffer
+/// whatever is asked (ported from larpcity/larp df50b06c).
+fn placed_state(kind: Kind, asked: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card if asked == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE => asked,
+        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -676,7 +736,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST || crate::host::lost() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -693,9 +753,16 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, placed_state(kind, state), None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
+        // On a removed device the caller's committed buffer is not made
+        // either (`crate::host::lost`).
+        if let Err(e) = &placed
+            && crate::host::creation_lost(e, "a placed buffer's creation")
+        {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -802,11 +869,11 @@ fn fill_log() -> bool {
 /// The heaps of `free` (each heap's free bytes) by how full they are: under
 /// a quarter, a quarter to a half, a half to three quarters, three quarters
 /// and over; of each its heaps and their free bytes.
-fn fill_buckets(free: &[u64]) -> [(u64, u64); 4] {
+fn fill_buckets(free: &[u64], size: u64) -> [(u64, u64); 4] {
     let mut by = [(0u64, 0u64); 4];
     for &f in free {
-        let taken = HEAP.saturating_sub(f);
-        let b = (taken * 4 / HEAP).min(3) as usize;
+        let taken = size.saturating_sub(f);
+        let b = (taken * 4 / size).min(3) as usize;
         by[b].0 += 1;
         by[b].1 += f;
     }
@@ -814,15 +881,15 @@ fn fill_buckets(free: &[u64]) -> [(u64, u64); 4] {
 }
 
 /// [`fill_line`]'s words for the card's heaps of `free` free bytes each.
-fn fill_words(free: &[u64]) -> String {
+fn fill_words(free: &[u64], size: u64) -> String {
     let mb = |b: u64| b >> 20;
-    let by = fill_buckets(free);
+    let by = fill_buckets(free, size);
     format!(
         "placed-buffer heaps on the card (LARP_HEAP_FILL_LOG=1): {} heaps of {} MB, {} MB free in them: under a quarter \
          full {} heaps ({} MB free), a quarter to a half {} ({}), a half to three quarters {} ({}), three quarters and \
-         over {} ({}); a heap goes back to the system only when it is empty",
+         over {} ({}); {} wholly empty; a heap goes back to the system only when it is empty",
         free.len(),
-        mb(HEAP),
+        mb(size),
         mb(free.iter().sum()),
         by[0].0,
         mb(by[0].1),
@@ -832,6 +899,7 @@ fn fill_words(free: &[u64]) -> String {
         mb(by[2].1),
         by[3].0,
         mb(by[3].1),
+        free.iter().filter(|&&f| f == size).count(),
     )
 }
 
@@ -846,12 +914,12 @@ pub(crate) fn fill_line() -> Option<String> {
         return None;
     }
     let free: Vec<u64> = pools()[Kind::Card as usize].heaps.iter().flatten().map(|h| h.free_bytes).collect();
-    Some(fill_words(&free))
+    Some(fill_words(&free, heap_size(Kind::Card)))
 }
 
 #[cfg(test)]
 mod fill_tests {
-    use super::{HEAP, fill_buckets, fill_log_from, fill_words};
+    use super::{Free, HEAP, STEP, fill_buckets, fill_log_from, fill_words, heap_size_from};
 
     #[test]
     fn off_unless_asked_for() {
@@ -868,19 +936,38 @@ mod fill_tests {
         // Empty, a piece taken, just under a quarter, a quarter, a half,
         // three quarters, full.
         let free = [HEAP, HEAP - 65_536, HEAP - q + 1, HEAP - q, HEAP / 2, q, 0];
-        let by = fill_buckets(&free);
+        let by = fill_buckets(&free, HEAP);
         assert_eq!(by[0], (3, HEAP + HEAP - 65_536 + HEAP - q + 1));
         assert_eq!(by[1], (1, HEAP - q));
         assert_eq!(by[2], (1, HEAP / 2));
         assert_eq!(by[3], (2, q));
         assert_eq!(by.iter().map(|b| b.0).sum::<u64>(), free.len() as u64);
         assert_eq!(by.iter().map(|b| b.1).sum::<u64>(), free.iter().sum::<u64>());
-        assert_eq!(fill_buckets(&[]), [(0, 0); 4]);
+        assert_eq!(fill_buckets(&[], HEAP), [(0, 0); 4]);
+    }
+
+    /// A heap smaller than [`HEAP`] hands out nothing past its end, in both
+    /// forms of its free pieces.
+    #[test]
+    fn a_smaller_heap_ends_where_it_says() {
+        for bits in [false, true] {
+            let size = 32 << 20;
+            let mut free = Free::whole_but(bits, size, STEP);
+            assert_eq!(free.fit(size - STEP), Some(STEP));
+            assert_eq!(free.fit(size), None);
+            free.cut(STEP, size - STEP);
+            assert_eq!(free.fit(STEP), None);
+            free.put(0, STEP);
+            free.put(STEP, size - STEP);
+            assert_eq!(free.fit(size), Some(0));
+            assert_eq!(free.fit(size + STEP), None);
+        }
+        assert_eq!([heap_size_from(None), heap_size_from(Some("32")), heap_size_from(Some("33"))], [HEAP, 32 << 20, HEAP]);
     }
 
     #[test]
     fn the_line_says_the_heaps_and_their_free_space() {
-        let line = fill_words(&[HEAP / 2, HEAP / 8]);
+        let line = fill_words(&[HEAP / 2, HEAP / 8], HEAP);
         assert!(line.contains("2 heaps of 128 MB, 80 MB free in them"));
         assert!(line.contains("a half to three quarters 1 (64)"));
         assert!(line.contains("three quarters and over 1 (16)"));
@@ -1144,8 +1231,8 @@ mod free_form_tests {
         }
         let made = Three {
             before: Before::whole_but(len),
-            map: Free::whole_but(false, len),
-            bits: Free::whole_but(true, len),
+            map: Free::whole_but(false, HEAP, len),
+            bits: Free::whole_but(true, HEAP, len),
             free_bytes: HEAP - len,
         };
         match heaps.iter().position(Option::is_none) {
@@ -1179,8 +1266,8 @@ mod free_form_tests {
     /// other alignment.)
     #[test]
     fn both_forms_follow_the_map_of_before_through_a_random_history() {
-        assert!(matches!(Free::whole_but(false, STEP), Free::Map(_)));
-        assert!(matches!(Free::whole_but(true, STEP), Free::Bits(_)));
+        assert!(matches!(Free::whole_but(false, HEAP, STEP), Free::Map(_)));
+        assert!(matches!(Free::whole_but(true, HEAP, STEP), Free::Bits(_)));
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut heaps: Vec<Option<Three>> = Vec::new();
         let mut held: Vec<(usize, u64, u64)> = Vec::new();
@@ -1236,7 +1323,7 @@ mod free_form_tests {
     #[test]
     fn a_full_heap_refuses_and_an_emptied_one_is_whole() {
         for bits in [false, true] {
-            let mut free = Free::whole_but(bits, MOST);
+            let mut free = Free::whole_but(bits, HEAP, MOST);
             let mut taken = vec![(0, MOST)];
             while let Some(at) = free.fit(MOST) {
                 free.cut(at, MOST);
@@ -1293,7 +1380,7 @@ mod free_form_tests {
     #[test]
     fn timing_on_a_heap_in_many_pieces() {
         let build = |bits: bool| {
-            let mut free = Free::whole_but(bits, HEAP - 16 * STEP);
+            let mut free = Free::whole_but(bits, HEAP, HEAP - 16 * STEP);
             for page in (0..PAGES as u64 - 18).step_by(2) {
                 free.put(page * STEP, STEP);
             }
@@ -1339,5 +1426,21 @@ mod free_form_tests {
             );
         }
         println!("free pieces of a heap in 1,016 pieces, per operation over 30,000:{line}");
+    }
+}
+
+#[cfg(test)]
+mod placed_state_tests {
+    use super::*;
+
+    #[test]
+    fn placed_buffers_are_created_as_d3d12_gives_them() {
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let rtas = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        assert_eq!(placed_state(Kind::Card, uav), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(placed_state(Kind::Card, rtas), rtas);
+        assert_eq!(placed_state(Kind::Shared, rtas), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(placed_state(Kind::Upload, D3D12_RESOURCE_STATE_COMMON), D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert_eq!(placed_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON), D3D12_RESOURCE_STATE_COPY_DEST);
     }
 }

@@ -411,7 +411,7 @@ fn chunk() -> Option<Chunk> {
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     crate::cardzones::title_op(list, || "title query begin".to_owned());
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.refuse("an occlusion query") {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -453,7 +453,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     crate::cardzones::title_op(list, || "title query end".to_owned());
     count(C_ENDS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.refuse("an occlusion query") {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };

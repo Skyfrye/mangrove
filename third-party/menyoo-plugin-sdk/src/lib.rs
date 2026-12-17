@@ -32,10 +32,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-/// Stable C-ABI version expected by `menyoo-dx12` v3.6.1+ (100% backwards-compatible with v1–v4 DLLs).
-pub const MENYOO_PLUGIN_API_VERSION: u32 = 5;
+/// Stable C-ABI version expected by `menyoo-dx12` v4.2.0+ (100% backwards-compatible with v1–v5 DLLs).
+pub const MENYOO_PLUGIN_API_VERSION: u32 = 6;
 
-/// Alias for [`MENYOO_PLUGIN_API_VERSION`] (`5`).
+/// Alias for [`MENYOO_PLUGIN_API_VERSION`] (`6`).
 pub const SDK_ABI_VERSION: u32 = MENYOO_PLUGIN_API_VERSION;
 
 /// Byte size of the v1 `MenyooPluginApi` prefix (header + 14 v1 callbacks).
@@ -50,8 +50,11 @@ pub const MENYOO_PLUGIN_API_V3_SIZE: usize = size_of::<u32>() * 2 + size_of::<us
 /// Byte size of the v4 `MenyooPluginApi` prefix (header + 14 v1 + 10 v2 + 4 v3 + 2 v4 callbacks = 30 callbacks).
 pub const MENYOO_PLUGIN_API_V4_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 30;
 
-/// Byte size of the v5 `MenyooPluginApi` table (header + 30 v1–v4 + 3 v5 callbacks = 33 callbacks).
+/// Byte size of the v5 `MenyooPluginApi` prefix (header + 30 v1–v4 + 3 v5 callbacks = 33 callbacks).
 pub const MENYOO_PLUGIN_API_V5_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 33;
+
+/// Byte size of the v6 `MenyooPluginApi` table (header + 33 v1–v5 + 2 v6 callbacks = 35 callbacks).
+pub const MENYOO_PLUGIN_API_V6_SIZE: usize = size_of::<u32>() * 2 + size_of::<usize>() * 35;
 
 /// SDK v5 status code: feature read succeeded or action applied immediately.
 pub const STATUS_APPLIED: i32 = 0;
@@ -174,6 +177,9 @@ pub struct MenyooPluginApi {
     pub get_trainer_feature: extern "C" fn(feature_key: *const c_char, out_value: *mut f32) -> i32,
     pub invoke_trainer_action_u64: extern "C" fn(action_key: *const c_char, arg_u64: u64) -> i32,
     pub list_trainer_capabilities: extern "C" fn(out_buf: *mut u8, out_cap: usize) -> usize,
+    // --- SDK v6 extensions (appended strictly after all v1-v5 fields for 100% v1-v5 ABI compatibility) ---
+    pub set_custom_header_png: extern "C" fn(path_utf8: *const c_char) -> bool,
+    pub clear_custom_header_png: extern "C" fn(),
 }
 
 /// Safe ergonomic wrapper around the host [`MenyooPluginApi`] table.
@@ -246,6 +252,14 @@ impl PluginContext {
         // SAFETY: Validated non-null header in `from_raw`.
         let hdr = unsafe { &*(self.api as *const [u32; 2]) };
         hdr[0] >= 5 && (hdr[1] as usize) >= MENYOO_PLUGIN_API_V5_SIZE
+    }
+
+    /// Returns `true` if the host exposes SDK v6 callbacks (`api_version >= 6` and `struct_size >= V6`).
+    #[inline]
+    pub fn has_v6(&self) -> bool {
+        // SAFETY: Validated non-null header in `from_raw`.
+        let hdr = unsafe { &*(self.api as *const [u32; 2]) };
+        hdr[0] >= 6 && (hdr[1] as usize) >= MENYOO_PLUGIN_API_V6_SIZE
     }
 
     #[inline]
@@ -517,6 +531,25 @@ impl PluginContext {
         let len = total.min(buf.len().saturating_sub(1));
         buf.truncate(len);
         String::from_utf8(buf).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// SDK v6: Registers a custom header banner image (`.png` / `.jpg` / `.jpeg` inside
+    /// `menyooStuff/Headers/` or an absolute path). Returns `false` on hosts older than SDK v6
+    /// or when the path is invalid/missing.
+    pub fn set_custom_header_png(&self, path: &str) -> bool {
+        if !self.has_v6() || path.is_empty() {
+            return false;
+        }
+        let c = to_cstring_lossy(path);
+        (self.api().set_custom_header_png)(c.as_ptr())
+    }
+
+    /// SDK v6: Clears any plugin-supplied custom header banner and restores the user's configured
+    /// or default menu header.
+    pub fn clear_custom_header_png(&self) {
+        if self.has_v6() {
+            (self.api().clear_custom_header_png)();
+        }
     }
 }
 
@@ -1190,6 +1223,26 @@ mod tests {
         true
     }
 
+    static CUSTOM_HEADER_SET_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static CUSTOM_HEADER_CLEAR_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn mock_set_custom_header_png(path_utf8: *const c_char) -> bool {
+        if path_utf8.is_null() {
+            return false;
+        }
+        let s = unsafe { CStr::from_ptr(path_utf8) }.to_str().unwrap_or("");
+        if s.is_empty() {
+            return false;
+        }
+        CUSTOM_HEADER_SET_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    extern "C" fn mock_clear_custom_header_png() {
+        CUSTOM_HEADER_CLEAR_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn make_mock_api(version: u32, struct_size: u32) -> MenyooPluginApi {
         MenyooPluginApi {
             api_version: version,
@@ -1227,6 +1280,8 @@ mod tests {
             get_trainer_feature: mock_get_trainer_feature,
             invoke_trainer_action_u64: mock_invoke_trainer_action_u64,
             list_trainer_capabilities: mock_list_trainer_capabilities,
+            set_custom_header_png: mock_set_custom_header_png,
+            clear_custom_header_png: mock_clear_custom_header_png,
         }
     }
 
@@ -1235,8 +1290,8 @@ mod tests {
     #[test]
     fn sdk_abi_layout_and_context_roundtrip() {
         let _lock = SDK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(MENYOO_PLUGIN_API_VERSION, 5);
-        assert_eq!(SDK_ABI_VERSION, 5);
+        assert_eq!(MENYOO_PLUGIN_API_VERSION, 6);
+        assert_eq!(SDK_ABI_VERSION, 6);
         assert_eq!(
             size_of::<MenyooPluginInfo>(),
             size_of::<u64>() * 5 // u32 + 4B pad + 4 pointers on x64
@@ -1261,7 +1316,11 @@ mod tests {
             MENYOO_PLUGIN_API_V5_SIZE,
             size_of::<u32>() * 2 + size_of::<usize>() * 33
         );
-        assert_eq!(size_of::<MenyooPluginApi>(), MENYOO_PLUGIN_API_V5_SIZE);
+        assert_eq!(
+            MENYOO_PLUGIN_API_V6_SIZE,
+            size_of::<u32>() * 2 + size_of::<usize>() * 35
+        );
+        assert_eq!(size_of::<MenyooPluginApi>(), MENYOO_PLUGIN_API_V6_SIZE);
 
         let api = make_mock_api(MENYOO_PLUGIN_API_VERSION, size_of::<MenyooPluginApi>() as u32);
 
@@ -1272,11 +1331,19 @@ mod tests {
         assert!(unsafe { PluginContext::from_raw(&bad_api) }.is_none());
 
         let ctx = unsafe { PluginContext::from_raw(&api) }.expect("valid ctx");
-        assert_eq!(ctx.api_version(), 5);
+        assert_eq!(ctx.api_version(), 6);
         assert!(ctx.has_v2());
         assert!(ctx.has_v3());
         assert!(ctx.has_v4());
         assert!(ctx.has_v5());
+        assert!(ctx.has_v6());
+        let prev_hdr_set = CUSTOM_HEADER_SET_CALLS.load(Ordering::Relaxed);
+        let prev_hdr_clr = CUSTOM_HEADER_CLEAR_CALLS.load(Ordering::Relaxed);
+        assert!(ctx.set_custom_header_png("community_banner.png"));
+        assert!(!ctx.set_custom_header_png(""));
+        assert_eq!(CUSTOM_HEADER_SET_CALLS.load(Ordering::Relaxed), prev_hdr_set + 1);
+        ctx.clear_custom_header_png();
+        assert_eq!(CUSTOM_HEADER_CLEAR_CALLS.load(Ordering::Relaxed), prev_hdr_clr + 1);
         assert_eq!(ctx.get_trainer_feature("god_mode"), Ok(1.0));
         assert_eq!(ctx.get_trainer_feature("lod_scale"), Ok(1.5));
         assert_eq!(ctx.get_trainer_feature(""), Err(STATUS_INVALID_ARG));
@@ -1395,7 +1462,11 @@ mod tests {
             std::mem::offset_of!(MenyooPluginApi, get_trainer_feature),
             MENYOO_PLUGIN_API_V4_SIZE
         );
-        assert_eq!(size_of::<MenyooPluginApi>(), MENYOO_PLUGIN_API_V5_SIZE);
+        assert_eq!(
+            std::mem::offset_of!(MenyooPluginApi, set_custom_header_png),
+            MENYOO_PLUGIN_API_V5_SIZE
+        );
+        assert_eq!(size_of::<MenyooPluginApi>(), MENYOO_PLUGIN_API_V6_SIZE);
 
         // Simulated v1 host: v1 methods work, v2/v3/v4 methods cleanly gate to `false`!
         let v1_api = make_mock_api(1, MENYOO_PLUGIN_API_V1_SIZE as u32);
@@ -1474,11 +1545,31 @@ mod tests {
         assert!(!ctx_bad5.has_v5());
         assert_eq!(ctx_bad5.get_trainer_feature("god_mode"), Err(STATUS_UNSUPPORTED));
 
-        // Forward compatibility: hypothetical v6 append-only host is accepted cleanly by v5 SDK!
-        let v6_api = make_mock_api(6, MENYOO_PLUGIN_API_V5_SIZE as u32 + 8);
-        let ctx6 = unsafe { PluginContext::from_raw(&v6_api) }.expect("future v6 host accepted");
-        assert_eq!(ctx6.api_version(), 6);
-        assert!(ctx6.has_v5());
-        assert_eq!(ctx6.get_trainer_feature("god_mode"), Ok(1.0));
+        // Simulated v5 host: v1-v5 methods work, v6 header callbacks cleanly gate off!
+        let v5_api = make_mock_api(5, MENYOO_PLUGIN_API_V5_SIZE as u32);
+        let ctx5 = unsafe { PluginContext::from_raw(&v5_api) }.expect("v5 host accepted");
+        assert_eq!(ctx5.api_version(), 5);
+        assert!(ctx5.has_v5());
+        assert!(!ctx5.has_v6());
+        assert!(!ctx5.set_custom_header_png("banner.png"));
+        let before_clr = CUSTOM_HEADER_CLEAR_CALLS.load(Ordering::Relaxed);
+        ctx5.clear_custom_header_png();
+        assert_eq!(CUSTOM_HEADER_CLEAR_CALLS.load(Ordering::Relaxed), before_clr);
+
+        // Undersized v6 struct header must NOT claim `has_v6()`.
+        let bad_v6_size = make_mock_api(6, MENYOO_PLUGIN_API_V5_SIZE as u32);
+        let ctx_bad6 = unsafe { PluginContext::from_raw(&bad_v6_size) }.expect("v6 prefix valid");
+        assert!(ctx_bad6.has_v5());
+        assert!(!ctx_bad6.has_v6());
+        assert!(!ctx_bad6.set_custom_header_png("banner.png"));
+
+        // Forward compatibility: hypothetical v7 append-only host is accepted cleanly by v6 SDK!
+        let v7_api = make_mock_api(7, MENYOO_PLUGIN_API_V6_SIZE as u32 + 8);
+        let ctx7 = unsafe { PluginContext::from_raw(&v7_api) }.expect("future v7 host accepted");
+        assert_eq!(ctx7.api_version(), 7);
+        assert!(ctx7.has_v5());
+        assert!(ctx7.has_v6());
+        assert_eq!(ctx7.get_trainer_feature("god_mode"), Ok(1.0));
+        assert!(ctx7.set_custom_header_png("banner.png"));
     }
 }

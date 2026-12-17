@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::autoset;
 use crate::pcscan::{Display, Gpu, NVIDIA, Scan};
 use crate::play::launcher::items::Rec;
-use crate::play::launcher::{FrameGen, recommend};
+use crate::play::launcher::{FrameGen, recommend_for};
 
 /// A class of cards by their own memory.
 pub struct Class {
@@ -38,7 +38,7 @@ pub static CLASSES: &[Class] = &[
         up_to_mb: 8704,
         sample_mb: 8192,
         cards: "RTX 3060 Ti, 3070, 4060, 5050, 5060 (desktop or laptop), RX 7600",
-        seen: "RTX 5050 laptop at 1080p as a Series S: 28-32 fps with the card 98 % busy and its memory full (7.6 GB \
+        seen: "RTX 5050 laptop at 1080p as a Series S: 28-32 fps (32 with Light mode) with the card 98 % busy and its memory full (7.6 GB \
                against a 7.1 GB budget). Frame generation 2x made it worse: 50 ms a frame and 548 long frames a \
                minute. RTX 3070 laptop with FSR frame generation: 46 ms a frame.",
     },
@@ -55,7 +55,8 @@ pub static CLASSES: &[Class] = &[
         up_to_mb: 12800,
         sample_mb: 12288,
         cards: "RTX 3060 12 GB, 4070, 4070 SUPER, 4070 Ti, 5070, RX 7700 XT",
-        seen: "RTX 4070 Ti tester as a Series X: 11.5 of its 12.3 GB in use, hence textures one level down. RTX 4070 \
+        seen: "RTX 4070 Ti tester as a Series X at 1080p with 2x: over the card's budget 10 minutes in, frame generation \
+               switched off by the game, 39 fps. RTX 4070 \
                SUPER tester: frame generation 4x flickered until it was reset (3x and 4x need an RTX 50 card).",
     },
     Class {
@@ -63,8 +64,7 @@ pub static CLASSES: &[Class] = &[
         up_to_mb: 17408,
         sample_mb: 16384,
         cards: "RTX 4060 Ti 16 GB, 4070 Ti SUPER, 4080, 5060 Ti 16 GB, 5070 Ti, 5080, RX 7800 XT, RX 9070 XT",
-        seen: "RTX 5080 at 1440p as a Series S with the Series X look: about 20 ms a frame (50 fps) walking the city, \
-               18 ms in the opening cutscene.",
+        seen: "RTX 5080 at 1440p, night street: 20.3 ms a frame (49 fps) as a Series X, 14.9 ms (67 fps) as a Series S.",
     },
     Class {
         label: "20 GB or more",
@@ -153,27 +153,17 @@ fn texture_text(v: &str) -> String {
     }
 }
 
-/// The console the rules suggest for `scan` and whether a Series S card has room (11.5 GB or more,
-/// `larp_gpu::dlss::roomy_card`: two thirds of each side and Ray Reconstruction by default).
-fn console_of(scan: &Scan) -> (bool, bool) {
-    (autoset::suggest(scan).0, scan.card_mb() >= 11_776)
-}
-
-/// The render size `upscaler_mode=console` gives on this console and card.
-fn console_size(series_s: bool, roomy: bool) -> &'static str {
-    match (series_s, roomy) {
-        (true, true) => "console: two thirds of each side, DLSS Ray Reconstruction",
-        (true, false) => "console: half of each side",
-        (false, _) => "console: 1440 lines (all of a 1440p screen)",
-    }
+/// The render size `upscaler_mode=console` gives on this console (a Series S's half on every card
+/// since 12-17: nothing above the console).
+fn console_size(series_s: bool) -> &'static str {
+    if series_s { "console: half of each side" } else { "console: 1440 lines (all of a 1440p screen)" }
 }
 
 /// What the rules and the launcher recommend for `scan`, in the page's order. `series_s`: the
 /// console to work them out for (`None`: the one the rules suggest).
 pub fn picks(scan: &Scan, series_s: Option<bool>) -> Vec<Pick> {
-    let (suggested, roomy) = console_of(scan);
-    let series_s = series_s.unwrap_or(suggested);
-    let rec = recommend(scan);
+    let series_s = series_s.unwrap_or(autoset::suggest(scan).0);
+    let rec = recommend_for(scan, series_s);
     let rules = autoset::recommendations(scan, series_s);
     let rule = |name: &str| rules.iter().find(|(n, _, _)| n == name).map(|(_, v, why)| (v.clone(), why.clone()));
     let mut out = Vec::new();
@@ -197,7 +187,7 @@ pub fn picks(scan: &Scan, series_s: Option<bool>) -> Vec<Pick> {
         value: if rec.choices.light { "on" } else { "off" }.into(),
         shown: if rec.choices.light { "on" } else { "off" }.into(),
         why: if rec.choices.light {
-            "Fewer people and cars and a larger render size for the card time it frees: for cards of 6.5 GB or less, \
+            "Fewer people and cars and a shorter detail distance: for 8 GB laptop cards, cards of 6.5 GB or less, \
              integrated graphics or under 16 GB of RAM."
                 .into()
         } else {
@@ -215,6 +205,8 @@ pub fn picks(scan: &Scan, series_s: Option<bool>) -> Vec<Pick> {
         why: if fg == FrameGen::Off {
             if scan.card_mb() > 0 && scan.card_mb() < 10_240 {
                 "It takes 0.3-0.7 GB of card memory of its own, and the testers' 8 GB cards collapsed with it on.".into()
+            } else if !series_s && (1..=12_800).contains(&scan.card_mb()) {
+                "The Series X alone fills this card's memory: a tester's RTX 4070 Ti lost its frame generation to it 10 minutes in.".into()
             } else {
                 "It needs an RTX 40 or 50 card (DLSS) and a screen of 100 Hz or more to help.".into()
             }
@@ -231,14 +223,69 @@ pub fn picks(scan: &Scan, series_s: Option<bool>) -> Vec<Pick> {
             let shown = format!("{text} (two thirds of each side)");
             (text, shown, why, true)
         }
+        // A Series X's own size is the whole of a 1440p or smaller screen: native, DLSS only as
+        // anti-aliasing. That is not best performance (user 12-16: "best performance shoudl laod the
+        // best performance to vissual possibler"): two thirds of each side, upscaled.
+        None if !series_s && scan.display.as_ref().map_or(true, |d| d.height <= 1440) => (
+            "quality".to_owned(),
+            "quality (two thirds of each side)".to_owned(),
+            "On a Series X the console's own render size is the whole of a 1440p or smaller screen (native). Two \
+             thirds of each side, upscaled by DLSS or FSR, keeps the picture and frees about a fifth of the card's \
+             frame: 23.1 against 18.8 ms at the night street on an RTX 5080 at 1440p."
+                .to_owned(),
+            false,
+        ),
         None => (
             "console".to_owned(),
-            console_size(series_s, roomy).to_owned(),
+            console_size(series_s).to_owned(),
             "The console's own render size for this console and card.".to_owned(),
             false,
         ),
     };
+    // Ray Reconstruction where the render size is two thirds on a Series X: the title's denoisers
+    // at that size leave the traced light grainy at night (user 12-16, RTX 5080: "dlss rr fix it").
+    // It cost about 2.5 ms at native (12-14); two thirds frees about 4. RTX 40 or later, 15 GB or more.
+    let rr = !series_s
+        && mode == "quality"
+        && scan.card_mb() >= 15_360
+        && scan.card.as_ref().filter(|c| c.vendor == NVIDIA).and_then(|c| c.rtx_series()).is_some_and(|s| s >= 40);
     out.push(Pick { id: "s:upscaler_mode", label: "Render size", value: mode, shown: mode_shown, why: mode_why, automatic: mode_auto, settable: true, also: &[] });
+    if rr {
+        out.push(Pick {
+            id: "s:upscaler",
+            label: "Upscaler",
+            value: "dlss rr".into(),
+            shown: "DLSS Ray Reconstruction".into(),
+            why: "At two thirds of each side the game's own denoisers leave the traced light grainy at night; Ray \
+                  Reconstruction steadies it, for about 2.5 ms of the 4 the smaller render size frees (RTX 5080)."
+                .into(),
+            automatic: false,
+            settable: true,
+            also: &[],
+        });
+    }
+    // The cap counts the game's own frames (frame generation's come on top). With frame generation
+    // on a fast screen it is left high, so a PC with the frames to spare is not held at 60.
+    let hz = scan.display.as_ref().map_or(0, |d| d.hz);
+    let cap = match (fg != FrameGen::Off, hz) {
+        (true, h) if h >= 120 => "120",
+        (true, h) if h >= 90 => "90",
+        _ => "60",
+    };
+    out.push(Pick {
+        id: "o:frame_rate",
+        label: "Frame-rate cap",
+        value: cap.into(),
+        shown: cap.into(),
+        why: if fg != FrameGen::Off {
+            format!("The cap counts the game's own frames, and 2x frame generation shows twice as many on your {hz} Hz screen.")
+        } else {
+            "60, twice the console's 30.".into()
+        },
+        automatic: false,
+        settable: true,
+        also: &[],
+    });
     if let Some((v, why)) = rule("texture_detail") {
         out.push(Pick { id: "s:texture_detail", label: "Textures", shown: texture_text(&v), value: stored("texture_detail", &v), why, automatic: true, settable: true, also: &[] });
     }
@@ -407,14 +454,35 @@ mod tests {
     }
 
     #[test]
-    fn a_series_s_on_a_16_gb_card_gets_the_x_look_and_dlss_needs_its_files() {
+    fn a_series_s_on_a_16_gb_card_stays_at_the_console_and_dlss_needs_its_files() {
         let scan = sample_scan(16303);
         let s = picks(&scan, Some(true));
-        assert_eq!(find(&s, "w:LARP_X_LOOK").unwrap().value, "all");
-        assert!(find(&s, "s:upscaler_mode").unwrap().shown.contains("two thirds"));
+        assert!(find(&s, "w:LARP_X_LOOK").is_none() && find(&s, "w:LARP_S_WATER").is_none());
         let (name, missing) = upscaler(&scan, &["dlss", "streamline"]);
         assert!(name.contains("after") && missing.is_some(), "{name}");
         assert_eq!(upscaler(&scan, &[]).1, None);
+    }
+
+    /// A Series X on a 1440p screen is not left at native (the user 12-16), and the cap follows
+    /// frame generation and the screen.
+    #[test]
+    fn best_performance_upscales_a_series_x_at_1440p_and_caps_for_the_screen() {
+        let mut scan = sample_scan(16303);
+        scan.display = Some(Display { width: 2560, height: 1440, hz: 170, ..Display::default() });
+        let x = picks(&scan, Some(false));
+        assert_eq!(find(&x, "s:upscaler_mode").unwrap().value, "quality");
+        assert_eq!(find(&x, "o:frame_rate").unwrap().value, "120");
+        assert_eq!(find(&x, "s:upscaler").unwrap().value, "dlss rr", "a 16 GB RTX 40 at two thirds gets Ray Reconstruction");
+        assert!(find(&picks(&sample_scan(12288), Some(false)), "s:upscaler").is_none(), "not on a 12 GB card");
+        assert!(!same("default", find(&x, "s:upscaler_mode").unwrap()), "default (console, native) is not the pick");
+        // a 4K screen: the console's own size is already two thirds
+        scan.display = Some(Display { width: 3840, height: 2160, hz: 60, ..Display::default() });
+        let k = picks(&scan, Some(false));
+        assert_eq!(find(&k, "s:upscaler_mode").unwrap().value, "console");
+        assert_eq!(find(&k, "o:frame_rate").unwrap().value, "60");
+        // an 8 GB card: no frame generation, the game's own 60
+        let eight = picks(&sample_scan(8192), None);
+        assert_eq!(find(&eight, "o:frame_rate").unwrap().value, "60");
     }
 }
 

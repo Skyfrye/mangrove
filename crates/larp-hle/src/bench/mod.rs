@@ -202,7 +202,8 @@ static TITLE_CAMERAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    let light = crate::light::on();
+    // Light mode's people and cars, or a density switch (`crate::light`).
+    let light = crate::light::on() || crate::light::density_switched();
     let scenario = if larp_gpu::bench::on() {
         let value = std::env::var("LARP_BENCH").unwrap_or_default();
         match Scenario::named(&value) {
@@ -234,7 +235,7 @@ pub unsafe fn install(base: usize) {
             let _ = LIGHT_TABLE.set(crate::light::NATIVES.iter().map(|n| (*n, table[n])).collect());
             crate::light::ticking();
             if scenario.is_some() {
-                tracing::info!("light mode: the bench holds people and cars at none itself; Light's are not called while it runs");
+                tracing::info!("light mode: the bench holds people and cars at none itself unless its scene says traffic 1; ours run only then");
             }
         } else {
             tracing::warn!("light mode: natives not in this build: {}; people and cars are not lowered", missing.join(", "));
@@ -337,11 +338,16 @@ unsafe fn tick_in(base: usize, bench: bool) -> Option<HashMap<u64, usize>> {
 /// thread inside the tick; nothing while the bench is in (it holds them at none).
 fn light_step() {
     let Some(table) = LIGHT_TABLE.get() else { return };
-    let Some(calls) = crate::light::densities() else { return };
-    if BENCH.try_lock().map_or(true, |b| b.is_some()) {
+    let calls = crate::light::densities();
+    if calls.iter().all(Option::is_none) {
         return;
     }
-    for (native, value) in calls {
+    // A bench that holds people and cars at none calls its own; one that leaves them to the
+    // title (`traffic 1`) lets ours run, so their cost can be measured.
+    if BENCH.try_lock().map_or(true, |b| b.as_ref().is_some_and(|b| !b.scen.traffic)) {
+        return;
+    }
+    for (native, value) in calls.into_iter().flatten() {
         let Some(&entry) = table.get(&native) else { continue };
         // SAFETY: a handler from the scan of the mapped title, on the script thread inside a
         // script's native call (the tick), with the one float cell each of these takes.
@@ -1094,6 +1100,7 @@ impl Bench {
                     return Phase::Step { index, stage: Stage::Settle, since };
                 }
                 larp_gpu::bench::begin();
+                larp_gpu::pathstamps::begin();
                 larp_gpu::perfprobe::census_reset();
                 larp_gpu::meshvs::reset();
                 let draws = larp_gpu::frame::draws();
@@ -1156,6 +1163,7 @@ impl Bench {
 
     fn end_window(&mut self, kind: &str, name: &str, f0: u64, d0: u64, frame: u64) {
         let times = larp_gpu::bench::end();
+        larp_gpu::pathstamps::end(name);
         larp_loader::cpuwall_end();
         if let Some(dir) = std::env::var_os("LARP_BENCH_DIR") {
             larp_gpu::perfprobe::census_dump(std::path::Path::new(&dir), name, frame.saturating_sub(f0));

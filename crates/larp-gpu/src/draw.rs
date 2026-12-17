@@ -400,9 +400,13 @@ pub(crate) struct State {
     /// The form the mesh call being prepared takes ([`State::meshvs_form`]): the address of
     /// its variant's `VertexDraw` (0: the mesh form), and the form for the counts.
     meshvs_draw: usize,
+    /// Address of the vertex-form `HostPipeline` chosen by `meshvs_form` (for `LARP_MULTIDRAW_PROBE=1`).
+    meshvs_pipeline: usize,
     meshvs_taken: Option<(crate::meshvs::Form, bool)>,
     /// Whether the host list's topology and vertex buffer 0 are the vertex form's.
     meshvs_input: crate::meshvs::Input,
+    /// Pending coalesced vertex-form indirect draw batch (`LARP_MULTIDRAW_PROBE=1`, None when off).
+    multidraw: Option<MultiDrawBatch>,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -4181,6 +4185,9 @@ impl Sent {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
+        if !compute && list.refuse("a graphics root argument") {
+            return;
+        }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
@@ -4208,6 +4215,9 @@ impl Sent {
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
+        if !compute && list.refuse("graphics root constants") {
+            return;
+        }
         let had = self.at(compute, param);
         if had.kind == Arg::Constants as u8 && had.words == values {
             add(N::RootConstantsSame, 1);
@@ -4443,8 +4453,10 @@ impl State {
             quad_bits,
             meshvs_convertible,
             meshvs_draw,
+            meshvs_pipeline,
             meshvs_taken,
             meshvs_input,
+            multidraw,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -4508,8 +4520,10 @@ impl State {
         *quad_bits = 0;
         *meshvs_convertible = false;
         *meshvs_draw = 0;
+        *meshvs_pipeline = 0;
         *meshvs_taken = None;
         meshvs_input.forget();
+        *multidraw = None;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -4587,6 +4601,7 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        self.flush_multidraw(list);
         self.topology = topology;
         self.topology_set = true;
         // (`LARP_MESHVS=1`: the list's topology is the title's from here, not a vertex form's)
@@ -4599,7 +4614,8 @@ impl State {
             }
             t => t,
         };
-        if self.same_state(list, crate::samestate::Set::Topology(host as i32)) {
+        // (A compute list has no input assembler: `LARP_ASYNC_COMPUTE=1`.)
+        if list.compute() || self.same_state(list, crate::samestate::Set::Topology(host as i32)) {
             return;
         }
         // SAFETY: an open list.
@@ -4881,6 +4897,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.flush_multidraw(list);
         if crate::host::host().is_none() {
             return;
         }
@@ -4906,6 +4923,7 @@ impl State {
         views: &[crate::descriptor::RtvRecord],
         depth_view: Option<crate::descriptor::RtvRecord>,
     ) {
+        self.flush_multidraw(list);
         if crate::host::host().is_none() {
             return;
         }
@@ -4936,6 +4954,9 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        if list.refuse("render targets") {
+            return;
+        }
         if crate::samestate::on() {
             if self.target_views.len() <= TARGETS_MOST {
                 self.targets_viewed_once(list, host);
@@ -5092,6 +5113,7 @@ impl State {
     /// (Each passed only if it is not what the host list has, under
     /// `LARP_GPU_SAME_STATE_ONCE`: [`State::same_state`].)
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        self.flush_multidraw(list);
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         if !self.same_state(list, crate::samestate::Set::Viewports(viewports)) {
@@ -5100,6 +5122,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        self.flush_multidraw(list);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if !self.same_state(list, crate::samestate::Set::Scissors(rects)) {
@@ -5108,6 +5131,7 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        self.flush_multidraw(list);
         self.blend = factor.copied();
         if !self.same_state(list, crate::samestate::Set::Blend(factor)) {
             crate::draw::blend_factor(list, factor);
@@ -5115,6 +5139,7 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        self.flush_multidraw(list);
         self.stencil = Some(reference);
         if !self.same_state(list, crate::samestate::Set::Stencil(reference)) {
             crate::draw::stencil_ref(list, reference);
@@ -5122,6 +5147,7 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        self.flush_multidraw(list);
         self.depth_bounds = Some([min, max]);
         if !self.same_state(list, crate::samestate::Set::DepthBounds(min, max)) {
             crate::draw::depth_bounds(list, min, max);
@@ -5176,7 +5202,9 @@ impl State {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        if self.targets_set {
+        if list.compute() {
+            // (A compute list has no targets and no fixed-function state.)
+        } else if self.targets_set {
             self.targets_viewed(list);
         } else if !self.same_state(list, crate::samestate::Set::Targets(&[], None)) {
             // The title set none: none of ours stays set (the depth target
@@ -5411,8 +5439,8 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
-        if p.rects && self.topology != RECTANGLES {
-            // Its geometry stage would turn each triangle into a rectangle.
+        if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
+            // Its geometry stage or zero-GS rect VS would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
         let own = p;
@@ -5452,6 +5480,9 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        if list.refuse("vertex or index buffers") {
+            return false;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -5634,6 +5665,10 @@ impl State {
 
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // (A compute list draws nothing: `LARP_ASYNC_COMPUTE=1`.)
+        if !compute && list.refuse("a draw") {
+            return false;
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -6689,6 +6724,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.flush_multidraw(list);
         if crate::perfprobe::active()
             && crate::pipeline::probe(self.pipeline as This, crate::perfprobe::COMPUTE) & crate::perfprobe::DROP != 0
         {
@@ -6790,6 +6826,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => { let _s = crate::submitzones::slow("dispatch: d3d Dispatch"); unsafe { list.list.Dispatch(x, y, z) } }
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7612,6 +7649,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.flush_multidraw(list);
         if self.masked_out() {
             return;
         }
@@ -7723,10 +7761,12 @@ impl State {
         match (form, variant) {
             (crate::meshvs::Form::Vertex, Some((v, draw))) => {
                 self.meshvs_draw = std::ptr::from_ref(draw) as usize;
+                self.meshvs_pipeline = std::ptr::from_ref(v) as usize;
                 v
             }
             _ => {
                 self.meshvs_draw = 0;
+                self.meshvs_pipeline = 0;
                 p
             }
         }
@@ -9209,6 +9249,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.flush_multidraw(list);
         if self.masked_out() {
             return;
         }
@@ -9218,18 +9259,26 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
+        let rect_mode = self.rect_mode();
         // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        // vertices as they are; a zero-GS rect VS expands counts 3 -> 6;
+        // any other gets its rectangles expanded on the CPU.
+        let rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
         if ran {
-            // Rectangles were expanded into their own vertex buffers.
+            // Rectangles were expanded into their own vertex buffers, or expanded 3 -> 6 in VS.
             let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+                (crate::indirect::expand_rect_vertices(vertices), 0)
+            } else if expand_rects {
+                (
+                    crate::indirect::expand_rect_vertices(vertices),
+                    crate::indirect::expand_rect_vertices(first),
+                )
             } else {
                 (vertices, first)
             };
@@ -9285,15 +9334,18 @@ impl State {
         });
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    /// How the bound pipeline completes rectangles (`HostPipeline::rects`).
+    fn rect_mode(&self) -> crate::pipeline::host::RectMode {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+        if list.refuse("a rectangle list's vertices") {
+            return false;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -9356,21 +9408,25 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.flush_multidraw(list);
         if self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        // Indexed rectangles are drawn by the rectangle geometry stage alone (or via zero-GS
+        // non-indexed expansion when `ExpandTriangles` with base 0); nothing expands them on CPU.
+        let rect_mode = self.rect_mode();
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let lost = self.topology == RECTANGLES
+            && (rect_mode == crate::pipeline::host::RectMode::None || (expand_rects && base != 0));
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, !expand_rects);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -9387,8 +9443,17 @@ impl State {
             // SAFETY: an open list with everything set.
             let bits = self.probe_call(crate::perfprobe::DRAW, u64::from(indices) * u64::from(instances));
             self.probed(list, bits, || unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                if expand_rects {
+                    list.list.DrawInstanced(
+                        crate::indirect::expand_rect_vertices(indices),
+                        instances,
+                        crate::indirect::expand_rect_vertices(first),
+                        first_instance,
+                    );
+                } else {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                }
             });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -9493,7 +9558,11 @@ impl State {
         // shortcut: in a pipeline without that stage, a rectangle with no
         // per-vertex inputs is drawn as its first triangle (three vertices,
         // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
+        let p_completes_rects = p.rects != crate::pipeline::host::RectMode::None;
+        let expand_rects = kind == DRAW
+            && self.topology == RECTANGLES
+            && p.rects == crate::pipeline::host::RectMode::ExpandTriangles;
+        let made_rects = !p_completes_rects
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
@@ -9501,8 +9570,11 @@ impl State {
             once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
         }
         let matches_kind = match kind {
-            DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+            DRAW => (self.topology != RECTANGLES || made_rects || p_completes_rects) && !p.compute && !p.mesh,
+            INDEXED => {
+                (self.topology != RECTANGLES || p.rects == crate::pipeline::host::RectMode::GeometryShader)
+                    && !p.compute
+                    && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -9587,9 +9659,12 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !expand_rects;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if expand_rects {
+                let cnt = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_rect_expand(list, (&args.buffer, offset), cnt, stride, max)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -9609,6 +9684,7 @@ impl State {
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
             if !unclamped || checked {
+                self.flush_multidraw(list);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -9616,6 +9692,24 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // `LARP_MULTIDRAW_PROBE=1` (off by default): timing-only ceiling probe that coalesces
+        // consecutive same-PSO vertex-form indirect mesh draws sharing the same count buffer,
+        // skipping redundant `State::bind` / `SetGraphicsRoot*` rebinds and emitting one
+        // batched `ExecuteIndirect` on flush.
+        let probe_bits_fast = self.probe_call(probe_kind, 0);
+        if multidraw_probe_enabled()
+            && kind == MESH
+            && max == 1
+            && counter.is_none()
+            && parts.is_none()
+            && probe_bits_fast == 0
+            && !crate::meshvs::counting()
+            && self.try_append_multidraw(&bounded, at)
+        {
+            list.draw_counts.drew();
+            return IndirectOutcome::Ran;
+        }
+        self.flush_multidraw(list);
         // (`LARP_MESHVS=1`: one record, no count buffer of the title's, not in parts)
         self.meshvs_convertible = kind == MESH && max == 1 && counter.is_none() && parts.is_none();
         let ran = match kind {
@@ -9678,7 +9772,15 @@ impl State {
         let vertex_form = (kind == MESH && self.meshvs_draw != 0).then(|| self.meshvs_begin(list));
         unsafe {
             if let (Some(draw), Some(fixed)) = (vertex_form, vertex_form.and_then(|_| crate::meshvs::fixed())) {
-                self.probed(list, probe_bits, || fixed.execute(&list.list, &draw.records, &bounded, at));
+                if multidraw_probe_enabled()
+                    && probe_bits == 0
+                    && sampled.is_none()
+                    && self.begin_multidraw(draw, &bounded, at)
+                {
+                    // Deferred into `self.multidraw`; flushed on state/PSO/buffer change or list close.
+                } else {
+                    self.probed(list, probe_bits, || fixed.execute(&list.list, &draw.records, &bounded, at));
+                }
             } else if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT * u32::from(probe_bits & crate::perfprobe::IDLE == 0) {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
@@ -9704,6 +9806,9 @@ impl State {
             crate::meshvs::end(&list.list, open);
         }
         drop(_s_ei);
+        if kind == DISPATCH {
+            order_compute_output(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -9718,6 +9823,18 @@ impl State {
             list.draw_counts.drew();
         }
         IndirectOutcome::Ran
+    }
+}
+
+/// The layer's own wait after a dispatch of a compute program that needs one
+/// ([`crate::barriers::Wait::after_compute`]).
+fn order_compute_output(list: &HostList, p: &HostPipeline) {
+    if let Some(wait) = p.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+        crate::barriers::wait(list, wait);
+        static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+        SAID[usize::from(wait == crate::barriers::Wait::WindowVisibility)].call_once(|| {
+            tracing::info!(program = %p.name, "compute output: the first wait of the layer's own after this program");
+        });
     }
 }
 
@@ -9842,6 +9959,11 @@ fn note_bind(list: &HostList, p: &HostPipeline, compute: bool) {
 /// what tells a stall the watchdog ended from one it could not end.
 pub fn crash_note() -> String {
     let mut lines: Vec<String> = Vec::new();
+    // With the debug layer on (`LARP_D3D12_DEBUG`): its first error since
+    // its last report.
+    if let Some(e) = crate::host::host().and_then(|h| h.log_messages()) {
+        lines.push(format!("  the D3D12 debug layer's first error since its last report: {e}"));
+    }
     if let Some(b) = LAST_BIND.get() {
         // SAFETY: host pipelines (and their names) are kept for the process.
         let name = unsafe { std::str::from_utf8(std::slice::from_raw_parts(b.name.0, b.name.1)).unwrap_or("?") };
@@ -10444,16 +10566,25 @@ impl CastUse {
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
+    if list.compute() {
+        return;
+    }
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
+    if list.compute() {
+        return;
+    }
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
+    if list.compute() {
+        return;
+    }
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
@@ -10461,6 +10592,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
+    if list.compute() {
+        return;
+    }
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
@@ -10469,7 +10603,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+    if !list.compute() && crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
@@ -10602,5 +10736,185 @@ mod bound_view_tests {
         assert_eq!(root_source(Some(RESOLVED), || Some(ZEROS)), Some(RESOLVED));
         assert_eq!(root_source(None, || None), None);
         assert_eq!(root_source(Some(RESOLVED), || unreachable!("a resolved view needs no zeros")), Some(RESOLVED));
+    }
+
+    #[test]
+    fn multidraw_offset_validation_guards_alignment_and_bounds() {
+        assert!(multidraw_offset_valid(0, 16));
+        assert!(multidraw_offset_valid(12, 16));
+        assert!(!multidraw_offset_valid(13, 16), "unaligned offset must be rejected");
+        assert!(!multidraw_offset_valid(16, 16), "out-of-bounds offset must be rejected");
+        assert!(!multidraw_offset_valid(u64::from(u32::MAX) * 4 + 4, u64::MAX), "word offset > u32::MAX rejected");
+    }
+
+    #[test]
+    fn multidraw_max_batch_clamps_range() {
+        assert_eq!(clamp_multidraw_max(None), 64);
+        assert_eq!(clamp_multidraw_max(Some(0)), 2);
+        assert_eq!(clamp_multidraw_max(Some(1)), 2);
+        assert_eq!(clamp_multidraw_max(Some(16)), 16);
+        assert_eq!(clamp_multidraw_max(Some(256)), 64);
+    }
+}
+
+/// `LARP_MULTIDRAW_PROBE=1` (off by default): timing-only ceiling probe that coalesces
+/// consecutive same-PSO vertex-form indirect mesh draws on the same command list into a
+/// single batched `ExecuteIndirect` (repeating the first draw's root constants so triangle
+/// count is identical while measuring the true GPU ms + Watts ceiling of multi-draw).
+pub(crate) fn multidraw_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MULTIDRAW_PROBE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        if on {
+            tracing::info!(
+                max_batch = multidraw_max_batch(),
+                "LARP_MULTIDRAW_PROBE=1: timing-only vertex-form multi-draw ExecuteIndirect probe enabled"
+            );
+        }
+        on
+    })
+}
+
+fn clamp_multidraw_max(v: Option<usize>) -> usize {
+    v.unwrap_or(64).clamp(2, 64)
+}
+
+fn multidraw_max_batch() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        clamp_multidraw_max(
+            std::env::var("LARP_MULTIDRAW_MAX")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+        )
+    })
+}
+
+fn multidraw_offset_valid(offset: u64, width: u64) -> bool {
+    offset.is_multiple_of(4)
+        && offset.checked_add(4).is_some_and(|end| end <= width)
+        && (offset / 4) <= u64::from(u32::MAX)
+}
+
+struct MultiDrawBatch {
+    title_pipeline: usize,
+    quad_mask: Option<u64>,
+    pso: ID3D12PipelineState,
+    vertices: u32,
+    records: ID3D12Resource,
+    count_buf: ID3D12Resource,
+    count_buf_ptr: usize,
+    count_buf_width: u64,
+    offsets: Vec<u64>,
+}
+
+static MULTIDRAW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MULTIDRAW_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MULTIDRAW_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl State {
+    fn try_append_multidraw(&mut self, count_buf: &ID3D12Resource, offset: u64) -> bool {
+        let Some(batch) = self.multidraw.as_mut() else {
+            return false;
+        };
+        if batch.title_pipeline != self.pipeline
+            || batch.quad_mask != self.quad_mask
+            || batch.offsets.len() >= multidraw_max_batch()
+        {
+            return false;
+        }
+        let ptr = windows::core::Interface::as_raw(count_buf) as usize;
+        if ptr != batch.count_buf_ptr || !multidraw_offset_valid(offset, batch.count_buf_width) {
+            return false;
+        }
+        batch.offsets.push(offset);
+        true
+    }
+
+    fn begin_multidraw(
+        &mut self,
+        draw: &crate::pipeline::host::VertexDraw,
+        count_buf: &ID3D12Resource,
+        offset: u64,
+    ) -> bool {
+        if self.meshvs_pipeline == 0 {
+            return false;
+        }
+        // SAFETY: live D3D12 buffer resource.
+        let width = unsafe { count_buf.GetDesc().Width };
+        if !multidraw_offset_valid(offset, width) {
+            return false;
+        }
+        // SAFETY: `meshvs_pipeline` was set from a made vertex-form `HostPipeline` which is never freed.
+        let pso = unsafe { &*(self.meshvs_pipeline as *const HostPipeline) }.pso.clone();
+        let mut offsets = Vec::with_capacity(16);
+        offsets.push(offset);
+        self.multidraw = Some(MultiDrawBatch {
+            title_pipeline: self.pipeline,
+            quad_mask: self.quad_mask,
+            pso,
+            vertices: draw.vertices,
+            records: draw.records.clone(),
+            count_buf: count_buf.clone(),
+            count_buf_ptr: windows::core::Interface::as_raw(count_buf) as usize,
+            count_buf_width: width,
+            offsets,
+        });
+        true
+    }
+
+    /// Flushes any pending `LARP_MULTIDRAW_PROBE=1` batch onto `list`.
+    /// No-op with zero overhead when `self.multidraw` is `None`.
+    pub(crate) fn flush_multidraw(&mut self, list: &HostList) {
+        let Some(batch) = self.multidraw.take() else {
+            return;
+        };
+        let Some(fixed) = crate::meshvs::fixed() else {
+            return;
+        };
+        let n = batch.offsets.len() as u64;
+        let calls = MULTIDRAW_CALLS.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+        let batches = MULTIDRAW_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let coalesced = if n >= 2 {
+            MULTIDRAW_COALESCED.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n
+        } else {
+            MULTIDRAW_COALESCED.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        if batches.is_multiple_of(4096) {
+            tracing::info!(
+                "multidraw probe: calls {calls} -> {batches} batches ({coalesced} coalesced, avg {:.2} calls/batch)",
+                calls as f64 / batches as f64,
+            );
+        }
+        if batch.offsets.len() == 1 {
+            // SAFETY: open list with graphics PSO/root/VB0/topology already bound when the batch started.
+            unsafe { fixed.execute(&list.list, &batch.records, &batch.count_buf, batch.offsets[0]) };
+            return;
+        }
+        let word_offsets: Vec<u32> = batch.offsets.iter().map(|&o| (o / 4) as u32).collect();
+        if let Some((dst, at)) = crate::indirect::gather_multidraw(
+            list,
+            batch.vertices,
+            &batch.count_buf,
+            batch.count_buf_width,
+            &word_offsets,
+        ) {
+            // Compute gather disturbed only the compute root and the active PSO; graphics root
+            // signature, root arguments, RTs, viewports, scissors, topology and VB0 remain intact.
+            self.host_roots[1] = 0;
+            // SAFETY: open list; `batch.pso` is the exact graphics PSO bound when the batch started.
+            unsafe {
+                list.list.SetPipelineState(&batch.pso);
+                fixed.execute_batch(&list.list, batch.offsets.len() as u32, &dst, at);
+            }
+        } else {
+            // Safe fallback if scratch was full: issue each draw individually.
+            for off in batch.offsets {
+                // SAFETY: open list with graphics state bound.
+                unsafe { fixed.execute(&list.list, &batch.records, &batch.count_buf, off) };
+            }
+        }
     }
 }

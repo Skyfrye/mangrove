@@ -371,37 +371,60 @@ pub struct Recommendation {
 
 pub fn recommend(scan: &Scan) -> Recommendation {
     // The console: the rule table's own suggestion (`autoset::suggest`).
-    let (series_s, _) = autoset::suggest(scan);
+    recommend_for(scan, autoset::suggest(scan).0)
+}
+
+/// [`recommend`] with the console given: frame generation and the render size depend on it.
+pub fn recommend_for(scan: &Scan, series_s: bool) -> Recommendation {
     let mb = scan.card_mb();
     let integrated = scan.card.as_ref().is_some_and(|c| c.integrated);
     let low_ram = scan.ram_mb > 0 && scan.ram_mb < 16 * 1024;
-    let light = integrated || (mb > 0 && mb <= 6656) || low_ram;
-    // Frame generation: off where the table turns it off (under 10 GB, `frame-generation-small-card`),
-    // else 2x on an RTX 40 or 50 card with a screen of 100 Hz or more.
+    // Light mode: the PCs the game is hardest on. 8 GB laptop cards since 12-17: the RTX 5050 laptop's
+    // card is 98 % busy with its memory full (tester logs, builds 37 to 54), and Light frees both
+    // (1.2 ms and 157 MB, light1). Its larger render size is taken back on them (`light-console-size`).
+    let small_laptop = (1..=8704).contains(&mb) && scan.laptop().is_some();
+    let light = integrated || (mb > 0 && mb <= 6656) || low_ram || small_laptop;
     let rtx = scan.card.as_ref().filter(|c| c.vendor == NVIDIA).and_then(|c| c.rtx_series()).unwrap_or(0);
     let hz = scan.display.as_ref().map_or(0, |d| d.hz);
-    let fg = if mb >= 10240 && rtx >= 40 && hz >= 100 { FrameGen::X2 } else { FrameGen::Off };
+    // A Series X's frame fills a card of 12.5 GB or less by itself: an RTX 4070 Ti tester went over
+    // its budget 10 minutes in, and the layer switched their frame generation off (build 53, 12-16).
+    let x_fills_card = !series_s && mb > 0 && mb <= 12_800;
+    // Frame generation: 2x on an RTX 40 or 50 card with the memory for it and a screen of 100 Hz
+    // or more (never under 10 GB: `frame-generation-small-card`).
+    let fg = if mb >= 10240 && !x_fills_card && rtx >= 40 && hz >= 100 { FrameGen::X2 } else { FrameGen::Off };
+    // The render size: the console's own, except a Series X on such a card (over 8.5 GB) with
+    // DLSS and a screen of 1440 lines or fewer, where the console's size is the whole screen:
+    // two thirds of each side, a softer picture for less card time and smaller render targets.
+    let lines = scan.display.as_ref().map_or(0, |d| d.height);
+    let quality = if x_fills_card && mb > 8704 && rtx > 0 && (1..=1440).contains(&lines) { Quality::Quality } else { Quality::Console };
     let card = scan.card.as_ref().map_or("your card".to_owned(), |c| c.name.clone());
-    let reason = if series_s {
-        format!(
-            "{card} has {} of its own: the Series S keeps the game inside it, and frame generation stays off to spare that memory.",
-            gb(mb)
-        )
+    let mut reason = if series_s {
+        format!("{card} has {} of its own: the Series S draws less and keeps the game closer to it.", gb(mb))
     } else if mb == 0 {
         "The card's memory could not be read, so the full Series X setup is suggested.".to_owned()
-    } else if fg == FrameGen::X2 {
-        format!("{card} ({}) runs the full Series X picture; frame generation 2x suits a {hz} Hz screen.", gb(mb))
-    } else if mb < 10240 {
-        format!("{card} ({}) runs the Series X picture; frame generation stays off to spare card memory.", gb(mb))
     } else {
-        format!("{card} ({}) runs the full Series X picture at the console's own render size.", gb(mb))
+        format!("{card} ({}) runs the Series X picture.", gb(mb))
     };
-    let reason = if light {
-        format!("{reason} Light mode helps a PC this size: fewer people and cars, a larger render size.")
+    reason.push_str(if fg == FrameGen::X2 {
+        " Frame generation 2x: the card has the memory for it and the screen the refresh."
+    } else if x_fills_card && mb >= 10240 {
+        " Frame generation off: the Series X alone fills this card's memory."
+    } else if mb > 0 && mb < 10240 {
+        " Frame generation off: it takes card memory of its own that this card lacks."
     } else {
-        reason
-    };
-    Recommendation { choices: Choices { series_s, light, frame_gen: fg, quality: Quality::Console, remember: true }, reason }
+        " Frame generation off."
+    });
+    if quality == Quality::Quality {
+        reason.push_str(" Render size two thirds of each side (softer than native, faster, less card memory).");
+    }
+    if light {
+        reason.push_str(if (1..=8704).contains(&mb) {
+            " Light mode on: fewer people and cars and a shorter detail distance, at the console's render size."
+        } else {
+            " Light mode on: fewer people and cars and a shorter detail distance."
+        });
+    }
+    Recommendation { choices: Choices { series_s, light, frame_gen: fg, quality, remember: true }, reason }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -601,7 +624,7 @@ fn setting_value_text(name: &str, value: &str) -> String {
 fn recs_for(scan: &Scan, series_s: bool) -> Vec<Rec> {
     let mut out: Vec<Rec> =
         autoset::recommendations(scan, series_s).into_iter().map(|(name, value, why)| Rec { value: setting_value_text(&name, &value), name, why }).collect();
-    let r = recommend(scan);
+    let r = recommend_for(scan, series_s);
     let mut add = |name: &str, value: &str| {
         if !out.iter().any(|x| x.name == name) {
             out.push(Rec { name: name.to_owned(), value: value.to_owned(), why: r.reason.clone() });
@@ -816,6 +839,22 @@ mod tests {
         // Nothing read: Series X, nothing invented.
         let none = recommend(&Scan::default());
         assert!(!none.choices.series_s && !none.choices.light && none.choices.frame_gen == FrameGen::Off);
+    }
+
+    /// 8 GB laptops get Light mode; a Series X on 12 GB or less gets no frame generation, and two
+    /// thirds of each side where the screen is 1440 lines or fewer.
+    #[test]
+    fn light_frame_generation_and_render_size_by_pc() {
+        let laptop = recommend(&pc("NVIDIA GeForce RTX 5050 Laptop GPU", 7910)).choices;
+        assert!(laptop.light && laptop.series_s && laptop.quality == Quality::Console);
+        assert!(!recommend(&pc("NVIDIA GeForce RTX 4060", 8188)).choices.light);
+        let ti = pc("NVIDIA GeForce RTX 4070 Ti", 12_282);
+        let x = recommend_for(&ti, false).choices;
+        assert_eq!((x.frame_gen, x.quality, x.light), (FrameGen::Off, Quality::Quality, false));
+        let s = recommend_for(&ti, true).choices;
+        assert_eq!((s.frame_gen, s.quality), (FrameGen::X2, Quality::Console));
+        let big = recommend(&pc("NVIDIA GeForce RTX 5080", 16_303)).choices;
+        assert_eq!((big.frame_gen, big.quality), (FrameGen::X2, Quality::Console));
     }
 
     #[test]

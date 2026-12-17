@@ -17,6 +17,13 @@
 //! - The render size: `render_scale_floor`'s default while Light mode was on at the start
 //!   ([`render_floor`]).
 //!
+//! - The standalone switches (`LARP_PED_DENSITY`, `LARP_VEH_DENSITY`, `LARP_LOD_SCALE`,
+//!   `larp_game::light`): each sets its part with or without Light mode and wins over Light's
+//!   value for it. Menyoo DX12 wins over both: a part its `menyooConfig.ini` sets is left to it
+//!   ([`menyoo_sets`]), and its LOD scale is the title's this-frame override
+//!   (`OVERRIDE_LODSCALE_THIS_FRAME`, title+0x3e57bb0), which the per-frame LOD setup blends to
+//!   in place of the scale held here.
+//!
 //! Log lines (target `larp_hle::light`): the start line `light mode: on (...)` or
 //! `light mode: off`, the first density call, the hold's corrections (at most 16).
 
@@ -40,6 +47,57 @@ static LOD_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Corrections made so far.
 static LOD_PUT: AtomicU32 = AtomicU32::new(0);
+/// Menyoo DX12 sets people / cars itself ([`menyoo_sets`]).
+static MENYOO_PEDS: AtomicBool = AtomicBool::new(false);
+static MENYOO_CARS: AtomicBool = AtomicBool::new(false);
+
+/// The standalone switches as read at the first ask.
+struct Switches {
+    peds: Option<f32>,
+    cars: Option<f32>,
+    lod: Option<f32>,
+}
+
+fn switches() -> &'static Switches {
+    static S: std::sync::OnceLock<Switches> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        use larp_game::light::{LOD_SWITCH, PED_SWITCH, VEH_SWITCH, density_switch, lod_switch};
+        let var = |k: &str| std::env::var(k).ok();
+        Switches {
+            peds: density_switch(var(PED_SWITCH).as_deref()),
+            cars: density_switch(var(VEH_SWITCH).as_deref()),
+            lod: lod_switch(var(LOD_SWITCH).as_deref()),
+        }
+    })
+}
+
+/// `LARP_LOD_SCALE`'s value: the settings block's `lod_scale` this run, before settings.ini.
+pub fn lod_switch() -> Option<f64> {
+    switches().lod.map(f64::from)
+}
+
+/// A density switch is set: the tick goes in for it even with Light mode off.
+pub fn density_switched() -> bool {
+    switches().peds.is_some() || switches().cars.is_some()
+}
+
+/// Menyoo DX12 was loaded and its settings file sets people (`peds`) or cars (`cars`) itself:
+/// those parts are left to it (`apps/larp` `menyoo`, at its load).
+pub fn menyoo_sets(peds: bool, cars: bool) {
+    MENYOO_PEDS.store(peds, Ordering::Relaxed);
+    MENYOO_CARS.store(cars, Ordering::Relaxed);
+    if peds || cars {
+        tracing::info!(
+            "light: Menyoo DX12's settings set {}; ours leave {} to it",
+            match (peds, cars) {
+                (true, true) => "people and cars",
+                (true, false) => "people",
+                _ => "cars",
+            },
+            if peds && cars { "both" } else { "that" }
+        );
+    }
+}
 
 /// Light mode on or off from now on (the option's value at the start and each change in F10).
 pub fn set(on: bool) {
@@ -84,6 +142,16 @@ pub fn render_floor() -> f64 {
 /// The start line. `fields`: each Light field's option and its value from settings.ini or the
 /// environment (which wins over Light's); `floor`: `render_scale_floor`'s.
 pub fn said_at_start(fields: &[(&str, Option<f64>)], floor: Option<f64>) {
+    let sw = switches();
+    if sw.peds.is_some() || sw.cars.is_some() || sw.lod.is_some() {
+        let show = |v: Option<f32>| v.map_or("-".to_owned(), |v| format!("{v}"));
+        tracing::info!(
+            "light switches: people x{}, cars x{}, object detail distance {} (LARP_PED_DENSITY, LARP_VEH_DENSITY, LARP_LOD_SCALE; - is unset)",
+            show(sw.peds),
+            show(sw.cars),
+            show(sw.lod)
+        );
+    }
     if !at_start() {
         tracing::info!("light mode: off");
         return;
@@ -120,19 +188,29 @@ pub fn ticking() {
     TICKING.store(true, Ordering::Relaxed);
 }
 
-/// The population multipliers for this frame as (native, value), while Light mode is on;
-/// none while it is off. The ped, scenario ped and ambient ped multipliers take the people's
-/// value, the vehicle and random vehicle ones the cars', the parked one the parked cars'.
-pub fn densities() -> Option<[(u64, f32); 6]> {
+/// The population multipliers for this frame as (native, value); `None` for a part nobody
+/// lowers. People: `LARP_PED_DENSITY`, else Light's while it is on; cars: `LARP_VEH_DENSITY`
+/// (parked cars too), else Light's. A part Menyoo DX12 sets is left to it. The ped, scenario ped
+/// and ambient ped multipliers take the people's value, the vehicle and random vehicle ones the
+/// cars', the parked one the parked cars'.
+pub fn densities() -> [Option<(u64, f32)>; 6] {
     use crate::bench::natives::id;
-    on().then_some([
-        (id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
-        (id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
-        (id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.peds),
-        (id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.vehicles),
-        (id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.vehicles),
-        (id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, PRESET.parked),
-    ])
+    let sw = switches();
+    let light = on();
+    let pick = |own: Option<f32>, preset: f32, menyoo: &AtomicBool| {
+        if menyoo.load(Ordering::Relaxed) { None } else { own.or(light.then_some(preset)) }
+    };
+    let peds = pick(sw.peds, PRESET.peds, &MENYOO_PEDS);
+    let cars = pick(sw.cars, PRESET.vehicles, &MENYOO_CARS);
+    let parked = pick(sw.cars, PRESET.parked, &MENYOO_CARS);
+    [
+        peds.map(|v| (id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+        peds.map(|v| (id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+        peds.map(|v| (id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+        cars.map(|v| (id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+        cars.map(|v| (id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+        parked.map(|v| (id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, v)),
+    ]
 }
 
 /// The natives Light mode calls.
@@ -210,12 +288,16 @@ mod tests {
     #[test]
     fn densities_follow_the_switch_and_the_preset() {
         set(true);
-        let d = densities().expect("on");
+        let d = densities().map(|n| n.expect("on"));
         assert_eq!(d[0].1, PRESET.peds);
         assert_eq!(d[3].1, PRESET.vehicles);
         assert_eq!(d[5].1, PRESET.parked);
         assert!(d.iter().all(|n| NATIVES.contains(&n.0)));
+        menyoo_sets(true, false);
+        let d = densities();
+        assert!(d[..3].iter().all(Option::is_none) && d[3..].iter().all(Option::is_some), "Menyoo's people win");
+        menyoo_sets(false, false);
         set(false);
-        assert!(densities().is_none());
+        assert!(densities().iter().all(Option::is_none));
     }
 }

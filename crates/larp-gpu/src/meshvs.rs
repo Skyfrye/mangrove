@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 mod fixed;
-pub(crate) use fixed::{Fixed, fixed, group_input};
+pub(crate) use fixed::{Fixed, MOST_GROUPS, fixed, group_input};
 
 /// What `LARP_MESHVS` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

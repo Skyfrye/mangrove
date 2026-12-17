@@ -260,6 +260,21 @@
 //! dimmer than super resolution's. Through dense foliage with a light behind
 //! it the picture is a little darker than super resolution's dim glimmer.
 //!
+//! # G-buffer size
+//!
+//! In front of a mirror the title draws a second set of six, the mirror's
+//! view, at 1728x960 while its upscale renders 1712x960 (12-17, the second
+//! bench with the gameplay camera in rooms the owner walked through: 542
+//! and 739 of some 750 guide passes in 10 s; the `albedo` show of that set
+//! is the player seen from the front in a part of the screen; the script
+//! camera at the same places: none). The largest set was kept, the
+//! mirror's, and a set not of the render size is not read: those frames
+//! got the stand-ins (grey albedo, a normal facing the eye, roughness 0.5)
+//! where the main set was there to read. `LARP_DLSS_RR_GBUFFER_RENDER=1`
+//! ([`gbuffer_render_first`]) keeps a set of the render size before a
+//! larger one. The progress line counts the passes without a set by
+//! reason (`gbuffer_missed_none_stale_size`) and gives the last missed set.
+//!
 //! # Switches
 //!
 //! - `LARP_DLSS_RR`: `1` takes Ray Reconstruction wherever DLSS would
@@ -289,6 +304,9 @@
 //!   the light of those things (Gaps in foliage, above): `0` off, `1` on,
 //!   no brighter than [`GAP_ALLOW`] times the brightest nearer neighbour,
 //!   a number other than 1 that factor. Default: [`GAPS_DEFAULT_ON`].
+//! - `LARP_DLSS_RR_GBUFFER_RENDER`: `1` takes the deferred programs' set
+//!   of the render size before a larger one (G-buffer size, above); `0`
+//!   the largest. Default: [`GBUFFER_RENDER_DEFAULT_ON`].
 //! - `LARP_DLSS_RR_SMOOTH=<1|2>`: a diagnostic, off by default, and no
 //!   decode: the albedos, normal and roughness of each pixel as the mean of
 //!   the 3x3 (5x5) pixels around it, to see whether what Ray Reconstruction
@@ -420,19 +438,18 @@ pub(crate) fn switch() -> Option<bool> {
 }
 
 /// Whether Ray Reconstruction is taken where DLSS answers by default: the
-/// switch, else on an RTX 40 card or later where [`DEFAULT_ON_RTX40`], or in
-/// the Series S mode on such a card with room ([`crate::dlss::roomy_card`]):
-/// crisp1 (12-11) measured it there at no frame cost (+620 MB) with the
-/// sharpest water reflections; the user made it the default (12-11). Not in
+/// switch, else on an RTX 40 card or later where [`DEFAULT_ON_RTX40`]. Until
+/// 12-17 also in the Series S mode on a card of 11.5 GB or more (crisp1 12-11:
+/// no frame cost, +620 MB); off since, the console's own denoisers ("nothing
+/// should be above the console", the user; skin and tree speckles seen with
+/// it, 12-17). Not in
 /// the Series X mode: it steadied the traced light's speckle on sunlit floors
 /// but cost about 2.5 ms a frame there (mem2 25.1 against mem5 27.4 ms), too
 /// much for the user (12-14).
 pub(crate) fn by_default() -> bool {
     static CARD: OnceLock<bool> = OnceLock::new();
     switch().unwrap_or_else(|| {
-        let series_s_roomy =
-            crate::console::current() == crate::console::Console::SeriesS && crate::dlss::roomy_card();
-        (DEFAULT_ON_RTX40 || series_s_roomy)
+        DEFAULT_ON_RTX40
             && *CARD.get_or_init(|| crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|n| rtx40_or_later(&n)))
     })
 }
@@ -1027,9 +1044,13 @@ pub(crate) fn gbuffer_drawn(views: &[RtvRecord], depth: usize) {
     say_gbuffer(&new);
     let mut set = GBUFFER_SET.lock().unwrap_or_else(|e| e.into_inner());
     let area = |g: &GBuffer| u64::from(g.size[0]) * u64::from(g.size[1]);
+    // With `LARP_DLSS_RR_GBUFFER_RENDER`, a set of the render size first:
+    // a mirror's set is larger (G-buffer size, module comment).
+    let render = RENDER_SIZE.load(Relaxed);
+    let first = |g: &GBuffer| gbuffer_render_first() && render != 0 && packed(g.size) == render;
     if let Some(kept) = set.as_ref()
         && kept.frame + 1 >= frame
-        && (area(kept), kept.count) > (area(&new), new.count)
+        && (first(kept), area(kept), kept.count) > (first(&new), area(&new), new.count)
     {
         return;
     }
@@ -1065,7 +1086,47 @@ fn say_gbuffer(g: &GBuffer) {
 /// its size is `render`.
 fn gbuffer_now(render: [u32; 2]) -> Option<GBuffer> {
     let set = *GBUFFER_SET.lock().unwrap_or_else(|e| e.into_inner());
-    set.filter(|g| g.frame + 1 >= crate::frame::current() && g.size == render)
+    let now = crate::frame::current();
+    match set {
+        Some(g) if g.frame + 1 >= now && g.size == render => Some(g),
+        Some(g) => {
+            GBUFFER_MISSED[if g.frame + 1 >= now { 2 } else { 1 }].fetch_add(1, Relaxed);
+            *GBUFFER_MISSED_LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((now.saturating_sub(g.frame), g.size, g.count));
+            None
+        }
+        None => {
+            GBUFFER_MISSED[0].fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
+/// The render size of the last guides pass, `w << 32 | h` (0: none yet).
+static RENDER_SIZE: AtomicU64 = AtomicU64::new(0);
+
+fn packed(size: [u32; 2]) -> u64 {
+    u64::from(size[0]) << 32 | u64::from(size[1])
+}
+
+/// Guide passes since the last report that found no G-buffer: none drawn
+/// yet, the set noted drawn two or more frames before, the set noted of
+/// another size than the render's.
+static GBUFFER_MISSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The last missed set: frames since it was drawn, its size, its count.
+static GBUFFER_MISSED_LAST: Mutex<Option<(u64, [u32; 2], usize)>> = Mutex::new(None);
+
+/// `LARP_DLSS_RR_GBUFFER_RENDER` unset.
+const GBUFFER_RENDER_DEFAULT_ON: bool = false;
+
+/// `LARP_DLSS_RR_GBUFFER_RENDER=1`: of the deferred programs' sets, one of
+/// the render size is taken before a larger one; `0` the largest.
+fn gbuffer_render_first() -> bool {
+    static FIRST: OnceLock<bool> = OnceLock::new();
+    *FIRST.get_or_init(|| match var("LARP_DLSS_RR_GBUFFER_RENDER").as_deref().map(str::trim) {
+        Some("1") | Some("on") => true,
+        Some("0") | Some("off") => false,
+        _ => GBUFFER_RENDER_DEFAULT_ON,
+    })
 }
 
 /// The frame of the last Ray Reconstruction evaluation's guides (0: none):
@@ -2243,6 +2304,7 @@ pub(crate) fn guides(
     let mut reads: Vec<(u32, ID3D12Resource, u32)> = Vec::with_capacity(5);
     let (depth_format, _) = format_of(depth);
     reads.push((0, depth.clone(), read_format(depth_format, 0, false)));
+    RENDER_SIZE.store(packed(render), Relaxed);
     if let Some(g) = gbuffer_now(render) {
         for (i, (resource, viewed)) in g.targets.into_iter().enumerate() {
             let Some(texture) = crate::dlss::input_resource(list, resource as This) else { continue };
@@ -2938,6 +3000,8 @@ fn note_progress() {
         guide_passes = take(&GUIDE_PASSES),
         with_gbuffer = take(&WITH_GBUFFER),
         gbuffer_sets_small_main = ?GBUFFER_COUNTS.each_ref().map(take),
+        gbuffer_missed_none_stale_size = ?GBUFFER_MISSED.each_ref().map(take),
+        gbuffer_missed_last_lag_size_count = ?GBUFFER_MISSED_LAST.lock().unwrap_or_else(|e| e.into_inner()).take(),
         with_hits = take(&WITH_HITS),
         with_camera = take(&WITH_CAMERA),
         hit_passes = take(&HIT_PASSES),
@@ -2958,6 +3022,12 @@ fn note_progress() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gbuffer_render_size_packed() {
+        assert_eq!(packed([1712, 960]), 1712u64 << 32 | 960);
+        assert_ne!(packed([1728, 960]), packed([1712, 960]));
+    }
 
     #[test]
     fn rr_preset_newest_by_default() {

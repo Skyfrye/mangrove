@@ -31,6 +31,62 @@
 //! while Light mode is on: the least part of the output each side renders at while the
 //! upscaler mode is `console`; a larger console render size is kept.
 
+/// The standalone switches, each off by default: people (`LARP_PED_DENSITY`, 0 to 1: the ped,
+/// scenario ped and ambient ped multipliers), cars (`LARP_VEH_DENSITY`, 0 to 1: the vehicle,
+/// random vehicle and parked vehicle multipliers) and the object detail distance
+/// (`LARP_LOD_SCALE`, 0.1 to 1: the settings block's `lod_scale`, held every frame). Each wins
+/// over Light mode's value for its part, and works without Light mode. Ported in our own form
+/// from Menyoo DX12 v4.3.1 (MIT, joeplenty), whose World menu sets the same three every frame
+/// (its population globals and `OVERRIDE_LODSCALE_THIS_FRAME`).
+pub const PED_SWITCH: &str = "LARP_PED_DENSITY";
+pub const VEH_SWITCH: &str = "LARP_VEH_DENSITY";
+pub const LOD_SWITCH: &str = "LARP_LOD_SCALE";
+
+/// A switch's number within `lo..=1` (clamped); `None` while unset, empty or not a number.
+fn fraction(text: Option<&str>, lo: f32) -> Option<f32> {
+    let v: f32 = text?.trim().parse().ok()?;
+    v.is_finite().then(|| v.clamp(lo, 1.0))
+}
+
+/// `LARP_PED_DENSITY` or `LARP_VEH_DENSITY`'s value: 0 to 1.
+pub fn density_switch(text: Option<&str>) -> Option<f32> {
+    fraction(text, 0.0)
+}
+
+/// `LARP_LOD_SCALE`'s value: 0.1 to 1.
+pub fn lod_switch(text: Option<&str>) -> Option<f32> {
+    fraction(text, 0.1)
+}
+
+/// Menyoo DX12's own population settings in its `menyooConfig.ini` (`ped_density`,
+/// `veh_density`, `disable_all_traffic`, in any of the sections its reader takes): whether it
+/// sets people, and whether it sets cars, to anything but the title's own. Where it does, Menyoo
+/// wins and ours step aside for that part.
+pub fn menyoo_population(ini: &str) -> (bool, bool) {
+    let (mut peds, mut cars) = (false, false);
+    let mut section = String::new();
+    for line in ini.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        if !matches!(section.as_str(), "" | "world" | "population" | "settings") {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        let set = |v: &str| v.parse::<f32>().is_ok_and(|x| x.is_finite() && (x - 1.0).abs() > 1e-4);
+        match k.as_str() {
+            "ped_density" => peds |= set(v),
+            "veh_density" => cars |= set(v),
+            "disable_all_traffic" => cars |= matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"),
+            _ => {}
+        }
+    }
+    (peds, cars)
+}
+
 /// The values Light mode runs with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
@@ -50,12 +106,16 @@ pub struct Preset {
 
 /// Light mode's values.
 pub const PRESET: Preset = Preset {
-    // User 12-11: the first values (0.45 / 0.5 / 0.5) emptied the streets too much; three
-    // quarters keeps them lived in.
-    peds: 0.75,
-    vehicles: 0.75,
-    parked: 0.75,
-    fields: &[("lod_scale", 0.75), ("small_cull_threshold", 2.0), ("vehicle_lod_bias", -0.25)],
+    // 12-11: the first values (0.45 / 0.5 / 0.5) emptied the streets too much, so three quarters
+    // until build 57. 12-17: half again, with half the object detail distance: the owner asked for
+    // the three levers on (people, cars, detail distance). Against three quarters on two RTX 5080
+    // PCs (Series S): street 14.31 to 12.93 ms at night (8 threads) and 12.92 to 12.73 by day;
+    // drives 0.3 to 1.6 ms less at the car and the bike. Stills at the street and in four drive
+    // pairs: traffic and far buildings there, nothing missing. Too empty: raise peds and cars first.
+    peds: 0.5,
+    vehicles: 0.5,
+    parked: 0.5,
+    fields: &[("lod_scale", 0.5), ("small_cull_threshold", 2.0), ("vehicle_lod_bias", -0.25)],
     // light1 (12-11, Series X native, walk5): Light saved 1.2 ms of 24.0 ms card time a frame
     // (card 97 % busy) and 157 MB of card memory. Render pixels cost ~1.06 ms per million on
     // that card (2560x1440 vs 1920x1088 render, 12-08). On a Series S 1080p output, balanced
@@ -117,15 +177,30 @@ mod tests {
             let hi = s.choices.iter().map(|c| c.value).fold(f64::MIN, f64::max);
             assert!((lo..=hi).contains(v), "{key} {v} within {lo}..{hi}");
         }
-        assert_eq!(field("lod_scale"), Some(0.75));
+        assert_eq!(field("lod_scale"), Some(0.5));
         assert_eq!(field("grass_lod"), None);
         assert!(PRESET.peds > 0.0 && PRESET.peds < 1.0 && PRESET.vehicles > 0.0 && PRESET.vehicles < 1.0);
     }
 
     #[test]
+    fn the_switches_take_fractions_and_menyoo_its_own() {
+        assert_eq!(density_switch(Some(" 0.5 ")), Some(0.5));
+        assert_eq!(density_switch(Some("2")), Some(1.0));
+        assert_eq!(density_switch(Some("-1")), Some(0.0));
+        assert_eq!(density_switch(Some("x")), None);
+        assert_eq!(density_switch(None), None);
+        assert_eq!(lod_switch(Some("0.01")), Some(0.1));
+        assert_eq!(lod_switch(Some("nan")), None);
+        assert_eq!(menyoo_population("[settings]\r\nped_density = 1.00\r\nveh_density = 1.00\r\n"), (false, false));
+        assert_eq!(menyoo_population("[world]\nped_density = 0.40\n"), (true, false));
+        assert_eq!(menyoo_population("[population]\ndisable_all_traffic = true\n"), (false, true));
+        assert_eq!(menyoo_population("[keys]\nped_density = 0.2\n"), (false, false));
+    }
+
+    #[test]
     fn the_start_line_names_every_value() {
         let d = describe("at least 0.667");
-        assert!(d.starts_with("peds x0.75, vehicles x0.75, parked x0.75, lod_scale 0.75, small_cull_threshold 2, vehicle_lod_bias -0.25"), "{d}");
+        assert!(d.starts_with("peds x0.5, vehicles x0.5, parked x0.5, lod_scale 0.5, small_cull_threshold 2, vehicle_lod_bias -0.25"), "{d}");
         assert!(d.ends_with("render scale at least 0.667"), "{d}");
     }
 }

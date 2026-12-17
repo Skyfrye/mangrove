@@ -123,6 +123,9 @@ impl Figures {
     /// a sixteenth held a 6 GB card at 4.7-4.8 GB of a budget of 5226 MB that
     /// never moved, with streamed textures thinned for want of room).
     pub(crate) fn target(&self) -> u64 {
+        if let Some(m) = margin_switch() {
+            return self.budget.saturating_sub(m);
+        }
         let (divisor, least) =
             if stream_pressure_on() { (32, MARGIN_LEAST_PRESSURE) } else { (16, MARGIN_LEAST) };
         self.budget.saturating_sub((self.budget / divisor).max(least))
@@ -135,6 +138,20 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+}
+
+/// `LARP_CARD_MARGIN_MB=<n>` (off by default: a sixteenth of the budget, at
+/// least [`MARGIN_LEAST`]): the margin between the system's budget and the
+/// target is n MB. For a laptop whose desktop runs on the processor's GPU,
+/// where little else wants the card (an RTX 5050 laptop's 6,311 MB budget
+/// leaves 395 MB unused by the rule). Said once.
+fn margin_switch() -> Option<u64> {
+    static MB: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        let mb = std::env::var("LARP_CARD_MARGIN_MB").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!("card memory: LARP_CARD_MARGIN_MB={mb}: the target is the system's budget less {mb} MB");
+        Some(mb << 20)
+    });
+    *MB
 }
 
 /// The least margin between the budget and the target.
@@ -159,6 +176,31 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// The figures of a system budget `system` (`asked`: the launch's, 0 for
+/// none). `None` for a budget of zero (seen under Wine and on some drivers
+/// early on): it sets no limit, and as a target of 0 it would read as always
+/// over, thinning textures and refusing every growth (ported from
+/// larpcity/larp bde4e376 and funkyraptorzz/funk-larp 72572227).
+fn figures_of(system: u64, used: u64, shared: u64, asked: u64) -> Option<Figures> {
+    if system == 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("card memory: the system reports a budget of zero; no limit is taken from it"));
+        return None;
+    }
+    Some(Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used, shared })
+}
+
+#[cfg(test)]
+mod zero_budget_tests {
+    #[test]
+    fn a_budget_of_zero_gives_no_figures() {
+        assert!(super::figures_of(0, 4 << 30, 0, 0).is_none());
+        assert!(super::figures_of(0, 4 << 30, 0, 6 << 30).is_none());
+        let f = super::figures_of(8 << 30, 1 << 30, 0, 6 << 30).unwrap();
+        assert_eq!((f.budget, f.system, f.used), (6 << 30, 8 << 30, 1 << 30));
+    }
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -169,9 +211,8 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
-        let system = emulated_system(system);
-        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used, shared }
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).and_then(|[system, used, _, shared]| {
+        figures_of(emulated_system(system), used + emulated_extra(), shared, asked)
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     if let Some(f) = l.figures {
@@ -554,17 +595,24 @@ static GIVE_BACK: Mutex<GiveBack> = Mutex::new(GiveBack {
 /// "back under the budget" is said when the use reaches the goal, and the
 /// mode ends after [`GIVE_BACK_UNDER`] under the target.
 fn give_back(f: Figures) {
-    if f.system >= SMALL_CARD || !give_back_on() {
+    // A card that is not small has the mode as its idle step
+    // (`LARP_PRESSURE_IDLE=1`, [`pressure_idle_on`]).
+    let small = f.system < SMALL_CARD;
+    if !(if small { give_back_on() } else { pressure_idle_on() }) {
         return;
     }
+    let switch = if small { "LARP_GIVE_BACK" } else { "LARP_PRESSURE_IDLE" };
     let mb = |b: u64| b >> 20;
-    let moved = MOVED_SAID.load(Relaxed);
+    let moved = if small { MOVED_SAID.load(Relaxed) } else { 0 };
     let goal = f.target().saturating_sub(moved);
     let over = f.used > goal;
     let now = Instant::now();
     let mut g = GIVE_BACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(began) = g.began else {
-        if !over {
+        // The idle step begins over the budget, the limit [`pressure`]
+        // steps by on such a card, and not while it rests ([`IDLE_REST`]).
+        let begins = if small { over } else { f.used > f.budget && !idle_rests(now_ms()) };
+        if !begins {
             g.over_since = None;
             return;
         }
@@ -587,10 +635,11 @@ fn give_back(f: Figures) {
         tracing::warn!(
             used_mb = mb(f.used),
             budget_mb = mb(f.budget),
-            "card memory: give-back mode begins (LARP_GIVE_BACK): over the target{} by {} MB for {} s; goal {} MB (the \
+            "card memory: give-back mode begins ({switch}): over the {}{} by {} MB for {} s; goal {} MB (the \
              target {} MB less {} MB the system moved off the card); {} MB of empty placed-buffer heaps let go; the \
              streamed textures' heaps compacted at speed, kept textures held small, no copies of title memory on the card, \
              texture levels only after {} s; {}",
+            if small { "target" } else { "budget, and the target" },
             if moved > 0 { " less what was moved" } else { "" },
             mb(f.used - goal),
             PRESSURE_AFTER_SMALL.as_secs(),
@@ -604,6 +653,35 @@ fn give_back(f: Figures) {
         return;
     };
     g.peak = g.peak.max(f.used);
+    // The idle step of a card that is not small ends after [`IDLE_MOST`]
+    // over the goal: what was idle is given by then, the rest of the use is
+    // not the layer's to give, and the mode's cost (no copy of title memory
+    // on the card, kept textures small, compaction's copies) is not paid
+    // for the rest of the run. [`pressure`]'s steps go on as without it.
+    if !small && over && began.elapsed() >= IDLE_MOST {
+        g.began = None;
+        g.under_since = None;
+        GIVING_BACK.store(false, Relaxed);
+        URGENT.store(false, Relaxed);
+        IDLE_ENDED.store(now_ms().max(1), Relaxed);
+        crate::texheap::give_back(false);
+        let held = Held::now(&f);
+        tracing::warn!(
+            used_mb = mb(f.used),
+            budget_mb = mb(f.budget),
+            "card memory: the idle step ends after {} s with the use still {} MB over the target (LARP_PRESSURE_IDLE): \
+             what the layer held idle is given back ({} MB under the start's {} MB; since the start: {}); the rest is \
+             the scene's, and the step rests for {} s; {}",
+            began.elapsed().as_secs(),
+            mb(f.used - goal),
+            (g.at_start.used as i64 - f.used as i64) >> 20,
+            mb(g.at_start.used),
+            g.at_start.change(&held),
+            IDLE_REST.as_secs(),
+            crate::texevents::compact::summary()
+        );
+        return;
+    }
     URGENT.store(over, Relaxed);
     if over {
         g.under_since = None;
@@ -672,6 +750,68 @@ fn give_back(f: Figures) {
             mb(f.budget)
         );
     }
+}
+
+/// `LARP_PRESSURE_IDLE=1` (off by default): the idle step of a card that is
+/// not small ([`SMALL_CARD`]), a 12 GB one above all.
+///
+/// A tester's RTX 4070 Ti (12 GB, a budget of about 10.5 GB, build 53,
+/// 12-16) stood over its budget in 431 of 582 ten-second spans of a
+/// 98-minute play that ended with the device removed, with two texture
+/// levels taken for it and frame generation switched off. Through all of
+/// it the layer's own heaps on the card held 1.2 to 2.7 GB free (0.4 to
+/// 1.2 GB of it in the streamed textures' heaps, the rest in the placed
+/// buffers'): part-filled heaps, which [`crate::spilltrim`] does not
+/// touch (it lets empty ones go: 512 MB in the whole play), with the
+/// compaction that empties them off on a card over 10 GB
+/// (`crate::texevents::compact`). The card was over by 0 to 0.7 GB.
+///
+/// With the switch such a card over its budget for
+/// [`PRESSURE_AFTER_SMALL`] runs give-back mode ([`give_back`]) as a small
+/// card does, until the use stayed under the target for
+/// [`GIVE_BACK_UNDER`]: empty heaps and spares go, the streamed textures'
+/// heaps are compacted at speed and each let go as it empties, kept
+/// textures are held small, no copy of title memory is made on the card.
+/// The texture levels wait [`GIVE_BACK_FIRST`] for it: what is idle goes
+/// before what shows. Unlike the small card's mode it ends after
+/// [`IDLE_MOST`] if the use is still over the target, and rests
+/// [`IDLE_REST`] before it may begin again.
+pub(crate) fn pressure_idle_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_PRESSURE_IDLE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "card memory: idle step on (LARP_PRESSURE_IDLE=1): a card with a budget of {} MB or more, over it for \
+                 {} s, gives back what the layer holds idle (empty heaps, spares, the streamed textures' heaps \
+                 compacted, kept textures small) before a texture level more is taken; for {} s at most, then a rest \
+                 of {} s",
+                SMALL_CARD >> 20,
+                PRESSURE_AFTER_SMALL.as_secs(),
+                IDLE_MOST.as_secs(),
+                IDLE_REST.as_secs()
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The longest the idle step runs with the use still over the target
+/// ([`pressure_idle_on`]), and its rest before it may begin again.
+const IDLE_MOST: Duration = Duration::from_secs(45);
+const IDLE_REST: Duration = Duration::from_secs(120);
+/// When the idle step last ended over the target, by [`now_ms`]; 0: never.
+static IDLE_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the idle step rests at `now` ([`now_ms`]).
+fn idle_rests(now: u64) -> bool {
+    idle_rests_at(now, IDLE_ENDED.load(Relaxed))
+}
+
+/// [`idle_rests`] of a step that ended over the target at `ended` (0: none
+/// did).
+fn idle_rests_at(now: u64, ended: u64) -> bool {
+    ended != 0 && now.saturating_sub(ended) < IDLE_REST.as_millis() as u64
 }
 
 /// Whether give-back mode began less than [`GIVE_BACK_FIRST`] ago: the
@@ -1430,6 +1570,25 @@ fn emulated() -> Option<u64> {
             "card memory: LARP_EMULATE_CARD_MB={mb}: the system's budget is taken as {mb} MB where it is larger (a test of a smaller card; the card's use is still this card's)"
         );
         Some(mb << 20)
+    });
+    *MB
+}
+
+/// `LARP_EMULATE_CARD_EXTRA_MB=<n>` (a test switch, with [`emulated`]): n MB
+/// added to the card's use as the layer reads it, so that a short bench run
+/// stands where a long play stood. A tester's 12 GB card held 1.5-2 GB more
+/// after 98 minutes than at 10 (build 53, 12-16): the layer's free heap
+/// space, texture objects, geometry and what no pool names grew. Only the
+/// layer's steps see it; the card is not filled. Said once.
+fn emulated_extra() -> u64 {
+    static MB: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let mb = std::env::var("LARP_EMULATE_CARD_EXTRA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(
+                "card memory: LARP_EMULATE_CARD_EXTRA_MB={mb}: {mb} MB added to the card's use as the layer reads it (a test of a long play's use; the card is not filled)"
+            );
+        }
+        mb << 20
     });
     *MB
 }
@@ -2245,6 +2404,22 @@ pub(crate) fn second(groups: Option<[[u64; 4]; 2]>, own_in_pc: u64) -> bool {
 #[cfg(test)]
 mod placement_budget_tests {
     use super::*;
+
+    /// The idle step rests for [`IDLE_REST`] after it ended over the
+    /// target, and not where it never did.
+    #[test]
+    fn the_idle_step_rests_after_it_ended_over_the_target() {
+        let rest = IDLE_REST.as_millis() as u64;
+        assert!(!idle_rests_at(5_000, 0));
+        assert!(idle_rests_at(5_000, 5_000));
+        assert!(idle_rests_at(5_000 + rest - 1, 5_000));
+        assert!(!idle_rests_at(5_000 + rest, 5_000));
+        // The step is shorter than its rest: a card it cannot help is in
+        // the mode for under a third of the time.
+        assert!(IDLE_MOST * 2 < IDLE_REST);
+        // And longer than the texture levels wait for it.
+        assert!(IDLE_MOST > GIVE_BACK_FIRST);
+    }
 
     /// A shared-memory rise is a move only near or over the card's budget.
     #[test]

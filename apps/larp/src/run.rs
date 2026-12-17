@@ -169,7 +169,11 @@ pub fn run(
     crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::stream_for_output(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::audiodry::install(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    // More parallel-for batch contexts (the int3 at title+0x8F67E7 under CPU starvation; LARP_JOBPOOL_SCALE,
+    // default 4, 1/0/off as the title has it).
+    crate::jobpool::install(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -179,6 +183,8 @@ pub fn run(
     larp_hle::modules::d3d12x::chunks_install(image.base(), &hash);
     // SAFETY: the mapped title image `hash` names, before the title runs.
     unsafe { crate::first_person_fov::install(&hash, image.base()) };
+    // `LARP_GC_*=1` (each off by default): processor-time patches in the title's code.
+    crate::gamecode::install(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());

@@ -394,6 +394,10 @@ impl Built {
             }
         };
         row.status = "ok".into();
+        // For reading a form (`dxc -dumpbin`): the folder of `LARP_MESHVS_DUMP`.
+        if let Some(dir) = std::env::var_os("LARP_MESHVS_DUMP") {
+            let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.vs.dxil")), &form.shader.dxil);
+        }
         row.bytes[1] = form.shader.dxil.len();
         row.insts[1] = finished_insts();
         row.vertices = form.vertices;

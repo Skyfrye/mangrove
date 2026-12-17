@@ -104,7 +104,7 @@ pub fn mods(root: &std::path::Path) -> Vec<ModEntry> {
             item: sw(
                 "LARP_MENYOO",
                 "Menyoo DX12",
-                "Menyoo DX12, joeplenty's mod menu (F7, or RB + D-pad Down), installed from the Mods page: its closed-source core is downloaded from its GitHub release on this PC, for personal use. Mangrove's Story characters plugin in it: Lucia or Jason plays as any story character (the Protagonist Swap engine). Off keeps it installed but not loaded.",
+                "Menyoo DX12, joeplenty's mod menu (F7, or RB + D-pad Down), installed from the Mods page: open source (MIT), its official release is downloaded from GitHub on this PC. Mangrove's Story characters plugin in it: Lucia or Jason plays as any story character (the Protagonist Swap engine). Off keeps it installed but not loaded.",
                 &[("", "On"), ("0", "Off")],
             ),
         },

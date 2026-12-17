@@ -94,12 +94,18 @@ fn waterfall_min() -> Vec<u32> {
 /// copied to `v1..v4`, a raw buffer from a table in `s[8:11]`, `v0` stored to it), as a
 /// program of `stage` with a console wave of 64: its DXIL.
 fn waterfall_dxil(stage: HwStage) -> Vec<u8> {
+    body_dxil(stage, waterfall_min())
+}
+
+/// `body` (which leaves what it stores in `v0`) in the fixture of [`waterfall_dxil`].
+fn body_dxil(stage: HwStage, body: Vec<u32>) -> Vec<u8> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     for i in 0..4u8 {
         words.push(vop1(0x001, i + 1, u16::from(i)));
     }
-    words.extend(waterfall_min());
+    let waterfall = body.len() > 40;
+    words.extend(body);
     words.extend_from_slice(&buffer_store_dword(0, 8, 0));
     words.push(S_ENDPGM);
     let native = NativeProgram {
@@ -121,14 +127,15 @@ fn waterfall_dxil(stage: HwStage) -> Vec<u8> {
             slot: 1,
         }],
         io: if stage == HwStage::Ps {
-            StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] }
+            StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] }
         } else {
             StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] })
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    for name in ["s_or_saveexec_b64", "v_permlanex16_b32", "v_readlane_b32", "s_branch"] {
+    for name in ["s_or_saveexec_b64", "v_permlanex16_b32", "v_readlane_b32", "s_branch"].iter().take(if waterfall { 4 } else { 3 }) {
+        let name = *name;
         assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == name), "{name}");
     }
     let st = structure::structure(&p).expect("structure");
@@ -165,4 +172,47 @@ fn a_pixel_helper_lane_leaves_a_wave_minimum_waterfall() {
     assert_eq!(of(HwStage::Cs, false), of(HwStage::Cs, true));
     // and without the switch the translation is the one before it (the same in two runs)
     assert_eq!(off, of(HwStage::Ps, false));
+}
+
+/// The waterfall with its minimum also read as data after the loop (`v_mov_b32 v5, s2`, then
+/// a quad read of it into `v0`): the minimum has a third reader.
+fn waterfall_min_read_as_data() -> Vec<u32> {
+    let mut words = waterfall_min();
+    words.pop(); // v_mov_b32 v0, v6
+    words.extend([
+        vop1(0x001, 5, 2),    // v_mov_b32 v5, s2
+        vop1(0x001, 0, 0xFA), // v_mov_b32 v0, v5 quad_perm:[1,0,3,2]
+        0xF << 28 | 0xF << 24 | 0xB1 << 8 | 5,
+    ]);
+    words
+}
+
+#[test]
+fn a_pixel_helper_lane_leaves_a_waterfall_with_the_waterfall_switch_alone() {
+    // larpcity/larp 196630ef (#221): `LARP_HELPER_WATERFALL` gives a helper lane its own operand
+    // in the "next distinct value" loop, as `LARP_HELPER_REDUCE` does for every reduction.
+    let of = |stage, body: fn() -> Vec<u32>, on| {
+        lower::with_helper_reduce(false, || lower::with_helper_waterfall(on, || body_dxil(stage, body())))
+    };
+    let (off, on) = (of(HwStage::Ps, waterfall_min, false), of(HwStage::Ps, waterfall_min, true));
+    assert_ne!(off, on, "a helper lane's waterfall minimum is its own operand");
+    // the same as every reduction's (`LARP_HELPER_REDUCE`) in this program, whose one reduction it is
+    let every = lower::with_helper_reduce(true, || lower::with_helper_waterfall(false, || waterfall_dxil(HwStage::Ps)));
+    assert_eq!(on, every);
+    // a compute program has no helper lanes
+    assert_eq!(of(HwStage::Cs, waterfall_min, false), of(HwStage::Cs, waterfall_min, true));
+    // and without the switch the translation is the one before it
+    assert_eq!(off, lower::with_helper_reduce(false, || waterfall_dxil(HwStage::Ps)));
+}
+
+#[test]
+fn a_waterfall_minimum_read_as_data_keeps_its_wave_result() {
+    // The minimum is read after the loop too (by a quad read): quad reads and derivatives must
+    // see the wave's result, so nothing changes.
+    let of = |on| {
+        lower::with_helper_reduce(false, || {
+            lower::with_helper_waterfall(on, || body_dxil(HwStage::Ps, waterfall_min_read_as_data()))
+        })
+    };
+    assert_eq!(of(false), of(true));
 }

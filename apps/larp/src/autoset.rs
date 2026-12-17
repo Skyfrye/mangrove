@@ -43,6 +43,10 @@ pub enum If {
     OnBattery,
     /// A laptop (`Scan::laptop`: the card's name, or a battery beside an integrated GPU).
     Laptop,
+    /// The processor has fewer logical processors than this (and they were read).
+    LogicalBelow(u32),
+    /// The game's card's name has this (upper case), and the card is known.
+    CardNameHas(&'static str),
     /// The PC has less memory than this, MB (and it was read).
     RamMbBelow(u64),
     /// The player's settings.ini sets this key to one of these values.
@@ -77,6 +81,11 @@ pub struct Rule {
     /// Where the evidence is.
     pub source: &'static str,
 }
+
+/// The switch the 12 GB class's rules wait for (`idle-step-12gb`, `frame-generation-12gb`):
+/// `LARP_AUTO_12GB=1` in options.ini's switches or the launcher's environment. Unset, a 12 GB card
+/// starts as it did before them.
+pub const GATE_12GB: &str = "LARP_AUTO_12GB";
 
 /// The rules, in order: the first rule that gives a setting or a switch decides it.
 pub static RULES: &[Rule] = &[
@@ -140,15 +149,10 @@ pub static RULES: &[Rule] = &[
         why: "a Series X title assumes about 13 GB for its graphics; this card has 12.5 GB or less",
         source: "the launcher's card table (builds 10-27); RTX 4070 Ti tester at 11.5 of 12.3 GB (12-09)",
     },
-    // Crispness on cards under the 11.5 GiB where two thirds and Ray Reconstruction are the default
-    // (`larp_gpu::dlss::roomy_card`, 0ccd0e8). Memory costs: crisp1 (12-11, RTX 5080, Series S, 1440p
-    // output, card memory peak: half 7807 MB; two thirds +400 MB; with Ray Reconstruction +620 MB)
-    // for the render scale; the rest are ESTIMATES from the targets' sizes (not measured).
-    // 8 GB class (6.5-8.5 GB card): ~+6 MB water.
-    // 10 GB class (8.5-11.5 GB card): the same ~+6 MB and two thirds +400 MB = ~+406 MB.
-    // (Until 12-15 these cards also had the mip fix, +0 MB, and, in the Series S mode, sharpening
-    // 0.2, ~+30 MB: both departed from the console's picture and are gone; see `console-mip-bias`
-    // and NO_RULE's sharpening.)
+    // Nothing above the console's own values (the user, 12-17): the Series S's 1024x512 water
+    // (crisp-water-s-small-card), its two thirds on 8.5-11.5 GB cards (crisp-scale-s-10gb) and the
+    // Series X look on a Series S of 16 GB (x-look-s-16gb), all from 12-11 to 12-17, are gone, as are
+    // two thirds and Ray Reconstruction by default on Series S cards of 11.5 GB or more (larp-gpu).
     Rule {
         id: "console-mip-bias",
         // Every PC. Until 12-15 cards under 11.5 GB got LARP_MIP_SECOND_FIX=1 (crisp-mip-small-card).
@@ -159,42 +163,6 @@ pub static RULES: &[Rule] = &[
               cards under 11.5 GB saved no card memory (the streamer picks levels from the render size, not \
               the samplers' bias) and made textures one level softer than the console's",
         source: "visual review 12-15 U1; sampler.rs level_bias and corrected_second; dlss.rs set_stream_scale",
-    },
-    Rule {
-        id: "crisp-water-s-small-card",
-        // Every Series S card up to 15 GB: above that the Series X look's 2048x1024 is given
-        // (`x-look-s-16gb`). Until 12-12 only cards under 11.5 GB had it, and the 12 GB class kept
-        // the console's 512x256.
-        when: &[If::SeriesS, If::CardMbAtMost(15360)],
-        then: Then::Switch("LARP_S_WATER", "1024x512"),
-        why: "a Series S's planar water reflection is 512x256, the softest part of the picture in crisp1's \
-              half-size arm (\"water still look like smudged\", the user 12-11); 1024x512 costs about 6 MB of \
-              card memory (estimated: 8 B colour + 4 B depth a pixel, mips included, 4x the pixels). The \
-              Series X look's 2048x1024 with its fog cost 0.3-0.9 ms on an RTX 5080 (wat1 vs ltoA2 12-12)",
-        source: "crisp1 12-11 (water 512x256 in all four arms); wat1 12-12 (sharper dock reflections and ripples \
-                 with the Series X look on a Series S); the Series X look, 2048x1024, was played 48 min",
-    },
-    Rule {
-        id: "crisp-scale-s-10gb",
-        // (Not with Light mode on: its render size is its own, balanced, for the card time it frees.)
-        when: &[If::SeriesS, If::CardMbAbove(8704), If::CardMbBelow(11776), If::PlayerLeaves("light_mode", &["on", "1"])],
-        then: Then::Setting("upscaler_mode", "0.6667"),
-        why: "two thirds of each side (DLSS quality) was clearly sharper than half in crisp1 for +400 MB of card \
-              memory at a 1440p output (measured on a 16 GB card); a card of 8.5 to 11.5 GB has about 2 GB more \
-              budget than the 8 GB tester cards that went over theirs at this size (12-08). No Ray \
-              Reconstruction here (+220 MB more)",
-        source: "crisp1 12-11 (a1 vs a0, peak 8207 vs 7807 MB); fps-loop NOTES 12-10 04:25 (8 GB over budget)",
-    },
-    Rule {
-        id: "x-look-s-16gb",
-        // (Not with Light mode on: it frees card time, and the Series X look is never used with it.)
-        when: &[If::SeriesS, If::CardMbAbove(15360), If::PlayerLeaves("light_mode", &["on", "1"])],
-        then: Then::Switch("LARP_X_LOOK", "all"),
-        why: "a Series S keeps the console's 512x256 water reflection and its lowest fog (\"water still look like \
-              smudged\" on a Series S, the user 12-11); a 16 GB card has room for the Series X look's 2048x1024 \
-              water and fuller fog: vis1 vs vis2 (12-12, RTX 5080, Series S, 1440p, same walk on the user's save, \
-              with 16x texture filtering too) 19.6 vs 20.1 ms a frame, within the walk's run-to-run spread",
-        source: "fps-loop NOTES 12-12 vis2; the Series X look played 48 min on build 34 (12-11)",
     },
     // Low settings, more fps (12-12): the player's choice (Settings, Picture, Look, or Best settings
     // for this PC), never automatic: "keep the normal option what we've been playing up to until now"
@@ -210,6 +178,15 @@ pub static RULES: &[Rule] = &[
               console's own half size (the RTX 5050 laptop: 1120x624 instead of 960x544 at 1080p); the console's \
               own size: est. 2-5 ms and 26% less render-target memory",
         source: "fps-loop lowend-1212.md item 0 (5050 build 37 log); light.rs PRESET.render_floor",
+    },
+    Rule {
+        id: "light-console-size",
+        when: &[If::CardMbAtMost(8704), If::PlayerChose("light_mode", &["on", "1"])],
+        then: Then::Setting("render_scale_floor", "0"), // none
+        why: "Light mode on a card of 8.5 GB or less keeps the console's own render size: its floor of 0.58 each \
+              side renders 35% more pixels than a Series S does, on a card already fully busy with its memory full",
+        source: "RTX 5050 laptop tester logs (card 98% busy; build 54: 31.0 ms a frame with Light on); light.rs \
+                 PRESET.render_floor; light1 12-11",
     },
     Rule {
         id: "low-settings-dlss-k",
@@ -241,6 +218,49 @@ pub static RULES: &[Rule] = &[
         source: "tester logs 12-08 to 12-10 (t5050-1210b, 1210-z1)",
     },
     Rule {
+        id: "card-margin-5050",
+        when: &[If::CardNameHas("RTX 5050")],
+        then: Then::Switch("LARP_CARD_MARGIN_MB", "128"),
+        why: "the layer's target is the system's budget less 128 MB in place of a sixteenth (395 MB of an RTX 5050 \
+              laptop's 6,311): its desktop runs on the processor's GPU, so the card has 1.4 GB more than the budget \
+              before anything pages; the tester's peak (5,938 MB) took three texture levels that freed nothing",
+        source: "tester log build 54 12-17 (5,938 of 6,317 MB at most, the PC's shared memory flat: nothing paged); \
+                 cardmem8-1217 bench with a card-memory ballast (7.7 and 6.2 GB of the card's own: 0-1.7 long frames a \
+                 minute, the same with 128)",
+    },
+    Rule {
+        id: "give-back-5050",
+        when: &[If::CardNameHas("RTX 5050")],
+        then: Then::Switch("LARP_GIVE_BACK", "1"),
+        why: "over the target the layer first gives back its own free heap space (compacts the streamed textures' \
+              heaps and lets them go: 367 MB in 5 s in the bench) and takes texture levels only after; without it \
+              the levels freed nothing the system counts (the bytes stayed free in the heaps)",
+        source: "tester log build 54 12-17 (5,938 MB before and after three levels, 685-856 MB free in the heaps); \
+                 cardmem8-1217 bench cm8u-gb (same long frames as without)",
+    },
+    Rule {
+        id: "async-compute-off-laptop",
+        when: &[If::Laptop, If::LogicalBelow(24)],
+        then: Then::Switch("LARP_ASYNC_COMPUTE", "0"),
+        why: "no async compute on a laptop with fewer than 24 logical processors: its processor, not its card, ends the frame \
+              (RTX 3070 laptop with 20, build 57: card 21.4 ms against \
+              the title's processor time 28.8 ms over a whole session, the card never the longer), and async compute adds 0.4-1 ms \
+              of processor time a frame (more submissions, recorders waiting on the title's in-order commit) for 0.4-0.65 ms of \
+              card time; on a processor-bound frame that is a loss (the owner PC held to 1280x720: 15.9 -> 16.9 ms). With 24 it \
+              stays on: the RTX 5050 laptop (i7-14650HX) waits for its card in 64 % of its frames (build 56, async compute on: \
+              26.4 ms a frame over 42 minutes; build 54 without it: 31.0)",
+        source: "tester logs 12-17 (3070 laptop, i7-12700H; 5050 laptop, i7-14650HX, 1217b, c and e); asynccpu-1217 runs (perf-1216\\asynccpu; gamemem notes async-compute.md)",
+    },
+    Rule {
+        id: "rt-positions-small-card",
+        when: &[If::CardMbAtMost(8704)],
+        then: Then::Switch("LARP_RT_POSITIONS", "0"),
+        why: "no copies of triangle positions for ray tracing on a card with 8.5 GB or less: 55-75 MB less card \
+              memory (noon stops 143 -> 87 MB, drive 200 -> 123 MB as a Series S); the reflections of water, glass \
+              and the house deck in daylight looked the same at full size, and no frame cost showed",
+        source: "rtpool-1217 runs 12-17 (nine Series S runs on both bench PCs, 0 errors; pkgs\\rtpool\\rtpos-reflections.png)",
+    },
+    Rule {
         id: "frame-generation-small-card",
         when: &[If::CardMbBelow(10240), If::PlayerSets("frame_generation", &["2x", "3x", "4x", "1", "2", "3"])],
         // A warning only since 12-12 (the user: "let people do what they want"): until then it
@@ -254,6 +274,31 @@ pub static RULES: &[Rule] = &[
               a frame and 548 long frames a minute at 2x against 33.4 ms without, Streamline out of card memory; \
               RTX 3070 laptop with FSR's: 46 ms",
         source: "fps-loop NOTES 12-09 (01:25, t20, 19:35 tester logs); rework STUTTER.md fix 2 (b28, b29)",
+    },
+    // The 12 GB class (a card of more than 10 GB and 12.5 GB or less of its own; the system's
+    // budget of it is 10.2 to 11.3 GB). Both rules wait for `LARP_AUTO_12GB=1` ([`GATE_12GB`]) in
+    // options.ini's switches or the environment: off until a 12 GB card has played with them.
+    Rule {
+        id: "idle-step-12gb",
+        when: &[If::CardMbAbove(10240), If::CardMbAtMost(12800), If::PlayerChose(GATE_12GB, &["1"])],
+        then: Then::Switch("LARP_PRESSURE_IDLE", "1"),
+        why: "a 12 GB card over its budget gives back what the layer holds idle on it (part-filled heaps               compacted, empty ones and spares let go) before a texture level more is taken: a tester's RTX 4070               Ti stood over its budget of about 10.5 GB in 431 of 582 ten-second spans with 1.2-2.7 GB free in               the layer's own heaps, two texture levels taken and frame generation switched off, and the play               ended with the device removed",
+        source: "tester log build 53 12-16 (RTX 4070 Ti, 1920x1080, 98 min); perf-1216 cardmem12-1217.md",
+    },
+    Rule {
+        id: "frame-generation-12gb",
+        when: &[
+            If::SeriesX,
+            If::CardMbAbove(10239),
+            If::CardMbAtMost(12800),
+            If::PlayerSets("frame_generation", &["2x", "3x", "4x", "1", "2", "3"]),
+            If::PlayerChose(GATE_12GB, &["1"]),
+        ],
+        then: Then::Warn(
+            "frame generation as an Xbox Series X on a card of 12.5 GB or less: the game alone fills this card's              memory and frame generation takes 0.2-0.7 GB more, so in a long play textures lose detail and frame              generation is switched off when the card is full; kept on as you chose (F10, Picture, Frame generation              turns it off; the Series S on the Play page needs about 5 GB less)",
+        ),
+        why: "a tester's RTX 4070 Ti (12 GB) at 1920x1080 with 2x went over its budget 10 minutes into a play: two               texture levels were taken and frame generation switched off (0.2 GB came back), and the card stayed               over to the end",
+        source: "tester log build 53 12-16 (RTX 4070 Ti, 98 min); perf-1216 cardmem12-1217.md",
     },
     Rule {
         id: "multi-frame-generation",
@@ -292,6 +337,10 @@ pub static NO_RULE: &[(&str, &str)] = &[
         "the processor's cores (count, hybrid, X3D)",
         "the game binds its threads to the better cores and sizes its pipeline workers from the logical \
          processors itself (LARP_CORES, LARP_PIPELINE_BACKGROUND_WORKERS); no A/B shows a better value per CPU",
+    ),
+    (
+        "the frame-rate cap",
+        "60, twice the console's 30: no log of a tester's or ours shows a PC class holding more than 60 in play",
     ),
     (
         "the display's refresh and variable refresh",
@@ -386,6 +435,8 @@ fn holds(cond: If, scan: &Scan, series_s: Option<bool>, player: &Player) -> bool
         },
         If::OnBattery => scan.on_battery(),
         If::Laptop => scan.laptop().is_some(),
+        If::LogicalBelow(n) => scan.topology.as_ref().is_some_and(|t| t.logical > 0 && t.logical < n),
+        If::CardNameHas(part) => scan.card.as_ref().is_some_and(|c| c.name.to_ascii_uppercase().contains(part)),
         If::RamMbBelow(mb) => scan.ram_mb > 0 && scan.ram_mb < mb,
         If::PlayerSets(key, values) => {
             player.find(key).is_some_and(|(_, v, from)| from == "settings.ini" && values.iter().any(|w| w.eq_ignore_ascii_case(v)))
@@ -520,6 +571,8 @@ pub fn rule_names() -> Vec<&'static str> {
             _ => None,
         })
         .collect();
+    // (A gate is the player's too: read from the environment as a rule's switch is.)
+    names.push(GATE_12GB);
     names.sort_unstable();
     names.dedup();
     names
@@ -540,6 +593,19 @@ mod tests {
 
     fn laptop_5050() -> Scan {
         pc("NVIDIA GeForce RTX 5050 Laptop GPU", NVIDIA, 7910)
+    }
+
+    #[test]
+    fn async_compute_stays_on_with_a_strong_laptop_processor() {
+        let has_set = |d: &Decision, k: &str, v: &str| d.switches.iter().any(|s| *s == (k, v));
+        let mut s = laptop_5050();
+        for (logical, off) in [(20, true), (24, false), (0, false)] {
+            s.topology = Some(crate::pcscan::Topology { logical, ..Default::default() });
+            assert_eq!(has_set(&decide(&s, true, &Player::default()), "LARP_ASYNC_COMPUTE", "0"), off, "{logical}");
+        }
+        let mut desktop = pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303);
+        desktop.topology = Some(crate::pcscan::Topology { logical: 8, ..Default::default() });
+        assert!(!has_set(&decide(&desktop, true, &Player::default()), "LARP_ASYNC_COMPUTE", "0"));
     }
 
     fn has(d: &Decision, needle: &str) -> bool {
@@ -606,41 +672,25 @@ mod tests {
     }
 
     #[test]
-    fn crisp_rules_follow_the_card_class_and_console() {
+    fn nothing_above_the_console_on_any_card() {
         let player = Player::default();
         let has_set = |d: &Decision, k: &str, v: &str| d.settings.contains(&(k, v)) || d.switches.iter().any(|s| *s == (k, v));
-        // 8 GB (5050 laptop): the free levers only; no render scale step.
         let d8 = decide(&laptop_5050(), true, &player);
-        assert!(has_set(&d8, "LARP_S_WATER", "1024x512"));
         // No sharpening on any card (12-15, U5): the console sharpens nothing.
         assert!(!d8.settings.iter().any(|s| s.0 == "upscaler_sharpening"));
         assert!(has(&d8, "auto: no rule for sharpening after the upscaler (upscaler_sharpening): off on every card"));
-        assert!(!d8.settings.iter().any(|s| s.0 == "upscaler_mode"));
-        // 10 GB (an RTX 3080): two thirds as well.
-        let d10 = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), true, &player);
-        assert!(has_set(&d10, "upscaler_mode", "0.6667"));
-        // Series X on 10 GB: no water or scale rule for it.
-        let x10 = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), false, &player);
-        assert!(!has_set(&x10, "LARP_S_WATER", "1024x512") && !x10.settings.iter().any(|s| s.0 == "upscaler_mode"));
-        // 12 GB and up keep the title's values (their two thirds and RR are the layer's default),
-        // but for the water: 1024x512 on 12 GB, the Series X look's on 16 GB (below).
-        for mb in [12_282, 16_303] {
-            let big = decide(&pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, mb), true, &player);
-            assert!(!big.settings.iter().any(|s| s.0 == "upscaler_mode" || s.0 == "upscaler_sharpening"), "{mb}");
-            assert_eq!(has_set(&big, "LARP_S_WATER", "1024x512"), mb == 12_282, "{mb}");
+        for (mb, s) in [(8_188, true), (10_240, true), (10_240, false), (12_282, true), (16_303, true), (16_303, false)] {
+            let d = decide(&pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, mb), s, &player);
+            assert!(!d.settings.iter().any(|s| s.0 == "upscaler_mode" || s.0 == "upscaler_sharpening"), "{mb}");
+            assert!(!d.switches.iter().any(|w| w.0 == "LARP_S_WATER" || w.0 == "LARP_X_LOOK"), "{mb} {s}");
+            assert!(!has_set(&d, "LARP_X_LOOK", "all"));
         }
-        // The Series X look on a Series S: 16 GB cards only.
-        let s16 = decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), true, &player);
-        assert!(has_set(&s16, "LARP_X_LOOK", "all"));
-        assert!(!has_set(&decide(&pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, 12_282), true, &player), "LARP_X_LOOK", "all"));
-        assert!(!has_set(&decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &player), "LARP_X_LOOK", "all"));
         // The player's own render size or sharpening wins.
         let mut mine = Player::default();
         mine.add("upscaler_mode", "performance", "settings.ini");
         mine.add("LARP_SHARPENING", "0", "options.ini switches");
         let d = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), true, &mine);
         assert!(!d.settings.iter().any(|s| s.0 == "upscaler_mode" || s.0 == "upscaler_sharpening"));
-        assert!(has(&d, "auto: upscaler_mode left to the player"));
         // Light mode on (settings.ini, or the launcher's question): its own render size stays.
         for (name, from) in [("light_mode", "settings.ini"), ("LARP_LIGHT", "options.ini switches")] {
             let mut light = Player::default();
@@ -660,6 +710,19 @@ mod tests {
         let mut fix = Player::default();
         fix.add("LARP_MIP_SECOND_FIX", "1", "options.ini switches");
         assert!(!has_set(&decide(&laptop_5050(), true, &fix), "LARP_MIP_SECOND_FIX", "0"));
+    }
+
+    #[test]
+    fn rtx_5050_gets_the_small_margin() {
+        let has_set = |d: &Decision, k: &str, v: &str| d.switches.iter().any(|s| *s == (k, v));
+        assert!(has_set(&decide(&laptop_5050(), true, &Player::default()), "LARP_CARD_MARGIN_MB", "128"));
+        let other = decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), true, &Player::default());
+        assert!(!other.switches.iter().any(|s| s.0 == "LARP_CARD_MARGIN_MB"));
+        let mut mine = Player::default();
+        mine.add("LARP_CARD_MARGIN_MB", "400", "options.ini switches");
+        assert!(!has_set(&decide(&laptop_5050(), true, &mine), "LARP_CARD_MARGIN_MB", "128"));
+        assert!(has_set(&decide(&laptop_5050(), true, &Player::default()), "LARP_GIVE_BACK", "1"));
+        assert!(!other.switches.iter().any(|s| s.0 == "LARP_GIVE_BACK"));
     }
 
     #[test]
@@ -729,6 +792,21 @@ mod tests {
         assert!(!decide(&laptop_5050(), true, &own).settings.iter().any(|s| s.0 == "render_scale_floor"));
     }
 
+    /// Light mode on an 8 GB card keeps the console's render size; the player's own floor wins.
+    #[test]
+    fn light_mode_on_a_small_card_keeps_the_consoles_size() {
+        let floor = |d: &Decision| d.settings.contains(&("render_scale_floor", "0"));
+        for (name, value) in [("light_mode", "on"), ("LARP_LIGHT", "1")] {
+            let mut light = Player::default();
+            light.add(name, value, "options.ini");
+            assert!(floor(&decide(&laptop_5050(), true, &light)), "{name}");
+            assert!(!floor(&decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), false, &light)), "{name}");
+            light.add("render_scale_floor", "balanced", "settings.ini");
+            assert!(!floor(&decide(&laptop_5050(), true, &light)), "{name}");
+        }
+        assert!(!floor(&decide(&laptop_5050(), true, &Player::default())));
+    }
+
     #[test]
     fn frame_generation_warnings() {
         let mut fg2 = Player::default();
@@ -755,6 +833,47 @@ mod tests {
         let mut sw = Player::default();
         sw.add("frame_generation", "4x", "options.ini switches");
         assert!(!has(&decide(&pc("NVIDIA GeForce RTX 4070 SUPER", NVIDIA, 12_282), false, &sw), "needs an RTX 50"));
+    }
+
+    /// The 12 GB class's rules: nothing without their gate, the switch and the warning with it,
+    /// the player's own values kept, and no other card class touched.
+    #[test]
+    fn the_12gb_rules_wait_for_their_gate_and_leave_the_players_choice() {
+        let ti = pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, 12_282);
+        let has_set = |d: &Decision, k: &str, v: &str| d.switches.iter().any(|s| s.0 == k && s.1 == v);
+        let mut fg = Player::default();
+        fg.read_settings(b"frame_generation = 2x\n");
+        // Without the gate: as before.
+        let d = decide(&ti, false, &fg);
+        assert!(!has_set(&d, "LARP_PRESSURE_IDLE", "1"));
+        assert!(!has(&d, "card of 12.5 GB or less"));
+        // With it: the switch, and the warning with the player's frame generation kept.
+        let mut gated = fg.clone();
+        gated.add(GATE_12GB, "1", "the environment");
+        let d = decide(&ti, false, &gated);
+        assert!(has_set(&d, "LARP_PRESSURE_IDLE", "1"));
+        assert!(has(&d, "auto: LARP_PRESSURE_IDLE=1 because"));
+        assert!(has(&d, "auto: warning: frame generation as an Xbox Series X on a card of 12.5 GB or less"));
+        assert!(!d.switches.iter().any(|s| s.0 == "LARP_FRAME_GENERATION"));
+        assert!(!d.settings.iter().any(|s| s.0 == "frame_generation"));
+        // No frame generation in settings.ini, or the Series S: no warning.
+        let mut gate_only = Player::default();
+        gate_only.add(GATE_12GB, "1", "options.ini switches");
+        assert!(!has(&decide(&ti, false, &gate_only), "card of 12.5 GB or less"));
+        assert!(!has(&decide(&ti, true, &gated), "card of 12.5 GB or less"));
+        assert!(has_set(&decide(&ti, true, &gated), "LARP_PRESSURE_IDLE", "1"));
+        // The player's own switch wins.
+        let mut own = gated.clone();
+        own.add("LARP_PRESSURE_IDLE", "0", "options.ini switches");
+        let d = decide(&ti, false, &own);
+        assert!(!d.switches.iter().any(|s| s.0 == "LARP_PRESSURE_IDLE"));
+        assert!(has(&d, "auto: LARP_PRESSURE_IDLE left to the player"));
+        // Other classes: an 8 GB card has give-back mode and its own warning, a 16 GB one the room.
+        for other in [laptop_5050(), pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303)] {
+            let d = decide(&other, false, &gated);
+            assert!(!has_set(&d, "LARP_PRESSURE_IDLE", "1"));
+            assert!(!has(&d, "card of 12.5 GB or less"));
+        }
     }
 
     #[test]
@@ -784,16 +903,19 @@ mod tests {
     #[test]
     fn rule_names_are_the_switches_and_the_settings_variables() {
         assert_eq!(rule_names(), vec![
+                "LARP_ASYNC_COMPUTE",
+                "LARP_AUTO_12GB",
+                "LARP_CARD_MARGIN_MB",
                 "LARP_D3D12_DRED",
                 "LARP_DLSS_PRESET",
+                "LARP_GIVE_BACK",
                 "LARP_MIP_SECOND_FIX",
+                "LARP_PRESSURE_IDLE",
                 "LARP_RENDER_FLOOR",
+                "LARP_RT_POSITIONS",
                 "LARP_SECTION_MB",
                 "LARP_STALL_MS",
-                "LARP_S_WATER",
-                "LARP_TEXTURE_DETAIL",
-                "LARP_UPSCALER_SCALE",
-                "LARP_X_LOOK"
+                "LARP_TEXTURE_DETAIL"
             ]);
     }
 }

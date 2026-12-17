@@ -1284,7 +1284,8 @@ fn launcher_window(
     let model = launcher::Model::new(scan, status, game_dir);
     let settings = launcher::read_settings(&title_data.join("settings.ini"));
     let saved = launcher::Saved::read(opt.get("console"), opt.get("light"), settings.as_deref());
-    let initial = launcher::Choices::initial(&model.rec.choices, &saved);
+    let suggested_console = saved.series_s.unwrap_or(model.rec.choices.series_s);
+    let initial = launcher::Choices::initial(&launcher::recommend_for(scan, suggested_console).choices, &saved);
     match crate::ui::show(game_dir, initial.series_s) {
         Ok(crate::ui::Outcome::Play { series_s }) => {
             // the window's Settings page writes options.ini and settings.ini (console, light, frame
@@ -1292,7 +1293,9 @@ fn launcher_window(
             let now = Options::read(&opt.ini, say);
             let settings = launcher::read_settings(&title_data.join("settings.ini"));
             let saved = launcher::Saved::read(now.get("console"), now.get("light"), settings.as_deref());
-            Some(Some(launcher::Choices { series_s, ..launcher::Choices::initial(&model.rec.choices, &saved) }))
+            let rec = launcher::recommend_for(scan, series_s);
+            say.line(&format!("launcher: recommended for this PC: {}", rec.reason));
+            Some(Some(launcher::Choices { series_s, ..launcher::Choices::initial(&rec.choices, &saved) }))
         }
         Ok(crate::ui::Outcome::Closed) => Some(None),
         Err(e) => {
@@ -1585,13 +1588,11 @@ fn start_env(series_s: bool, count: bool) -> Result<(CompileFrom, PathBuf, Vec<(
         opt.set_memory(k, v);
     }
     // The window's choices as PLAY takes them (`launcher_window`), and their plan, kept in memory.
-    let nv_wanted = profile_wanted(std::env::var("LARP_NV_PROFILE").ok().as_deref(), opt.get("switches"), c.scan.card.as_ref()).0;
     let title_data = c.data.join(TITLE_ID);
-    let paths = launcher::Paths::new(&c.root, &c.data, &c.logs, &c.game_dir);
-    let model = launcher::Model::new(&c.scan, launcher::Status::read(&paths, nv_wanted), &c.game_dir);
     let settings = launcher::read_settings(&title_data.join("settings.ini"));
     let saved = launcher::Saved::read(opt.get("console"), opt.get("light"), settings.as_deref());
-    let plan = launcher::Choices { series_s, ..launcher::Choices::initial(&model.rec.choices, &saved) }.plan();
+    let rec = launcher::recommend_for(&c.scan, series_s);
+    let plan = launcher::Choices { series_s, ..launcher::Choices::initial(&rec.choices, &saved) }.plan();
     for (k, v) in plan.options.iter().chain(&plan.this_start) {
         opt.set_memory(k, v);
     }
