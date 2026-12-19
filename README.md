@@ -47,24 +47,27 @@ and the drive were not measured again.
 
 [VIrage](https://github.com/VIrage-bench/VIrage) 0.7.0, every zone in one launch: its six reference zones, Emerald
 Spring and the 10-minute Atlantic day/night route. Build 61 candidate (not released yet; same frame rate as build 60).
-Our own play settings: Series X, native 2560x1440, DLSS Ray Reconstruction, frame generation 2x, the game capped at
-60 fps (120 on screen). fps and frame times count the game's frames only.
+Series X, native 2560x1440, DLSS Ray Reconstruction, sharpening 0.3, no frame generation, no frame cap. These are
+the game's own frames.
 
 | Zone | fps | Median | Slowest 5% | Slowest 1% |
 |---|---|---|---|---|
-| Abismo Key road | 60.0 | 16.6 ms | 17.8 ms | 18.7 ms |
-| Vice City downtown | 59.9 | 16.5 ms | 18.8 ms | 20.7 ms |
-| Atlantic coast | 60.0 | 16.5 ms | 18.1 ms | 19.4 ms |
-| Port Gellhorn road | 60.0 | 16.5 ms | 18.2 ms | 19.2 ms |
-| Emerald Spring | 60.0 | 16.5 ms | 17.9 ms | 19.0 ms |
-| Jason's house | 44.9 | 16.8 ms | 34.5 ms | 35.6 ms |
-| Atlantic, day (300 s) | 60.0 | 16.5 ms | 18.5 ms | 20.2 ms |
-| Atlantic, night (300 s) | 60.0 | 16.5 ms | 18.5 ms | 20.1 ms |
-| Fast drive, 180 km/h | 59.8 | 16.5 ms | 19.6 ms | 22.6 ms |
+| Abismo Key road | 49.0 | 20.5 ms | 23.1 ms | 24.2 ms |
+| Vice City downtown | 42.7 | 23.3 ms | 26.6 ms | 29.2 ms |
+| Atlantic coast | 41.5 | 24.0 ms | 27.4 ms | 28.9 ms |
+| Port Gellhorn road | 45.0 | 22.1 ms | 24.7 ms | 26.0 ms |
+| Emerald Spring | 41.6 | 24.2 ms | 27.5 ms | 28.3 ms |
+| Jason's house | 45.2 | 21.9 ms | 24.9 ms | 28.0 ms |
+| Atlantic, day (300 s) | 42.5 | 23.4 ms | 26.6 ms | 28.4 ms |
+| Atlantic, night (300 s) | 41.6 | 23.9 ms | 26.8 ms | 28.4 ms |
+| Fast drive, 180 km/h | 41.3 | 23.8 ms | 29.4 ms | 36.0 ms |
 
-Measured 19 December 2026. All nine zones finished. The game holds its 60 cap everywhere except inside Jason's house,
-where about a third of the frames take two screen refreshes. VIrage marked the run as having background load (other
-programs at 16% CPU at their peak, its limit is 15%).
+Measured 19 December 2026. All nine zones finished; the card is the limit everywhere (21-26 ms of its time a frame).
+VIrage flagged background load in four zones (a compile ran beside it), so those may read slightly low.
+
+Two traps if you run VIrage yourself. It starts a fresh game profile, which has the console's own 30 fps cap: set
+`frame_rate = 60` (or higher) in `settings.ini`, or every zone reads 30 (60 with frame generation). And its fps
+counts what reaches the screen, so with frame generation on it counts generated frames too.
 
 ### Real sessions
 
