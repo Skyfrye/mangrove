@@ -11,7 +11,7 @@ shaders larp keeps in `shaders/replace/` are left out; the layer builds and runs
 
 Windows 10 or 11 (64-bit), a graphics card with 8 GB or more.
 
-1. Download the newest `mangrove-buildNN.zip` (build 58) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 60) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, **Extract All**, and open the `mangrove` folder. Don't run it from inside the zip.
 3. Double-click `mangrove.exe`. It finds the game folder, or asks you to pick it.
 4. Under **Console** choose **Xbox Series X** (10 GB+ cards) or **Xbox Series S** (8 GB cards), then **PLAY**.
@@ -29,45 +29,64 @@ In game: **F10** settings, **F5** Protagonist Swap, **V** first person, **Home**
 
 Frame time is the average per frame (lower is better). Generated frames are never counted.
 
-### Build 57, our PC
+### Build 60, our PC
 
-RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Native 2560x1440, ray tracing on, no frame generation. Night, fixed camera,
-10 seconds a view; the drive is one scripted route by car, bike, boat and on foot. Slowest 1% is the frame time that
-1 frame in 100 exceeds.
+RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Native 2560x1440, ray tracing on, no frame generation. Night, fixed camera;
+the same views as the build 57 table. Slowest 1% is the frame time that 1 frame in 100 exceeds.
 
-| View | Console | Build 55 | Build 57 | fps, build 57 | Slowest 1%, build 57 |
+| View | Console | Build 57 | Build 60 | fps, build 60 | Slowest 1%, build 60 |
 |---|---|---|---|---|---|
-| Street, night | Series X | 20.3 ms | 20.3 ms | 49 | 23.1 ms |
-| Water, night | Series X | 17.2 ms | 16.2 ms | 62 | 19.0 ms |
-| Street, night | Series S | 17.1 ms | 14.9 ms | 67 | 19.1 ms |
-| Water, night | Series S | 13.8 ms | 13.0 ms | 77 | 16.3 ms |
-| Drive | Series X | - | 19.9-21.5 ms | 47-50 | 22.4-31.7 ms |
+| Street, night | Series X | 20.3 ms | 20.5 ms | 49 | 22.9 ms |
+| Water, night | Series X | 16.2 ms | 16.8 ms | 60 | 17.7 ms |
 
-Measured 17 December 2026 with build 56; build 57 differs from it only in the overlay. A second PC with the same card
-and an 8-thread processor gives the same: street 19.9 ms (50 fps), water 16.2 ms (62 fps), drive 19.8-20.8 ms. Fixed
-views, not play: expect lower numbers in heavy traffic. These views are not comparable with the build 53 table this
-README had before (its camera pointed elsewhere).
+Measured 19 December 2026, second of two runs (the first warms shaders). Builds 58 to 60 fixed stutter, sound and
+crashes, not the frame rate: the same views give the same numbers within run-to-run noise (about 0.5 ms). Series S
+and the drive were not measured again.
+
+### VIrage benchmark, our PC
+
+[VIrage](https://github.com/VIrage-bench/VIrage) 0.7.0, every zone in one launch: its six reference zones, Emerald
+Spring and the 10-minute Atlantic day/night route. Build 61 candidate (not released yet; same frame rate as build 60).
+Our own play settings: Series X, native 2560x1440, DLSS Ray Reconstruction, frame generation 2x, the game capped at
+60 fps (120 on screen). fps and frame times count the game's frames only.
+
+| Zone | fps | Median | Slowest 5% | Slowest 1% |
+|---|---|---|---|---|
+| Abismo Key road | 60.0 | 16.6 ms | 17.8 ms | 18.7 ms |
+| Vice City downtown | 59.9 | 16.5 ms | 18.8 ms | 20.7 ms |
+| Atlantic coast | 60.0 | 16.5 ms | 18.1 ms | 19.4 ms |
+| Port Gellhorn road | 60.0 | 16.5 ms | 18.2 ms | 19.2 ms |
+| Emerald Spring | 60.0 | 16.5 ms | 17.9 ms | 19.0 ms |
+| Jason's house | 44.9 | 16.8 ms | 34.5 ms | 35.6 ms |
+| Atlantic, day (300 s) | 60.0 | 16.5 ms | 18.5 ms | 20.2 ms |
+| Atlantic, night (300 s) | 60.0 | 16.5 ms | 18.5 ms | 20.1 ms |
+| Fast drive, 180 km/h | 59.8 | 16.5 ms | 19.6 ms | 22.6 ms |
+
+Measured 19 December 2026. All nine zones finished. The game holds its 60 cap everywhere except inside Jason's house,
+where about a third of the frames take two screen refreshes. VIrage marked the run as having background load (other
+programs at 16% CPU at their peak, its limit is 15%).
 
 ### Real sessions
 
-From testers' `mangrove-logs\play.log`, counted once the game world is up, newest first.
+From testers' `mangrove-logs\play.log` (its summary line), counted once the game world is up, newest first.
 
 | Graphics card | Processor | Build | Console, render size | Frame gen | Frame time | fps | Session |
 |---|---|---|---|---|---|---|---|
-| RTX 5050 Laptop 8 GB | i7-14650HX | 54 | Series S, 1080p from 960x544, Light mode | off | 31.0 ms | 32 | 15 min |
-| RTX 4070 Ti 12 GB | i7-14700K | 53 | Series X, native 1080p | 2x | 25.5 ms | 39 | 83 min |
-| RTX 4070 Ti 12 GB | i7-14700K | 52 | Series X, native 1080p | 2x | 26.8 ms | 37 | 27 min |
-| RTX 5080 16 GB | Ryzen 9 9950X3D | 49 | Series X, native 1440p | 2x | 26.6 ms | 38 | 131 min |
-| RTX 3070 Laptop 8 GB | | 46 | Series S, 1080p from 960x544 | off | 24.8-27.7 ms | 36-40 | 2 min |
-| RTX 5050 Laptop 8 GB | | 46 | Series S, 1080p from 960x544 | 3x | 32.8 ms | 30 | 107 min |
-| RTX 4070 SUPER 12 GB, PCIe x1 | | 42 | Series X, native 1440p | 2x | 77.5 ms | 13 | 60 min |
-| same PC | | 42 | Series X, 1440p from 1280x720, low | 2x | 57.2 ms | 17 | 165 min |
+| RTX 4070 Ti 12 GB | i7-14700K | 60 | Series X, 1080p from 1280x720 | off | 18.6 ms | 54 | 109 min |
+| RTX 4070 Ti 12 GB | i7-14700K | 59 | Series X, 1080p from 1280x720 | off | 17.5 ms | 57 | 14 min |
+| RTX 5080 16 GB | Ryzen 9 9950X3D | 59 | Series X, 1440p from 1707x960, Ray Reconstruction | 2x | 19.2 ms | 52 | 32 min |
+| RTX 4070 SUPER 12 GB | i5-14400F | 58 | Series X, 1440p from 1485x835 | 2x | 19.6 ms | 51 | 125 min |
+| same PC, earlier session | | 58 | same | 2x | 24.9 ms | 40 | 53 min |
+| RTX 5050 Laptop 8 GB | i7-14650HX | 58 | Series S, 1080p from 960x544, Light mode | off | 25.1 ms | 40 | 39 min |
+| RTX 3070 Laptop 8 GB | i7-12700H | 57 | Series S, 1080p from 960x544, Light mode | off | 30.7 ms | 33 | 17 min |
+| RTX 4070 SUPER 12 GB | i5-14400F | 57 | Series X, 1440p from 1280x720 | 2x | 38.8 ms | 26 | 86 min |
+| RTX 4070 Ti 12 GB | i7-14700K | 56 | Series X, 1080p from 1280x720 | off | 19.4 ms | 52 | 74 min |
+| RTX 5050 Laptop 8 GB | i7-14650HX | 56 | Series S, 1080p from 960x544 | off | 26.3 ms | 38 | 42 min |
 
-With frame generation the screen shows 2 to 3 times these fps. The 5050 (build 54) and 5080 (build 49) sessions had
-tens of thousands of shaders still compiling at the end, so they include first-play stutter; **COMPILE** on the
-Library page avoids that. The 4070 SUPER ran with one PCIe lane instead of sixteen, our best guess for its result; check that first if your fps is
-far below. 8 GB cards have the deepest drops: use Series S and try Light mode (F10, Picture page). Send your `play.log`
-with your card and processor and we add it.
+With frame generation the screen shows about twice these fps. All these sessions had every shader compiled by the
+end. Testers changed their settings between sessions, so rows of the same PC are not a clean before and after.
+8 GB cards have the deepest drops: use Series S and try Light mode (F10, Picture page). Send your `play.log` with
+your card and processor and we add it.
 
 ## What is in it
 
