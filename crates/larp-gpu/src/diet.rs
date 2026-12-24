@@ -32,6 +32,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::recordcpu::Apart;
+
 /// What a switch asks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -71,13 +73,15 @@ pub(crate) struct Switch {
     what: &'static str,
     mode: OnceLock<Mode>,
     /// Since the last line: the cases looked at, and those left out (with
-    /// `count`, that would have been).
-    counts: [AtomicU64; 2],
+    /// `count`, that would have been). ([`INDIRECT_LEAN`] and
+    /// [`PIPELINE_NAMED_ONCE`] count at every draw of every thread:
+    /// `LARP_COUNT_APART`.)
+    counts: Apart<2>,
 }
 
 impl Switch {
     const fn new(name: &'static str, what: &'static str) -> Switch {
-        Switch { name, what, mode: OnceLock::new(), counts: [const { AtomicU64::new(0) }; 2] }
+        Switch { name, what, mode: OnceLock::new(), counts: Apart::new() }
     }
 
     /// The mode, read once (said once when set).
@@ -113,8 +117,8 @@ impl Switch {
         if mode == Mode::Passed {
             return false;
         }
-        self.counts[0].fetch_add(cases, Relaxed);
-        self.counts[1].fetch_add(equal, Relaxed);
+        self.counts.add(0, cases);
+        self.counts.add(1, equal);
         mode == Mode::Once && equal > 0
     }
 
@@ -124,7 +128,7 @@ impl Switch {
         if mode == Mode::Passed {
             return;
         }
-        let [looked, out] = [0, 1].map(|i| self.counts[i].swap(0, Relaxed) as f64 / frames);
+        let [looked, out] = [0, 1].map(|i| self.counts.take(i) as f64 / frames);
         tracing::info!(
             "{} per frame ({}={}): {looked:.1} {cases}, {out:.1} {equal}, {}",
             self.what,
@@ -228,7 +232,7 @@ mod tests {
             assert!(!s.leave_out_n(3, 0));
             assert_eq!(s.leave_out_n(3, 2), out);
             let counted = if mode == Mode::Passed { [0, 0] } else { [8, 3] };
-            assert_eq!(s.counts.each_ref().map(|c| c.load(Relaxed)), counted);
+            assert_eq!([0, 1].map(|i| s.counts.read(i)), counted);
         }
     }
 }

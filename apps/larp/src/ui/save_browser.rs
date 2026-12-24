@@ -25,7 +25,7 @@ impl SaveBrowser {
         let mut browser = ModsPage::new(true);
         browser.opened();
         SaveBrowser {
-            frame: Frame::new(&lang::t("Add a save")),
+            frame: Frame::new(&lang::t("Get saves")),
             browser,
             close: Pill::new(&lang::t("Close"), true, 11.0),
             note: lang::t("Each save goes into the game's save slots it uses. Mangrove backs up every save first, and Remove puts your own saves back."),

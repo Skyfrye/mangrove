@@ -98,6 +98,9 @@ pub enum Target {
     /// Ultrawide (`apps/larp` `ultrawide`, crate `larp-ultrawide`): 0 off, 1 on, 2 auto.
     /// Read once, before the title starts: it is patched for its picture's shape then.
     Ultrawide,
+    /// The stand-in for the light no ray finds (`larp_gpu::indoor_light`): 0
+    /// off, else the share of its estimate.
+    IndoorLight,
 }
 
 impl Target {
@@ -126,6 +129,7 @@ impl Target {
             Target::DlssPreset => Some("auto"),
             Target::RefreshRate => Some("the desktop's own"),
             Target::LightMode => Some("off"),
+            Target::IndoorLight => Some("off"),
             Target::RenderFloor => Some("none, or Light mode's while it is on"),
             Target::Ultrawide => Some("off"),
         }
@@ -155,6 +159,7 @@ impl Target {
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
+            | Target::IndoorLight
             | Target::RenderFloor
             | Target::Ultrawide => false,
         }
@@ -567,7 +572,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, NVIDIA DLSS Ray Reconstruction (DLSS that also denoises the traced reflections and light in place of the title's denoisers, which it turns off from the next start; RTX cards), or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, NVIDIA DLSS Ray Reconstruction (DLSS that also denoises the traced reflections and light, on top of the title's own denoisers, which keep running; RTX cards), or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dlss rr", 3.0)],
         when: When::Reset,
@@ -705,6 +710,17 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DEPTH_OF_FIELD"),
     },
     // After Project Kovak's Heat Haze option (wagnur/Project-Kovak, GPL-3.0-or-later).
+    // The method of Darner (TrustNo1 and contributors, GPL-3.0-or-later), by way of AURA.
+    Setting {
+        key: "indoor_light",
+        page: Page::Picture,
+        label: "Indoor light (no ray tracing)",
+        about: "For cards without ray tracing (GTX) or with it off: rooms are lit by what you see in them instead of going black, at a small cost of the card. Does nothing while ray tracing runs.",
+        target: Target::IndoorLight,
+        choices: &[c("off", 0.0), c("soft", 0.5), c("on", 0.8), c("bright", 1.0)],
+        when: When::Now,
+        env: Some("LARP_INDOOR_LIGHT"),
+    },
     Setting {
         key: "heat_haze",
         page: Page::Picture,
@@ -883,11 +899,13 @@ pub const SETTINGS: &[Setting] = &[
         key: "graphics_preset",
         page: Page::Picture,
         label: "Graphics preset",
-        about: "The title's shadow, subsurface, lighting, reflection and ray-tracing qualities together: console (the Series X values), high, or ultra (the values played on this PC). Custom leaves each to its own option, as does a change of one of them in the game's Settings. At default: the title's own values (console); a value set in settings.ini keeps its own.",
+        about: "The title's shadow, subsurface, lighting, reflection and ray-tracing qualities together: console (the Series X values) or high. Custom leaves each to its own option, as does a change of one of them in the game's Settings. At default: the title's own values (console); a value set in settings.ini keeps its own.",
         // Before the ray-tracing quality and the fields' own options, which
         // win over it where set (they are put in after it).
         target: Target::Preset { fields: PRESET_FIELDS, rows: PRESET_ROWS },
-        choices: &[c("console", 0.0), c("high", 1.0), c("ultra", 2.0), c("custom", -1.0)],
+        // No ultra (owner 12-18: "the ultra preset remove it"): PRESET_ROWS keeps its row, unused; a saved
+        // `ultra` is not a value any more and leaves the title its own.
+        choices: &[c("console", 0.0), c("high", 1.0), c("custom", -1.0)],
         when: When::Reset,
         env: Some("LARP_GRAPHICS_PRESET"),
     },

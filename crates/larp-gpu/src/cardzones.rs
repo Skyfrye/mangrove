@@ -135,13 +135,38 @@ fn light() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times() || light_on()
+    larp_tracy::ON || times() || light_on() || markers() != 0
+}
+
+/// Event ranges for a GPU profiler (`LARP_GPU_MARKERS`, off by default, read once): at each
+/// place a list's work becomes another kind (the places [`mark`] names), the open range of the
+/// list is ended and one named for the new kind begun (`BeginEvent`/`EndEvent`, PIX's UTF-16
+/// form, which Nsight Graphics and PIX read), the title's phase in front of the name; the close
+/// ends the last. They take no timestamp and wait for nothing: a GPU Trace's per-range table
+/// (`GPUTRACE_REGIMES`) then says where the card's shader cores stand idle, by pass.
+/// - `1`: draws by their set of targets, dispatches by program (the profiler's zones);
+/// - `2`: draws by pipeline too (many more ranges).
+///
+/// Any other value, or unset: nothing.
+pub(crate) fn markers() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = match std::env::var("LARP_GPU_MARKERS").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if v != 0 {
+            tracing::info!(mode = v, "LARP_GPU_MARKERS: event ranges at each change of work in a list (diagnostic)");
+        }
+        v
+    })
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || markers() == 2
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -215,6 +240,11 @@ struct Marks {
     /// The frame this recording belongs to (`crate::longframe::presents` at its first mark):
     /// where its card time is counted.
     frame: u64,
+    /// An event range of [`markers`] is open in this recording.
+    event_open: bool,
+    /// With [`markers`]: the name of the last range begun, for [`barriers`]' names (the marks
+    /// themselves are kept only with timestamps).
+    last_event: Option<Cow<'static, str>>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -243,6 +273,8 @@ impl OnList {
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
         m.frame = 0;
+        m.event_open = false;
+        m.last_event = None;
     }
 }
 
@@ -316,7 +348,11 @@ pub(crate) fn barriers(list: &HostList, what: impl FnOnce() -> String) -> Option
     }
     let after: String = {
         let m = list.zones.marks();
-        m.marks.last().map_or_else(|| "nothing".to_owned(), |last| last.name.to_string())
+        m.marks
+            .last()
+            .map(|last| last.name.to_string())
+            .or_else(|| m.last_event.as_ref().map(|name| name.to_string()))
+            .unwrap_or_else(|| "nothing".to_owned())
     };
     // (After another barrier call: the work before both, once.)
     let after = after.strip_prefix("after ").unwrap_or(&after);
@@ -338,10 +374,12 @@ pub(crate) fn barriers_recorded(list: &HostList, name: Option<String>) {
 }
 
 /// Whether the title's barrier calls, copies, clears and resolves take
-/// marks of their own (`LARP_CARD_TIMES_BARRIERS=1`, with the sums on).
+/// marks of their own (`LARP_CARD_TIMES_BARRIERS=1`, with the sums or the
+/// profiler event ranges, [`markers`], on): with the ranges, a barrier
+/// call's drain stands in a range of its own in a GPU Trace.
 pub(crate) fn title_ops() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    times() && *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES_BARRIERS").is_ok_and(|v| v == "1"))
+    (times() || markers() != 0) && *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES_BARRIERS").is_ok_and(|v| v == "1"))
 }
 
 /// With [`title_ops`]: a mark ahead of a title command no other mark
@@ -385,6 +423,24 @@ fn marked(
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    if markers() != 0 {
+        let text = match scope {
+            Some(scope) => format!("{scope} / {name}"),
+            None => name.to_string(),
+        };
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        const UNICODE: u32 = 0;
+        // SAFETY: an open list; the event's text is copied when recorded. Ranges are balanced
+        // within the recording: each one begun here is ended here or at its close.
+        unsafe {
+            if m.event_open {
+                list.EndEvent();
+            }
+            list.BeginEvent(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32);
+        }
+        m.event_open = true;
+        m.last_event = Some(name.clone());
+    }
     if m.marks.is_empty() {
         let full = times() || larp_tracy::connected();
         m.on = full || light_on();
@@ -426,6 +482,11 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
+    if m.event_open {
+        // SAFETY: an open list with the range [`marked`] began in this recording.
+        unsafe { list.EndEvent() };
+        m.event_open = false;
+    }
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;

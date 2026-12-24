@@ -44,6 +44,10 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`: the generated picture holds
+/// the runtime's debug views instead (only with `LARP_FSR_FG_DIAG`).
+const DRAW_DEBUG_VIEW: u32 = 1 << 2;
+
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
@@ -248,6 +252,79 @@ fn unfit_frame(
     None
 }
 
+/// `LARP_FSR_FG_DIAG=<file>`, a diagnostic (off unless set): a
+/// generation's inputs, as the runtime is given them, are logged (its
+/// first and every 1800th: the sizes and formats of its textures, the
+/// render and display sizes, jitter, the vectors' scale, the camera's
+/// planes, field of view and axes); and the file, read at most every
+/// quarter second, picks a mode by the words in it ([`mode_of`]): `zero`
+/// gives the runtime the vectors at scale zero (no motion: what it
+/// generates then comes of depth, the two pictures and its own optical
+/// flow), `debug` asks it for its debug view in the generated pictures,
+/// `off` turns `crate::fsrvec`'s pass off (`LARP_FSR_FG_STILL_VECTORS`);
+/// none of them (or no file) runs as without the switch. Each change of mode is
+/// logged. Made to find where FSR's generated pictures go wrong on a still
+/// screen (a scooter's shadow in strips, 12-19). None: unset; else the
+/// mode.
+fn diag() -> Option<u32> {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static STATE: std::sync::Mutex<(Option<std::time::Instant>, u32)> = std::sync::Mutex::new((None, 0));
+    let path = FILE
+        .get_or_init(|| {
+            let file = std::env::var_os("LARP_FSR_FG_DIAG").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+            if let Some(file) = &file {
+                tracing::info!(
+                    file = %file.display(),
+                    "FSR frame generation diagnostics (LARP_FSR_FG_DIAG): generations' inputs are logged; the \
+                     file's words pick a mode: zero (the vectors at scale zero), debug (the runtime's debug view)"
+                );
+            }
+            file
+        })
+        .as_ref()?;
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.0.is_none_or(|read| read.elapsed() >= std::time::Duration::from_millis(250)) {
+        state.0 = Some(std::time::Instant::now());
+        let mode = mode_of(&std::fs::read_to_string(path).unwrap_or_default());
+        if mode != state.1 {
+            tracing::info!(
+                zero = mode & DIAG_ZERO != 0,
+                debug = mode & DIAG_DEBUG != 0,
+                still_vectors_off = mode & DIAG_OFF != 0,
+                "FSR frame generation diagnostics: the mode changes"
+            );
+            state.1 = mode;
+        }
+    }
+    Some(state.1)
+}
+
+/// [`diag`]'s modes.
+const DIAG_ZERO: u32 = 1;
+const DIAG_DEBUG: u32 = 2;
+/// The word `off`: `crate::fsrvec`'s pass is off while it is there.
+const DIAG_OFF: u32 = 4;
+
+/// Whether [`diag`]'s file turns `crate::fsrvec`'s pass off now.
+pub(crate) fn diag_turns_off_still_vectors() -> bool {
+    diag().is_some_and(|mode| mode & DIAG_OFF != 0)
+}
+
+/// The mode the words of [`diag`]'s file pick.
+fn mode_of(words: &str) -> u32 {
+    let has = |word: &str| words.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word));
+    (if has("zero") { DIAG_ZERO } else { 0 })
+        | (if has("debug") { DIAG_DEBUG } else { 0 })
+        | (if has("off") { DIAG_OFF } else { 0 })
+}
+
+/// A texture's width, height and format, for a log.
+fn described(texture: &ID3D12Resource) -> String {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    format!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0)
+}
+
 /// The width and height of a texture.
 fn dims(texture: &ID3D12Resource) -> [u32; 2] {
     // SAFETY: a live resource.
@@ -261,6 +338,8 @@ pub(crate) struct Context {
     /// The pictures' size and the largest inputs it was made for.
     size: [u32; 2],
     max_render: [u32; 2],
+    /// Its creation flags ([`flags`]).
+    flags: u32,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -356,7 +435,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, size, max_render: render, flags, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -380,6 +459,42 @@ impl Context {
             return Err(format!("the frame is not given to the context: {why}"));
         }
         let frame = self.next.fetch_add(1, Relaxed);
+        let diag = diag();
+        let vectors_scale = if diag.is_some_and(|mode| mode & DIAG_ZERO != 0) {
+            [0.0, 0.0]
+        } else {
+            f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v })
+        };
+        let debug = if diag.is_some_and(|mode| mode & DIAG_DEBUG != 0) { DRAW_DEBUG_VIEW } else { 0 };
+        if diag.is_some() && frame % 1800 == 0 {
+            tracing::info!(
+                frame,
+                display = format_args!("{}x{}", self.size[0], self.size[1]),
+                max_render = format_args!("{}x{}", self.max_render[0], self.max_render[1]),
+                render = format_args!("{}x{}", f.render[0], f.render[1]),
+                flags = format_args!("{:#x}", self.flags),
+                depth = %described(f.depth),
+                vectors = %described(f.vectors),
+                picture = %described(f.picture),
+                output = %described(f.output),
+                hudless = %f.hudless.map_or_else(|| "none".to_owned(), described),
+                format = f.format.0,
+                vectors_scale = ?vectors_scale,
+                jitter = ?f.jitter,
+                near = f.planes[0],
+                far = f.planes[1],
+                fov = f.fov,
+                frame_ms = f.frame_ms,
+                reset = f.reset,
+                position = ?f.position,
+                up = ?f.up,
+                right = ?f.right,
+                forward = ?f.forward,
+                provider = %self.provider,
+                "FSR frame generation diagnostics: a generation's inputs, as the runtime is given them (its first \
+                 and every 1800th)"
+            );
+        }
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let configure = Configure {
@@ -392,7 +507,7 @@ impl Context {
             enabled: true,
             allow_async: false,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-            flags: NO_SWAP_CHAIN,
+            flags: NO_SWAP_CHAIN | debug,
             only_generated: false,
             rect,
             frame,
@@ -406,11 +521,11 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: NO_SWAP_CHAIN | debug,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
-            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            vectors_scale,
             frame_ms: f.frame_ms,
             reset: f.reset,
             near: f.planes[0],
@@ -488,5 +603,24 @@ mod tests {
         // A depth or motion vector texture smaller than the part used.
         assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
         assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::{DIAG_DEBUG, DIAG_OFF, DIAG_ZERO, mode_of};
+
+    #[test]
+    fn the_diagnostic_files_words_pick_its_mode() {
+        assert_eq!(mode_of(""), 0);
+        assert_eq!(mode_of("plain\n"), 0);
+        assert_eq!(mode_of("zero\n"), DIAG_ZERO);
+        assert_eq!(mode_of("debug"), DIAG_DEBUG);
+        assert_eq!(mode_of("zero debug\r\n"), DIAG_ZERO | DIAG_DEBUG);
+        assert_eq!(mode_of("Debug,ZERO"), DIAG_ZERO | DIAG_DEBUG);
+        assert_eq!(mode_of("off\n"), DIAG_OFF);
+        assert_eq!(mode_of("plain off debug"), DIAG_OFF | DIAG_DEBUG);
+        // Whole words only.
+        assert_eq!(mode_of("zeroed debugging"), 0);
     }
 }

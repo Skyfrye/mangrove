@@ -216,6 +216,40 @@ impl Host {
                 });
             }
         }
+        // The bindings promoted out of tables: a table each, in their space
+        // (`super::Promoted`). The ranges live until the signature is made.
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        for &(s, vis) in stages {
+            let p = &s.promoted;
+            let tables = p
+                .views
+                .iter()
+                .map(|v| (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, v.0, 1))
+                .chain(p.uavs.iter().map(|v| (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, v.0, 1)))
+                .chain(p.samplers.iter().map(|v| (D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, v.0, u32::from(v.3))));
+            for (kind, reg, n) in tables {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: kind,
+                    NumDescriptors: n,
+                    BaseShaderRegister: u32::from(reg),
+                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: if kind == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                    },
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().ok_or("no range")?;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+        }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
             for (n, d) in s.static_samplers.iter().enumerate() {
@@ -631,5 +665,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> Result<HostShader, String> {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted: Default::default(),
     })
 }

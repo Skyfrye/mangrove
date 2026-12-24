@@ -27,6 +27,31 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+/// `LARP_SOFT_RT_MISS=1` (off unless set) with software ray tracing ([`crate::emit::sites::soft_rt`]):
+/// every node test answers that the node holds nothing, without reading it. Under software ray
+/// tracing nothing builds the console's structures, so a walk is meant to find an empty one and
+/// miss; it read the title's structure memory as it was instead, unbuilt (and in part stale,
+/// pages next to buffers the GPU owns), and walked whatever that held for as long as the loop
+/// limit (2^20 a lane) let it: the GTX 1660 Ti tester's "device removed" sessions (12-20, build
+/// 61), as on AMD before such dispatches were dropped (`larp-gpu` `rt` `drop_unbuilt`). With it
+/// every walk ends at its first node: the title's miss path, as `LARP_RT=off` on a card with
+/// the tier, the walks' cost gone. Part of the translation: `larp-gpu`'s shader cache keys on it
+/// only when on (not one of [`crate::SWITCHES`], so other runs' keys stay as they were).
+pub fn soft_rt_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SOFT_RT_MISS_FOR_TEST.with(std::cell::Cell::get) {
+        return on && crate::emit::sites::soft_rt();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SOFT_RT_MISS").is_ok_and(|v| v.trim() == "1")) && crate::emit::sites::soft_rt()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`soft_rt_miss`]'s switch on this thread, for a test (`None`: the environment's).
+    pub(crate) static SOFT_RT_MISS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -110,6 +135,9 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if soft_rt_miss() {
+            return self.bvh_miss(inst, dst, pointer, guard);
+        }
         let pointer_high = wide.then(|| x[1]);
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()
@@ -208,6 +236,31 @@ impl<'a> Lower<'a> {
                 ],
             );
             results.push((phi, zero));
+        }
+        let results = self.end_guarded(gate, &results);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// [`soft_rt_miss`]: the node test's result for a node that holds nothing, with no read of
+    /// the node: a box node (kinds 4 and 5) has no child ([`bvh::NONE`] four times), any other
+    /// kind is a triangle miss ([`bvh::MISS`], as kinds 6 and 7 give). The walk pushes nothing
+    /// and ends at its first node.
+    fn bvh_miss(&mut self, inst: &Inst, dst: u8, pointer: V, guard: Option<V>) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+        let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+        let none = self.s.m.i32(bvh::NONE);
+        let mut results = Vec::with_capacity(4);
+        for miss in bvh::MISS {
+            let miss = self.s.m.i32(miss.to_bits());
+            let v = self.s.m.select(head, is_box, none, miss);
+            results.push((v, zero));
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {

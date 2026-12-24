@@ -20,7 +20,15 @@ commit only, size-capped, decoded with WIC).
 | Lang.cs, lang\*.txt | `lang.rs`, `lang/*.txt` (`lang::t`, `lang::f`) |
 | Controls.cs, Shell.cs | `controls.rs` (`Control` + `Kind`, `Canvas`), `tile.rs`, `sidebar.rs`, `hero.rs` |
 | MainForm*.cs | `main_form.rs` (`App`, layouts, pages), `shot.rs` (PNG renderer) |
-| non-UI logic | `logic.rs` (stubs until `ui_logic` from branch `ign-logic` lands) |
+| non-UI logic | `logic.rs` (the Play page's model) and `ui_logic/` |
+
+## The start-up splash (Mangrove's own, not from Ignition)
+`splash_scene.rs` is the picture (the M rising out of dark water) and writes the design master
+`apps/larp/art/splash/mangrove-splash.svg` from the same numbers (`larp launcher-shot rafa splash:svg <file>`; a test
+keeps the file current); `splash.rs` plays it on the window from a thread of its own while the launcher starts,
+then fades into the launcher (a click or a key skips it). `window.rs` only steps aside (`splash_message`).
+Off: `splash = off` in launcher.ini or options.ini, or `LARP_NO_SPLASH=1`. A frame: `larp launcher-shot rafa
+splash:<ms> out.png`. What it costs: `LARP_SPLASH_TRACE=1` prints it when the splash ends.
 
 ## Framework API for page ports
 - `App` (main_form.rs) owns `ctl: Vec<Control>` addressed by `Id`, the `Ids` of the named ones, `hero`

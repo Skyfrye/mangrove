@@ -221,6 +221,15 @@ namespace D3D12MA
 {
 // (larp's addition: the layer's give-back mode, `larp_d3d12ma_give_back`: an empty heap is let go at once.)
 std::atomic<bool> LarpGiveBack{false};
+// (larp's addition: `LARP_TLSF_MISSED_LOOKUP=1`, `larp_d3d12ma_missed_lookup`; off. A missed free-list lookup in
+// `BlockMetadata_TLSF::CreateAllocationRequest` leaves its index as it was; started at the end of the lists it
+// ends the worst-case walk instead of walking every list again from list 1. Port of
+// clearfieldswimming_com/leonida 60f1bde54d, after VulkanMemoryAllocator's TLSF; GPL-3.0 fork, MIT here.)
+std::atomic<bool> LarpMissedLookup{false};
+// (larp's addition: `LARP_KEEP_EMPTY_HEAPS=1`, `larp_d3d12ma_keep_empty`; 0 is off. In give-back mode, empty heaps of
+// the pool are kept while their sizes together stay within this many bytes, instead of every one let go at once.
+// Idea from linkoovosh/LinkoArts-build c376cb7d95 and RedLightDOWN/VIvidia bbbc09be80, GPL-3.0.)
+std::atomic<UINT64> LarpKeepEmptyBytes{0};
 static constexpr UINT HEAP_TYPE_COUNT = 5;
 static constexpr UINT STANDARD_HEAP_TYPE_COUNT = 4; // Only DEFAULT, UPLOAD, READBACK, GPU_UPLOAD.
 static constexpr UINT DEFAULT_POOL_MAX_COUNT = STANDARD_HEAP_TYPE_COUNT * 3;
@@ -4878,8 +4887,11 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // (larp: with `LarpMissedLookup` a lookup that finds nothing leaves its index at the end of the lists: every
+    // list from sizeForNextList's on is empty then and the best-fit bucket was walked, so the result is the same.)
+    const UINT32 missedAt = LarpMissedLookup.load(std::memory_order_relaxed) ? m_ListsCount : 0;
+    UINT32 nextListIndex = missedAt;
+    UINT32 prevListIndex = missedAt;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -8739,7 +8751,24 @@ void BlockVector::Free(Allocation* hAllocation)
         {
             // Already has empty Allocation. We don't want to have two, so delete this one.
             // (larp's addition: nor one at all in the layer's give-back mode, LarpGiveBack.)
-            if ((m_HasEmptyBlock || budgetExceeded || LarpGiveBack.load(std::memory_order_relaxed)) &&
+            // (larp: with LarpKeepEmptyBytes, an empty heap that fits the ceiling with the others is kept.)
+            bool keepIt = false;
+            const UINT64 keepBytes = LarpKeepEmptyBytes.load(std::memory_order_relaxed);
+            if (keepBytes != 0 && !budgetExceeded && LarpGiveBack.load(std::memory_order_relaxed))
+            {
+                UINT64 emptyBytes = pBlock->m_pMetadata->GetSize();
+                for (size_t i = 0; i < blockCount; ++i)
+                {
+                    if (m_Blocks[i] != pBlock && m_Blocks[i]->m_pMetadata->IsEmpty())
+                        emptyBytes += m_Blocks[i]->m_pMetadata->GetSize();
+                }
+                keepIt = emptyBytes <= keepBytes;
+            }
+            if (keepIt)
+            {
+                m_HasEmptyBlock = true;
+            }
+            else if ((m_HasEmptyBlock || budgetExceeded || LarpGiveBack.load(std::memory_order_relaxed)) &&
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
@@ -8753,7 +8782,7 @@ void BlockVector::Free(Allocation* hAllocation)
         }
         // pBlock didn't become empty, but we have another empty block - find and free that one.
         // (This is optional, heuristics.)
-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
+        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount && LarpKeepEmptyBytes.load(std::memory_order_relaxed) == 0)
         {
             NormalBlock* pLastBlock = m_Blocks.back();
             if (pLastBlock->m_pMetadata->IsEmpty())

@@ -184,8 +184,23 @@ fn card_pieces_words() -> String {
     let (owned, owned_kept) = crate::ownedslab::counts();
     let (objects, objects_kept) = crate::ownedslab::object_counts();
     let [.., released] = crate::heaps::counts();
+    // Mirrored copies placed in shared heaps (`LARP_SHADOW_SLABS=1`), only when there are some.
+    let (mirrored, mirrored_kept) = crate::ownedslab::shared_counts();
+    let mut mirrored = if mirrored_kept > 0 {
+        format!(", mirrored copies {} MB in {} MB of the PC's", mirrored >> 20, mirrored_kept >> 20)
+    } else {
+        String::new()
+    };
+    // Standing pieces for them (`LARP_COPY_SLABS=1`), only when there are some.
+    let (slab_heaps, slab_bytes, _, slab_used, slab_released) = crate::copyslab::summary();
+    if slab_heaps > 0 {
+        mirrored += &format!(
+            ", standing pieces {slab_used} in use in {slab_heaps} heaps of {} MB ({slab_released} heaps released)",
+            slab_bytes >> 20
+        );
+    }
     format!(
-        "{released} heaps released since the start; pieces in those heaps, MB: {}; owned copies {} MB in {} MB of heaps of their own, buffer objects' {} in {}",
+        "{released} heaps released since the start; pieces in those heaps, MB: {}; owned copies {} MB in {} MB of heaps of their own, buffer objects' {} in {}{mirrored}",
         pools.join(", "),
         owned >> 20,
         owned_kept >> 20,
@@ -473,6 +488,40 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// When the line of [`after_reset`] is due (ms of `crate::host::now_ms`; 0: none), and the
+/// alias pool's heaps' MB when the title's frame reset began.
+static RESET_LINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The resets seen.
+static RESETS: AtomicU64 = AtomicU64::new(0);
+
+fn alias_pool_mb() -> u64 {
+    BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed) >> 20
+}
+
+/// The title's frame reset begins (a graphics setting or the upscaler's mode changed, or the start).
+pub(crate) fn frame_reset(now_ms: u64) {
+    RESETS.fetch_add(1, Ordering::Relaxed);
+    RESET_LINE[1].store(alias_pool_mb(), Ordering::Relaxed);
+    RESET_LINE[0].store(now_ms.max(1) + 10_000, Ordering::Relaxed);
+}
+
+/// Asked at a submission: 10 s after a frame reset, once, what the alias pool's shared heaps hold.
+/// More than one pool's worth, and more at each reset, is an old pool that something still keeps
+/// (`LARP_ALIAS_POOL_EVICT=1` clears what does).
+pub(crate) fn after_reset(now_ms: u64) {
+    let due = RESET_LINE[0].load(Ordering::Relaxed);
+    if due == 0 || now_ms < due || RESET_LINE[0].compare_exchange(due, 0, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let heaps = OBJECTS[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed);
+    tracing::info!(
+        "frame reset {}: 10 s later the alias pool's shared heaps hold {} MB in {heaps} heaps, {} MB as it began",
+        RESETS.load(Ordering::Relaxed),
+        alias_pool_mb(),
+        RESET_LINE[1].load(Ordering::Relaxed)
+    );
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
@@ -646,6 +695,10 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         if let Some(fill) = crate::heaps::fill_line() {
             tracing::info!("{fill}");
             tracing::info!("{}", card_pieces_words());
+        }
+        let moves = crate::sparse::moves_words();
+        if !moves.is_empty() {
+            tracing::info!("{moves}");
         }
         if crate::pieces::census_on()
             && let Some(c) = crate::pieces::census()

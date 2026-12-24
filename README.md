@@ -11,7 +11,7 @@ shaders larp keeps in `shaders/replace/` are left out; the layer builds and runs
 
 Windows 10 or 11 (64-bit), a graphics card with 8 GB or more.
 
-1. Download the newest `mangrove-buildNN.zip` (build 60) from [Releases](https://github.com/Skyfrye/mangrove/releases).
+1. Download the newest `mangrove-buildNN.zip` (build 69) from [Releases](https://github.com/Skyfrye/mangrove/releases).
 2. Right-click the zip, **Extract All**, and open the `mangrove` folder. Don't run it from inside the zip.
 3. Double-click `mangrove.exe`. It finds the game folder, or asks you to pick it.
 4. Under **Console** choose **Xbox Series X** (10 GB+ cards) or **Xbox Series S** (8 GB cards), then **PLAY**.
@@ -138,7 +138,7 @@ For Linux, see [vodka](https://github.com/skuza-oss/vodka).
 
 ## Building
 
-Source is that of **build 58**. Needs Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler and `dxc`.
+Source is that of **build 69**. Needs Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler and `dxc`.
 
 ```powershell
 cargo build --release -p larp

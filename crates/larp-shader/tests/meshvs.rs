@@ -210,12 +210,12 @@ fn other_classes_follow_the_options() {
         let (without, with) = if class == LaneClass::Companion { (Classes::A, Classes::Ab) } else { (Classes::Ab, Classes::Abc) };
         let e = emit::translate_vertex_form(&bytes, VertexOptions { classes: without, ..VertexOptions::default() }).expect_err("no vertex form");
         assert!(e.to_string().contains(word), "{hash}: {e}");
-        let form = emit::translate_vertex_form(&bytes, VertexOptions { classes: with, first: FirstLane::Console }).unwrap_or_else(|e| panic!("{hash}: {e}"));
+        let form = emit::translate_vertex_form(&bytes, VertexOptions { classes: with, ..VertexOptions::default() }).unwrap_or_else(|e| panic!("{hash}: {e}"));
         let made = calls();
         assert_eq!(form.class, class);
         assert_eq!(form.vertices, 384, "{hash}");
         assert!(!made.iter().any(|c| c.starts_with("c.wave") || c == "c.emitIndices" || c == "c.setMeshOutputCounts"), "{hash}: {made:?}");
-        let host = emit::translate_vertex_form(&bytes, VertexOptions { classes: with, first: FirstLane::Host }).unwrap();
+        let host = emit::translate_vertex_form(&bytes, VertexOptions { classes: with, first: FirstLane::Host, ..VertexOptions::default() }).unwrap();
         #[cfg(windows)]
         if let Some(v) = emit::validator::Validator::default_path().and_then(|p| emit::validator::Validator::load(Some(&p)).ok()).as_mut() {
             v.validate(&mut form.shader.dxil.clone()).unwrap_or_else(|e| panic!("{hash}: {e}"));

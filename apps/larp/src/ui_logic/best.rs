@@ -487,12 +487,15 @@ mod tests {
 }
 
 /// BEST PERFORMANCE (the launcher's one press, user 12-14: "a simple button for best performance, no
-/// complex panel"): every Graphics and Quality option back to the console's own value
-/// ([`super::larp_settings::reset_graphics`]: no ultra left behind, no Ray Reconstruction where it
+/// complex panel"): every option back to its default, ours and the title's own
+/// ([`super::larp_settings::reset_for_preset`]: no ultra left behind, no Ray Reconstruction where it
 /// costs), then every pick of [`picks`] for this PC written, the low settings too where they are
 /// offered. The number of options changed.
 pub fn best_performance(pkg: &super::Package, scan: &Scan) -> Result<usize, String> {
-    let mut n = super::larp_settings::reset_graphics(pkg)?;
+    // Counted as the options whose value differs from before the press (a value put back and then
+    // set again as it was is no change), as modes::apply counts: a second press changes nothing.
+    let before = super::larp_settings::read_all(pkg);
+    super::larp_settings::reset_for_preset(pkg)?;
     for p in picks(scan, None) {
         if !p.settable {
             continue;
@@ -500,8 +503,8 @@ pub fn best_performance(pkg: &super::Package, scan: &Scan) -> Result<usize, Stri
         let now = super::larp_settings::read(pkg, p.id).unwrap_or_default();
         if !same(&now, &p) {
             super::larp_settings::write(pkg, p.id, &p.value)?;
-            n += 1;
         }
     }
-    Ok(n)
+    let after = super::larp_settings::read_all(pkg);
+    Ok(after.iter().filter(|(id, v)| before.iter().find(|(b, _)| b == id).is_none_or(|(_, bv)| bv != v)).count())
 }

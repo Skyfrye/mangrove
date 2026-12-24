@@ -538,9 +538,20 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With the pool ([`read_pool`], `LARP_MIPS_READ_POOL=1`, off by default; port of VODKA 0.8.1's,
+/// on there) the bytes are a block of a power-of-two size class, taken from the blocks earlier
+/// buffers gave back where there is one, and given back to them at the end (up to
+/// [`POOL_BYTES`]). A reused block is not cleared: the storage queue writes every byte of a
+/// request's destination (those its decode does not reach as zeros, `larp_hle` dstorage), and a
+/// buffer is read only once every byte of it has landed from requests that did not fail. The
+/// read's thread then neither zeroes nor faults pages in (VODKA: 14 ms in one frame of a trace,
+/// under the handles' lock).
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The block's size for a pooled one ([`class_of`]); 0 for a boxed slice of `len` bytes.
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -549,11 +560,128 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// `LARP_MIP_READ_UNZEROED=1` (off by default): a read's buffer is not zeroed first. Its bytes
+/// are read only once every request into it has landed and none failed (`landed`), so the
+/// zeros were never seen; zeroing them was most of `read_into`'s time on the render thread
+/// (fast-drive profile fd8, 12-19: 7.4 % of the render thread's samples in long ticks, the
+/// title's residency update calling it).
+fn unzeroed_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MIP_READ_UNZEROED").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "mips: a read's buffer is {} (LARP_MIP_READ_UNZEROED=1: not zeroed first; its bytes are read only once all have landed)", if on { "not zeroed" } else { "zeroed" });
+        on
+    })
+}
+
+/// The alignment of a pooled buffer's bytes.
+const MEMORY_ALIGN: usize = 64;
+/// The smallest size class of the pool: 4 KiB.
+const POOL_MIN_SHIFT: u32 = 12;
+/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
+const POOL_CLASSES: usize = 20;
+/// The most bytes the pool keeps for later buffers.
+const POOL_BYTES: usize = 128 << 20;
+
+/// The class of a buffer of `len` bytes and its block's size; None past the largest.
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+/// Blocks given back, by class (their addresses), and their bytes.
+struct Pool {
+    free: [Vec<usize>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Pool {
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    /// A block of `class` given back before.
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    /// Keeps the block at `at` of `class` for a later buffer; false (the caller frees it) when
+    /// the pool holds [`POOL_BYTES`] already.
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push(at);
+        self.bytes += cap;
+        true
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+/// Buffers given a block from the pool, and given one of their own.
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether read buffers come from the pool ([`Memory`]): `LARP_MIPS_READ_POOL=1`.
+fn read_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::vodka_opt_in(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
 impl Memory {
+    /// `len` bytes (not 0) for a read: a pooled block ([`read_pool`]), else zeroed bytes of their
+    /// own or, with [`unzeroed_reads`], bytes not written yet. Call with no lock of this module's
+    /// held.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if read_pool()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => {
+                    POOL_HITS.fetch_add(1, Relaxed);
+                    at as *mut u8
+                }
+                None => {
+                    POOL_MISSES.fetch_add(1, Relaxed);
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+                    // SAFETY: a layout of non-zero size.
+                    let at = unsafe { std::alloc::alloc(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            let n = POOL_HITS.load(Relaxed) + POOL_MISSES.load(Relaxed);
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::debug!(
+                    hits = POOL_HITS.load(Relaxed),
+                    misses = POOL_MISSES.load(Relaxed),
+                    "mips: read buffers from the pool (LARP_MIPS_READ_POOL)"
+                );
+            }
+            return Arc::new(Memory { at, len, cap });
+        }
+        if unzeroed_reads() { Memory::unzeroed(len) } else { Memory::zeroed(len) }
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: 0 })
+    }
+
+    /// `len` bytes not written yet: [`Memory::bytes`] is called only once requests have
+    /// written every one of them.
+    fn unzeroed(len: usize) -> Arc<Memory> {
+        // The same layout as `zeroed`'s boxed slice of bytes, freed the same way in `drop`.
+        let at = Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast::<u8>();
+        Arc::new(Memory { at, len, cap: 0 })
     }
 
     /// The bytes, to read.
@@ -569,6 +697,19 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.cap != 0 {
+            // A pooled block (no request holds the bytes any more: this was the last reference)
+            // goes back for a later buffer, else is freed.
+            if let Some((class, cap)) = class_of(self.len)
+                && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+            {
+                return;
+            }
+            let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a block's layout");
+            // SAFETY: the block `for_read` allocated with this layout, freed only here.
+            unsafe { std::alloc::dealloc(self.at, layout) };
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
     }
@@ -871,7 +1012,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     // The buffer (zeroed, up to megabytes) is made before the handles' lock is taken: a
     // submission's look at the store and other reads wait for that lock (DelusionFix #615).
-    let memory = Memory::zeroed(len as usize);
+    let memory = Memory::for_read(len as usize);
     let at = memory.at;
     with_mips(|m| {
         let mut check = None;
@@ -1954,6 +2095,8 @@ impl Store {
             return;
         };
         self.limit = kept_limit(f.target(), kept_ceiling());
+        // (`LARP_COMMIT_PRESSURE=1`: little Windows commit headroom left cuts what is kept, [`crate::commitpressure`].)
+        self.limit = crate::commitpressure::kept_under(self.limit, crate::commitpressure::level());
         // Give-back mode (`crate::cardmem::giving_back`): the kept textures
         // held at [`GIVE_BACK_KEPT`], and the free space asked of the heaps
         // the reserve only. Over the target the ask below is the whole excess
@@ -1981,8 +2124,11 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let Some(holes) = free_block_bytes(credits_holes(dedicated, kept_holes_switch()), crate::texheap::bytes) else {
+            return;
+        };
+        let mut free = holes + going;
         let why = if giving_back { DropFor::Small } else { DropFor::Target };
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame, why) else { break };
@@ -3566,4 +3712,102 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
         push(out, "mips_going", m.store.going.len());
     });
     push(out, "mips_ops", OPS.lock().unwrap_or_else(|e| e.into_inner()).len());
+}
+
+/// Cards with at least this much memory (16 GB parts report a little under 16 GiB) credit the holes in the host
+/// textures' heaps as free when over budget; with `LARP_KEPT_HOLES=1` smaller ones do not.
+const HOLES_CREDIT_VRAM: u64 = 15 << 30;
+
+/// `LARP_KEPT_HOLES=1` (off by default).
+fn kept_holes_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KEPT_HOLES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the holes in the host textures' heaps count as free space when over budget. A hole in a heap that is
+/// still in use lowers no usage the budget sees, so on a smaller card (8-12 GiB) crediting it left the card over
+/// budget with kept textures still held (fork: 10.5-13.0 GB against a 10.3 GB budget). Without the switch, or with
+/// no adapter size known, the holes are credited, as before. Port of recompdev/tequila f4227ff136 (larp-more-better
+/// v0.7.0), GPL-3.0-or-later.
+fn credits_holes(dedicated: u64, switch: bool) -> bool {
+    !switch || dedicated == 0 || dedicated >= HOLES_CREDIT_VRAM
+}
+
+/// The free bytes of the host textures' heaps credited against the budget: their holes where [`credits_holes`],
+/// else none (only bytes on their way out count).
+fn free_block_bytes(holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>) -> Option<u64> {
+    if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(0) }
+}
+
+#[cfg(test)]
+mod kept_holes_tests {
+    use super::*;
+
+    #[test]
+    fn holes_are_credited_on_large_or_unknown_cards_or_without_the_switch() {
+        let gib = 1u64 << 30;
+        assert!(credits_holes(8 * gib, false));
+        assert!(credits_holes(0, true));
+        assert!(credits_holes(16 * gib - (8 << 20), true));
+        assert!(!credits_holes(12 * gib - (8 << 20), true));
+        assert!(!credits_holes(8 * gib, true));
+        let heaps = || Some([512 << 20, 448 << 20]);
+        assert_eq!(free_block_bytes(true, heaps), Some(64 << 20));
+        assert_eq!(free_block_bytes(false, heaps), Some(0));
+        assert_eq!(free_block_bytes(true, || None), None);
+    }
+}
+
+/// VODKA 0.8.1's tests of the pooled read buffers (`LARP_MIPS_READ_POOL`).
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+
+    #[test]
+    fn a_read_takes_the_power_of_two_class_that_holds_it() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
+        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+    }
+
+    #[test]
+    fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
+        let mut pool = Pool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        // Another class has none.
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert_eq!(pool.bytes, 0);
+        // Past the cap, the caller frees the block.
+        let big = POOL_BYTES / 2;
+        assert!(pool.give(15, big, 0x10_0000));
+        assert!(pool.give(15, big, 0x20_0000));
+        assert!(!pool.give(0, 4096, 0x3000));
+        assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    /// A buffer's bytes outlive the map's reference while a request holds them, and go back
+    /// (pooled) or are freed only with the last; without the switch they are a boxed slice.
+    #[test]
+    fn a_read_buffer_lives_until_its_last_reference() {
+        let memory = super::Memory::for_read(10_000);
+        assert_eq!(memory.len, 10_000);
+        let held = memory.clone();
+        drop(memory);
+        // SAFETY: the held reference keeps the block; it is ours to write.
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len) };
+        drop(held);
+        let next = super::Memory::for_read(9_000);
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
+        assert!(next.cap == 0 || next.cap >= next.len);
+    }
 }

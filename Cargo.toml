@@ -69,6 +69,7 @@ sha2 = "0.10"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(larp_pgo_dump)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

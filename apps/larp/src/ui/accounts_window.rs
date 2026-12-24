@@ -173,8 +173,11 @@ impl Overlay for AccountsWindow {
             let ly = top + (row_h - lh) / 2;
             let mut place = |text: &str, shown: bool| -> Rect {
                 let lw = measure(c, text, &link).0;
+                if !shown {
+                    return Rect::default();
+                }
                 x -= lw;
-                let r = if shown { Rect::new(x, ly, lw, lh) } else { Rect::default() };
+                let r = Rect::new(x, ly, lw, lh);
                 x -= sv(18.0);
                 r
             };

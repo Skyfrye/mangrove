@@ -916,9 +916,20 @@ unsafe fn release_lock(t: &At, why: &str) {
     }
 }
 
-/// Fix 3b (a stale hold timer cleared before the update) and fix 7 (the
-/// free-roam watchdog after it).
+/// Whether the title's weather update runs through [`update_dynamic`].
+pub(crate) fn updates_hooked() -> bool {
+    UPDATE_DYNAMIC.load(Ordering::Acquire) != 0
+}
+
+/// Fix 3b (a stale hold timer cleared before the update), fix 7 (the
+/// free-roam watchdog after it) and the falling rain (`crate::rain`).
 extern "system" fn update_dynamic() {
+    update_dynamic_fixed();
+    // SAFETY: on the title's weather thread, right after its update.
+    unsafe { crate::rain::tick() };
+}
+
+fn update_dynamic_fixed() {
     let t = at();
     let g = &t.w.globals;
     // SAFETY: the title's globals and functions, on its weather's thread.

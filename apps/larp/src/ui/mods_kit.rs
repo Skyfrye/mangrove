@@ -763,6 +763,12 @@ pub fn paint_header(c: &Canvas, w: i32, title: &str, close_hover: f32) {
             let th_ = measure(c, title, &f).1;
             rrect(c, RectF::new(text_left as f32, (sv(34.0) + th_) as f32, sv(36.0) as f32, sv(4.0) as f32), sv(2.0) as f32, Some(p.accent), None);
         }
+        // the Rafa design's popups: the title alone, pink, over a line (as `kit::paint_header`)
+        "rafa" => {
+            let f = t.pick("Text Black", 15.0);
+            c.text(&title.to_uppercase(), &f, Rect::new(text_left, sv(28.0), w - text_left - sv(60.0), sv(36.0)), p.accent, Tf(NOPAD.0 | Tf::V_CENTER.0));
+            g.draw_line(Pen::new(p.surface_line, k.max(1.0)), text_left as f32, sv(78.0) as f32, (w - sv(36.0)) as f32, sv(78.0) as f32);
+        }
         _ => {
             super::mark::draw(g, RectF::new(sv(40.0) as f32, sv(44.0) as f32, sv(58.0) as f32, sv(58.0) as f32), 1.0);
             c.text("Mangrove", &t.pick("Text Bold", 8.25), Rect::new(text_left + sv(2.0), sv(40.0), w, sv(20.0)), p.heading, NOPAD);

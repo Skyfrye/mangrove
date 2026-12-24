@@ -1355,6 +1355,28 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     publish_region_projections(&regions);
 }
 
+/// For the crash report: the title's reservations that hold `at`, with what it passed for each.
+/// Waits for no lock.
+pub(crate) fn crash_address(at: usize) -> String {
+    let regions = match REGIONS.try_read() {
+        Ok(regions) => regions,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return "  title reservations: their lock is held, not read".to_owned(),
+    };
+    let said: Vec<String> = regions
+        .iter()
+        .filter(|r| r.base <= at && at - r.base < r.len)
+        .map(|r| {
+            format!("{:#x}+{:#x} (kind {:#x}, flags {:#x}, protection {:#x})", r.base, r.len, r.kind, r.flags, r.protect)
+        })
+        .collect();
+    if said.is_empty() {
+        "  in none of the title's reservations".to_owned()
+    } else {
+        format!("  in the title's reservation {}", said.join(" and "))
+    }
+}
+
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
     regions.iter().filter(|r| r.base <= at && at - r.base < r.len).min_by_key(|r| r.len)
 }

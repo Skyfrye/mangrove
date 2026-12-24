@@ -92,18 +92,29 @@ const GET_CURRENT_GLOBAL_PROFILE: u32 = 0x617B_FF9F;
 
 /// The setting: the shader heap's address space in bytes.
 const SETTING: u32 = 0x001A_BC0F;
-/// The least value the profile is given: 1 GiB.
+/// The least value the title under the layer runs with: 1 GiB.
+#[cfg_attr(not(test), allow(dead_code))]
 const HEAP_MIN: u32 = 0x4000_0000;
+/// The value the profile is raised to by default: 2 GiB (0x80000000, a
+/// value NVIDIA's settings tools offer). 12-19: the 12 GB RTX 40 testers'
+/// cards were removed after 1.8-5.2 hours of play at 1 GiB with no page
+/// fault, no TDR and no Windows event, the signature of the 12-06 crash on
+/// the driver's 512 MB default; the sessions with the same pipeline counts
+/// that ended in under an hour ran clean. The size is the heap's address
+/// space: the 12-10 test names measured no card memory for it (an empty
+/// profile cost the same as the 1 GiB one).
+const HEAP_DEFAULT: u32 = 0x8000_0000;
 
 /// The least shader heap the profile is given, in bytes:
-/// `LARP_NV_SHADER_HEAP_MB` in MB (1,024 by default; up to 4,032, the
-/// largest multiple of 64 KiB of MB that fits the setting), 0 leaves the
-/// setting as it is.
+/// `LARP_NV_SHADER_HEAP_MB` in MB (2,048 by default, 1,024 as before 12-19;
+/// up to 4,032, the largest multiple of 64 KiB of MB that fits the
+/// setting), 0 leaves the setting as it is. A profile's value is raised,
+/// never lowered.
 fn heap_min() -> u32 {
     std::env::var("LARP_NV_SHADER_HEAP_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(HEAP_MIN, |mb| mb.min(4032) << 20)
+        .map_or(HEAP_DEFAULT, |mb| mb.min(4032) << 20)
 }
 
 /// The shader heap setting's value for a profile that has `before` (0 where
@@ -135,6 +146,20 @@ const SIZE_DEFAULT_MB: u32 = 0x4000;
 /// The cache grows only as the driver compiles.
 fn cache_target_mb() -> u32 {
     std::env::var("LARP_NV_SHADER_CACHE_MB").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(102_400)
+}
+
+/// `LARP_NV_GLOBAL_CACHE=1` (off by default): the same steps also raise the
+/// driver's GLOBAL profile's shader disk cache size to [`cache_target_mb`]
+/// (never lowering it). On the owner's RTX 5080 (driver 621.01, 12-20) the
+/// program's profile held 102,400 MB while the global profile had no value
+/// (the driver's 16 GiB default) and `DXCache` stood at 236 files, 19.87 GB,
+/// through a whole new translation's compiles: it did not grow, so entries
+/// were evicted and the driver compiled pipelines again in play (pipelines
+/// made from our blobs 4-5x slower than with its cache warm, its background
+/// compile threads running at every long frame). A change to every program's
+/// driver settings: only with the player's consent.
+fn global_cache_on() -> bool {
+    std::env::var("LARP_NV_GLOBAL_CACHE").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The profile a program with none is put into.
@@ -557,7 +582,28 @@ fn write(api: &Api) -> Result<Done, Refused> {
             r
         })?;
     }
-    if added || now != before || raised || motion_set {
+    // The global profile's cache size too, with `LARP_NV_GLOBAL_CACHE=1`
+    // ([`global_cache_on`]): raised, never lowered; a refusal is said and
+    // changes nothing else.
+    let mut global_raised = false;
+    if global_cache_on() && target != 0 && !global.is_null() && size_global.unwrap_or(SIZE_DEFAULT_MB) < target {
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        setting.id = SIZE_SETTING;
+        setting.current.dword = target;
+        // SAFETY: the session, the global profile and the setting.
+        match ok(unsafe { (api.set_setting)(session.handle, global, &mut *setting) }, "NvAPI_DRS_SetSetting (global cache size)") {
+            Ok(()) => {
+                global_raised = true;
+                tracing::info!(before = ?size_global, now = target, "NVIDIA driver profile: the global profile's shader disk cache size raised (LARP_NV_GLOBAL_CACHE)");
+            }
+            // Without administrator rights: said as the heap's refusal is (exit 2,
+            // the launcher's administrator prompt), nothing saved.
+            Err(r) if r.status == INVALID_USER_PRIVILEGE => return Err(note(r)),
+            Err(r) => tracing::warn!(why = %r.why, "NVIDIA driver profile: the global profile's shader disk cache size could not be raised (LARP_NV_GLOBAL_CACHE)"),
+        }
+    }
+    if added || now != before || raised || motion_set || global_raised {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
@@ -621,6 +667,7 @@ pub fn on(value: Option<&str>) -> bool {
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
     if !wanted() {
+        let _ = HEAP_BYTES.set(Some(DRIVER_DEFAULT_HEAP));
         let _ = HEAP_STATE.set(
             "the driver's default, 512 MiB, unless this file name's profile has more (not looked at: LARP_NV_PROFILE \
              is not 1)"
@@ -636,6 +683,7 @@ pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
     let outcome = ensure();
     let mib = |v: u32| if v == 0 { "the driver's default, 512 MiB".to_owned() } else { format!("{} MiB", v >> 20) };
+    let _ = HEAP_BYTES.set(heap_bytes_of(&outcome));
     let _ = HEAP_STATE.set(match &outcome {
         Outcome::NotHere(_) => "no NVIDIA driver settings here".to_owned(),
         Outcome::Set(done) => format!("{} (this program's profile)", mib(done.now)),
@@ -694,6 +742,39 @@ static HEAP_STATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// "shader heap: ..." as [`apply`] found it; "not looked at yet" before.
 pub(crate) fn heap_state() -> String {
     format!("shader heap: {}", HEAP_STATE.get().map_or("not looked at yet", String::as_str))
+}
+
+/// The driver's shader heap when no profile sets it: 512 MiB for D3D12
+/// (the module's comment).
+const DRIVER_DEFAULT_HEAP: u64 = 512 << 20;
+
+/// The shader heap this process can count on, in bytes, as [`apply`] found
+/// it ([`heap_bytes_of`]); [`DRIVER_DEFAULT_HEAP`] when the profile was not
+/// looked at (`LARP_NV_PROFILE` not 1: a profile set by hand may have more,
+/// which is not known). For the cap on the live host pipelines
+/// (`LARP_PIPELINE_HEAP_CAP`, `crate::pipeline` `make::heapcap`).
+static HEAP_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+
+/// The shader heap in bytes as [`apply`] found it ([`HEAP_BYTES`]): `None`
+/// before [`apply`] and where there are no NVIDIA driver settings.
+pub(crate) fn heap_bytes() -> Option<u64> {
+    HEAP_BYTES.get().copied().flatten()
+}
+
+/// The heap a start with `outcome` runs with, at the least: the profile's
+/// value where it was set already; the value BEFORE a write (the driver may
+/// have read the profile before it, the module's comment), the driver's
+/// 512 MiB where that was 0; the driver's 512 MiB where nothing could be
+/// written (unless set by hand, which is not known); none without NVIDIA's
+/// driver settings.
+fn heap_bytes_of(outcome: &Outcome) -> Option<u64> {
+    let bytes = |v: u32| if v == 0 { DRIVER_DEFAULT_HEAP } else { u64::from(v) };
+    match outcome {
+        Outcome::NotHere(_) => None,
+        Outcome::Set(done) => Some(bytes(done.now)),
+        Outcome::Written(done) => Some(bytes(done.before)),
+        Outcome::Refused { .. } => Some(DRIVER_DEFAULT_HEAP),
+    }
 }
 
 /// The driver's own settings for DLSS frame generation (NVAPI's
@@ -1055,6 +1136,29 @@ pub fn command(write: bool) -> i32 {
 mod tests {
     use super::*;
 
+    /// The heap the cap on live host pipelines goes by: what the profile has,
+    /// the value before a write (the driver may have read the old one), the
+    /// driver's 512 MiB where nothing could be written, none off NVIDIA.
+    #[test]
+    fn the_heap_counted_on_is_the_least_the_driver_may_use() {
+        let done = |before: u32, now: u32| Done {
+            added: false,
+            matched: String::new(),
+            before,
+            now,
+            size_before: None,
+            size_now: 0,
+            size_global: None,
+        };
+        assert_eq!(heap_bytes_of(&Outcome::NotHere(String::new())), None);
+        assert_eq!(heap_bytes_of(&Outcome::Set(done(0x8000_0000, 0x8000_0000))), Some(2 << 30));
+        assert_eq!(heap_bytes_of(&Outcome::Set(done(0, 0))), Some(512 << 20), "0: the driver's default");
+        assert_eq!(heap_bytes_of(&Outcome::Written(done(0x4000_0000, 0x8000_0000))), Some(1 << 30), "the old value");
+        assert_eq!(heap_bytes_of(&Outcome::Written(done(0, 0x8000_0000))), Some(512 << 20));
+        let refused = Outcome::Refused { why: String::new(), needs_administrator: true };
+        assert_eq!(heap_bytes_of(&refused), Some(512 << 20));
+    }
+
     /// The shader heap setting is a size: raised to the least where it is
     /// less, never OR-ed into, and a larger one is kept.
     #[test]
@@ -1066,6 +1170,9 @@ mod tests {
         assert_eq!(heap_value(0x8000_0000, 0), 0x8000_0000);
         assert_eq!(heap_value(0x1000_0000, 0), 0x1000_0000, "0: left as it is");
         assert_eq!(HEAP_MIN % 0x1_0000, 0, "a multiple of 64 KiB");
+        assert_eq!(heap_value(0x4000_0000, HEAP_DEFAULT), 0x8000_0000, "the 1 GiB of builds 34-60: 2 GiB");
+        assert_eq!(heap_value(0xC000_0000, HEAP_DEFAULT), 0xC000_0000, "more is kept");
+        assert_eq!(HEAP_DEFAULT % 0x1_0000, 0, "a multiple of 64 KiB");
         assert_eq!(4032u32 << 20, 0xFC00_0000);
     }
 

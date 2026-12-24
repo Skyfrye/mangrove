@@ -29,7 +29,10 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point with one tap reads one texel: a point sampler. As an anisotropic one the host
+        // smooths it (skuza-oss/vodka 951d032, from larp-more-better).
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1 && one_tap_point();
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -246,6 +249,12 @@ pub(crate) fn host_filter(filter: u32) -> u32 {
 
 fn point_mip_filter(filter: u32, supported: bool) -> u32 {
     if filter & 0x7f == 0x54 && !supported { filter | 1 } else { filter }
+}
+
+/// `LARP_ANISO_ONE_TAP=1` (off): an anisotropic point sampler of one tap stays a point sampler.
+fn one_tap_point() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ANISO_ONE_TAP").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_ANISO`: 2 to 16 (0 or unset: the title's own).

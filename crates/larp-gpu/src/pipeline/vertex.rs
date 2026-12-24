@@ -36,6 +36,13 @@ pub(crate) struct Variant {
     made: OnceLock<Result<HostPipeline, String>>,
 }
 
+impl Variant {
+    /// The variant if it is made: nothing is queued ([`ready`] does).
+    pub(super) fn made(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref().ok()
+    }
+}
+
 // SAFETY: as `Pending`: the host's objects are free-threaded, and the rest is read only
 // once made.
 unsafe impl Send for Variant {}
@@ -96,8 +103,39 @@ fn queue(v: Arc<Variant>) {
     QUEUE.1.notify_one();
 }
 
+/// `LARP_MESHVS_YIELD=1` (off by default): the variants' threads run below normal
+/// priority, and each waits to take its next variant while a title thread waits for a pipeline
+/// ([`super::make::behind`]). A variant compiles the same mesh program a second time (in
+/// vertex form), so on a PC of few cores it took compile time from the pipelines draws were
+/// waiting for (a 6-core tester: mesh pipelines 234 s of the first 383 s of slow compiles,
+/// cl-1221). Draws take the mesh form until their variant is made, as they do now while it
+/// is queued.
+fn yields() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESHVS_YIELD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Variants held back by [`yields`] (times a thread found the makers behind before its next).
+static YIELDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn work() {
+    if yields() {
+        // SAFETY: plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     loop {
+        if yields() && super::make::behind() {
+            let n = YIELDED.fetch_add(1, Relaxed);
+            if n == 0 {
+                tracing::info!("meshvs: the vertex forms' variants wait while draws wait for pipelines (LARP_MESHVS_YIELD=1)");
+            }
+            while super::make::behind() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
         let v = {
             let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {

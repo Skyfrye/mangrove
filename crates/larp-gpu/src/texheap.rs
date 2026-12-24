@@ -73,6 +73,67 @@ unsafe extern "C" {
     fn larp_d3d12ma_sort(heaps: *mut c_void);
     fn larp_d3d12ma_pool_stats(heaps: *mut c_void, blocks: *mut u64, block_bytes: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_give_back(on: i32);
+    fn larp_d3d12ma_missed_lookup(on: i32);
+    fn larp_d3d12ma_keep_empty(bytes: u64);
+}
+
+/// `LARP_KEEP_EMPTY_HEAPS=1` (off by default): while give-back mode runs under card-memory pressure
+/// ([`give_back`]), the allocator keeps empty heaps of the pools up to half the room the card still has (at most 1 GiB)
+/// instead of letting each go at once. The claim of the forks (LinkoArts-build c376cb7d95, VIvidia bbbc09be80, GPL-3.0)
+/// is that the title reads a range seconds after its heap went back, which removes the device; not shown for our
+/// own removals. More spill on 8 GB cards is the cost.
+pub(crate) fn keep_empty_asked() -> bool {
+    std::env::var("LARP_KEEP_EMPTY_HEAPS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The bytes of empty heaps to keep for `room` bytes the card still has: half of it, at most 1 GiB.
+pub(crate) fn keep_empty_ceiling(room: u64) -> u64 {
+    (room / 2).min(1 << 30)
+}
+
+/// Keeps empty heaps up to `bytes` in give-back mode (0: keeps none, as when the mode is on without this). Under
+/// Windows commit pressure with `LARP_COMMIT_PRESSURE_HEAPS=1` no more than two heaps ([`crate::commitpressure`]).
+pub(crate) fn keep_empty(bytes: u64) {
+    ASKED_EMPTY.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    keep_empty_cut(bytes);
+}
+
+/// What [`keep_empty`] was last asked for.
+static ASKED_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn keep_empty_cut(bytes: u64) {
+    let bytes = crate::commitpressure::empty_heaps_under(bytes, 2 * block(), crate::commitpressure::stored_heap_level());
+    // SAFETY: a store to an atomic of the allocator's.
+    unsafe { larp_d3d12ma_keep_empty(bytes) };
+}
+
+/// The level of Windows commit pressure changed: the heaps kept are cut or let back to what was asked.
+pub(crate) fn recut_empty() {
+    let asked = ASKED_EMPTY.load(std::sync::atomic::Ordering::Relaxed);
+    if asked > 0 {
+        keep_empty_cut(asked);
+    }
+}
+
+#[cfg(test)]
+mod keep_empty_tests {
+    use super::keep_empty_ceiling;
+
+    #[test]
+    fn half_the_room_but_not_over_a_gibibyte() {
+        assert_eq!(keep_empty_ceiling(0), 0);
+        assert_eq!(keep_empty_ceiling(600 << 20), 300 << 20);
+        assert_eq!(keep_empty_ceiling(8 << 30), 1 << 30);
+    }
+}
+
+/// `LARP_TLSF_MISSED_LOOKUP=1` (off by default): the allocator's free-list search (TLSF) ends its worst-case walk
+/// when the lookup of the larger bucket finds nothing, instead of walking every list again from list 1. The
+/// result is the same, found sooner; it costs processor time while textures stream into fragmented heaps (160
+/// lists walked against none in the fork's two-holes test, no milliseconds shown). Port of
+/// clearfieldswimming_com/leonida 60f1bde54d, GPL-3.0.
+fn missed_lookup_asked() -> bool {
+    std::env::var("LARP_TLSF_MISSED_LOOKUP").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Give-back mode (`crate::cardmem` `give_back`) begins or ends: while it
@@ -80,6 +141,9 @@ unsafe extern "C" {
 /// one empty heap a pool otherwise, but when the system's own budget is
 /// passed).
 pub(crate) fn give_back(on: bool) {
+    if !on {
+        keep_empty(0);
+    }
     // SAFETY: a store to an atomic of the allocator's.
     unsafe { larp_d3d12ma_give_back(on.into()) };
 }
@@ -228,6 +292,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                     .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                 let mut allocator = std::ptr::null_mut();
+                if missed_lookup_asked() {
+                    larp_d3d12ma_missed_lookup(1);
+                }
                 larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
                 Ok(Allocator(allocator))
             })()

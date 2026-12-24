@@ -14,15 +14,22 @@
 //! - `LARP_MESHVS=1`: on. A direct mesh call, and an indirect one of one record without a
 //!   count buffer, is drawn in vertex form when its pipeline's variant is made and the filter
 //!   passes its program ([`take`]); every other call is drawn in mesh form and counted by the
-//!   reason ([`Why`]). Counted as `count` counts, and by form.
+//!   reason ([`Why`]). Not counted, unless one of these asks for it ([`counts_asked`]):
+//! - `LARP_MESHVS_COUNT=1`, `LARP_CARD_TIMES` (the bench's CT=1) or `LARP_MESHVS_SAMPLE`: with
+//!   `LARP_MESHVS=1`, calls are counted as `count` counts them, and by form. (Counting costs
+//!   0.3 to 0.5 CPU-ms a frame over all recording threads: cpu-1221.)
 //! - `LARP_MESHVS_CLASS=a|ab|abc` (default `ab`): the classes of programs that get a vertex
 //!   form. `abc` is for measuring only: class C is not what the console computes.
 //! - `LARP_MESHVS_FIRST=console|host`: the wave a class B program's companion pass runs for.
+//! - `LARP_MESHVS_CARD=1` (off by default): the vertex form's two fixed tables in the card's
+//!   memory ([`fixed`]'s module).
 //! - `LARP_MESHVS_ONLY`, `LARP_MESHVS_SKIP`: name parts or hashes joined by `+`: the programs
 //!   taken, and those left in mesh form.
 //! - The bench scenario line `meshvs <words joined by ;>` ([`set`]) narrows the form from a
 //!   stop on: `off`, `on`, `class=a`, `only=...`, `skip=...`. Both forms exist, so the change
-//!   costs nothing. It does nothing in a run started without `LARP_MESHVS=1`.
+//!   costs nothing. It does nothing in a run started without `LARP_MESHVS=1`. Its word
+//!   `cut=<slots>` launches only the first so many triangle slots of each group: groups with
+//!   more triangles lose the rest, so it is for measuring only ([`launched`]).
 //! - `LARP_MESHVS_SAMPLE=<frames>` (default 0: never): one frame in so many, every mesh call
 //!   runs inside a pipeline-statistics query of its own (the mesh stage's runs and primitives,
 //!   the clipper's and pixel stage's runs), resolved into a read-back buffer behind the call
@@ -47,8 +54,27 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+pub(crate) mod feed;
 mod fixed;
+mod indexed;
 pub(crate) use fixed::{Fixed, MOST_GROUPS, fixed, group_input};
+pub(crate) use indexed::indexed;
+
+/// The draw records of a form of `vertices` a group: [`Fixed::records`], or with
+/// `LARP_MESHVS_INDEXED=1` those of indexed draws. Or why there are none.
+pub(crate) fn records(vertices: u32) -> Result<ID3D12Resource, String> {
+    let fixed = fixed().ok_or("the fixed buffers were refused")?;
+    let made = if feed::asked() {
+        // (the step writes this form's records: these are only held)
+        feed::step().ok_or("the index data step was refused")?;
+        fixed.records(vertices)
+    } else if options().indexed {
+        indexed().ok_or("indexed draws were refused")?.records(vertices)
+    } else {
+        fixed.records(vertices)
+    };
+    made.map_err(|e| format!("its draw records were refused: {e}"))
+}
 
 /// What `LARP_MESHVS` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,10 +137,26 @@ pub(crate) fn mode() -> Mode {
     settings().0
 }
 
-/// Whether mesh calls are counted (any mode but off).
+/// Whether a run in `mode` counts its mesh calls: `count` always, `1` only if
+/// `LARP_MESHVS_COUNT` is `1` (`count`), card times are taken (`card_times`: the bench's CT=1)
+/// or frames are sampled (every `sample` frames, 0: never).
+pub(crate) fn counts_asked(mode: Mode, count: Option<&str>, card_times: bool, sample: u64) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Count => true,
+        Mode::On => count.map(str::trim) == Some("1") || card_times || sample != 0,
+    }
+}
+
+/// Whether mesh calls are counted ([`counts_asked`]).
 #[inline]
 pub(crate) fn counting() -> bool {
-    mode() != Mode::Off
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (mode, sample) = settings();
+        let card_times = std::env::var("LARP_CARD_TIMES").is_ok_and(|v| !v.is_empty() && v != "0");
+        counts_asked(mode, std::env::var("LARP_MESHVS_COUNT").ok().as_deref(), card_times, sample)
+    })
 }
 
 /// Whether vertex forms are made and drawn (`LARP_MESHVS=1`).
@@ -124,9 +166,14 @@ pub(crate) fn on() -> bool {
 }
 
 /// `LARP_MESHVS_CLASS` (`a`, `ab`, `abc`; anything else is `ab`) and `LARP_MESHVS_FIRST`
-/// (`console`, `host`; anything else is `console`): how the vertex forms are made.
-pub(crate) fn parse_options(class: Option<&str>, first: Option<&str>) -> larp_shader::emit::VertexOptions {
+/// (`console`, `host`; anything else is `console`): how the vertex forms are made. And
+/// `LARP_MESHVS_EARLY=1`: a vertex past its group's primitive count leaves first;
+/// `LARP_MESHVS_TRIM=1`: loops left with nothing but their counting go;
+/// `LARP_MESHVS_INDEXED=1`: the forms of indexed draws; `2`: those with the title's own
+/// triangles ([`feed`]).
+pub(crate) fn parse_options(class: Option<&str>, first: Option<&str>, early: Option<&str>, trim: Option<&str>, indexed: Option<&str>) -> larp_shader::emit::VertexOptions {
     use larp_shader::emit::{Classes, FirstLane, VertexOptions};
+    let on = |v: Option<&str>| v.is_some_and(|v| v.trim() == "1");
     VertexOptions {
         classes: match class.map(str::trim) {
             Some("a") => Classes::A,
@@ -137,6 +184,9 @@ pub(crate) fn parse_options(class: Option<&str>, first: Option<&str>) -> larp_sh
             Some("host") => FirstLane::Host,
             _ => FirstLane::Console,
         },
+        early: on(early),
+        trim: on(trim),
+        indexed: on(indexed) || feed::asks(indexed),
     }
 }
 
@@ -145,7 +195,14 @@ pub(crate) fn parse_options(class: Option<&str>, first: Option<&str>) -> larp_sh
 pub(crate) fn options() -> larp_shader::emit::VertexOptions {
     static SET: OnceLock<larp_shader::emit::VertexOptions> = OnceLock::new();
     *SET.get_or_init(|| {
-        parse_options(std::env::var("LARP_MESHVS_CLASS").ok().as_deref(), std::env::var("LARP_MESHVS_FIRST").ok().as_deref())
+        let read = |name: &str| std::env::var(name).ok();
+        parse_options(
+            read("LARP_MESHVS_CLASS").as_deref(),
+            read("LARP_MESHVS_FIRST").as_deref(),
+            read("LARP_MESHVS_EARLY").as_deref(),
+            read("LARP_MESHVS_TRIM").as_deref(),
+            read("LARP_MESHVS_INDEXED").as_deref(),
+        )
     })
 }
 
@@ -197,12 +254,22 @@ pub(crate) enum Why {
     Refused,
     /// An indirect call of more records than one, or with a count buffer of the title's.
     Many,
+    /// `LARP_MESHVS_INDEXED=2`: no index data is made for it ([`feed`]).
+    Unfed,
 }
 
-const WHYS: usize = 7;
-const WHY_ALL: [Why; WHYS] = [Why::Off, Why::Class, Why::Only, Why::Skip, Why::Making, Why::Refused, Why::Many];
-const WHY_TEXT: [&str; WHYS] =
-    ["off at this stop", "class left out", "not in only", "in skip", "variant not made yet", "no variant", "more records or counted"];
+const WHYS: usize = 8;
+const WHY_ALL: [Why; WHYS] = [Why::Off, Why::Class, Why::Only, Why::Skip, Why::Making, Why::Refused, Why::Many, Why::Unfed];
+const WHY_TEXT: [&str; WHYS] = [
+    "off at this stop",
+    "class left out",
+    "not in only",
+    "in skip",
+    "variant not made yet",
+    "no variant",
+    "more records or counted",
+    "no index data",
+];
 
 /// The form a mesh call is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,7 +400,9 @@ pub fn set(words: &str) {
     if !on() {
         return;
     }
-    let (filter, unknown) = start_filter().with(words);
+    let (cut, words) = cut_word(words);
+    set_cut(cut);
+    let (filter, unknown) = start_filter().with(&words);
     if !unknown.is_empty() {
         tracing::warn!(?unknown, "meshvs: words of the bench line that are not off, on, class=, only= or skip= are ignored");
     }
@@ -341,6 +410,46 @@ pub fn set(words: &str) {
     *FILTER.write().unwrap_or_else(|e| e.into_inner()) = Some(filter);
     let epoch = FILTER_EPOCH.fetch_add(1, Relaxed) + 1;
     tracing::warn!("meshvs filter {epoch}: {text}");
+}
+
+/// The slots of the scenario line's `cut=<slots>` (1 to 127; none: every slot), and the line
+/// without it.
+fn cut_word(words: &str) -> (Option<u32>, String) {
+    let mut cut = None;
+    let rest: Vec<&str> = words
+        .split(';')
+        .filter(|w| match w.trim().strip_prefix("cut=").and_then(|n| n.trim().parse::<u32>().ok()) {
+            Some(n) if (1..128).contains(&n) => {
+                cut = Some(n);
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    (cut, rest.join(";"))
+}
+
+/// The vertices a group is cut to and their draw records; null: no cut. What it points to is
+/// never let go: a recording thread may be reading it.
+static CUT: std::sync::atomic::AtomicPtr<(u32, ID3D12Resource)> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// The cut from now on: `slots` triangle slots a group, or none.
+fn set_cut(slots: Option<u32>) {
+    let made = slots.and_then(|slots| Some((slots * 3, fixed()?.records(slots * 3).ok()?)));
+    if let Some((vertices, _)) = &made {
+        tracing::warn!("meshvs cut: {} triangle slots a group are launched, for measuring: triangles are missing", vertices / 3);
+    }
+    CUT.store(made.map_or(std::ptr::null_mut(), |cut| Box::into_raw(Box::new(cut))), std::sync::atomic::Ordering::Release);
+}
+
+/// What a call in vertex form launches a group with: its form's vertices and their draw
+/// records, or the cut's ([`set_cut`]) where that is less.
+pub(crate) fn launched(draw: &crate::pipeline::host::VertexDraw) -> (u32, &ID3D12Resource) {
+    // SAFETY: null, or a box that is never let go.
+    match unsafe { CUT.load(std::sync::atomic::Ordering::Acquire).as_ref() } {
+        Some((vertices, records)) if *vertices < draw.vertices => (*vertices, records),
+        _ => (draw.vertices, &draw.records),
+    }
 }
 
 /// The filter's word on a pipeline whose mesh program is of `class`, kept in the pipeline's
@@ -690,6 +799,7 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, open: Open) {
 /// Clears the counts (the bench, where a stop's hold begins). A sample not read yet is
 /// dropped: it was taken before the hold.
 pub fn reset() {
+    feed::peek::begin();
     if !counting() {
         return;
     }
@@ -711,10 +821,13 @@ struct Row {
 }
 
 /// Writes the counts since the last call (or [`reset`]) as `meshvs-<label>.txt` in `dir`, per
-/// frame over `frames`, and clears them. With the switch off: nothing. The file is written
-/// by a thread of its own, which classifies the mesh programs first.
+/// frame over `frames`, and clears them. Without counting ([`counting`]): no file. The file is
+/// written by a thread of its own, which classifies the mesh programs first.
 pub fn dump(dir: &std::path::Path, label: &str, frames: u64) {
     if !counting() {
+        if on() {
+            tracing::info!("{} (at {label}; calls not counted, no table: LARP_MESHVS_COUNT=1 or the bench's CT=1)", made_line());
+        }
         return;
     }
     let (sampled, overflow) = match SAMPLE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -742,7 +855,10 @@ pub fn dump(dir: &std::path::Path, label: &str, frames: u64) {
     );
     if on() {
         let filter = FILTER.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(|| start_filter().text(), Filter::text);
-        let made = made_line();
+        let mut made = made_line();
+        if let Some(fed) = feed::line() {
+            made = format!("{made}\n# {fed}");
+        }
         tracing::warn!("{made} (at {label}; filter: {filter})");
         head.push_str(&format!("# filter: {filter}\n# {made}\n"));
     }
@@ -795,7 +911,7 @@ fn report(head: &str, mut rows: Vec<Row>, frames: u64, classify: impl Fn(&[u8]) 
          dropped by a probe\tnot drawn\tsampled direct calls\ttheir groups\ttheir mesh runs\tsampled indirect calls\t\
          their mesh runs\tsampled primitives\tsampled clipper runs\tsampled pixel runs\tmesh runs an indirect call\t\
          primitives a mesh run\tform\tvertex form: direct calls\ttheir groups\tindirect calls\tmesh form: off at this stop\t\
-         class left out\tnot in only\tin skip\tvariant not made yet\tno variant\tmore records or counted\t\
+         class left out\tnot in only\tin skip\tvariant not made yet\tno variant\tmore records or counted\tno index data\t\
          sampled rendered primitives, mesh form\tsampled vertex-form direct calls\ttheir groups\ttheir vertex runs\t\
          sampled vertex-form indirect calls\ttheir vertex runs\tsampled primitives put in\t\
          sampled rendered primitives, vertex form\tsampled pixel runs, vertex form\tvertex runs a direct group\t\
@@ -967,11 +1083,24 @@ mod tests {
     #[test]
     fn the_forms_options_are_read_as_written() {
         use larp_shader::emit::{Classes, FirstLane, VertexOptions};
-        assert_eq!(parse_options(None, None), VertexOptions::default());
-        assert_eq!(parse_options(None, None), VertexOptions { classes: Classes::Ab, first: FirstLane::Console });
-        assert_eq!(parse_options(Some("a"), Some("host")), VertexOptions { classes: Classes::A, first: FirstLane::Host });
-        assert_eq!(parse_options(Some(" abc "), Some("console")).classes, Classes::Abc);
-        assert_eq!(parse_options(Some("c"), Some("wave")), VertexOptions::default());
+        assert_eq!(parse_options(None, None, None, None, None), VertexOptions::default());
+        assert_eq!(parse_options(None, None, None, None, None), VertexOptions { classes: Classes::Ab, first: FirstLane::Console, early: false, trim: false, indexed: false });
+        assert_eq!(parse_options(Some("a"), Some("host"), Some("1"), Some(" 1 "), Some("1")), VertexOptions { classes: Classes::A, first: FirstLane::Host, early: true, trim: true, indexed: true });
+        assert_eq!(parse_options(Some(" abc "), Some("console"), None, None, None).classes, Classes::Abc);
+        assert_eq!(parse_options(Some("c"), Some("wave"), Some("0"), Some("on"), Some("")), VertexOptions::default());
+    }
+
+    #[test]
+    fn mesh_calls_are_counted_only_when_asked() {
+        for asked in [(None, false, 0), (Some("1"), true, 8)] {
+            assert!(!counts_asked(Mode::Off, asked.0, asked.1, asked.2));
+            assert!(counts_asked(Mode::Count, asked.0, asked.1, asked.2));
+        }
+        assert!(!counts_asked(Mode::On, None, false, 0));
+        assert!(!counts_asked(Mode::On, Some("0"), false, 0));
+        assert!(counts_asked(Mode::On, Some(" 1 "), false, 0));
+        assert!(counts_asked(Mode::On, None, true, 0));
+        assert!(counts_asked(Mode::On, None, false, 8));
     }
 
     /// The tests run without `LARP_MESHVS`: off, and nothing of the lever is allocated.
@@ -1037,7 +1166,7 @@ mod tests {
         assert_eq!(
             lines[2],
             "B\t0.00\t0.00\t6.00\t0.00\t1.00\t0.00\t0.00\t0\t0\t0\t6\t15\t300\t0\t900\t2.50\t20.00\t-\t0.00\t0.00\t0.00\t0.00\t\
-             0.00\t0.00\t0.00\t0.00\t0.00\t0.00\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-\tclass B\tMS_B[03] PS_B[04]"
+             0.00\t0.00\t0.00\t0.00\t0.00\t0.00\t0.00\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-\tclass B\tMS_B[03] PS_B[04]"
         );
         let columns = |line: &str| line.split('\t').count();
         assert!(lines[1..6].iter().all(|line| columns(line) == columns(lines[1])), "a row has the header's columns");
@@ -1108,9 +1237,9 @@ mod tests {
         let cells: Vec<&str> = lines[2].split('\t').collect();
         assert_eq!(cells[0], "A");
         assert_eq!(
-            cells[18..39],
+            cells[18..40],
             [
-                "both", "3.00", "9.00", "2.00", "0.00", "0.00", "0.00", "0.00", "1.00", "0.00", "0.00", "0", "3", "9", "3456", "0", "0",
+                "both", "3.00", "9.00", "2.00", "0.00", "0.00", "0.00", "0.00", "1.00", "0.00", "0.00", "0.00", "0", "3", "9", "3456", "0", "0",
                 "1152", "700", "5000", "384.00"
             ]
         );
@@ -1128,7 +1257,7 @@ mod tests {
         assert_eq!(
             lines[forms + 3],
             "# forms: vertex 5.00 calls a frame (50.0 %), mesh 5.00 (50.0 %): off at this stop 0.00, class left out 0.00, not \
-             in only 0.00, in skip 0.00, variant not made yet 1.00, no variant 3.00, more records or counted 1.00"
+             in only 0.00, in skip 0.00, variant not made yet 1.00, no variant 3.00, more records or counted 1.00, no index data 0.00"
         );
         assert!(lines[forms + 4].starts_with("# all: 10.00 calls a frame"));
         assert_eq!(lines.len(), forms + 5);
@@ -1154,6 +1283,17 @@ mod tests {
         assert!(asked.get());
         // The filter is asked with the variant's class.
         assert_eq!(take(true, || Variant::Ready('c'), |class| if class == 'c' { Err(Why::Class) } else { Ok(()) }), Form::Mesh(Why::Class));
+    }
+
+    #[test]
+    fn the_cut_is_taken_out_of_the_line() {
+        assert_eq!(cut_word(""), (None, String::new()));
+        assert_eq!(cut_word("cut=64"), (Some(64), String::new()));
+        assert_eq!(cut_word("skip=A+B; cut= 48;class=a"), (Some(48), "skip=A+B;class=a".to_owned()));
+        // not a number of slots under a group's: left in the line, which says it is unknown
+        for word in ["cut=0", "cut=128", "cut=x", "cut="] {
+            assert_eq!(cut_word(word), (None, word.to_owned()));
+        }
     }
 
     #[test]
@@ -1213,7 +1353,7 @@ mod tests {
         c.form(Form::Mesh(Why::Many), Call::IndirectMany);
         let n = c.take();
         assert_eq!(n[V_DIRECT_CALLS..=V_INDIRECT], [2, 7, 1]);
-        assert_eq!(n[WHY..WHY + WHYS], [0, 0, 0, 0, 1, 0, 2]);
+        assert_eq!(n[WHY..WHY + WHYS], [0, 0, 0, 0, 1, 0, 2, 0]);
     }
 
     /// The list's input state: ours from the first call in vertex form until the title's

@@ -133,7 +133,35 @@ pub extern "system" fn serialize_versioned(
         ..desc
     };
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    let hr = unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
+    if hr < 0 {
+        // The title throws on this (roommate PC 12-18, vr59-b58-2/3: "D3D12SerializeVersionedRootSignature"
+        // failed at start, then a C++ exception): say why, from the host's error blob.
+        // SAFETY: `error`, when the title passed one, holds the host's ID3DBlob (or null).
+        let why = unsafe { error.as_ref() }.and_then(|e| unsafe { blob_text(*e) }).unwrap_or_default();
+        tracing::error!(hr = format_args!("{:#010x}", hr as u32), version = desc.version, why = %why, "root signatures: the host's serializer refused one");
+    }
+    hr
+}
+
+/// The text of an ID3DBlob the host's serializer wrote its error into.
+///
+/// # Safety
+/// `blob` is null or a live ID3DBlob.
+unsafe fn blob_text(blob: *mut c_void) -> Option<String> {
+    if blob.is_null() {
+        return None;
+    }
+    // ID3DBlob: IUnknown (3), then GetBufferPointer, GetBufferSize.
+    let vtbl = unsafe { *(blob as *const *const usize) };
+    let pointer: unsafe extern "system" fn(*mut c_void) -> *const u8 = unsafe { std::mem::transmute(*vtbl.add(3)) };
+    let size: unsafe extern "system" fn(*mut c_void) -> usize = unsafe { std::mem::transmute(*vtbl.add(4)) };
+    let (p, n) = unsafe { (pointer(blob), size(blob)) };
+    if p.is_null() || n == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(p, n.min(4096)) };
+    Some(String::from_utf8_lossy(bytes).trim_end_matches('\0').trim().to_owned())
 }
 
 type Deserialize =

@@ -26,6 +26,8 @@
 //! in the world (its log's waits of 100 ms or more: 14 s of its 53 s).
 //!
 //! `LARP_PIPELINE_SEED=0` (or `off`): disables the built-in seed.
+//! `LARP_PIPELINE_SEED=1221`: the list of 12-21 in place of the default one
+//! ([`EMBEDDED_1221`]).
 //! `LARP_PIPELINE_SEED=<path>`: loads a seed file from `<path>` instead.
 
 use std::sync::OnceLock;
@@ -36,6 +38,17 @@ const KEY_LEN: usize = 16;
 
 static EMBEDDED: &[u8] = include_bytes!("../../data/seed-pipelines.bin");
 
+/// The list of 12-21 (`LARP_PIPELINE_SEED=1221`, off by default): the default list's drawn
+/// keys, and as dispatched computes every compute in the drawn lists of our own runs since
+/// 12-08 (the owner's play cache, the harness's caches) with the default list's. 1,511
+/// computes against the default's 1,284: a tester's build 63 session (GTX 1660 Ti, 12-21)
+/// held 27 frames for computes compiled on the draw path, 82 s in all (one frame 14.2 s),
+/// and every one of those 27 is among the 227 computes our runs dispatched that the default
+/// list lacks. The loading screen waits for the dispatched computes (`make.rs`
+/// `is_dispatched_compute`): a start without their blobs compiles the 227 there (on that
+/// tester's PC 1 to 7 s each, on its 6 workers), a later start makes them from their blobs.
+static EMBEDDED_1221: &[u8] = include_bytes!("../../data/seed-pipelines-1221.bin");
+
 pub(crate) type Key = [u8; KEY_LEN];
 
 struct Seed {
@@ -44,6 +57,15 @@ struct Seed {
 }
 
 static SEED: OnceLock<Seed> = OnceLock::new();
+
+/// The list of 12-21 is the one loaded ([`EMBEDDED_1221`]).
+static IS_1221: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the list of 12-21 is the one in use (`LARP_PIPELINE_SEED=1221`).
+pub(crate) fn is_1221() -> bool {
+    let _ = seed();
+    IS_1221.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn key_bytes(key: &str) -> Option<Key> {
     if key.len() != 32 {
@@ -91,6 +113,22 @@ fn load_from(setting: Option<&str>) -> Seed {
             tracing::info!("LARP_PIPELINE_SEED=0: built-in pipeline seed disabled");
             empty()
         }
+        Some("1221") => match parse(EMBEDDED_1221) {
+            Some(seed) => {
+                IS_1221.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    drawn = seed.drawn.len(),
+                    compute = seed.compute.len(),
+                    "pipeline seed: the built-in list of 12-21 loaded (LARP_PIPELINE_SEED=1221; unset: the default \
+                     list): every compute our runs dispatched, made on the loading screen"
+                );
+                seed
+            }
+            None => {
+                tracing::warn!("pipeline seed: the list of 12-21 is invalid, continuing without seed");
+                empty()
+            }
+        },
         None | Some("") | Some("1") | Some("on") | Some("ON") => match parse(EMBEDDED) {
             Some(seed) => {
                 tracing::info!(
@@ -163,6 +201,17 @@ mod tests {
         let first_hex: String = parsed.compute[0].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(key_bytes(&first_hex), Some(parsed.compute[0]));
         assert!(parsed.compute.binary_search(&parsed.compute[0]).is_ok());
+    }
+
+    #[test]
+    fn the_list_of_12_21_holds_the_default_ones_computes_and_more() {
+        let default = parse(EMBEDDED).expect("default seed");
+        let newer = parse(EMBEDDED_1221).expect("seed of 12-21 must parse");
+        assert!(newer.compute.len() > default.compute.len());
+        assert!(default.compute.iter().all(|k| newer.compute.binary_search(k).is_ok()));
+        assert_eq!(newer.drawn, default.drawn);
+        assert_eq!(load_from(Some("1221")).compute.len(), newer.compute.len());
+        assert_eq!(load_from(None).compute.len(), default.compute.len());
     }
 
     #[test]

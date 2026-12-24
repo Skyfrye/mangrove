@@ -113,6 +113,9 @@ pub fn command(op: Op) -> Result<()> {
                 println!("== {input}: {:?}, {} bytes of DXIL", h.stage, h.dxil.len());
                 println!("user data: {:?}", h.user_data);
                 println!("root cbv {:?} srv {:?} uav {:?} table_cbvs {:?} slot_views {:?}", h.root_cbvs, h.root_srvs, h.root_uavs, h.table_cbvs, h.slot_views);
+                // (the bindings promoted out of its tables, `LARP_PROMOTE_BINDINGS`: register, root
+                // parameter, entry; what a bound form's `.tsrvs`/`.tuavs` name for the same reads)
+                println!("promoted views {:?} uavs {:?} samplers {:?} raw {}", h.promoted.views, h.promoted.uavs, h.promoted.samplers, h.promoted.raw_views);
                 if !no_listing {
                     println!("{}", dxtext::disassemble(&h.dxil).map_err(anyhow::Error::msg)?);
                 }

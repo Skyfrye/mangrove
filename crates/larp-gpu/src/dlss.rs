@@ -317,6 +317,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::hostmem::frame_reset(crate::host::now_ms());
     // The old alias pool is given back by now: its host copies go at once.
     crate::resource::reset_let_go();
     crate::cardmem::frame_reset();
@@ -473,6 +474,33 @@ pub fn stream_scale_at(at: usize, scales: usize) {
 /// output's size (2 and 4 read back with `LARP_STREAM_FOR_OUTPUT=1`). No
 /// visible change in the one view compared, near surfaces already at their
 /// top level.
+/// `LARP_STREAM_FINER=<levels>` (0 to 2; unset or 0: none): the streamer's scale times
+/// `2^levels`, on the path DLSS or FSR answers (owner 12-19: "far away blurryness"). The title's
+/// samplers ask for one level finer than the render size's own (its upscaler bias, `log2(render /
+/// output) - 1`: -1 at native, `crate::sampler`), but its streamer loads levels for the render
+/// size alone, so mid and far textures sit a level coarser than the samplers ask for and the bias
+/// is lost. 1 streams the level they ask for. The title's pool budget stays its own: the
+/// streamer chooses within it.
+pub fn stream_finer() -> f32 {
+    static FINER: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FINER.get_or_init(|| {
+        let levels = stream_finer_levels();
+        if levels > 0.0 {
+            tracing::info!(levels, "texture streamer: levels {levels} finer than the render size's (LARP_STREAM_FINER)");
+        }
+        levels.exp2()
+    })
+}
+
+/// `LARP_STREAM_FINER` as levels, 0 to 2.
+pub fn stream_finer_levels() -> f32 {
+    std::env::var("LARP_STREAM_FINER")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 2.0))
+}
+
 fn set_stream_scale(scale: f32) {
     let at = STREAM_SCALE_AT.load(Relaxed);
     if at != 0 {
@@ -1211,6 +1239,72 @@ fn gap_reset_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_DLSS_GAP_RESET").is_some_and(|v| v == "1"))
 }
 
+/// The white over the scene's mean that `LARP_DLSS_TONE=1` gives super resolution's colour
+/// range. Steady night bench, preset M at a render scale of 0.5 against K at native (12-18,
+/// sweep frames 60/147/265/321, 8-bit mean): untoned +4.3/+8.5/+5.1/+5.2 %; 4 (Ray
+/// Reconstruction's `LARP_DLSS_RR_TONE=1`) -3.6/-1.6/-4.7/-2.8 %; 10 -0.7/+1.3/-2.4/-1.6 %,
+/// as close as K itself at 0.5 (-1.4/-2.1/-1.0/-1.8 %).
+const SUPER_TONE_WHITE: f32 = 10.0;
+
+/// `LARP_DLSS_TONE` (read once; off by default): super resolution under presets M and L
+/// ([`tones_preset`]) given the colour in a range that ends at 1, `c / (w + max(c))` with the
+/// white `w` this factor times the scene's mean luminance, and its output given the range
+/// back (`crate::rr::tone_in_super`, `crate::rr::tone_out`): `0` off, `1` on at
+/// [`SUPER_TONE_WHITE`], another number that factor.
+///
+/// Why (12-18, bench-1218 steady night bench): M at a render scale of 0.5 came out 4-5 %
+/// brighter in 8-bit level (lit areas 10-13 %) than preset K at native, and K at 0.5 as dark
+/// as K at native, so the preset, not the scale. Over nine recorded frames of a held camera K
+/// at native gave back 0.85 of the light it was given in pixels of 0.03-0.1 and 0.74 in
+/// pixels of 0.1-0.3 (a mean taken in a compressed range, as with its auto-exposure); M at
+/// 0.5 gave back 0.95 and 0.93 (a mean of linear light, which also keeps the sparks of thin
+/// lit things such as railings, which then glow). The title's FidelityFX on the console
+/// takes its mean in a compressed range too.
+fn super_tone_factor() -> Option<f32> {
+    static TONE: OnceLock<Option<f32>> = OnceLock::new();
+    *TONE.get_or_init(|| crate::rr::parse_factor(std::env::var("LARP_DLSS_TONE").ok().as_deref(), false, SUPER_TONE_WHITE))
+}
+
+/// Whether super resolution of `preset` takes the compressed range of `LARP_DLSS_TONE`:
+/// the second transformer's presets, M and L, which average linear light. K (and the older
+/// models) compress the range themselves.
+fn tones_preset(preset: u32) -> bool {
+    matches!(preset, PRESET_M | PRESET_L)
+}
+
+/// The white over the scene's mean for a super resolution evaluation of `preset`
+/// ([`super_tone_factor`], [`tones_preset`]); none: the colour as the title gives it.
+fn super_tone(preset: u32) -> Option<f32> {
+    // A test (`LARP_DLSS_TONE_ALL=1`): the range for K too, to see whether its dots on rain come from bright drops.
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LARP_DLSS_TONE_ALL").is_ok_and(|v| v.trim() == "1")) {
+        return super_tone_factor();
+    }
+    super_tone_of(super_tone_factor(), preset)
+}
+
+fn super_tone_of(factor: Option<f32>, preset: u32) -> Option<f32> {
+    factor.filter(|_| tones_preset(preset))
+}
+
+/// Evaluations whose colour was given in the compressed range, and those the switch asked
+/// for that ran without it (a pass or texture that could not be made, said by `crate::rr`).
+static SUPER_TONED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a `LARP_DLSS_TONE` evaluation (`toned`: the range given), and says the first.
+fn note_super_tone(preset: u32, factor: f32, toned: bool) {
+    if SUPER_TONED[usize::from(!toned)].fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            preset = %preset_name(preset),
+            white_over_mean = factor,
+            toned,
+            "DLSS: super resolution given the colour in a range that ends at 1 and its output the range back \
+             (LARP_DLSS_TONE; the white this factor times the scene's mean), as preset K and the console's FidelityFX \
+             take their mean"
+        );
+    }
+}
+
 /// Whether an evaluation at `now_us` comes more than [`MAX_HISTORY_GAP_US`] after the one at
 /// `last_us` (0: none yet, a new feature has no history to restart).
 fn gap_resets(last_us: u64, now_us: u64) -> bool {
@@ -1412,6 +1506,27 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+/// The jitter phase count answered to the title's FidelityFX query (`LARP_JITTER_PHASES`, 8 to 16;
+/// unset: FSR's, 8 times the ratio of pixel areas, so 8 at native). The title does not take our
+/// offsets: it makes its own R2 (plastic-number) sequence and only takes its length from this
+/// answer. Cut at 8 terms that sequence's x lands on 4 places in pairs (0 / -0.02, 0.25 / 0.23,
+/// 0.49 / 0.47, -0.26 / -0.28 of a pixel; logged 12-19), so the upscaler sees half the
+/// horizontal sub-pixel places it does vertically. A longer cycle spreads them.
+/// 12-20 house floor (jit.sh, jit2.sh): 16 changed the reflection patch's popping by -2 % and the
+/// still floor not at all; at 32 both runs' gameplay cameras faced elsewhere at the floor stop
+/// (ceiling, the player's neck) and the still flight flickered more: kept to 16 at most.
+fn jitter_phases(default: i32) -> i32 {
+    static ASKED: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let v = std::env::var("LARP_JITTER_PHASES").ok().and_then(|t| t.trim().parse::<i32>().ok()).filter(|n| (8..=16).contains(n));
+        if let Some(n) = v {
+            tracing::info!("upscaler: the jitter phase count answered to the title is {n} (LARP_JITTER_PHASES; unset: 8 times the ratio of pixel areas)");
+        }
+        v
+    });
+    asked.unwrap_or(default)
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
 fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -1459,7 +1574,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phases((8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1737,6 +1852,23 @@ fn bias_mask() -> Option<BiasMask> {
     })
 }
 
+/// `LARP_DLSS_EXPOSURE_SCALE=<1/64..64>` (read once; 1 by default): super resolution's exposure times this. Why: the
+/// title asks for the upscaler's own exposure, one for the whole frame, so at night the lamps set it and DLSS model K
+/// takes the grain of a dark road for noise once the camera moves (r67-road-k against r67-road-rr, 12-22).
+fn exposure_scale() -> f32 {
+    static VALUE: OnceLock<f32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let asked = std::env::var("LARP_DLSS_EXPOSURE_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        asked.filter(|v| v.is_finite() && *v > 0.0).map_or(1.0, |v| v.clamp(1.0 / 64.0, 64.0))
+    })
+}
+
+/// `LARP_DLSS_BIAS_TEST=<0..1>` (read once; none by default): that value as DLSS's bias mask over the whole frame.
+fn bias_test() -> Option<f32> {
+    static VALUE: OnceLock<Option<f32>> = OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("LARP_DLSS_BIAS_TEST").ok()?.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0))
+}
+
 /// Whether an upscaler can be given a dispatch of these sizes: none of the
 /// render or output sides is zero (a minimised window, a load, a resolution
 /// change). A dispatch with one records nothing: the runtimes' answer to it
@@ -1823,7 +1955,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         SIZES[i].store(*v, Relaxed);
     }
     if render[0] > 0 && upscale[0] > 0 {
-        set_stream_scale((upscale[0] as f32 / render[0] as f32).clamp(1.0, 4.0));
+        set_stream_scale((upscale[0] as f32 / render[0] as f32 * stream_finer()).clamp(1.0, 4.0));
     }
     seen(jitter, scale, render, reset);
     {
@@ -1963,6 +2095,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov: f32 = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+        // The title's reset, kept only where its camera cut (`LARP_TITLE_RESET_FILTER`, on unless `0`): for the
+        // evaluation and for frame generation.
+        let reset = crate::titlereset::filtered(reset, planes, fov, depth_inverted);
         let guides = if feature.rr {
             // SAFETY: the host texture of the title's depth, alive while the
             // title's resource is, through this call.
@@ -1981,6 +2116,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
+        // A test: the same mask value everywhere, to see what a mask can do (`LARP_DLSS_BIAS_TEST=<0..1>`).
+        let even = if bias.is_none() && !feature.rr { bias_test().and_then(|v| crate::rr::even_mask(list, render, v)) } else { None };
+        if let Some(t) = &even {
+            list.keep(t);
+        }
+        let bias = bias.or(even.as_ref().map(|t| t.as_raw()));
         // A long gap since this feature's last evaluation restarts its history (off by default).
         // The stamp is taken on every evaluation, the title's own resets included.
         let now_us = crate::host::now_us().max(1);
@@ -2005,7 +2146,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::tone_in(list, state, c, o, d, depth_inverted, render, upscale, reset)
             })
         } else {
-            None
+            // Super resolution's colour in a range that ends at 1 under the
+            // presets that average linear light (`LARP_DLSS_TONE`), with the
+            // gaps in foliage and lone bright pixels held where asked
+            // (`LARP_DLSS_GAPS`, `LARP_DLSS_SPARKS`).
+            let factor = super_tone(feature.preset);
+            // SAFETY: the host textures of the title's colour, output and
+            // depth, alive while the title's resources are, through this call.
+            let (c, o, d) = unsafe {
+                (
+                    ID3D12Resource::from_raw_borrowed(&color),
+                    ID3D12Resource::from_raw_borrowed(&out),
+                    ID3D12Resource::from_raw_borrowed(&depth),
+                )
+            };
+            let toned = c
+                .zip(o)
+                .and_then(|(c, o)| crate::rr::tone_in_super(list, state, c, o, d, depth_inverted, render, upscale, reset, factor));
+            if let Some(factor) = factor {
+                note_super_tone(feature.preset, factor, toned.is_some());
+            }
+            toned
         };
         let given_color = toned.as_ref().and_then(|t| t.colour.as_ref()).map_or(color, |c| c.as_raw());
         let given_out = toned.as_ref().and_then(|t| t.output.as_ref()).map_or(out, |o| o.as_raw());
@@ -2073,11 +2234,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+            map.set_f32(c"DLSS.Exposure.Scale", if feature.rr { 1.0 } else { exposure_scale() });
             map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map; the
             // matrices it points at are held through the call.
             // (The limit-study probe's `flag=nodlss`: the evaluation left out, its output as it was.)
+            // The card's time by what ran: NVIDIA's evaluation apart from our passes before it.
+            crate::cardzones::own(
+                list,
+                if feature.rr { "layer: DLSS Ray Reconstruction's evaluation (NGX)" } else { "layer: DLSS evaluation (NGX)" },
+            );
             let result = if crate::perfprobe::nodlss() {
                 1
             } else {
@@ -2393,5 +2559,40 @@ mod gap_tests {
         assert!(!gap_resets(1_000, 1_000 + MAX_HISTORY_GAP_US), "exactly one second");
         assert!(gap_resets(1_000, 1_000 + MAX_HISTORY_GAP_US + 1));
         assert!(!gap_resets(2_000, 1_000), "a clock that went back");
+    }
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::{PRESET_K, PRESET_L, PRESET_M, SUPER_TONE_WHITE, super_tone_of, tones_preset};
+    use crate::rr::parse_factor;
+
+    /// `LARP_DLSS_TONE`'s values: unset, empty or `0` off (the default), `1` on at the
+    /// white over the mean, another number that factor.
+    #[test]
+    fn tone_switch_is_off_by_default_and_takes_a_factor() {
+        let read = |v: Option<&str>| parse_factor(v, false, SUPER_TONE_WHITE);
+        assert_eq!(read(None), None);
+        assert_eq!(read(Some("")), None);
+        assert_eq!(read(Some("0")), None);
+        assert_eq!(read(Some("off")), None);
+        assert_eq!(read(Some("1")), Some(SUPER_TONE_WHITE));
+        assert_eq!(read(Some("on")), Some(SUPER_TONE_WHITE));
+        assert_eq!(read(Some("6")), Some(6.0));
+        assert_eq!(read(Some("2.5")), Some(2.5));
+        assert_eq!(read(Some("-3")), None);
+    }
+
+    /// Only the presets that average linear light (M, L) take the range; K, J, E, the
+    /// unknown and auto's 0 keep the title's colour.
+    #[test]
+    fn only_the_second_transformer_presets_are_toned() {
+        assert!(tones_preset(PRESET_M) && tones_preset(PRESET_L));
+        for preset in [0, 5, 10, PRESET_K, 14, 15] {
+            assert!(!tones_preset(preset), "preset {preset}");
+        }
+        assert_eq!(super_tone_of(Some(4.0), PRESET_M), Some(4.0));
+        assert_eq!(super_tone_of(Some(4.0), PRESET_K), None);
+        assert_eq!(super_tone_of(None, PRESET_M), None);
     }
 }

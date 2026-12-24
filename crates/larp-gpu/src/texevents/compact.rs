@@ -147,10 +147,49 @@ fn idle_step() -> bool {
     })
 }
 
+/// `LARP_TEXHEAP_COMPACT_NEAR=1` (off by default): on a card [`on`] leaves uncompacted (more
+/// than 10 GB), the heaps are compacted at the normal pace while the card's use is within
+/// [`NEAR`] of the layer's target ([`near_now`]), not only in give-back mode's urgent part
+/// ([`idle_step`]). A 12 GB card reaches its ceiling with 0.4 to 1.2 GB free in these heaps (a
+/// tester's RTX 4070 Ti, build 53, 12-16), long before the idle step's 2 s over the budget; with
+/// room to spare it pays for no copy. `LARP_TEXHEAP_COMPACT=0` and the recorder keep it off.
+fn near_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = near_from(std::env::var("LARP_TEXHEAP_COMPACT_NEAR").ok().as_deref())
+            && !on()
+            && !std::env::var("LARP_TEXHEAP_COMPACT").is_ok_and(|v| v.trim() == "0")
+            && !std::env::var("LARP_ASYNC_TEX_RECORD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "texheap compaction near the target (LARP_TEXHEAP_COMPACT_NEAR=1): the streamed textures' sparse heaps \
+                 are emptied into the others' free space while the card's use is within {} MB of the target",
+                NEAR >> 20
+            );
+        }
+        on
+    })
+}
+
+/// [`near_on`] for a value of `LARP_TEXHEAP_COMPACT_NEAR`.
+fn near_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// How near the layer's target the card's use is for [`near_on`]'s compaction to run.
+const NEAR: u64 = 1 << 30;
+
+/// Whether the card's use is within [`NEAR`] of the layer's target now.
+fn near_now() -> bool {
+    crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(NEAR) > f.target())
+}
+
 /// Whether textures are tracked by heap: [`on`], or `LARP_TEXHEAP_LOG=1`.
 fn tracking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() || idle_step() || std::env::var("LARP_TEXHEAP_LOG").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        on() || idle_step() || near_on() || std::env::var("LARP_TEXHEAP_LOG").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// A heap's tracked textures.
@@ -314,8 +353,11 @@ pub(crate) fn tick(number: u64) -> Vec<Planned> {
         crate::host::retire(t);
     }
     line();
-    let planned =
-        if on() || (idle_step() && crate::cardmem::give_back_urgent()) { plan(number) } else { Vec::new() };
+    let planned = if on() || (idle_step() && crate::cardmem::give_back_urgent()) || (near_on() && near_now()) {
+        plan(number)
+    } else {
+        Vec::new()
+    };
     let us = began.elapsed().as_micros() as u64;
     with_state(|s| s.busy_us += us);
     planned
@@ -768,9 +810,17 @@ fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{max_live, select, trim_max_live};
+    use super::{max_live, near_from, select, trim_max_live};
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn near_mode_is_off_unless_asked_for() {
+        assert!(!near_from(None));
+        assert!(!near_from(Some("0")));
+        assert!(!near_from(Some("near")));
+        assert!(near_from(Some(" 1 ")));
+    }
 
     #[test]
     fn trim_takes_fuller_heaps() {

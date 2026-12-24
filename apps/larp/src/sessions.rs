@@ -185,6 +185,39 @@ pub fn totals(ledger: &Path) -> (u64, Option<String>) {
     (all.iter().map(Session::seconds).sum(), last)
 }
 
+/// Play time, the newest end and the number of sessions over the ledger and the play history's records
+/// it lacks (games started some other way than this launcher: their logs went into the history only), so
+/// the Play page and the Reports page give the same numbers.
+pub fn totals_all() -> (u64, Option<String>, usize) {
+    let extra: Vec<(String, u64)> = crate::history::load().iter().map(|r| (r.time.clone(), r.world_s.max(0.0) as u64)).collect();
+    totals_with(&ledger_path(), &extra)
+}
+
+/// [`totals_all`] with the history's records as (end in UTC, seconds in the world). A record ending
+/// inside a ledger session (a minute either way), or within a minute of one already counted, is that
+/// session.
+pub fn totals_with(ledger: &Path, extra: &[(String, u64)]) -> (u64, Option<String>, usize) {
+    let all = load_from(ledger);
+    let spans: Vec<(u64, u64)> = all.iter().filter_map(|s| Some((parse_utc(&s.start)?, parse_utc(&s.end)?))).collect();
+    let mut secs: u64 = all.iter().map(Session::seconds).sum();
+    let mut last = all.iter().map(|s| s.end.clone()).max();
+    let mut n = all.len();
+    let mut counted: Vec<u64> = Vec::new();
+    for (end, s) in extra {
+        let Some(t) = parse_utc(end) else { continue };
+        if spans.iter().any(|&(a, b)| t + 60 >= a && t <= b + 60) || counted.iter().any(|&c| c.abs_diff(t) <= 60) {
+            continue;
+        }
+        counted.push(t);
+        secs += s;
+        n += 1;
+        if last.as_ref().is_none_or(|l| end > l) {
+            last = Some(end.clone());
+        }
+    }
+    (secs, last, n)
+}
+
 /// `LastPlayedText`: "Today, 21:40", "Yesterday, 21:40", "5 Dec, 21:40", or None for never (local time).
 pub fn last_played_text(end_utc: &str, now_utc: u64) -> Option<String> {
     let at = parse_utc(end_utc)?;
@@ -291,6 +324,26 @@ mod tests {
         assert!(read_log(&d.join("play.log")).is_none());
         assert_eq!(import_once_in(&d.join("a.tsv"), &d.join("missing")), 0);
         assert!(!d.join("a.tsv").exists());
+    }
+
+    /// The Play page's and the Reports page's numbers: the ledger plus the history's games it lacks.
+    #[test]
+    fn totals_take_the_historys_other_games_once() {
+        let d = dir("totals");
+        let ledger = d.join("sessions.tsv");
+        std::fs::write(&ledger, "start=2026-12-11T01:37:12Z\tend=2026-12-11T02:19:20Z\tbuild=34\tcommit=a\n").unwrap();
+        let extra = [
+            // the same game as the ledger's (it ended at its end): not again
+            ("2026-12-11T02:19:20Z".to_owned(), 2372),
+            // two games started some other way, one read twice
+            ("2026-12-17T01:51:40Z".to_owned(), 15554),
+            ("2026-12-17T07:45:06Z".to_owned(), 18769),
+            ("2026-12-17T07:45:30Z".to_owned(), 18769),
+        ];
+        let (secs, last, n) = totals_with(&ledger, &extra);
+        assert_eq!(n, 3);
+        assert_eq!(secs, (2 * 3600 + 19 * 60 + 20 - (3600 + 37 * 60 + 12)) + 15554 + 18769);
+        assert_eq!(last.as_deref(), Some("2026-12-17T07:45:06Z"));
     }
 
     #[test]

@@ -130,6 +130,8 @@ pub fn graphics_added(screen: usize) {
 pub fn screen_built(screen: usize) {
     SCREEN.store(screen, Ordering::Release);
     SCREEN_SEEN.store(true, Ordering::Release);
+    // The screen's copy of the block is made with it: it holds every change before.
+    super::screen_opened();
 }
 
 /// Whether a Settings screen of the title's was built in this run: a

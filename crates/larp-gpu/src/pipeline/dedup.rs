@@ -149,8 +149,11 @@ const HOST_SAME: usize = 2;
 /// Sets in `bind`, and those between two objects of one description.
 const SETS: usize = 3;
 const SETS_SAME: usize = 4;
-/// [`MADE`] and the others, for pipelines then root signatures.
+/// [`MADE`] and the others but [`SETS`], for pipelines then root signatures.
 static COUNTS: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// [`SETS`] of pipelines and of root signatures: counted at every one of
+/// every recording thread (`LARP_COUNT_APART`).
+static SET: crate::recordcpu::Apart<2> = crate::recordcpu::Apart::new();
 const PIPELINE: usize = 0;
 const ROOT: usize = 1;
 
@@ -325,7 +328,7 @@ pub(crate) fn set_seen(root: bool, had: usize, now: usize) {
         return;
     }
     let counts = &COUNTS[usize::from(root)];
-    counts[SETS].fetch_add(1, Relaxed);
+    SET.add(usize::from(root), 1);
     if mode == Mode::Count && had != 0 && had != now {
         let ids = IDS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(ids) = ids.as_ref()
@@ -345,7 +348,7 @@ pub(crate) fn line() -> Option<String> {
         return None;
     }
     static LAST: Mutex<(u64, [[u64; 2]; 2])> = Mutex::new((0, [[0; 2]; 2]));
-    let load = |kind: usize, what: usize| COUNTS[kind][what].load(Relaxed);
+    let load = |kind: usize, what: usize| if what == SETS { SET.read(kind) } else { COUNTS[kind][what].load(Relaxed) };
     let frame = crate::frame::current();
     let now = [PIPELINE, ROOT].map(|kind| [load(kind, SETS), load(kind, SETS_SAME)]);
     let (frames, since) = {

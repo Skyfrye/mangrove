@@ -17,6 +17,17 @@
 //!   no position exported -> the NaN block, else return
 //! ```
 //!
+//! With a count marker ([`Module::mark_count`], `LARP_MESHVS_EARLY`) the entry first runs the
+//! body up to that marker as lane 0, the lane that tells the console the group's counts, and
+//! a vertex whose primitive is at or past the count goes to the NaN block at once: more than
+//! two in five of the title's primitive slots are past it, and each ran a companion and a
+//! primitive pass to find that out.
+//!
+//! With [`Plan::indexed`] (`LARP_MESHVS_INDEXED`) the vertex id is the corner's lane already:
+//! the draw's index data names it, taken from the mesh's own triangle list, which is all the
+//! primitive pass reads. Then only the companion at the corner's first lane and the vertex
+//! pass are made.
+//!
 //! The markers are calls of private functions (`larp.mark.*`) that no DXIL module may hold:
 //!
 //! - [`Module::mark_thread`]: the lane number. Every pass puts its own thread there.
@@ -46,6 +57,7 @@ use super::{Attr, Bin, Module, Op, Term, Ty, TypeDef, V, map_operands, successor
 const MARK: &str = "larp.mark.";
 const THREAD: &str = "larp.mark.thread";
 const PRIM: &str = "larp.mark.prim";
+const COUNT: &str = "larp.mark.count";
 /// Followed by the number of the operand's type.
 const FIRST: &str = "larp.mark.first.";
 
@@ -68,6 +80,8 @@ pub(crate) struct Markers {
     pub threads: Vec<V>,
     /// Block and word of each primitive export.
     pub prims: Vec<(usize, V)>,
+    /// Block and operand of each count.
+    pub counts: Vec<(usize, V)>,
     /// Block, call and operand of each first-lane read.
     pub firsts: Vec<(usize, V, V)>,
 }
@@ -90,13 +104,23 @@ pub(crate) struct Plan<'a> {
     /// companion kept and do not run the second (`LARP_MESHVS_ONE_COMPANION`): both run
     /// the body at the same lane, so they keep the same values.
     pub one_companion: bool,
+    /// The vertex id is the thread of the vertex's corner (`LARP_MESHVS_INDEXED`): no
+    /// primitive pass, and `corner_of` is not called.
+    pub indexed: bool,
+    /// For reading what a program's triangles are made of: one pass alone, at the thread the
+    /// vertex id is, that exports nothing; this stores its primitive's word (zero where the
+    /// lane exports none) in the block given. With [`Plan::indexed`].
+    pub word: Option<&'a mut dyn FnMut(&mut Module, usize, V)>,
 }
 
 /// What [`Module::two_pass`] made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Passes {
-    /// Copies of the body: 2, or 4 with companions.
+    /// Copies of the body: 2, or 4 with companions; half of that with [`Plan::indexed`].
     pub copies: u32,
+    /// With [`Module::mark_count`], the condition (`thread >= count`) by which a vertex past
+    /// the group's primitive count leaves before the first pass.
+    pub early: Option<V>,
     /// Whether some way through the vertex pass exports no position (the pass then ends in
     /// a test that sends such a vertex to the NaN block).
     pub position_tested: bool,
@@ -151,6 +175,14 @@ impl Module {
         self.call(block, f, vec![word]);
     }
 
+    /// "The group has `count` primitives" (an `i32`, the same in every lane): at a place every
+    /// way through the body passes once, before any export.
+    pub(crate) fn mark_count(&mut self, block: usize, count: V) {
+        let (void, i32t) = (self.void(), self.int(32));
+        let f = self.marker(COUNT, None, void, vec![i32t]);
+        self.call(block, f, vec![count]);
+    }
+
     /// The value `x` has in the first lane of the wave.
     pub(crate) fn mark_first(&mut self, block: usize, x: V) -> V {
         let ty = self.type_of(x);
@@ -173,6 +205,7 @@ impl Module {
                 match self.marker_name(*f) {
                     Some(THREAD) => found.threads.push(V::Inst(i)),
                     Some(PRIM) => found.prims.push((b, args[0])),
+                    Some(COUNT) => found.counts.push((b, args[0])),
                     Some(_) => found.firsts.push((b, V::Inst(i), args[0])),
                     None => {}
                 }
@@ -483,6 +516,49 @@ impl Module {
         false
     }
 
+    /// The blocks of `body` on the ways from its entry to block `at`, `at` with them, in the
+    /// body's order: all the code that runs before the end of `at`, if every way through the
+    /// body passes `at`, once. `None` if one does not, or `at` is in a loop. A way may end
+    /// before `at` where a loop limit stops a lane ([`Module::limited_latch`]), in a return
+    /// that did nothing: those blocks are among them. No other return may: lanes it does not
+    /// stop go on, and state a count.
+    fn up_to(&self, body: &[usize], at: usize) -> Option<Vec<usize>> {
+        if self.in_loop(at) {
+            return None;
+        }
+        let mut before = vec![false; self.blocks.len()];
+        before[at] = true;
+        loop {
+            let more: Vec<usize> = body
+                .iter()
+                .copied()
+                .filter(|&b| !before[b] && successors(self.blocks[b].term).iter().any(|&s| before[s]))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            for b in more {
+                before[b] = true;
+            }
+        }
+        let stopped = |b: usize| {
+            let block = &self.blocks[b];
+            block.phis.is_empty() && block.body.is_empty() && matches!(block.term, Some(Term::Ret))
+        };
+        let mut with = before.clone();
+        for &b in body.iter().filter(|&&b| before[b] && b != at) {
+            for &s in successors(self.blocks[b].term).iter().filter(|&&s| !before[s]) {
+                // (a way that leaves them elsewhere than at `at` does not pass it)
+                if !self.limited.contains(&b) || !stopped(s) {
+                    return None;
+                }
+                with[s] = true;
+            }
+        }
+        let blocks: Vec<usize> = body.iter().copied().filter(|&b| with[b]).collect();
+        (blocks.first() == body.first()).then_some(blocks)
+    }
+
     /// Turns the body with markers into the passes of the file's head. The module's entry
     /// stays block 0. Returns why not, with the module untouched and `plan` not called:
     ///
@@ -491,7 +567,7 @@ impl Module {
     ///   for each marker, the one of its last run, and a loop's rounds may read different
     ///   ones.
     pub(crate) fn two_pass(&mut self, plan: Plan<'_>) -> Result<Passes, &'static str> {
-        let Plan { vertex, corner_of, nan_block, output, companion, one_companion } = plan;
+        let Plan { vertex, corner_of, nan_block, output, companion, one_companion, indexed, word: word_only } = plan;
         let marks = self.markers();
         if marks.prims.is_empty() {
             return Err("no primitive export");
@@ -509,7 +585,7 @@ impl Module {
             for &i in &self.blocks[b].body {
                 let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
-                if name == PRIM {
+                if name == PRIM || name == COUNT {
                     prim[i as usize] = true;
                 } else if !name.starts_with(MARK) {
                     kinds[i as usize] = output(self, name, args);
@@ -525,6 +601,12 @@ impl Module {
         if companion.is_some() && marks.firsts.iter().any(|&(b, ..)| self.in_loop(b)) {
             return Err("a first-lane read in a loop");
         }
+
+        // The blocks before the group's primitive count is known, if the body says where.
+        let counted = match marks.counts[..] {
+            [(at, count)] if !indexed => self.up_to(&body, at).map(|blocks| (blocks, at, count)),
+            _ => None,
+        };
 
         let (i1, i32t) = (self.int(1), self.int(32));
         let (yes, no) = (self.bool(true), self.bool(false));
@@ -569,12 +651,46 @@ impl Module {
         };
         let entry = self.new_block();
         let vid = vertex(self, entry);
-        let three = self.i32(3);
-        let thread = self.bin(entry, Bin::UDiv, vid, three);
+        let thread = if indexed {
+            vid
+        } else {
+            let three = self.i32(3);
+            self.bin(entry, Bin::UDiv, vid, three)
+        };
         let nan = self.new_block();
         nan_block(self, nan);
         self.terminate(nan, Term::Ret);
         debug_assert!(self.type_of(vid) == i32t && self.type_of(yes) == i1);
+
+        // The way to the count, as lane 0: its first-lane reads are its own operands, as in a
+        // companion. Then the vertices past the count leave.
+        let mut cur = entry;
+        let mut early = None;
+        if let Some((blocks, at, count)) = counted {
+            let zero = self.i32(0);
+            let mut subst: Vec<(V, V)> = marks.threads.iter().map(|&t| (t, zero)).collect();
+            subst.extend(marks.firsts.iter().map(|&(_, call, x)| (call, x)));
+            for (c, &(_, _, x)) in choices.iter().zip(&marks.firsts) {
+                subst.push((c.ran, zero));
+                subst.push((c.kept, x));
+            }
+            // (the copy ends where the count is known)
+            let on = self.blocks[at].term.replace(Term::Ret);
+            let copy = self.copy_body(&blocks, &subst, &|_, i| {
+                prim[i as usize] || kinds[i as usize] != Kind::Other || own_only[i as usize]
+            });
+            self.blocks[at].term = on;
+            // (a first lane its loop limit stopped states no count: a group without primitives)
+            for &x in copy.exits.iter().filter(|&&x| x != copy.block(at)) {
+                self.terminate(x, Term::Br(nan));
+            }
+            self.terminate(entry, Term::Br(copy.entry));
+            let (end, n) = (copy.block(at), copy.value(count));
+            let past = self.cmp(end, super::pred::IUGE, thread, n);
+            early = Some(past);
+            cur = self.new_block();
+            self.terminate(end, Term::CondBr(past, nan, cur));
+        }
 
         // One pass from the open block `cur` at `thread`: the copy and the block its
         // returns lead to. `firsts`: what each first-lane marker is (its operand if none).
@@ -625,66 +741,83 @@ impl Module {
         };
 
         let mut copies = 0;
-        // The primitive pass and its word.
-        let (firsts, cur) = before(self, entry, thread, &mut copies);
-        // (the entries whose value is not the choice the passes copy: what the companion
-        // ran and kept, computed where every later block has passed)
-        let first_kept = firsts.clone();
-        let (copy, join) = pass(self, cur, thread, &firsts, false);
-        copies += 1;
-        let ran: Vec<(usize, V)> = marks.prims.iter().map(|&(b, _)| (copy.block(b), yes)).collect();
-        let words: Vec<(usize, V)> = marks.prims.iter().map(|&(b, w)| (copy.block(b), copy.value(w))).collect();
-        let has = self.reaching(&ran, no, copy.entry, join);
-        let zero = self.i32(0);
-        let word = self.reaching(&words, zero, copy.entry, join);
-        let (culled, corner) = corner_of(self, join, word, vid);
-        let skip = if has == yes {
-            culled
-        } else {
-            let none = self.bin(join, Bin::Xor, has, yes);
-            self.bin(join, Bin::Or, none, culled)
-        };
-        let go = self.new_block();
-        self.terminate(join, Term::CondBr(skip, nan, go));
-        // The vertex pass.
-        let (firsts, cur) = match companion {
-            Some(bits) if one_companion && !first_kept.is_empty() => {
-                let mask = self.i32(!(1u32.checked_shl(bits).unwrap_or(0).wrapping_sub(1)));
-                let prim_wave = self.bin(go, Bin::And, thread, mask);
-                let corner_wave = self.bin(go, Bin::And, corner, mask);
-                let same = self.cmp(go, super::pred::EQ, prim_wave, corner_wave);
-                let other = self.new_block();
-                let (own, ran) = before(self, other, corner, &mut copies);
-                let merged = self.new_block();
-                self.terminate(go, Term::CondBr(same, merged, other));
-                self.terminate(ran, Term::Br(merged));
-                let mut kept = Vec::with_capacity(own.len());
-                for (&(from, first), &(_, second)) in first_kept.iter().zip(&own) {
-                    let v = if first == second {
-                        first
-                    } else {
-                        let ty = self.type_of(first);
-                        let phi = self.phi(merged, ty);
-                        self.set_phi(phi, vec![(first, go), (second, ran)]);
-                        phi
-                    };
-                    kept.push((from, v));
-                }
-                (kept, merged)
-            }
-            _ => before(self, go, corner, &mut copies),
-        };
-        let (copy, join) = pass(self, cur, corner, &firsts, true);
-        copies += 1;
-        let stored: Vec<(usize, V)> = positions.iter().map(|&b| (copy.block(b), yes)).collect();
-        let placed = self.reaching(&stored, no, copy.entry, join);
-        let position_tested = placed != yes;
-        if position_tested {
-            let done = self.new_block();
-            self.terminate(done, Term::Ret);
-            self.terminate(join, Term::CondBr(placed, done, nan));
-        } else {
+        let mut position_tested = false;
+        if let Some(store) = word_only {
+            let (firsts, cur) = before(self, cur, thread, &mut copies);
+            let (copy, join) = pass(self, cur, thread, &firsts, false);
+            copies += 1;
+            let words: Vec<(usize, V)> = marks.prims.iter().map(|&(b, w)| (copy.block(b), copy.value(w))).collect();
+            let zero = self.i32(0);
+            let word = self.reaching(&words, zero, copy.entry, join);
+            store(self, join, word);
             self.terminate(join, Term::Ret);
+        } else {
+            // The primitive pass and its word.
+            let (corner, first_kept, go) = if indexed {
+                (thread, Vec::new(), cur)
+            } else {
+                let (firsts, cur) = before(self, cur, thread, &mut copies);
+                // (the entries whose value is not the choice the passes copy: what the companion
+                // ran and kept, computed where every later block has passed)
+                let first_kept = firsts.clone();
+                let (copy, join) = pass(self, cur, thread, &firsts, false);
+                copies += 1;
+                let ran: Vec<(usize, V)> = marks.prims.iter().map(|&(b, _)| (copy.block(b), yes)).collect();
+                let words: Vec<(usize, V)> = marks.prims.iter().map(|&(b, w)| (copy.block(b), copy.value(w))).collect();
+                let has = self.reaching(&ran, no, copy.entry, join);
+                let zero = self.i32(0);
+                let word = self.reaching(&words, zero, copy.entry, join);
+                let (culled, corner) = corner_of(self, join, word, vid);
+                let skip = if has == yes {
+                    culled
+                } else {
+                    let none = self.bin(join, Bin::Xor, has, yes);
+                    self.bin(join, Bin::Or, none, culled)
+                };
+                let go = self.new_block();
+                self.terminate(join, Term::CondBr(skip, nan, go));
+                (corner, first_kept, go)
+            };
+            // The vertex pass.
+            let (firsts, cur) = match companion {
+                Some(bits) if one_companion && !first_kept.is_empty() => {
+                    let mask = self.i32(!(1u32.checked_shl(bits).unwrap_or(0).wrapping_sub(1)));
+                    let prim_wave = self.bin(go, Bin::And, thread, mask);
+                    let corner_wave = self.bin(go, Bin::And, corner, mask);
+                    let same = self.cmp(go, super::pred::EQ, prim_wave, corner_wave);
+                    let other = self.new_block();
+                    let (own, ran) = before(self, other, corner, &mut copies);
+                    let merged = self.new_block();
+                    self.terminate(go, Term::CondBr(same, merged, other));
+                    self.terminate(ran, Term::Br(merged));
+                    let mut kept = Vec::with_capacity(own.len());
+                    for (&(from, first), &(_, second)) in first_kept.iter().zip(&own) {
+                        let v = if first == second {
+                            first
+                        } else {
+                            let ty = self.type_of(first);
+                            let phi = self.phi(merged, ty);
+                            self.set_phi(phi, vec![(first, go), (second, ran)]);
+                            phi
+                        };
+                        kept.push((from, v));
+                    }
+                    (kept, merged)
+                }
+                _ => before(self, go, corner, &mut copies),
+            };
+            let (copy, join) = pass(self, cur, corner, &firsts, true);
+            copies += 1;
+            let stored: Vec<(usize, V)> = positions.iter().map(|&b| (copy.block(b), yes)).collect();
+            let placed = self.reaching(&stored, no, copy.entry, join);
+            position_tested = placed != yes;
+            if position_tested {
+                let done = self.new_block();
+                self.terminate(done, Term::Ret);
+                self.terminate(join, Term::CondBr(placed, done, nan));
+            } else {
+                self.terminate(join, Term::Ret);
+            }
         }
 
         // The new entry becomes block 0 (it has no joins and nothing branches to it); the
@@ -707,7 +840,7 @@ impl Module {
         if let Err(e) = self.check_blocks() {
             panic!("the passes left a broken module: {e}");
         }
-        Ok(Passes { copies, position_tested })
+        Ok(Passes { copies, early, position_tested })
     }
 }
 

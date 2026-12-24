@@ -189,7 +189,8 @@ impl LogPage {
                     x = x0;
                     y += lh + s(8.0);
                 }
-                let look = if selected { LinkLook::Accent } else { LinkLook::Muted };
+                // links in the link colour (they read as clickable; they underline under the mouse), the shown log in the accent
+                let look = if selected { LinkLook::Accent } else { LinkLook::Blue };
                 let wd = scene.put(*id, || Kind::Link { text: String::new(), look, bold: selected, pt: 8.25 }, Rect::new(x, y, tw, lh));
                 wd.kind = Kind::Link { text: text.clone(), look, bold: selected, pt: 8.25 };
                 if column {
@@ -488,12 +489,12 @@ impl Content for CrashContent {
             }
         }
         f.group(C_LOOK_G, &tr("Look up a crash code"), false);
-        f.note(C_LOOK_NOTE, &tr("Type the code the game ended with (the Play page and the Log tab show it as \"exit ...\"), or the +0x... number from crashes.log in the logs folder."));
+        f.note(C_LOOK_NOTE, &tr("Type the code the game ended with. The Library page and the Log tab show it as \"exit ...\". A number like +0x3e42541 from crashes.log works too."));
         f.section(C_CODE_S, &tr("EXIT OR ERROR CODE"));
         let look_w = pill_text_width(f.c, &tr("LOOK UP"), 9.75) + f.s(52.0);
         let gap = f.s(12.0);
         let er = f.edit(C_EDIT, 0, f.w - look_w - gap, 44.0, "", true);
-        f.scene.pill(C_LOOK, &tr("LOOK UP"), false, 9.75, Rect::new(f.w - look_w, er.y, look_w, er.h));
+        f.scene.pill(C_LOOK, &tr("LOOK UP"), true, 9.75, Rect::new(f.w - look_w, er.y, look_w, er.h));
         f.y += er.h;
         // the result
         match self.found.clone() {

@@ -14,6 +14,11 @@
 //! the first word of the title's record says, which the card reads as the count buffer
 //! ([`Fixed::indirect`]). Nothing here is made with the switch off ([`fixed`] is asked only
 //! where a vertex form's pipeline is made).
+//!
+//! Both are in the PC's memory (an upload heap), so the card fetches them over the bus,
+//! through its caches, on nearly every mesh call. `LARP_MESHVS_CARD=1` (off by default) makes
+//! them in the card's own memory that the CPU maps, the same words, where the host has such
+//! heaps (`Host::card_mapped_buffer`, a large BAR); elsewhere they stay as they are.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -60,8 +65,24 @@ pub(crate) fn group_input() -> D3D12_INPUT_ELEMENT_DESC {
     }
 }
 
+/// Whether the fixed buffers are asked for in the card's memory (`LARP_MESHVS_CARD=1`).
+fn in_card_memory() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESHVS_CARD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`buffer`] in the card's memory, on the host's device; `None` where the host has no such
+/// heap or refuses it. It stays mapped and starts in the common state, from which a list's
+/// vertex fetch and indirect read take it as it is.
+fn card_buffer(words: &[u32]) -> Option<ID3D12Resource> {
+    let (made, at) = crate::host::host()?.card_mapped_buffer(crate::hostmem::Pool::Diagnostics, size_of_val(words) as u64)?;
+    // SAFETY: a mapping of at least the words' bytes, written once before any list reads it.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), at.cast::<u32>(), words.len()) };
+    Some(made)
+}
+
 /// A buffer the card reads, holding `words`.
-fn buffer(device: &ID3D12Device, words: &[u32]) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn buffer(device: &ID3D12Device, words: &[u32]) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -93,6 +114,8 @@ pub(crate) struct Fixed {
     groups: ID3D12Resource,
     view: D3D12_VERTEX_BUFFER_VIEW,
     signature: ID3D12CommandSignature,
+    /// The buffers are asked for in the card's memory (`LARP_MESHVS_CARD=1`).
+    card: bool,
     /// By vertex count.
     records: Mutex<Vec<(u32, ID3D12Resource)>>,
 }
@@ -103,9 +126,13 @@ unsafe impl Send for Fixed {}
 unsafe impl Sync for Fixed {}
 
 impl Fixed {
-    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Fixed> {
+    /// With `card`, `device` is the host's and the buffers are in its card's memory where it
+    /// has a heap for that.
+    pub(crate) fn new(device: &ID3D12Device, card: bool) -> windows::core::Result<Fixed> {
         let words = group_words();
-        let groups = buffer(device, &words)?;
+        let in_card = if card { card_buffer(&words) } else { None };
+        let card = in_card.is_some();
+        let groups = in_card.map_or_else(|| buffer(device, &words), Ok)?;
         let view = D3D12_VERTEX_BUFFER_VIEW {
             // SAFETY: a plain query of a live buffer.
             BufferLocation: unsafe { groups.GetGPUVirtualAddress() },
@@ -127,6 +154,7 @@ impl Fixed {
             groups,
             view,
             signature: signature.ok_or_else(windows::core::Error::empty)?,
+            card,
             records: Mutex::new(Vec::new()),
         })
     }
@@ -138,7 +166,9 @@ impl Fixed {
         if let Some((_, made)) = records.iter().find(|(v, _)| *v == vertices) {
             return Ok(made.clone());
         }
-        let made = buffer(&self.device, &record_words(vertices))?;
+        let words = record_words(vertices);
+        let in_card = if self.card { card_buffer(&words) } else { None };
+        let made = in_card.map_or_else(|| buffer(&self.device, &words), Ok)?;
         records.push((vertices, made.clone()));
         Ok(made)
     }
@@ -250,10 +280,18 @@ pub(crate) fn fixed() -> Option<&'static Fixed> {
     FIXED
         .get_or_init(|| {
             let host = crate::host::host()?;
-            match Fixed::new(&host.device) {
+            match Fixed::new(&host.device, in_card_memory()) {
                 Ok(fixed) => {
-                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-                    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &fixed.groups);
+                    if in_card_memory() {
+                        tracing::info!(
+                            in_the_cards_memory = fixed.card,
+                            "meshvs: the group stream and the draw records (LARP_MESHVS_CARD=1)"
+                        );
+                    }
+                    if !fixed.card {
+                        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &fixed.groups);
+                    }
                     Some(fixed)
                 }
                 Err(e) => {

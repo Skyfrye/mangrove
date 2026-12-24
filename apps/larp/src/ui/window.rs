@@ -113,7 +113,11 @@ struct Win {
     outcome: Outcome,
     popup_kind: u8,
     popup_items: Vec<Action>,
+    /// The open popup list's window (it never takes the focus: the keys come to the main window and are passed on).
+    popup_hwnd: HWND,
     art_loading: bool,
+    /// The start-up splash while it has the window (`splash.rs`).
+    splash: Option<super::splash::Splash>,
 }
 
 fn win(hwnd: HWND) -> Option<&'static mut Win> {
@@ -180,7 +184,7 @@ pub fn run(model: PlayModel) -> Result<Outcome, String> {
             None,
         )
         .map_err(|e| e.to_string())?;
-        let mut state = Box::new(Win { hwnd, app, tracking: false, timer_on: false, outcome: Outcome::Closed, popup_kind: 0, popup_items: Vec::new(), art_loading: false });
+        let mut state = Box::new(Win { hwnd, app, tracking: false, timer_on: false, outcome: Outcome::Closed, popup_kind: 0, popup_items: Vec::new(), popup_hwnd: HWND::default(), art_loading: false, splash: None });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut Win as isize);
         MAIN.set(hwnd.0 as isize);
         OPEN.store(true, Ordering::SeqCst);
@@ -195,7 +199,13 @@ pub fn run(model: PlayModel) -> Result<Outcome, String> {
         let (w, h) = ((1240.0 * k) as i32, (800.0 * k) as i32);
         let _ = SetWindowPos(hwnd, None, (sw - w) / 2, (sh - h) / 2, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
         state.app.sidebar.width = state.app.s(278.0);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        // the splash (its own thread paints it from here on) or the window as it is
+        if super::splash::wanted() {
+            state.splash = Some(super::splash::Splash::start(hwnd));
+            super::splash::show(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         sync_size(&mut state);
         start_art(&mut state);
         let _ = SetTimer(Some(hwnd), TIMER_PAGE, 400, None);
@@ -204,7 +214,10 @@ pub fn run(model: PlayModel) -> Result<Outcome, String> {
         want_frames(&mut state);
         // the first run on this PC: the setup page, once the window is up (an install with settings is left alone)
         if super::update_ui::setup_wanted(&super::mods_kit::package()) {
-            state.open_later(OPEN_SETUP);
+            match state.splash.as_mut() {
+                Some(s) => s.setup_after = true,
+                None => state.open_later(OPEN_SETUP),
+            }
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -423,6 +436,7 @@ impl Win {
                 let series_s = self.app.series_s;
                 self.app.model = super::logic::PlayModel::read(&dir, series_s);
                 self.app.update_hero_text();
+                self.app.sync_settings_dir();
             }
         }
         // the Best settings page's console row: the console switch follows
@@ -744,7 +758,23 @@ impl Win {
         let pad = (5.0 * k) as i32;
         let height = items.len() as i32 * (row_dip * k) as i32 + 2 * pad;
         let x = if right_align { pt.x + c.b.w - width } else { pt.x };
-        let y = pt.y + (6.0 * k) as i32;
+        let mut y = pt.y + (6.0 * k) as i32;
+        // kept on the screen: above the box when there is no room below it
+        let mut work = RECT::default();
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                work = mi.rcWork;
+            }
+        }
+        let gap = (6.0 * k) as i32;
+        let box_top = pt.y - c.b.h;
+        let (room_below, room_above) = (work.bottom - y, box_top - gap - work.top);
+        if work.bottom > work.top && height > room_below && room_above >= room_below {
+            y = (box_top - gap - height).max(work.top);
+        }
+        let x = if work.right > work.left { x.min(work.right - width).max(work.left) } else { x };
         let data = Box::new(PopupData { owner: self.hwnd, items, chosen, row_dip, k, hot: -1, kind: self.popup_kind, w: width, h: height });
         unsafe {
             let class = wide("MangrovePopup");
@@ -755,6 +785,7 @@ impl Win {
                 SetWindowRgn(p, Some(rgn), true);
                 let _ = ShowWindow(p, SW_SHOWNOACTIVATE);
                 SetCapture(p);
+                self.popup_hwnd = p;
             }
         }
         if let Kind::Dropdown { open, .. } = &mut self.app.ctl[under].kind {
@@ -1068,9 +1099,47 @@ fn after_inside(hwnd: HWND, later: u8) {
     invalidate(hwnd);
 }
 
+/// While the start-up splash has the window (`splash.rs` paints it from a thread of its own): this thread
+/// paints nothing, gives the splash the launcher's picture when it asks, and takes a click or a key as
+/// "skip". Once the splash is over the window is the launcher's again (`None`: the message is handled as ever).
+fn splash_message(w: &mut Win, msg: u32) -> Option<LRESULT> {
+    let s = w.splash.as_ref()?;
+    if !s.covers() {
+        let setup = s.setup_after;
+        w.splash = None;
+        if setup {
+            w.open_later(OPEN_SETUP);
+        }
+        want_frames(w);
+        invalidate(w.hwnd);
+        return None;
+    }
+    match msg {
+        super::splash::WM_SPLASH => {
+            // with where the window's logo is: the splash's M flies there
+            super::mark::watch();
+            let buf = render(&mut w.app);
+            let logo = super::mark::seen().map(|r| [r.x, r.y, r.w, r.h]);
+            s.give(buf.width, buf.height, buf.bits(), logo);
+        }
+        WM_PAINT => unsafe {
+            let _ = ValidateRect(Some(w.hwnd), None);
+        },
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KEYDOWN => s.skip(),
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_XBUTTONDOWN | WM_CHAR | WM_KEYUP => {}
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let Some(w) = win(hwnd) else { return DefWindowProcW(hwnd, msg, wp, lp) };
+        if w.splash.is_some() {
+            if let Some(r) = splash_message(w, msg) {
+                return r;
+            }
+        }
         let (mx, my) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
         match msg {
             WM_NCCALCSIZE if wp.0 != 0 => return LRESULT(0),
@@ -1265,6 +1334,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // an open dropdown list has the keys
+                if msg == WM_KEYDOWN && !w.popup_hwnd.is_invalid() && IsWindow(Some(w.popup_hwnd)).as_bool() {
+                    SendMessageW(w.popup_hwnd, WM_KEYDOWN, Some(wp), Some(lp));
+                    return LRESULT(0);
+                }
                 let down = |vk: i32| GetKeyState(vk) < 0;
                 if w.route(PageEvent::Key(wp.0 as u32, down(0x11), down(0x10))) || super::mods_kit::active() {
                     return LRESULT(0);
@@ -1330,20 +1404,22 @@ fn paint_popup(d: &PopupData, hwnd: HWND, hdc: HDC) {
         let k = d.k;
         let cv = Canvas { g: &g, hdc: buf.hdc(), ox: 0, oy: 0, k };
         let (pad, rh) = ((5.0 * k) as i32, (d.row_dip * k) as i32);
-        let spec = t.pick("Text Medium", 9.75);
+        let spec = t.pick("Text Medium", 9.25);
         for (i, text) in d.items.iter().enumerate() {
             let r = Rect::new(pad, pad + i as i32 * rh, d.w - 2 * pad, rh);
             let hv = if d.hot == i as i32 { 1.0 } else { 0.0 };
             if hv > 0.0 {
                 g.fill_path(&t.rounded(r.f(), 3.0 * k), p.control_hover);
             }
-            let col = if i as i32 == d.chosen { p.heading } else if hv > 0.0 { p.heading } else { p.text };
-            let x = (16.0 * k) as i32;
-            cv.text(text, &spec, Rect::new(x, r.y, r.right() - x, r.h), col, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0));
-            if i as i32 == d.chosen {
-                let (cx, cy, a) = (d.w as f32 - 22.0 * k, r.y as f32 + r.h as f32 / 2.0, 4.5 * k);
-                g.draw_lines(Pen::new(p.accent, 1.8 * k).round(), &[(cx - a, cy), (cx - a / 3.0, cy + a * 0.7), (cx + a, cy - a * 0.7)]);
+            let cur = i as i32 == d.chosen;
+            if cur {
+                // the current value: an accent bar at the row's left edge (as in the Settings dropdowns)
+                let rf = r.f();
+                g.fill_path(&t.rounded(RectF::new(rf.x + 4.0 * k, rf.y + rf.h * 0.22, 3.0 * k, rf.h * 0.56), 1.5 * k), p.accent);
             }
+            let col = if cur || hv > 0.0 { p.heading } else { p.text };
+            let x = (16.0 * k) as i32;
+            cv.text(text, &spec, Rect::new(x, r.y, r.right() - x - (8.0 * k) as i32, r.h), col, Tf(Tf::V_CENTER.0 | Tf::NO_PADDING.0 | Tf::SINGLE_LINE.0 | Tf::END_ELLIPSIS.0));
         }
         g.draw_path(&rounded_exact(RectF::new(0.5, 0.5, d.w as f32 - 1.5, d.h as f32 - 1.5), 4.0 * k), Pen::new(p.surface_line, 1.0));
     }
@@ -1416,10 +1492,31 @@ fn popup_handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 return LRESULT(0);
             }
-            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-                let _ = ReleaseCapture();
-                let _ = PostMessageW(Some(d.owner), WM_PICK, WPARAM(d.kind as usize), LPARAM(-1));
-                let _ = DestroyWindow(hwnd);
+            WM_KEYDOWN => {
+                let n = d.items.len() as i32;
+                let vk = wp.0 as u16;
+                let cur = if d.hot >= 0 { d.hot } else { d.chosen };
+                let step = |to: i32| to.clamp(0, (n - 1).max(0));
+                let to = match vk {
+                    v if v == VK_DOWN.0 => Some(if cur < 0 { 0 } else { step(cur + 1) }),
+                    v if v == VK_UP.0 => Some(if cur < 0 { step(n - 1) } else { step(cur - 1) }),
+                    v if v == VK_NEXT.0 => Some(step(cur.max(0) + 5)),
+                    v if v == VK_PRIOR.0 => Some(step(cur.max(0) - 5)),
+                    v if v == VK_HOME.0 => Some(0),
+                    v if v == VK_END.0 => Some(step(n - 1)),
+                    _ => None,
+                };
+                if let Some(i) = to {
+                    if n > 0 && i != d.hot {
+                        d.hot = i;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                } else if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                    let pick = if vk == VK_ESCAPE.0 { -1 } else { cur };
+                    let _ = ReleaseCapture();
+                    let _ = PostMessageW(Some(d.owner), WM_PICK, WPARAM(d.kind as usize), LPARAM(pick as isize));
+                    let _ = DestroyWindow(hwnd);
+                }
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
@@ -1434,3 +1531,30 @@ fn popup_handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 pub fn color_unused(_: Color) {}
+
+/// Screenshots only (`LARP_SHOT_CONSOLE=open`): the console dropdown open on the Play page. The popup is a
+/// window of its own, so its picture is laid over the shot afterwards: this marks the box open and gives back
+/// what draws the list.
+pub fn shot_console_popup(app: &mut App) -> Option<Box<dyn FnOnce(&GdiBitmap)>> {
+    if std::env::var("LARP_SHOT_CONSOLE").as_deref() != Ok("open") || app.page != Page::Play {
+        return None;
+    }
+    let id = app.ids.console;
+    if id == 0 || !app.ctl[id].visible {
+        return None;
+    }
+    if let Kind::Dropdown { open, .. } = &mut app.ctl[id].kind {
+        *open = true;
+    }
+    let (k, hx, b) = (app.k, app.hero_x(), app.ctl[id].b);
+    let (pad, row) = ((5.0 * k) as i32, (44.0 * k) as i32);
+    let d = PopupData { owner: HWND::default(), items: vec!["Xbox Series X".to_owned(), "Xbox Series S".to_owned()], chosen: app.series_s as i32, row_dip: 44.0, k, hot: if std::env::var("LARP_SHOT_CONSOLE_HOT").is_ok() { 1 } else { -1 }, kind: 0, w: b.w, h: 2 * row + 2 * pad };
+    let (x, y) = (hx + b.x, b.y + b.h + (6.0 * k) as i32);
+    Some(Box::new(move |buf: &GdiBitmap| paint_popup_at(&d, buf.hdc(), x, y)))
+}
+
+fn paint_popup_at(d: &PopupData, hdc: HDC, x: i32, y: i32) {
+    let b = GdiBitmap::new(d.w, d.h);
+    paint_popup(d, HWND::default(), b.hdc());
+    b.blit(hdc, x, y, 0, 0, d.w, d.h);
+}

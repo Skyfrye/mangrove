@@ -7,10 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::{Pick, State, file, keytab, save, state};
+use super::{Pick, State, file, keytab, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -64,7 +64,7 @@ pub(super) struct Menu {
     confirm_reset: bool,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 2] = super::MENU_PAGES;
 /// The pages' names, the options' pages first; the Keys page last.
 const PAGE_NAMES: [&str; 3] = ["Picture", "Untested", "Keys"];
 /// The Keys page's index.
@@ -74,7 +74,7 @@ const KEYS_PAGE: usize = 2;
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
+        .filter(|&i| super::on_menu_page(s.opts[i].def, PAGES[page]))
         .collect()
 }
 
@@ -292,51 +292,13 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
+/// The file's value of option `o` becomes `to`, by the settings' own
+/// change (`super::change`, also the pause menu's native tabs'); a refusal
+/// is the menu's note.
 fn change(s: &mut State, o: usize, to: Pick) {
-    // The title's own upscaler takes only its console's output size: refused while this run's
-    // size is ours (a tester's crash at 2560x1440 on a Series S, 2026-12-08).
-    if matches!(s.opts[o].def.target, Target::Upscaler)
-        && to.is_some_and(|i| s.opts[o].def.choices[i].value == 0.0)
-        && super::output_is_ours(s)
-    {
-        s.menu.note = Some("The game's own upscaler takes only the console's output size: kept as it is.".to_owned());
-        println!("settings       menu: {} off refused: the output size is not the console's", s.opts[o].def.key);
-        return;
+    if let Err(note) = super::change(s, o, to, "menu") {
+        s.menu.note = Some(note);
     }
-    let opt = &mut s.opts[o];
-    if opt.wanted == to && opt.env.is_none() {
-        return;
-    }
-    // the start's variable gives way to the player's choice for the rest of the run
-    if let Some((text, _)) = opt.env.take() {
-        println!("settings       menu: {} was {text} from {}; F10's choice overrides it", opt.def.key, opt.def.env.unwrap_or("the environment"));
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let when = match super::give(s, o, to) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
-                .to_owned()
-        }
-        When::Now => "at once".to_owned(),
-        When::Reset => "at once, by the title's frame reset".to_owned(),
-        When::Start(why) => format!("at the next start ({why})"),
-    };
-    let opt = &s.opts[o];
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
 }
 
 /// Words of `text` in lines of at most `width` characters.

@@ -8,6 +8,7 @@ publish = false
 description = "The Protagonist Swap mod (alpha 2.2, Sweet-Victory) built into larp: Lucia or Jason plays as any story character, F5 menu (key can be changed)"
 
 [dependencies]
+larp-core.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

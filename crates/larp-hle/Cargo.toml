@@ -33,6 +33,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
@@ -42,6 +43,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Streams for the inflater's tests.
+flate2.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).

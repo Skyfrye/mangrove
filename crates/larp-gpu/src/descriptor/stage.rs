@@ -609,6 +609,14 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     drop(ready);
 }
 
+/// The count of lists made live so far and the serial of the oldest live list (`u64::MAX` when none is): what an
+/// object let go now may be named by is every list with a serial at or below the first (`LARP_RETIRE_HOLD`,
+/// [`crate::host::retire`]); it is free once the oldest live serial is above that count.
+pub(crate) fn list_watermark() -> (u64, u64) {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    (order.serial, order.live.first().copied().unwrap_or(u64::MAX))
+}
+
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
 
@@ -880,8 +888,12 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// nothing met it, so the list's word for it stands.
 static MOVED: AtomicU64 = AtomicU64::new(0);
 
+#[track_caller]
 fn moved_now() {
     MOVED.fetch_add(1, Release);
+    if crate::bindsame::on() {
+        crate::bindsame::moved_by(std::panic::Location::caller().line());
+    }
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
@@ -1376,6 +1388,66 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         _ => None,
+    }
+}
+
+/// Where a bind finds the view a record names, asked into the cache by [`ask`].
+#[derive(Clone, Copy)]
+pub(crate) struct Place(At);
+
+#[derive(Clone, Copy)]
+enum At {
+    /// The entry of a kept view.
+    Kept(&'static Entry),
+    /// The place of a view of per-frame memory ([`Heap::framed`]), and its heap slot.
+    Framed(&'static AtomicPtr<Framed>, u32),
+}
+
+/// `LARP_VIEWS_AHEAD=1`, `va` (`crate::list::defer`): asks into the cache what [`quick`] and
+/// [`take`] read first for record `r`, the entry or the slot it carries, and gives its place for
+/// [`ask_view`]. `r` may be a mix of two records (it was read with no look at a write under way) or
+/// of an entry that ended: its numbers are checked against the tables' sizes alone, as nothing but
+/// a wrong line of memory comes of a wrong one. Nothing is made.
+pub(crate) fn ask(r: &Record) -> Option<Place> {
+    let [i, lo, hi, position, check] = r.carried;
+    let kind = r.generation >> KIND_SHIFT;
+    if kind != 0 && check == 0 {
+        // (Found by the record's words, under a lock.)
+        return None;
+    }
+    let entry = match kind {
+        0 => entry_made(r.i)?,
+        PLACED | MIP if position == ENTRY && hi == 0 && lo != 0 => PLACED_TABLE.made(i)?,
+        PLACED if (position as usize) < FRAMED_MOST => {
+            let heap = heap()?;
+            let framed = heap.framed.get(i as usize)?;
+            crate::recordcpu::ask(heap.owner.get(i as usize)?, 1);
+            crate::recordcpu::ask(framed, 1);
+            return Some(Place(At::Framed(framed, heap.base.wrapping_add(i))));
+        }
+        // (Bytes named by their place have no view.)
+        _ => return None,
+    };
+    crate::recordcpu::ask(entry, 1);
+    Some(Place(At::Kept(entry)))
+}
+
+/// Asks into the cache the view at `place`, unless the list has it `named` (by its heap slot)
+/// already: its bind then stops at the entry. The view's address is asked for and not read through:
+/// no list is live for this look, so the view may end at any time ([`Live`]).
+pub(crate) fn ask_view(place: Place, named: impl Fn(u32) -> bool) {
+    match place.0 {
+        At::Kept(e) => {
+            let key = e.key.load(Relaxed);
+            if key != 0 && !named(key as u32) {
+                crate::recordcpu::ask(e.view.load(Relaxed), 1);
+            }
+        }
+        At::Framed(at, index) => {
+            if !named(index) {
+                crate::recordcpu::ask(at.load(Relaxed), 1);
+            }
+        }
     }
 }
 
@@ -3003,5 +3075,55 @@ mod mine_tests {
         assert!(live.upgrade().is_some());
         let registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
         assert!(registry.iter().any(|entry| entry.ptr_eq(&live)));
+    }
+}
+
+#[cfg(test)]
+mod watermark_tests {
+    use super::*;
+
+    #[test]
+    fn a_live_list_holds_the_watermark_at_or_below_its_serial_until_it_ends() {
+        let mut live = Live::default();
+        let serial = live.begin();
+        let (stamp, oldest) = list_watermark();
+        assert!(stamp >= serial && oldest <= serial, "an object let go now waits for this list");
+        live.end();
+        let (_, oldest) = list_watermark();
+        assert_ne!(oldest, serial, "the ended list no longer holds it");
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    /// A look ahead finds the entry a bind of the same record finds, and nothing for a record that
+    /// carries none or numbers past the tables.
+    #[test]
+    fn a_look_ahead_finds_the_entry_a_record_names() {
+        let at = |r: &Record| match ask(r) {
+            Some(Place(At::Kept(e))) => Some(std::ptr::from_ref(e)),
+            _ => None,
+        };
+        let (i, generation) = (PAGE as u32 * 5 + 77, 9);
+        let entry = std::ptr::from_ref(PLACED_TABLE.entry(i).unwrap());
+        for kind in [PLACED, MIP] {
+            let mut r = Record { i: 0x1234_5678, generation: kind << KIND_SHIFT | 5, carried: [0; 5] };
+            assert_eq!(at(&r), None, "carries nothing");
+            r.carried = entry_words(&r, i, generation);
+            assert_eq!(carried_entry(&r), Some((i, generation)));
+            assert_eq!(at(&r), Some(entry));
+            r.carried = entry_words(&r, (PAGE * PAGES) as u32 + 1, generation);
+            assert_eq!(at(&r), None, "past the table");
+            r.carried = bytes_words(&r, 0x1_2345_6780, 64);
+            assert_eq!(at(&r), None, "bytes have no view");
+        }
+        // A view's own entry, by the record's own number.
+        let entry = std::ptr::from_ref(TABLE.entry(PAGE as u32 * 6 + 3).unwrap());
+        assert_eq!(at(&Record { i: PAGE as u32 * 6 + 3, generation: 4, carried: [0; 5] }), Some(entry));
+        assert_eq!(at(&Record { i: u32::MAX, generation: 4, carried: [0; 5] }), None);
+        // An entry with no view, and one whose view is asked for by an address alone.
+        ask_view(ask(&Record { i: PAGE as u32 * 6 + 3, generation: 4, carried: [0; 5] }).unwrap(), |_| false);
     }
 }

@@ -282,6 +282,86 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+// Background streaming I/O priority (`LARP_DSTORAGE_LOW_IO_PRIO=1`, off by default). Each file keeps a second pool
+// of reopened handles hinted `IoPriorityHintLow`; the reads of a worker's bulk job go through them, while texture
+// mip reads (into a mip handle's transient buffer) and the reads of High and Real-time lanes go through the
+// ordinary handles, so the first-visible mips of a fast drive are not starved by background reads. The title's own
+// handle keeps its priority for serial reads. Under Wine, which maps the hint to nothing useful, nothing changes. A
+// refusal of the hint leaves that handle as it was (counted, said once). Port of funkyraptorzz/funk-larp e7788bcf0a
+// (after larp-more-better and recompdev/tequila ae01ee1), GPL-3.0.
+
+thread_local! {
+    /// True while a worker runs a bulk (not mip, not high) read.
+    static READ_BULK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BulkReadGuard(bool);
+
+impl BulkReadGuard {
+    fn enter(bulk: bool) -> Self {
+        Self(READ_BULK.replace(bulk))
+    }
+}
+
+impl Drop for BulkReadGuard {
+    fn drop(&mut self) {
+        READ_BULK.set(self.0);
+    }
+}
+
+/// `FILE_IO_PRIORITY_HINT_INFO` at an eight-byte-aligned address.
+#[repr(C, align(8))]
+struct AlignedHint(windows_sys::Win32::Storage::FileSystem::FILE_IO_PRIORITY_HINT_INFO);
+
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// `LARP_DSTORAGE_LOW_IO_PRIO=1`.
+fn low_io_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !on_wine() && std::env::var("LARP_DSTORAGE_LOW_IO_PRIO").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a job reads at the ordinary priority: a texture mip (into a mip handle's transient buffer), or a lane of
+/// class high or real-time (`class`: 0 low, 1 normal, 2 high, 3 real-time).
+fn read_is_foreground(class: usize, into: Option<&Destination>) -> bool {
+    class >= 2 || matches!(into, Some(Destination::Buffer(_)))
+}
+
+/// Hints a reopened bulk reader `IoPriorityHintLow`; a refusal leaves it as it was (said once).
+fn hint_low_io_priority(reader: &std::fs::File) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
+    };
+    let hint = AlignedHint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: the reader and the aligned input live through this synchronous call.
+    let accepted = unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        )
+    } != 0;
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            accepted,
+            error = (!accepted).then(|| std::io::Error::last_os_error().to_string()),
+            "dstorage: first background reader hinted low I/O priority (LARP_DSTORAGE_LOW_IO_PRIO=1)"
+        );
+    });
+}
+
 // Files.
 
 struct File {
@@ -294,6 +374,8 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
+    /// The same hinted low priority (`LARP_DSTORAGE_LOW_IO_PRIO`), for bulk reads.
+    bulk_readers: Mutex<Vec<std::fs::File>>,
     /// No more handles are opened: `file` is on a drive that seeks (or one
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
@@ -323,6 +405,7 @@ impl File {
             file,
             length,
             readers: Mutex::new(Vec::new()),
+            bulk_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
             overlay,
@@ -333,9 +416,24 @@ impl File {
     /// A handle of its own for one read: a returned one, else `file`
     /// reopened (`None` if the host refuses; read through `file` then).
     fn reader(&self) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        self.reader_with_priority(false)
+    }
+
+    /// [`File::reader`] from the pool of the low-priority handles when `bulk`.
+    fn reader_with_priority(&self, bulk: bool) -> Option<std::fs::File> {
+        let pool = if bulk { &self.bulk_readers } else { &self.readers };
+        if let Some(reader) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
+        let reader = self.reopen()?;
+        if bulk {
+            hint_low_io_priority(&reader);
+        }
+        Some(reader)
+    }
+
+    /// The file reopened for a handle of its own (`None` if the host refuses).
+    fn reopen(&self) -> Option<std::fs::File> {
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
@@ -479,6 +577,10 @@ struct Scheduler {
     lanes: Mutex<Lanes>,
     /// Requests to start, or staging space freed.
     work: Condvar,
+    /// Never signalled: a worker that may start nothing yet waits here for a
+    /// millisecond (so that a wake for `work` always goes to a worker that
+    /// sleeps for want of any).
+    paused: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -519,6 +621,10 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Workers that sleep on [`Scheduler::work`], and how many of them have
+    /// been called and are not back yet ([`Lanes::to_call`]).
+    asleep: usize,
+    called: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -555,6 +661,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// The lane's priority class (low, normal, high, real-time).
+    class: usize,
 }
 
 // SAFETY: as for `Lane`.
@@ -615,6 +723,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes::new(STAGING)),
                 work: Condvar::new(),
+                paused: Condvar::new(),
                 finished: Condvar::new(),
             })
         })
@@ -648,6 +757,60 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// A worker with nothing to start sleeps until it is called.
+    fn sleep<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.asleep += 1;
+        lanes = self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.asleep -= 1;
+        lanes.called = lanes.called.saturating_sub(1);
+        lanes
+    }
+
+    /// Calls sleeping workers for the reads that wait in `lanes`: one for
+    /// each read with `few`, else all of them. The lock is let go first, so
+    /// a worker called does not stand at it.
+    fn call(&self, mut lanes: MutexGuard<'_, Lanes>, few: bool) {
+        let n = if few { lanes.to_call() } else { lanes.asleep };
+        lanes.called = if few { lanes.called + n } else { n };
+        drop(lanes);
+        if few {
+            (0..n).for_each(|_| self.work.notify_one());
+        } else {
+            self.work.notify_all();
+        }
+    }
+}
+
+/// `LARP_DSTORAGE_WAKE_FEW=1` (off by default; the study words `wf` and
+/// `nowf`): a submission wakes as many workers as it brought reads, not
+/// every worker.
+///
+/// Why: the pool has up to 24 workers and the title submits a read or a few
+/// at a time, many times a frame while it streams. Each submission woke all
+/// of them; all but the few that found a read went back to sleep, each
+/// having taken the scheduler's lock and a processor from another thread.
+/// While driving (12-23), a third of the workers' samples lay in that sleep.
+///
+/// Why no read is left waiting: a worker sleeps only after it found nothing
+/// to start, under the lock the reads are added under. A submission calls
+/// one sleeping worker for each read waiting for which none is on its way
+/// ([`Lanes::to_call`]), or all there are; a worker that comes back takes
+/// the next read whichever brought it, does so again after each read, and
+/// as it starts one makes the same count, so that a read whose worker was
+/// kept (called by one submission, busy with another's read) has one called
+/// again. Where a read waits for staging space, who frees it calls all, as
+/// before.
+fn wake_few() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DSTORAGE_WAKE_FEW").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("dstorage: a submission wakes one worker a read, not all of them (LARP_DSTORAGE_WAKE_FEW=1; off by default)");
+        }
+        on
+    });
+    if on { !larp_gpu::perfprobe::word("nowf") } else { larp_gpu::perfprobe::word("wf") }
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -688,13 +851,40 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            continue;
-        };
-        drop(lanes);
-        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+        lanes = work_once(scheduler, lanes, wake_few(), execute, larp_gpu::mips::landed);
     }
+}
+
+/// One round of a worker: a read run, or a sleep.
+fn work_once<'a>(
+    scheduler: &'a Scheduler,
+    mut lanes: MutexGuard<'a, Lanes>,
+    few: bool,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    // The frame's share is used up: queued reads wait for the next one.
+    let oldest = lanes.lanes.values().filter_map(|l| l.reads.front().and_then(|r| r.1.enqueued)).min();
+    if oldest.is_some_and(|at| larp_gpu::streamcap::hold(at.elapsed())) {
+        return scheduler.paused.wait_timeout(lanes, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    let Some(job) = lanes.start() else {
+        return scheduler.sleep(lanes);
+    };
+    if few {
+        scheduler.call(lanes, true);
+    } else {
+        drop(lanes);
+    }
+    // `LARP_DSTORAGE_FRAME_MS`: the read counted against the frame.
+    let counted = job.request.enqueued.map(|at| {
+        (at.elapsed().as_micros() as u64, u64::from(job.request.destination_size), larp_gpu::streamcap::cycles())
+    });
+    let lanes = run_job(scheduler, job, execute, landed);
+    if let Some((wait_us, bytes, at)) = counted {
+        larp_gpu::streamcap::read(larp_gpu::streamcap::cycles().saturating_sub(at), bytes, wait_us);
+    }
+    lanes
 }
 
 /// Runs one started job to its finish: the request, the early staging
@@ -715,13 +905,16 @@ fn run_job<'a>(
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
     let run = || execute(&job.request, job.into.as_ref());
+    let io_priority = BulkReadGuard::enter(low_io_priority_enabled() && !read_is_foreground(job.class, job.into.as_ref()));
     let mut result = guarded(&job, "request", run).unwrap_or(Err(WORKER_PANICKED));
+    drop(io_priority);
     // Release source staging budget before synchronous mip landing so
     // another queued read can enter staging without waiting on GPU upload.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
         let mut lanes = scheduler.lock();
         lanes.release_staging(&mut job);
         if std::mem::take(&mut lanes.starved) {
+            lanes.called = lanes.asleep;
             scheduler.work.notify_all();
         }
     }
@@ -744,6 +937,7 @@ fn run_job<'a>(
     let mut lanes = scheduler.lock();
     lanes.finish(&job, result.map(drop));
     if std::mem::take(&mut lanes.starved) {
+        lanes.called = lanes.asleep;
         scheduler.work.notify_all();
     }
     scheduler.finished.notify_all();
@@ -802,7 +996,16 @@ impl Lanes {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            asleep: 0,
+            called: 0,
         }
+    }
+
+    /// How many sleeping workers to call for the reads that wait: one for
+    /// each beyond those already called.
+    fn to_call(&self) -> usize {
+        let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+        waiting.min(self.asleep).saturating_sub(self.called)
     }
 
     /// Starts the next read of the class with the least virtual time, from
@@ -894,6 +1097,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            class,
         })
     }
 
@@ -1104,6 +1308,8 @@ impl Request {
 /// file (larp #5461).
 struct QueuedRequest {
     request: Request,
+    /// When it was enqueued, with `LARP_DSTORAGE_FRAME_MS` set.
+    enqueued: Option<std::time::Instant>,
 }
 
 impl QueuedRequest {
@@ -1111,7 +1317,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, enqueued: larp_gpu::streamcap::on().then(std::time::Instant::now) }
     }
 
     /// Lets go of the file reference early (outside the scheduler lock and
@@ -1274,6 +1480,7 @@ fn queue(this: QueueRef, command: Command) {
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
             lanes.submit(id);
+            lanes.called = lanes.asleep;
             scheduler.work.notify_all();
             continue;
         }
@@ -1306,8 +1513,7 @@ extern "system" fn submit(this: QueueRef) {
     // Workers recheck the lane predicate under this lock: let it go first so
     // a woken worker can start a read without contending with the submit.
     // Port of vodka ad61e45, GPL-3.0.
-    drop(lanes);
-    scheduler.work.notify_all();
+    scheduler.call(lanes, wake_few());
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1503,11 +1709,17 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    // SAFETY: the same bytes; `inflate_into` writes only initialised ones.
+    inflate_new(source, unsafe { &mut *(std::ptr::from_mut(out) as *mut [std::mem::MaybeUninit<u8>]) })
+}
+
+/// [`inflate`] into memory nothing was written to: as many bytes of `out` as it returns are written.
+fn inflate_new(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_into(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1518,11 +1730,11 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
         // destination and verify `written <= out_len` afterward.
         let out_len = out.len();
-        let mut scratch = [0u8; 1];
+        let mut scratch = [std::mem::MaybeUninit::new(0u8); 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
-            match state.decompress(
+            match state.decompress_uninit(
                 &source[in_pos..],
                 &mut dest[out_pos..],
                 zlib_rs::InflateFlush::NoFlush,
@@ -1653,7 +1865,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// back after the read, so workers reading one file don't wait for each
 /// other's reads (upstream larp 447b9cb12).
 fn read_file_at(file: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
-    let reader = file.reader();
+    let bulk = low_io_priority_enabled() && READ_BULK.get();
+    let reader = file.reader_with_priority(bulk);
     let handle = reader.as_ref().unwrap_or(&file.file);
     // The first 1450 of a read also sheds the decoded zlib cache (the
     // Windows commit limit is the usual cause; funk-larp cba82b14).
@@ -1664,7 +1877,7 @@ fn read_file_at(file: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT>
         |buf, at| {
             let result = handle.seek_read(buf, at);
             if let Err(error) = &result
-                && error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES)
+                && out_of_resources(error)
                 && !released
             {
                 released = true;
@@ -1676,7 +1889,8 @@ fn read_file_at(file: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT>
         std::time::Instant::now,
     );
     if let Some(reader) = reader {
-        file.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        let pool = if bulk { &file.bulk_readers } else { &file.readers };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read?;
     if let Some(overlay) = &file.overlay {
@@ -1687,7 +1901,16 @@ fn read_file_at(file: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT>
 
 /// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450 / `0x5AA`): transient kernel pool or
 /// MDL exhaustion during a large or concurrent file read.
+#[cfg(test)]
 const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+/// Whether Windows refused a read for want of memory or kernel resources, which a wait may cure:
+/// not enough memory (8, 14), no system resources (1450), the nonpaged and paged pools (1451,
+/// 1452), the working set quota (1453), the commit limit (1455). VODKA 0.9.0's list (#4657),
+/// GPL-3.0-or-later.
+fn out_of_resources(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450..=1453 | 1455))
+}
 
 /// Smallest chunk `read_whole` splits down to after
 /// [`ERROR_NO_SYSTEM_RESOURCES`]: small enough to satisfy fragmented kernel I/O
@@ -1695,21 +1918,24 @@ const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
 const MIN_READ_CHUNK: usize = 64 << 10;
 
 /// Backoff delays between [`ERROR_NO_SYSTEM_RESOURCES`] retries once the read
-/// chunk is already at or below [`MIN_READ_CHUNK`] (260 ms total sleep budget).
-const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+/// chunk is already at or below [`MIN_READ_CHUNK`] (1.46 s in all: a PC at its commit limit
+/// needs longer than a moment's want of kernel memory).
+const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 5] = [
     std::time::Duration::from_millis(10),
     std::time::Duration::from_millis(50),
     std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
 ];
 
 /// Hard ceiling on cumulative retry and backoff time spent recovering from
 /// [`ERROR_NO_SYSTEM_RESOURCES`] within one request.
-const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Fills `out` starting at `offset` using `read`.
 ///
 /// A failed DirectStorage request stops the title, so transient
-/// `ERROR_NO_SYSTEM_RESOURCES` (1450) errors recover in place from the first
+/// want of resources ([`out_of_resources`]) is recovered from in place, from the first
 /// unread byte: reads larger than [`MIN_READ_CHUNK`] halve their chunk limit
 /// first, and reads already at or below [`MIN_READ_CHUNK`] retry with bounded
 /// backoff ([`RESOURCE_RETRY_BACKOFFS`]) capped by [`RESOURCE_RETRY_DEADLINE`].
@@ -1746,7 +1972,7 @@ fn read_whole(
                 in_retry = false;
             }
             Err(error) => {
-                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                if !out_of_resources(&error) {
                     return Err(from_win32(&error));
                 }
                 if let Some(start) = attempt_start {
@@ -1777,14 +2003,17 @@ fn read_whole(
     }
 
     if splits > 0 || retries > 0 {
-        tracing::debug!(
-            offset,
-            size_bytes = out.len(),
-            chunk_bytes = chunk_cap,
-            splits,
-            retries,
-            "dstorage: recovered file read after ERROR_NO_SYSTEM_RESOURCES"
-        );
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                offset,
+                size_bytes = out.len(),
+                chunk_bytes = chunk_cap,
+                splits,
+                retries,
+                "dstorage: Windows refused a read for want of memory; read again and got it (said once)"
+            );
+        }
     }
     Ok(())
 }
@@ -1902,6 +2131,15 @@ mod tests {
         assert_eq!(read_file_at(&file, 199_990, &mut past), Err(END_OF_FILE));
         // Reads side by side: each through a handle of its own, kept after.
         assert_eq!(file.readers.lock().unwrap().len(), 1);
+        // A bulk read keeps handles apart from those of the others.
+        {
+            let _bulk = BulkReadGuard::enter(true);
+            let mut out = vec![0u8; 16];
+            read_file_at(&file, 0, &mut out).unwrap();
+            let kept = usize::from(low_io_priority_enabled());
+            assert_eq!(file.bulk_readers.lock().unwrap().len(), kept);
+            assert_eq!(file.readers.lock().unwrap().len(), 1 - kept);
+        }
         let (a, b) = (file.reader().unwrap(), file.reader().unwrap());
         assert!(a.as_raw_handle() != b.as_raw_handle() && a.as_raw_handle() != file.file.as_raw_handle());
         drop(file);
@@ -1955,11 +2193,11 @@ mod queue_tests {
 
         let mut recovered = [0u8; 6];
         assert_eq!(
-            run(1..4, &mut recovered),
+            run(1..6, &mut recovered),
             (
                 Ok(()),
-                6,
-                vec![42, 42, 42],
+                8,
+                vec![42; 5],
                 RESOURCE_RETRY_BACKOFFS.to_vec(),
             )
         );
@@ -2094,7 +2332,7 @@ mod queue_tests {
             || clock.get(),
         );
         assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
-        assert_eq!(calls, 4);
+        assert_eq!(calls, 6);
         assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
 
         // Subcase B: large read splits down to MIN_READ_CHUNK, then exhausts retry backoffs.
@@ -2125,6 +2363,8 @@ mod queue_tests {
                 MIN_READ_CHUNK,
                 MIN_READ_CHUNK,
                 MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
             ]
         );
         assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
@@ -2149,8 +2389,16 @@ mod queue_tests {
             || clock.get(),
         );
         assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
-        assert_eq!(calls, 4);
-        assert_eq!(sleeps, vec![std::time::Duration::from_millis(10)]);
+        assert_eq!(calls, 7);
+        assert_eq!(sleeps, [10, 50, 200, 240].map(std::time::Duration::from_millis));
+    }
+
+    #[test]
+    fn the_commit_limit_is_waited_out_and_a_disk_error_is_not() {
+        for (code, waits) in [(8, true), (14, true), (1450, true), (1451, true), (1452, true), (1453, true), (1455, true), (1454, false), (5, false), (23, false)] {
+            assert_eq!(out_of_resources(&std::io::Error::from_raw_os_error(code)), waits, "{code}");
+        }
+        assert!(!out_of_resources(&std::io::Error::other("synthetic")));
     }
 
     #[test]
@@ -2272,6 +2520,13 @@ mod queue_tests {
         assert_eq!(streaming_workers(12, 12, false), 12);
     }
 
+    /// Tests with queues of the process's one scheduler take turns: one that
+    /// starts a read itself could start another test's, which then never ends.
+    fn in_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
@@ -2281,6 +2536,7 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let _turn = in_turn();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -2331,6 +2587,7 @@ mod queue_tests {
     /// title releasing the file after enqueueing cannot free it under the read.
     #[test]
     fn file_read_completes_after_title_releases_file() {
+        let _turn = in_turn();
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-ref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -2380,6 +2637,7 @@ mod queue_tests {
     /// queue) give their file reference back; other sources take none.
     #[test]
     fn dropped_reads_release_their_file_reference() {
+        let _turn = in_turn();
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-drop-{}", std::process::id()));
         std::fs::write(&path, [0x5Au8; 64]).unwrap();
         let file = open_file_for_test(&path);
@@ -2450,7 +2708,7 @@ mod queue_tests {
         lane.unsubmitted.push(Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
         lanes.lanes.insert(1, lane);
         lanes.submit(1);
-        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), paused: Condvar::new(), finished: Condvar::new() };
         let job = scheduler.lock().start().expect("the submitted read");
         {
             let lanes = scheduler.lock();
@@ -2513,6 +2771,91 @@ mod queue_tests {
         drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
         assert_lane_freed(&scheduler, array, S_OK);
         release(array);
+    }
+
+    #[test]
+    fn a_worker_is_called_for_each_read_that_has_none_coming() {
+        let mut lanes = Lanes::new(STAGING);
+        let (source, mut out) = ([1u8; 16], [0u8; 16]);
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        for (asleep, called, reads, want) in
+            [(0, 0, 3, 0), (12, 0, 0, 0), (12, 0, 3, 3), (12, 2, 3, 1), (12, 3, 3, 0), (2, 0, 3, 2), (2, 2, 9, 0), (12, 5, 3, 0)]
+        {
+            (lanes.asleep, lanes.called) = (asleep, called);
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.reads.clear();
+            for seq in 0..reads {
+                lane.reads.push_back((seq, QueuedRequest::new(memory_read(&source, &mut out)), Stamp::now(), None));
+            }
+            assert_eq!(lanes.to_call(), want, "{asleep} asleep, {called} called, {reads} reads");
+        }
+    }
+
+    /// Reads submitted a few at a time from two threads to six workers that
+    /// sleep between them, by either way of waking: each one runs, soon.
+    #[test]
+    fn no_read_is_left_waiting_by_either_way_of_waking() {
+        use std::sync::atomic::AtomicU64;
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        fn execute(_: &Request, _: Option<&Destination>) -> Result<Served, HRESULT> {
+            for _ in 0..200 {
+                std::hint::spin_loop();
+            }
+            RAN.fetch_add(1, Ordering::SeqCst);
+            Ok(Served::Plain)
+        }
+        for few in [false, true] {
+            let mut lanes = Lanes::new(STAGING);
+            lanes.lanes.insert(1, Lane::new(0, 64));
+            lanes.lanes.insert(2, Lane::new(1, 64));
+            // (The workers are left asleep at the end, with the scheduler.)
+            let scheduler: &'static Scheduler = Box::leak(Box::new(Scheduler {
+                lanes: Mutex::new(lanes),
+                work: Condvar::new(),
+                paused: Condvar::new(),
+                finished: Condvar::new(),
+            }));
+            for _ in 0..6 {
+                std::thread::spawn(move || {
+                    let mut lanes = scheduler.lock();
+                    loop {
+                        lanes = work_once(scheduler, lanes, few, execute, quiet_landed);
+                    }
+                });
+            }
+            static BYTES: [u8; 16] = [1; 16];
+            let out: &'static mut [u8; 16] = Box::leak(Box::new([0; 16]));
+            let out = out.as_mut_ptr() as usize;
+            RAN.store(0, Ordering::SeqCst);
+            let submitted = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for id in [1u64, 2] {
+                    let submitted = &submitted;
+                    scope.spawn(move || {
+                        for round in 0..3000u64 {
+                            let n = 1 + (round * id) % 4;
+                            let mut lanes = scheduler.lock();
+                            for _ in 0..n {
+                                let read = Request { destination: out as *mut c_void, ..memory_read(&BYTES, &mut [0; 16]) };
+                                lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(read), None));
+                            }
+                            lanes.submit(id);
+                            submitted.fetch_add(n, Ordering::SeqCst);
+                            scheduler.call(lanes, few);
+                            if round % 7 == 0 {
+                                // Alone: the workers are asleep again when the next comes.
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
+                        }
+                    });
+                }
+            });
+            let from = std::time::Instant::now();
+            while RAN.load(Ordering::SeqCst) < submitted.load(Ordering::SeqCst) {
+                assert!(from.elapsed().as_secs() < 20, "few {few}: {} of {}", RAN.load(Ordering::SeqCst), submitted.load(Ordering::SeqCst));
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// A compressed file read that panics gives its file reference and its

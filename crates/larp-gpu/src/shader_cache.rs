@@ -30,8 +30,43 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// What stands for the translator of this build with no switch set, as text: its output version's digests where a
+/// corpus run named them, else its sources' digest ([`translator`] without the switches). The launcher compares it
+/// with what the last start left ([`stale_since_last_start`]).
+pub fn translator_stamp() -> String {
+    match larp_shader::output_version() {
+        Some(v) => format!("larp-shader output nv={} amd={}", v.nv, v.amd),
+        None => format!("larp-shader sources {}", larp_shader::sources_digest()),
+    }
+}
+
+/// The file in the cache folder that holds [`translator_stamp`] of the last start.
+pub const STAMP_FILE: &str = "translator-stamp.txt";
+
+/// `LARP_CACHE_STALE_NOTICE=1` (off by default): a start leaves [`translator_stamp`] in the cache folder
+/// ([`STAMP_FILE`]) and the launcher's cache row says when an update has changed it, so the next start translates
+/// again. Without it nothing is written and the row is as it was.
+pub fn stale_notice_on() -> bool {
+    std::env::var("LARP_CACHE_STALE_NOTICE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Whether the cache folder `dir` (the one `use_shader_cache` was given) was last used by another translator
+/// than this build's with no switch: `None` where it holds no stamp (a cache from before the notice, or none).
+/// Port of NitricAcidDev/Omega-VI ea60f29f32's idea (its shaderCacheRevision), GPL-3.0.
+pub fn stale_since_last_start(dir: &std::path::Path) -> Option<bool> {
+    let left = std::fs::read_to_string(dir.join(STAMP_FILE)).ok()?;
+    Some(left.trim() != translator_stamp())
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    if stale_notice_on() {
+        let stamp = translator_stamp();
+        if std::fs::read_to_string(dir.join(STAMP_FILE)).map_or(true, |left| left.trim() != stamp) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(STAMP_FILE), stamp);
+        }
+    }
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -148,6 +183,12 @@ fn build() -> &'static [u8; 32] {
         let fma_split = larp_shader::emit::fma_split();
         tracing::info!(on = fma_split, "LARP_FMA_SPLIT: fused f32 multiply-adds translated as a multiply and an add when on (default off)");
         hash_fma_split(&mut hash, fma_split);
+        // And `LARP_SOFT_RT_MISS=1` under software ray tracing, only when on: unset, the key is
+        // the one of before.
+        if larp_shader::emit::soft_rt_miss() {
+            tracing::info!("LARP_SOFT_RT_MISS: under software ray tracing every node test answers an empty node (the walks end at once)");
+            hash.update(b"LARP_SOFT_RT_MISS=1");
+        }
         // And `LARP_SHADER_LANE_LOOP`, only when it names a stage.
         let lane_loop = larp_shader::emit::lane_loop_key();
         tracing::info!(stages = lane_loop, "LARP_SHADER_LANE_LOOP: loops over lanes of equal value run once in the named stages (default none)");
@@ -237,6 +278,11 @@ fn translation(
     // entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    // A translation held back from the promotion the switches ask for
+    // (`larp_shader::emit::promotion_held_back`: the host's fallback, a replaced
+    // program's interface) is an entry of its own: the switches, in the build's
+    // key, do not tell it from the promoted one. (Every id as it was otherwise.)
+    let id = if larp_shader::emit::promotion_held_back() { held_back(id) } else { id };
     let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -257,6 +303,17 @@ fn translation(
         say_mesh_own_counts();
     }
     out
+}
+
+/// The entry of a translation held back from promotion, beside the entry `id`.
+fn held_back(id: &'static str) -> &'static str {
+    match id {
+        "shader.dxil" => "shader-unpromoted.dxil",
+        "shader-quad-mask.dxil" => "shader-quad-mask-unpromoted.dxil",
+        "shader-mesh-depth.dxil" => "shader-mesh-depth-unpromoted.dxil",
+        // (no other entry is made through `translation`)
+        other => other,
+    }
 }
 
 /// `LARP_MESH_OWN_COUNTS=1` (`larp_shader::emit::mesh_own_counts`; in the mesh programs' own
@@ -493,14 +550,31 @@ pub(crate) struct VertexForm {
 /// of a run with other options are kept apart.
 fn vertex_form_id(options: larp_shader::emit::VertexOptions) -> &'static str {
     use larp_shader::emit::{Classes, FirstLane};
-    match (options.classes, options.first) {
-        (Classes::A, FirstLane::Console) => "shader-vertex-form.a.dxil",
-        (Classes::A, FirstLane::Host) => "shader-vertex-form.a.host.dxil",
-        (Classes::Ab, FirstLane::Console) => "shader-vertex-form.ab.dxil",
-        (Classes::Ab, FirstLane::Host) => "shader-vertex-form.ab.host.dxil",
-        (Classes::Abc, FirstLane::Console) => "shader-vertex-form.abc.dxil",
-        (Classes::Abc, FirstLane::Host) => "shader-vertex-form.abc.host.dxil",
+    /// The names of one way of [`Classes`] and [`FirstLane`]: as it is, with `early`, with
+    /// `trim`, with both; then the same of the forms of indexed draws.
+    macro_rules! ids {
+        ($way:literal) => {
+            [
+                concat!("shader-vertex-form.", $way, ".dxil"),
+                concat!("shader-vertex-form.", $way, ".early.dxil"),
+                concat!("shader-vertex-form.", $way, ".trim.dxil"),
+                concat!("shader-vertex-form.", $way, ".early.trim.dxil"),
+                concat!("shader-vertex-form.", $way, ".indexed.dxil"),
+                concat!("shader-vertex-form.", $way, ".early.indexed.dxil"),
+                concat!("shader-vertex-form.", $way, ".trim.indexed.dxil"),
+                concat!("shader-vertex-form.", $way, ".early.trim.indexed.dxil"),
+            ]
+        };
     }
+    let ids = match (options.classes, options.first) {
+        (Classes::A, FirstLane::Console) => ids!("a"),
+        (Classes::A, FirstLane::Host) => ids!("a.host"),
+        (Classes::Ab, FirstLane::Console) => ids!("ab"),
+        (Classes::Ab, FirstLane::Host) => ids!("ab.host"),
+        (Classes::Abc, FirstLane::Console) => ids!("abc"),
+        (Classes::Abc, FirstLane::Host) => ids!("abc.host"),
+    };
+    ids[usize::from(options.early) + 2 * usize::from(options.trim) + 4 * usize::from(options.indexed)]
 }
 
 /// The vertex form of the mesh program in `container`, from the cache when there is one:
@@ -783,14 +857,38 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    // (left out when there are none: the layout of every program without
-    // them is the one before them)
-    if !s.table_cbvs.is_empty() {
+    // (left out when there are none, and there are no promoted bindings: the
+    // layout of every program without them is the one before them)
+    if !s.table_cbvs.is_empty() || s.has_promotions() {
         word(&mut out, s.table_cbvs.len() as u32);
     }
     for &(slot, dword, end) in &s.table_cbvs {
         for value in [u32::from(slot), dword, end] {
             word(&mut out, value);
+        }
+    }
+    // The bindings promoted out of tables (`LARP_PROMOTE_BINDINGS`), left out
+    // likewise when there are none.
+    if s.has_promotions() {
+        let p = &s.promoted;
+        for list in [&p.views, &p.uavs] {
+            word(&mut out, list.len() as u32);
+            for &(reg, slot, entry) in list {
+                for value in [u32::from(reg), u32::from(slot), entry] {
+                    word(&mut out, value);
+                }
+            }
+        }
+        word(&mut out, p.samplers.len() as u32);
+        for &(reg, slot, first, count) in &p.samplers {
+            for value in [u32::from(reg), u32::from(slot), first, u32::from(count)] {
+                word(&mut out, value);
+            }
+        }
+        // (the raw buffers among the views, `LARP_PROMOTE_TABLE_SRVS`: left out when there
+        // are none, as in every entry before them)
+        if p.raw_views != 0 {
+            word(&mut out, u32::from(p.raw_views));
         }
     }
     out
@@ -883,6 +981,32 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?));
     }
+    let mut promoted = larp_shader::emit::Promoted::default();
+    if !r.0.is_empty() {
+        let byte = |v: u32| u8::try_from(v).ok();
+        for list in [&mut promoted.views, &mut promoted.uavs] {
+            let n = r.word()? as usize;
+            if n > 64 {
+                return None;
+            }
+            for _ in 0..n {
+                list.push((byte(r.word()?)?, byte(r.word()?)?, r.word()?));
+            }
+        }
+        let n = r.word()? as usize;
+        if n > 64 {
+            return None;
+        }
+        for _ in 0..n {
+            promoted.samplers.push((byte(r.word()?)?, byte(r.word()?)?, r.word()?, byte(r.word()?)?));
+        }
+        if promoted.is_empty() {
+            return None;
+        }
+        if !r.0.is_empty() {
+            promoted.raw_views = byte(r.word()?).filter(|&n| n != 0 && n <= 64)?;
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -899,6 +1023,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted,
     })
 }
 
@@ -989,9 +1114,10 @@ fn the_encoding_is_pinned() {
         lds_meetings: [4, 1],
         constant_reads: vec![(1, 2, 3, 4)],
         slot_views: vec![(2, 9)],
+        promoted: Default::default(),
     };
     let bytes = encode(&shader);
-    assert_eq!(decode(&bytes), Some(shader), "an entry does not read back");
+    assert_eq!(decode(&bytes), Some(shader.clone()), "an entry does not read back");
     let converter = Translate {
         id: "shader.dxil",
         translate: |_: &[u8]| Err(String::new()),
@@ -1003,6 +1129,29 @@ fn the_encoding_is_pinned() {
         (2, "bd9f50e12d1730f6"),
         "the entries' encoding changed: bump `Translate::version` and this pin"
     );
+    // Promoted bindings read back too, with table constant views and without
+    // (their section follows the views' count, written then even when 0); an
+    // entry without them keeps the bytes above.
+    let promoted = larp_shader::emit::Promoted {
+        views: vec![(0, 3, 2), (1, 3, 5)],
+        uavs: vec![(0, 4, 1)],
+        samplers: vec![(0, 2, 1, 3)],
+        raw_views: 0,
+    };
+    for table_cbvs in [vec![(3, 16, 272)], Vec::new()] {
+        let with = HostShader { table_cbvs, promoted: promoted.clone(), ..shader.clone() };
+        assert_eq!(decode(&encode(&with)), Some(with), "an entry with promoted bindings does not read back");
+    }
+    // With raw buffers among the promoted views (`LARP_PROMOTE_TABLE_SRVS`): a word
+    // after the samplers; an entry without any is as before.
+    let raw = larp_shader::emit::Promoted { raw_views: 1, ..promoted.clone() };
+    let with_raw = HostShader { promoted: raw, ..shader.clone() };
+    let bytes = encode(&with_raw);
+    assert_eq!(decode(&bytes), Some(with_raw), "an entry with promoted raw buffers does not read back");
+    let plain = encode(&HostShader { promoted: promoted.clone(), ..shader.clone() });
+    assert_eq!(bytes.len(), plain.len() + 4);
+    let without = HostShader { table_cbvs: Vec::new(), ..shader.clone() };
+    assert_eq!(decode(&encode(&without)), Some(without));
 }
 
 /// A vertex form's entry reads back, with a form and with the reason there is none; a
@@ -1027,6 +1176,7 @@ fn a_vertex_form_entry_reads_back() {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted: Default::default(),
     };
     let form = Ok(VertexForm { host, vertices: 384, class: 'b' });
     let bytes = encode_vertex_form(&form);
@@ -1041,10 +1191,16 @@ fn a_vertex_form_entry_reads_back() {
     let mut ids = Vec::new();
     for classes in [Classes::A, Classes::Ab, Classes::Abc] {
         for first in [FirstLane::Console, FirstLane::Host] {
-            ids.push(vertex_form_id(VertexOptions { classes, first }));
+            for (early, trim) in [(false, false), (true, false), (false, true), (true, true)] {
+                for indexed in [false, true] {
+                    ids.push(vertex_form_id(VertexOptions { classes, first, early, trim, indexed }));
+                }
+            }
         }
     }
-    ids.extend(["shader.dxil", "shader-quad-mask.dxil"]);
+    ids.extend(["shader.dxil", "shader-quad-mask.dxil", "shader-mesh-depth.dxil", "shader-rect-vs.dxil"]);
+    // (and the entries of translations held back from promotion)
+    ids.extend(["shader.dxil", "shader-quad-mask.dxil", "shader-mesh-depth.dxil"].map(held_back));
     let distinct: std::collections::HashSet<_> = ids.iter().collect();
     assert_eq!(distinct.len(), ids.len(), "{ids:?}");
 }

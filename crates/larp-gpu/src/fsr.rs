@@ -356,8 +356,11 @@ fn once_failed(what: &str, result: u32) {
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(api) = ffx::api() else { return ffx::ERROR };
+    // The title's reset, kept only where its camera cut (`LARP_TITLE_RESET_FILTER`, on unless `0`): for the
+    // runtime's dispatch and for frame generation.
+    title.reset = u8::from(crate::titlereset::filtered(title.reset != 0, title.planes, title.fov, ctx_flags & DEPTH_INVERTED != 0));
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;

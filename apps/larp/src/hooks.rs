@@ -207,7 +207,9 @@ pub fn stream_for_output(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
     }
-    if !std::env::var("LARP_STREAM_FOR_OUTPUT").is_ok_and(|v| v.trim() == "1") {
+    // `LARP_STREAM_FINER` (larp_gpu::dlss::stream_finer) needs the same hook.
+    let finer = std::env::var("LARP_STREAM_FINER").ok().and_then(|v| v.trim().parse::<f32>().ok()).is_some_and(|v| v > 0.0);
+    if !finer && !std::env::var("LARP_STREAM_FOR_OUTPUT").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("hook: the texture streamer picks levels for the render size (LARP_STREAM_FOR_OUTPUT=1: the output size)");
         larp_hle::dlss::stream_scale_at(0, base + STREAM_SCALES);
         return;
@@ -233,6 +235,73 @@ pub fn stream_for_output(blake3_hex: &str, base: usize) {
             tracing::info!("hook: the texture streamer picks levels for the output size where DLSS or FSR upscales");
         }
         Err(e) => tracing::warn!("hook: the texture streamer's scale not aimed at the output: {e}"),
+    }
+}
+
+/// Where the strand-hair submit composes bit 28 of the hair's draw flags (title+0x3B10A5):
+/// from three bytes the title sets once at boot, only when `rt_local_shadows` is above Low.
+/// With the bit the submit adds a box of type 4 around the hair and the tile classifier sends
+/// its tiles to the sun's hair shadow programs (`CS_ShadowRenderTiledMiscHair*`); without it
+/// (Low, the title's own and ours) they go through `CS_ShadowRenderTiledMiscAlpha` and hair lit
+/// from behind glows through its volume.
+const HAIR_FLAGS_AT: usize = 0x3B_10A5;
+/// `cmp byte [rip+89C9A34h], 0; je +1Ah; mov cl, [rip+89A8B75h]`: two of the three boot bytes
+/// and the flags-off path (to 0x3B10C8).
+const HAIR_FLAGS_OLD: [u8; 15] = [0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A, 0x08];
+/// `mov eax, [rbp-10h]; mov ecx, 10000000h; jmp +1Eh` (to 0x3B10CD, where both paths meet:
+/// `and eax, 0xEFFFFFFF` then the bit put in), and a five-byte no-op never reached.
+const HAIR_FLAGS_NEW: [u8; 15] = [0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00, 0x00];
+
+/// `LARP_HAIR_TILE_SHADOWS=1`: strand hair goes into the sun's tiled hair shadows whatever
+/// `rt_local_shadows` is, so hair lit from behind no longer glows through its volume at Low
+/// ([`HAIR_FLAGS_AT`]); the boot bytes, and the local lights' ray-traced shadows they turn on,
+/// are left as the title made them. Port of skuza-oss/vodka PR 4595 (from larp-more-better
+/// v0.6.3, its issue #12, via vodka-rdna; GPL-3.0-or-later). Call before the title runs.
+pub fn hair_tile_shadows(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        return;
+    }
+    if !std::env::var("LARP_HAIR_TILE_SHADOWS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    // SAFETY: verified retail build hash, and no title code runs yet; the write checks the
+    // exact stock bytes first, three whole instructions at the start of a block entered only
+    // there, given way to three whole instructions.
+    match unsafe { larp_loader::patch(base + HAIR_FLAGS_AT, &HAIR_FLAGS_OLD, &HAIR_FLAGS_NEW) } {
+        Ok(()) => tracing::info!(
+            "hook: hair in the sun's tiled hair shadows whatever rt_local_shadows is (title+{HAIR_FLAGS_AT:#x}, LARP_HAIR_TILE_SHADOWS=1)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: the hair's draw flags at title+{HAIR_FLAGS_AT:#x} not patched: {e}; hair glows in the sun at rt_local_shadows Low"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod hair_tests {
+    use super::{HAIR_FLAGS_AT, HAIR_FLAGS_NEW, HAIR_FLAGS_OLD};
+
+    /// The hair patch gives three whole instructions way to three of the same length that
+    /// load the flags, set bit 28 alone and jump past both of the title's paths.
+    #[test]
+    fn the_hair_tile_shadows_set_bit_28_and_jump_past_both_paths() {
+        let (old, new) = (HAIR_FLAGS_OLD, HAIR_FLAGS_NEW);
+        let rip = |at: usize, end: usize| {
+            (HAIR_FLAGS_AT + end).wrapping_add_signed(i32::from_le_bytes(old[at..at + 4].try_into().unwrap()) as isize)
+        };
+        assert_eq!(old[..2], [0x80, 0x3D]);
+        assert_eq!(old[6], 0x00);
+        assert_eq!(rip(2, 7), 0x8D7_AAE0);
+        assert_eq!(old[7], 0x74, "je rel8");
+        assert_eq!(HAIR_FLAGS_AT + 9 + old[8] as usize, 0x3B_10C8);
+        assert_eq!(old[9..11], [0x8A, 0x0D]);
+        assert_eq!(rip(11, 15), 0x8D5_9C29);
+        assert_eq!(new[..3], [0x8B, 0x45, 0xF0]);
+        assert_eq!(new[3], 0xB9);
+        assert_eq!(u32::from_le_bytes(new[4..8].try_into().unwrap()), 1 << 28);
+        assert_eq!(new[8], 0xEB, "jmp rel8");
+        assert_eq!(HAIR_FLAGS_AT + 10 + new[9] as usize, 0x3B_10CD);
+        assert_eq!(new[10..], [0x0F, 0x1F, 0x44, 0x00, 0x00]);
     }
 }
 
@@ -274,6 +343,58 @@ fn tint_lookup_code() -> (Vec<u8>, Vec<u8>) {
     step.extend(rel(TINT_STEP + 5, TINT_CAVE));
     step.extend([0x90, 0x90]);
     (cave, step)
+}
+
+/// `LARP_HITCH_SAMPLE=1`: starts the sampler of long frames, and counts the
+/// `Sleep(1)` the title's upload ring waits for a free block with (the one
+/// call of `Sleep`'s thunk inside that function, compared before it changes).
+pub fn hitch_sample(base: usize) {
+    const RESERVE: usize = 0x49B0;
+    const LEN: usize = 0x182;
+    const SLEEP_THUNK: usize = 0x92_ECA0;
+    larp_loader::frame_load_start(frame_feed, larp_gpu::longframe::watched_threads, larp_gpu::longframe::video_memory);
+    larp_loader::cpu_sample_start(frame_feed, larp_gpu::longframe::watched_threads);
+    if !larp_loader::hitch_sample_on() && !larp_loader::frame_load_on() {
+        return;
+    }
+    // SAFETY: the function's bytes in the mapped image.
+    let code = unsafe { std::slice::from_raw_parts((base + RESERVE) as *const u8, LEN) };
+    let calls: Vec<(usize, [u8; 5])> = code
+        .windows(5)
+        .enumerate()
+        .filter_map(|(at, w)| {
+            let old: [u8; 5] = w.try_into().ok()?;
+            let rel = i32::from_le_bytes([old[1], old[2], old[3], old[4]]);
+            (old[0] == 0xE8 && (RESERVE + at + 5).wrapping_add_signed(rel as isize) == SLEEP_THUNK).then_some((at, old))
+        })
+        .collect();
+    match calls.as_slice() {
+        // SAFETY: before the title runs; the call's bytes are compared.
+        &[(at, old)] => match unsafe { larp_loader::call_site(base + RESERVE + at, &old, ring_sleep as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: the upload ring's Sleep at title+{:#x} (counted: LARP_HITCH_SAMPLE, LARP_FRAME_LOAD)", RESERVE + at),
+            Err(e) => tracing::warn!("LARP_HITCH_SAMPLE: the upload ring's Sleep not counted: {e}"),
+        },
+        _ => tracing::warn!("LARP_HITCH_SAMPLE: the upload ring's Sleep not counted: {} calls of it found", calls.len()),
+    }
+    larp_loader::hitch_sample_start(frame_feed, larp_gpu::longframe::watched_threads);
+}
+
+/// The presents so far, the draws so far and the last frame's microseconds.
+fn frame_feed() -> (u64, u64, u32) {
+    let (presents, us) = larp_gpu::longframe::last_present();
+    (presents, larp_gpu::frame::draws(), us)
+}
+
+/// The title's `Sleep(ms)` of the upload ring's wait, timed.
+extern "system" fn ring_sleep(ms: u32) {
+    let began = std::time::Instant::now();
+    // Win32's `Sleep`, as the title has it: Rust's own sleep uses a finer timer.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn Sleep(ms: u32);
+    }
+    Sleep(ms);
+    larp_loader::hitch_ring_slept(began.elapsed());
 }
 
 #[cfg(test)]
@@ -497,6 +618,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     backbuffer_budget(c, base);
     game_clock_most_step(base);
     vehicle_locks(base);
+    system_times(base);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -677,6 +799,174 @@ fn vehicle_locks(base: usize) {
         Ok(()) => tracing::info!(unlocked = format_args!("{bits:#x}"), "hook: vehicle locks counted (LARP_UNLOCK_CARS=<states>: those states unlocked)"),
         Err(e) => tracing::warn!("hook: vehicle lock setter not hooked: {e}"),
     }
+}
+
+/// `LARP_SYSTEM_TIMES=1` (diagnostic, off by default): times the title's per-frame systems. The
+/// game tick runs its systems in phases (1, 2, 4, 8, 16, 32) through one runner (title+0x2225870,
+/// registry at title+0x7127458): a phase's parallel systems go to the job workers, each through
+/// one wrapper (title+0x162B2A0, the job: its system's entry at +80, whose function comes first,
+/// the phase at +88), and the tick waits for them (12-19 fd5: long fast-drive ticks wait there,
+/// in phases 16 and 32). Both are timed; a tick of `LARP_LONG_FRAME_MS` (35) or more logs its
+/// phases and its ten dearest systems, the others are summed and logged once a minute.
+static SYSTEM_JOB: AtomicUsize = AtomicUsize::new(0);
+static SYSTEM_PHASE: AtomicUsize = AtomicUsize::new(0);
+static SYSTEM_BASE: AtomicUsize = AtomicUsize::new(0);
+static SYSTEM_TIMES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default, Clone, Copy)]
+struct SysTime {
+    us: u64,
+    n: u32,
+    most: u64,
+}
+
+struct SysTimes {
+    /// This tick's systems by (function's title offset, phase), summed over threads.
+    tick: std::collections::HashMap<(u32, u32), SysTime>,
+    phases: [u64; 6],
+    minute: std::collections::HashMap<(u32, u32), SysTime>,
+    minute_phases: [u64; 6],
+    minute_ticks: u32,
+    since: std::time::Instant,
+    long_us: u64,
+    lines: u32,
+}
+
+static SYSTEM_TIMES: std::sync::Mutex<Option<SysTimes>> = std::sync::Mutex::new(None);
+
+extern "system" fn system_job(job: usize) -> u8 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(SYSTEM_JOB.load(Ordering::Acquire)) };
+    // SAFETY: the title's job record, as its runner writes it: the system's entry at +80 (its
+    // function first), the phase at +88.
+    let (f, phase) = unsafe {
+        let entry = ((job + 80) as *const usize).read_unaligned();
+        let f = if entry == 0 { 0 } else { (entry as *const usize).read_unaligned() };
+        (f, ((job + 88) as *const u32).read_unaligned())
+    };
+    let at = std::time::Instant::now();
+    let result = original(job);
+    let us = at.elapsed().as_micros() as u64;
+    let rva = f.wrapping_sub(SYSTEM_BASE.load(Ordering::Relaxed)) as u32;
+    if let Ok(mut times) = SYSTEM_TIMES.lock()
+        && let Some(t) = times.as_mut()
+    {
+        let e = t.tick.entry((rva, phase)).or_default();
+        e.us += us;
+        e.n += 1;
+        e.most = e.most.max(us);
+    }
+    result
+}
+
+extern "system" fn system_phase(registry: usize, phase: u32) {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, u32) = unsafe { std::mem::transmute(SYSTEM_PHASE.load(Ordering::Acquire)) };
+    let at = std::time::Instant::now();
+    original(registry, phase);
+    let us = at.elapsed().as_micros() as u64;
+    let i = phase.trailing_zeros() as usize;
+    if i < 6
+        && let Ok(mut times) = SYSTEM_TIMES.lock()
+        && let Some(t) = times.as_mut()
+    {
+        t.phases[i] += us;
+    }
+}
+
+fn system_list(map: &std::collections::HashMap<(u32, u32), SysTime>, take: usize, per: f64) -> String {
+    let mut top: Vec<((u32, u32), SysTime)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    top.sort_by(|a, b| b.1.us.cmp(&a.1.us));
+    top.iter()
+        .take(take)
+        .map(|((rva, phase), v)| format!("+{rva:#x}/{phase} {:.2} ms x{:.1} (most {:.1})", v.us as f64 / 1e3 / per, v.n as f64 / per, v.most as f64 / 1e3))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn system_times_tick(tick_us: u64) {
+    let Ok(mut times) = SYSTEM_TIMES.lock() else { return };
+    let Some(t) = times.as_mut() else { return };
+    let ms = |us: &u64| format!("{:.1}", *us as f64 / 1e3);
+    if tick_us >= t.long_us && t.lines < 400 {
+        t.lines += 1;
+        tracing::info!(
+            "system times: long tick {:.1} ms; phases 1/2/4/8/16/32 {} ms; systems (summed over threads): {}",
+            tick_us as f64 / 1e3,
+            t.phases.iter().map(ms).collect::<Vec<_>>().join("/"),
+            system_list(&t.tick, 10, 1.0)
+        );
+    } else {
+        let tick = std::mem::take(&mut t.tick);
+        for (k, v) in tick {
+            let e = t.minute.entry(k).or_default();
+            e.us += v.us;
+            e.n += v.n;
+            e.most = e.most.max(v.most);
+        }
+        for i in 0..6 {
+            t.minute_phases[i] += t.phases[i];
+        }
+        t.minute_ticks += 1;
+    }
+    t.tick.clear();
+    t.phases = [0; 6];
+    if t.since.elapsed() >= std::time::Duration::from_secs(60) && t.minute_ticks > 0 {
+        let per = t.minute_ticks as f64;
+        tracing::info!(
+            "system times: {} ordinary ticks of the last minute, a tick on average: phases 1/2/4/8/16/32 {} ms; systems: {}",
+            t.minute_ticks,
+            t.minute_phases.iter().map(|us| format!("{:.2}", *us as f64 / 1e3 / per)).collect::<Vec<_>>().join("/"),
+            system_list(&t.minute, 15, per)
+        );
+        t.minute.clear();
+        t.minute_phases = [0; 6];
+        t.minute_ticks = 0;
+        t.since = std::time::Instant::now();
+    }
+}
+
+fn system_times(base: usize) {
+    if !std::env::var("LARP_SYSTEM_TIMES").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    SYSTEM_BASE.store(base, Ordering::Relaxed);
+    // (start, end, first bytes) in title 1.0.2.1: push rsi; push rdi; push rbx; sub rsp, 20h | push r15..r12.
+    const JOB: (usize, usize, [u8; 8]) = (0x162_B2A0, 0x162_B313, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48]);
+    const PHASE: (usize, usize, [u8; 8]) = (0x222_5870, 0x222_5CB6, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]);
+    for (rva, _, entry) in [JOB, PHASE] {
+        // SAFETY: the mapped image's code at `base`.
+        let bytes = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 8) };
+        if bytes != entry {
+            tracing::warn!("hook: system times not placed: title+{rva:#x} is not the expected code (another build)");
+            return;
+        }
+    }
+    let places = [
+        (JOB, system_job as *const () as usize, &SYSTEM_JOB),
+        (PHASE, system_phase as *const () as usize, &SYSTEM_PHASE),
+    ];
+    for ((rva, end, _), hook, original) in places {
+        // SAFETY: whole functions of this build (their first bytes compared above), mapped at
+        // `base`; no title code runs yet.
+        if let Err(e) = unsafe { larp_loader::detour_found(base + rva, base + end, hook, original) } {
+            tracing::warn!("hook: system times: title+{rva:#x} not placed: {e}");
+            return;
+        }
+    }
+    let long_ms = std::env::var("LARP_LONG_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(35);
+    *SYSTEM_TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(SysTimes {
+        tick: std::collections::HashMap::new(),
+        phases: [0; 6],
+        minute: std::collections::HashMap::new(),
+        minute_phases: [0; 6],
+        minute_ticks: 0,
+        since: std::time::Instant::now(),
+        long_us: long_ms * 1000,
+        lines: 0,
+    });
+    SYSTEM_TIMES_ON.store(true, Ordering::Relaxed);
+    tracing::info!("hook: system times (LARP_SYSTEM_TIMES=1): the title's systems timed, ticks of {long_ms} ms or more logged");
 }
 
 /// The game clock's most step a frame. The title's timer sets
@@ -1319,6 +1609,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     if id == FRAME_BEGINS {
         MOVED.store(0, Ordering::Relaxed);
         study_take();
+        hold_frame_begins();
     }
     if TRACE_ON.load(Ordering::Relaxed)
         && let Some(slot) = PHASE_FN.get(id as usize)
@@ -1340,7 +1631,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         take_frame_begins(begun);
         trace_frame_begins(begun);
     }
+    let stage_at = larp_gpu::longframe::stages_on().then(std::time::Instant::now);
     let result = original(phase);
+    if let Some(at) = stage_at {
+        larp_gpu::longframe::stage(larp_gpu::longframe::Stage::Phases, at.elapsed().as_micros() as u64);
+    }
     larp_gpu::pathstamps::phase_ends();
     if let Some(begun) = begun {
         phase_timed(id, begun);
@@ -1643,6 +1938,9 @@ extern "system" fn take_locked(lock: usize) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: the function the call named, as `render_phases` read it.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TAKE_LOCK.load(Ordering::Acquire)) };
+    if HOLD_OPEN.load(Ordering::Acquire) {
+        hold_for_the_long_one();
+    }
     let result = original(lock);
     let Some(&(ring, read, count)) = PHASE_QUEUE.get() else { return result };
     // This thread is back for its next job: a job it took ahead of a closed
@@ -1675,6 +1973,10 @@ extern "system" fn take_locked(lock: usize) -> u64 {
         MOVED_TOTAL.fetch_add(1, Relaxed);
         ahead = closed.is_some();
     }
+    if HOLD.load(Relaxed) {
+        // SAFETY: as above.
+        unsafe { hold_learns(ring, read, count) };
+    }
     let Some(head) = closed else {
         PASSED.store(0, Relaxed);
         return result;
@@ -1703,6 +2005,114 @@ extern "system" fn take_locked(lock: usize) -> u64 {
         }
     }
     result
+}
+
+/// `LARP_TAKE_HOLD=1` (off by default; the word `hold1` / `nohold1` of a bench
+/// stop): the recording threads' first takes of a frame wait until the
+/// frame's longest job, phase 1, is in the queue. The render thread hands the
+/// jobs out one by one, each push waking a thread that then takes the
+/// queue's lock from it, and phase 1 comes about ninth: it began 0.15 to
+/// 0.17 ms after the first push while the threads fought for the lock, and it
+/// ends last in 86 to 91 % of frames, so the frame waits for that start
+/// (big-1223 headstart, 12-23). Held, the pushes run without the fight and
+/// the first take finds phase 1, which [`heaviest_first`] puts in front.
+/// The wait has an end ([`HOLD_MOST`]): the title may wait in the middle of
+/// the run for the jobs before it.
+static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the frame's hold still stands: set as phase 62 begins (the render
+/// thread records it alone, before the first push), cleared by the first
+/// thread that finds phase 1 queued or has waited long enough.
+static HOLD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The queue's last written index as the frame began.
+static HOLD_FROM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The pushes until phase 1 is in, as the frame before had them; 0: not known.
+static HOLD_NEED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The first takes' waits: frames, ns, and those that ended at [`HOLD_MOST`].
+static HOLD_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The longest a first take waits.
+const HOLD_MOST: std::time::Duration = std::time::Duration::from_micros(60);
+/// The phase waited for: the lighting.
+const LIGHTING: u32 = 1;
+/// The title's job records, 48 bytes each, behind the ring of 128 pointers,
+/// its lock, indices and semaphore; a job's place in the run is its record's.
+const JOB_RECORDS: usize = 0x430;
+const JOB_RECORD: usize = 48;
+
+/// The queue's last written index: two 32-bit words before the count.
+fn queue_written() -> Option<i32> {
+    let &(_, _, count) = PHASE_QUEUE.get()?;
+    // SAFETY: the title's queue in its image; an aligned word others write.
+    Some(unsafe { ((count - 8) as *const i32).read_volatile() })
+}
+
+fn hold_frame_begins() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LARP_TAKE_HOLD").is_ok_and(|v| v.trim() == "1"));
+    let on = (asked || larp_gpu::perfprobe::word_num("hold").is_some()) && larp_gpu::perfprobe::word_num("nohold").is_none();
+    HOLD.store(on, Relaxed);
+    let from = queue_written();
+    if let Some(from) = from.filter(|_| on && HOLD_NEED.load(Relaxed) > 0) {
+        HOLD_FROM.store(from, Relaxed);
+        HOLD_OPEN.store(true, Ordering::Release);
+    }
+    if on && HOLD_STATS[0].load(Relaxed) == 3000 {
+        let [frames, ns, late] = HOLD_STATS.each_ref().map(|a| a.swap(0, Relaxed));
+        tracing::info!(
+            "take hold: over {frames} frames the first take waited {:.1} us on average for the lighting job, number {} of the run; {late} \
+             waits ended at the limit",
+            ns as f64 / 1e3 / frames as f64,
+            HOLD_NEED.load(Relaxed)
+        );
+    }
+}
+
+/// Pushes since index `from` of a ring of 128 written up to `written`.
+fn pushes_since(from: i32, written: i32) -> i32 {
+    (written - from).rem_euclid(128)
+}
+
+fn hold_for_the_long_one() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (from, need) = (HOLD_FROM.load(Relaxed), HOLD_NEED.load(Relaxed));
+    let begun = std::time::Instant::now();
+    while HOLD_OPEN.load(Ordering::Acquire) {
+        let there = queue_written().is_none_or(|w| pushes_since(from, w) >= need);
+        let waited = begun.elapsed();
+        if there || waited >= HOLD_MOST {
+            if HOLD_OPEN.swap(false, Ordering::AcqRel) {
+                HOLD_STATS[0].fetch_add(1, Relaxed);
+                HOLD_STATS[1].fetch_add(waited.as_nanos() as u64, Relaxed);
+                HOLD_STATS[2].fetch_add(u64::from(!there), Relaxed);
+            }
+            return;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The place in its run of the job whose record lies at `job`, of the queue
+/// whose ring lies at `ring`; `None` if it is not one of the 128 records.
+fn job_place(ring: usize, job: usize) -> Option<i32> {
+    let at = job.checked_sub(ring + JOB_RECORDS)?;
+    (at % JOB_RECORD == 0 && at / JOB_RECORD < 128).then_some((at / JOB_RECORD) as i32)
+}
+
+/// At a take of phase 1: how many pushes its run had up to it.
+///
+/// # Safety
+/// As [`heaviest_first`].
+unsafe fn hold_learns(ring: *mut usize, read: i32, count: i32) {
+    if count <= 0 {
+        return;
+    }
+    // SAFETY: by contract.
+    let job = unsafe { ring.add((i64::from(read) + 1).rem_euclid(128) as usize).read() };
+    // SAFETY: by contract, a job not null has its phase number at +8.
+    if job != 0 && unsafe { ((job + 8) as *const u32).read() } == LIGHTING {
+        let need = job_place(ring as usize, job).map_or(0, |place| place + 1);
+        HOLD_NEED.store(need, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The take's states: `READY` = ready-first (TT1), `ORDER` = heaviest-first
@@ -2311,7 +2721,17 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_gpu::jobprio::update_thread();
     larp_hle::reflex::tick_begin();
     larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::Tick);
+    let stage_at = larp_gpu::longframe::stages_on().then(std::time::Instant::now);
+    let systems_at = SYSTEM_TIMES_ON.load(Ordering::Relaxed).then(std::time::Instant::now);
+    larp_loader::profile_tick(true);
     let result = original(state);
+    larp_loader::profile_tick(false);
+    if let Some(at) = systems_at {
+        system_times_tick(at.elapsed().as_micros() as u64);
+    }
+    if let Some(at) = stage_at {
+        larp_gpu::longframe::stage(larp_gpu::longframe::Stage::Tick, at.elapsed().as_micros() as u64);
+    }
     larp_gpu::pathstamps::mark(larp_gpu::pathstamps::Point::TickEnd);
     larp_hle::reflex::tick_end();
     result
@@ -2415,6 +2835,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    if crate::table_locks::each_its_own() {
+        // `LARP_TABLE_LOCKS=1`: a lock for each block; a bind inside a rewrite of the same block, or one whose
+        // wait could be part of a circle and that waited its 2 ms, goes on without one.
+        let _held = crate::table_locks::enter(index);
+        return original(context, block);
+    }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2458,6 +2884,9 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    if crate::table_locks::each_its_own() {
+        larp_hle::bench::add_end_text(crate::table_locks::text);
+    }
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -2538,6 +2967,9 @@ static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
 static RING_FILL: AtomicUsize = AtomicUsize::new(0);
 static BUFFER_RELEASE: AtomicUsize = AtomicUsize::new(0);
+/// The fills that say how much they wrote, as they were.
+static COUNTED_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static SCENE_FILL: AtomicUsize = AtomicUsize::new(0);
 /// The functions that make rings whose members are taken, as they were.
 static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// The functions that make rings whose members are buffer objects, as they
@@ -2712,6 +3144,64 @@ extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: 
     result
 }
 
+/// In place of counted fill `N` (at most two arguments; the four argument
+/// registers are passed as found): the lock of its buffer, closed while it
+/// runs on this thread, sends what the count says and not the whole.
+extern "system" fn counted_filled<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(COUNTED_FILLS[N].load(Ordering::Acquire)) };
+    larp_hle::filled::counted_filling(N, a as usize, || original(a, b, c, d))
+}
+
+/// In place of `rt_scene_fill` (at most four arguments): the same for the
+/// rings it fills.
+extern "system" fn scene_filled(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(SCENE_FILL.load(Ordering::Acquire)) };
+    larp_hle::filled::scene_filling(|| original(a, b, c, d))
+}
+
+/// The fills that say how much they wrote (`larp_gpu::filled`): without a
+/// hook, or with `LARP_FILLED_PART` off, their buffers go up as at any close.
+fn counted_fills(writes: &larp_game::hooks::WcHeapWrites, base: usize) {
+    use larp_game::hooks::FilledTo;
+    use larp_hle::filled;
+    if !filled::on() {
+        return;
+    }
+    for (i, f) in writes.counted_fills.iter().enumerate() {
+        let to = match f.to {
+            FilledTo::Buffer(at) => filled::To::Buffer(at),
+            FilledTo::Ring(at) => filled::To::Ring(at),
+        };
+        filled::counted(i, filled::Count { to, filled: f.filled, mask: f.mask, item: f.item });
+    }
+    let rings = writes.scene_fill.rings.iter().map(|r| filled::RingCount {
+        ring: base + r.ring,
+        counts: r.counts.map(|(at, size)| (base + at, size)),
+        item: r.item,
+    });
+    filled::scene_rings(rings.collect());
+    let hooks = [
+        (&writes.counted_fills[0].fill, counted_filled::<0> as *const () as usize, &COUNTED_FILLS[0]),
+        (&writes.counted_fills[1].fill, counted_filled::<1> as *const () as usize, &COUNTED_FILLS[1]),
+        (&writes.scene_fill.fill, scene_filled as *const () as usize, &SCENE_FILL),
+    ];
+    for (f, hook, original) in hooks {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: a counted fill at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: a counted fill at title+{:#x} not placed: {e}; its buffers are read whole (write-combined heap)",
+                f.rva
+            ),
+        }
+    }
+}
+
 /// In place of `gbuf_release_parts(parts)`: the buffer's memory is told
 /// released, then the function gives it back.
 extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
@@ -2801,6 +3291,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
             ),
         }
     }
+    counted_fills(&writes, base);
     // The open-lock diagnostic's rings and its detour of the ring lock.
     #[cfg(feature = "diagnostics")]
     {
@@ -3544,11 +4035,131 @@ extern "system" fn menu_category_added(screen: usize, category: *const u32, id: 
     larp_hle::settings::titlemenu::screen_built(screen);
     // SAFETY: the title's category key, read where its caller put it.
     if unsafe { category.read() } == larp_hle::settings::titlemenu::DISPLAY {
-        let g = larp_hle::settings::titlemenu::GRAPHICS;
-        original(screen, &g.category, g.id, g.label, style);
-        larp_hle::settings::titlemenu::graphics_added(screen);
+        if larp_hle::settings::titlemenu::graphics_tab() {
+            let g = larp_hle::settings::titlemenu::GRAPHICS;
+            original(screen, &g.category, g.id, g.label, style);
+            larp_hle::settings::titlemenu::graphics_added(screen);
+        }
+        if larp_hle::settings::nativetabs::enabled() {
+            for t in larp_hle::settings::nativetabs::tabs() {
+                original(screen, &t.category, t.id, t.label, style);
+            }
+            larp_hle::settings::nativetabs::tabs_added();
+        }
     }
     made
+}
+
+/// `settings_menu_fill_tabs` as it was.
+static MENU_FILL_TABS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `settings_menu_fill_tabs(screen)`: the tabs as the title adds
+/// them (the native tabs after its display tab, [`menu_category_added`]),
+/// and the native tabs appended if no display tab came
+/// (`larp_hle::settings::nativetabs`).
+extern "system" fn menu_tabs_filled(screen: usize) -> usize {
+    larp_hle::settings::nativetabs::tabs_begin();
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(MENU_FILL_TABS.load(Ordering::Acquire)) };
+    let r = original(screen);
+    if larp_hle::settings::nativetabs::tabs_missing() {
+        let at = match MENU_CATEGORY.load(Ordering::Acquire) {
+            0 => larp_hle::settings::nativetabs::add_category_at(),
+            trampoline => trampoline,
+        };
+        // SAFETY: `settings_menu_add_category` (as it was, or the title's own), on the screen
+        // whose tabs were just filled.
+        let add: extern "system" fn(usize, *const u32, u32, u32, u32) -> usize = unsafe { std::mem::transmute(at) };
+        let tabs = larp_hle::settings::nativetabs::tabs();
+        for t in &tabs {
+            add(screen, &t.category, t.id, t.label, larp_hle::settings::nativetabs::TAB_STYLE);
+        }
+        tracing::info!("settings menu: no display tab; {} native tabs appended", tabs.len());
+    }
+    r
+}
+
+/// `settings_menu_fill_rows` as it was.
+static MENU_FILL_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `settings_menu_fill_rows(page, &category)`: the rows as the
+/// title makes them, then a native tab's own.
+extern "system" fn menu_rows_filled(page: usize, category: *const u32) -> usize {
+    // SAFETY: the caller's category key.
+    let key = if category.is_null() { 0 } else { unsafe { category.read() } };
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, *const u32) -> usize = unsafe { std::mem::transmute(MENU_FILL_ROWS.load(Ordering::Acquire)) };
+    let r = original(page, category);
+    // SAFETY: the page model the title just filled.
+    unsafe { larp_hle::settings::nativetabs::filled(page, key) };
+    r
+}
+
+/// `settings_menu_update` as it was.
+static MENU_UPDATE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `settings_menu_update(screen)`: after a change of a setting,
+/// a native tab's rows synced again and the description refreshed.
+extern "system" fn menu_updated(screen: usize) -> usize {
+    // SAFETY: the title's Settings screen.
+    let refresh = unsafe { larp_hle::settings::nativetabs::before_update(screen) };
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(MENU_UPDATE.load(Ordering::Acquire)) };
+    let r = original(screen);
+    if refresh {
+        // SAFETY: as above.
+        unsafe { larp_hle::settings::nativetabs::after_update(screen) };
+    }
+    r
+}
+
+/// `text_lookup` as it was.
+static TEXT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `text_lookup(context, hash, flag)`: a native tab's text for
+/// one of its keys, else the title's.
+extern "system" fn text_looked_up(context: usize, hash: u32, flag: usize) -> usize {
+    if let Some(text) = larp_hle::settings::nativetabs::text(hash) {
+        return text as usize;
+    }
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, u32, usize) -> usize = unsafe { std::mem::transmute(TEXT_LOOKUP.load(Ordering::Acquire)) };
+    original(context, hash, flag)
+}
+
+/// `settings_menu_restore_row` as it was.
+static MENU_RESTORE_ROW: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `settings_menu_restore_row(screen)` (Restore default, X): on
+/// a native tab the focused row is put back by the layer as the title finds
+/// it, else the title's restore alone.
+extern "system" fn menu_row_restored(screen: usize) -> usize {
+    // SAFETY: the title's Settings screen.
+    let ours = unsafe { larp_hle::settings::nativetabs::restore_begin(screen) };
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(MENU_RESTORE_ROW.load(Ordering::Acquire)) };
+    let r = original(screen);
+    if ours {
+        larp_hle::settings::nativetabs::restore_end(false);
+    }
+    r
+}
+
+/// `settings_menu_restore_all` as it was.
+static MENU_RESTORE_ALL: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `settings_menu_restore_all(screen)` (Restore all, Y): on a
+/// native tab its rows are put back by the layer as the title visits them.
+extern "system" fn menu_all_restored(screen: usize) -> usize {
+    // SAFETY: the title's Settings screen.
+    let ours = unsafe { larp_hle::settings::nativetabs::restore_begin(screen) };
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(MENU_RESTORE_ALL.load(Ordering::Acquire)) };
+    let r = original(screen);
+    if ours {
+        larp_hle::settings::nativetabs::restore_end(true);
+    }
+    r
 }
 
 /// Detours the title's Settings screen in the image at `base`: its tab list
@@ -3561,15 +4172,34 @@ pub fn settings_menu(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::settings::titlemenu::hooked(base);
-    if larp_hle::settings::titlemenu::graphics_tab() {
+    let native = larp_hle::settings::nativetabs::enabled();
+    if larp_hle::settings::titlemenu::graphics_tab() || native {
         let f = &m.add_category;
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
         // code runs yet.
         match unsafe {
             larp_loader::detour(base + f.rva, f.entry, f.rip_relative, menu_category_added as *const () as usize, &MENU_CATEGORY)
         } {
-            Ok(()) => tracing::debug!("hook: settings_menu_add_category at title+{:#x} (the graphics tab)", f.rva),
+            Ok(()) => tracing::debug!("hook: settings_menu_add_category at title+{:#x} (the graphics tab, the native tabs)", f.rva),
             Err(e) => tracing::warn!("hook: settings_menu_add_category at title+{:#x} not placed: {e}; no graphics tab", f.rva),
+        }
+    }
+    if native {
+        larp_hle::settings::nativetabs::hooked(base);
+        let hooks: [(&larp_game::hooks::Function, usize, &'static AtomicUsize, &str, &str); 6] = [
+            (&m.fill_tabs, menu_tabs_filled as *const () as usize, &MENU_FILL_TABS, "settings_menu_fill_tabs", "the native tabs may be missing"),
+            (&m.fill_rows, menu_rows_filled as *const () as usize, &MENU_FILL_ROWS, "settings_menu_fill_rows", "the native tabs may be empty"),
+            (&m.screen_update, menu_updated as *const () as usize, &MENU_UPDATE, "settings_menu_update", "a change shows when the tab is opened again"),
+            (&m.text_lookup, text_looked_up as *const () as usize, &TEXT_LOOKUP, "text_lookup", "the native tabs may be blank"),
+            (&m.restore_row, menu_row_restored as *const () as usize, &MENU_RESTORE_ROW, "settings_menu_restore_row", "Restore default leaves the native tabs' rows to the title"),
+            (&m.restore_all, menu_all_restored as *const () as usize, &MENU_RESTORE_ALL, "settings_menu_restore_all", "Restore all leaves the native tabs' rows to the title"),
+        ];
+        for (f, hook, original, name, without) in hooks {
+            // SAFETY: as above.
+            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+                Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (the native tabs, LARP_NATIVE_PC_TABS)", f.rva),
+                Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
+            }
         }
     }
     if larp_hle::settings::titlemenu::graphics_tab() {
@@ -4654,6 +5284,18 @@ mod phase_order_tests {
     /// The heaviest queued job of the run goes first, the others keep their
     /// order, a run's end (a null job) bounds the look, and a light one
     /// stays where it is (`LARP_PHASE_ORDER`).
+    #[test]
+    fn a_jobs_place_and_the_pushes_up_to_it() {
+        use super::{job_place, pushes_since};
+        let ring = 0x9C3_BA30;
+        assert_eq!(job_place(ring, 0x9C3_BE60), Some(0));
+        assert_eq!(job_place(ring, 0x9C3_BE60 + 8 * 48), Some(8));
+        assert_eq!(job_place(ring, 0x9C3_BE60 + 8 * 48 + 4), None);
+        assert_eq!(job_place(ring, 0x9C3_BE60 + 128 * 48), None);
+        assert_eq!(job_place(ring, ring), None);
+        assert_eq!([pushes_since(5, 5), pushes_since(5, 14), pushes_since(126, 3)], [0, 9, 5]);
+    }
+
     #[test]
     fn heaviest_first_takes_the_heavy_job_of_the_run_first() {
         use super::{PHASE_COST, heaviest_first};

@@ -323,17 +323,22 @@ impl ModsPage {
     }
 
     /// A mod's card picture: its file of `art/thumbs`, read the first time it is there.
+    /// A mod without a picture of its own gets one of the launcher's backgrounds, the same one each time.
     fn cover(&self, m: &ModInfo) -> Option<std::rc::Rc<Image>> {
-        if m.thumb.is_empty() {
-            return None;
-        }
+        let own = !m.thumb.is_empty() && super::art::dir().join("thumbs").join(&m.thumb).is_file();
+        let key = if own {
+            format!("thumbs/{}", m.thumb)
+        } else {
+            let n = m.id.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 12 + 1;
+            format!("backgrounds/background{n}.jpg")
+        };
         let mut cache = self.covers.borrow_mut();
-        if let Some(Some(img)) = cache.get(&m.thumb) {
-            return Some(img.clone());
+        if let Some(img) = cache.get(&key) {
+            return img.clone();
         }
-        let path = super::art::dir().join("thumbs").join(&m.thumb);
+        let path = super::art::dir().join(&key);
         let img = if path.is_file() { super::art::decode(&path, 960).map(std::rc::Rc::new) } else { None };
-        cache.insert(m.thumb.clone(), img.clone());
+        cache.insert(key, img.clone());
         img
     }
 
@@ -396,7 +401,12 @@ impl ModsPage {
             return;
         }
         let (asks, id) = (self.asks.clone(), m.id.clone());
-        let body = lang::f("Its folder mods\\{0} is deleted. You can install it again from here.", &[&m.id]);
+        let place = mod_install::place_of(&package(), &m.id);
+        let body = if place == m.id {
+            lang::f("Its folder mods\\{0} is deleted. You can install it again from here.", &[&m.id])
+        } else {
+            lang::f("What it put in mods\\{0} is deleted. You can install it again from here.", &[&place])
+        };
         confirm(&lang::f("Uninstall {0}?", &[&m.name]), &body, &[&lang::t("Uninstall"), &lang::t("Cancel")], 0, 1, move |b| {
             if b == 0 {
                 asks.borrow_mut().push(Ask::Uninstall(id));
@@ -446,7 +456,12 @@ impl ModsPage {
         match i.job.take() {
             None => {
                 let n = i.bytes.load(std::sync::atomic::Ordering::Relaxed);
-                let t = lang::f("Downloading {0}: {1} of {2} MB", &[&i.name, &format!("{:.1}", n as f64 / 1048576.0), &format!("{:.1}", i.of as f64 / 1048576.0)]);
+                let built = self.all.iter().any(|m| m.id == i.id && m.install.as_ref().is_some_and(|x| x.run.is_some()));
+                let t = if built && i.of > 0 && n >= i.of {
+                    lang::f("Installing {0}: its installer is building the mod from your game's files (a few minutes)", &[&i.name])
+                } else {
+                    lang::f("Downloading {0}: {1} of {2} MB", &[&i.name, &format!("{:.1}", n as f64 / 1048576.0), &format!("{:.1}", i.of as f64 / 1048576.0)])
+                };
                 if t != self.status {
                     self.say(&t, true);
                     return true;
@@ -459,7 +474,8 @@ impl ModsPage {
                 self.busy = false;
                 match r {
                     Ok(done) => {
-                        let t = lang::f("{0} is installed in mods\\{1} ({2}). It loads the next time the game starts.", &[&name, &id, &done.plugins.join(", ")]);
+                        let place = done.folder.strip_prefix(mods::folder(&package().root)).map_or_else(|_| id.clone(), |p| p.display().to_string());
+                        let t = lang::f("{0} is installed in mods\\{1} ({2}). It loads the next time the game starts.", &[&name, &place, &done.plugins.join(", ")]);
                         self.say(&t, true);
                         signal("mods");
                     }
@@ -1626,7 +1642,7 @@ mod tests {
         // a catalogue mod with no download says why; one with a download offers INSTALL
         let page_only = p.all.iter().find(|m| m.catalogue && m.install.is_none()).unwrap().clone();
         assert!(p.state_text(&page_only).contains(&page_only.reason) && p.action_of(&page_only) == Action::None);
-        let k = p.all.iter().find(|m| m.id == "kerosene").unwrap().clone();
+        let k = p.all.iter().find(|m| m.id == "karma-control").unwrap().clone();
         assert!(p.action_of(&k) == Action::Install && p.description(&k).contains("not reviewed or tested") && p.link_text(&k).starts_with("Open page:"));
         assert!(kind_text(&k).contains("third-party"));
     }
@@ -1637,13 +1653,13 @@ mod tests {
         std::fs::write(d.join("options.ini"), "mods_off = Trainer.asi\n").unwrap();
         let m = mods::ensure_folder(&d).unwrap();
         std::fs::write(m.join("Trainer.asi"), b"MZ").unwrap();
-        std::fs::create_dir_all(m.join("kerosene")).unwrap();
-        std::fs::write(m.join("kerosene").join("k.asi"), b"MZ").unwrap();
+        std::fs::create_dir_all(m.join("karma-control")).unwrap();
+        std::fs::write(m.join("karma-control").join("k.asi"), b"MZ").unwrap();
         super::super::mods_kit::set_package(Some(crate::ui_logic::Package::with(&d, None, &d.join("data"))));
         let p = ModsPage::new(false);
         let t = p.all.iter().find(|m| m.id == "file:Trainer.asi").unwrap().clone();
         assert!(p.installed(&t) && p.off(&t) && p.action_of(&t) == Action::Switch && kind_text(&t) == "In the mods folder");
-        let k = p.all.iter().find(|m| m.id == "kerosene").unwrap().clone();
+        let k = p.all.iter().find(|m| m.id == "karma-control").unwrap().clone();
         assert!(p.installed(&k) && !p.off(&k) && p.action_of(&k) == Action::Switch);
         super::super::mods_kit::set_package(None);
         let _ = std::fs::remove_dir_all(&d);

@@ -59,6 +59,7 @@ pub(crate) fn start() {
         if let Some(v) = stacks {
             let least = v.trim().parse::<usize>().ok().filter(|&n| n > 1).unwrap_or(8192);
             counting::stacks::LEAST.store(least, Relaxed);
+            counting::stacks::RATE.store(std::env::var("LARP_MEM_STACKS_RATE").is_ok_and(|v| v.trim() == "1"), Relaxed);
             counting::stacks::ON.store(true, Relaxed);
             tracing::info!(least, "memory report: our blocks of at least this many bytes counted by the stack that made them (LARP_MEM_STACKS)");
         }
@@ -497,10 +498,12 @@ pub fn allocator_setup() {
         }
         // `mi_option_purge_delay` in mimalloc 2.3's `mi_option_e`.
         const PURGE_DELAY: i32 = 15;
+        // `LARP_PURGE_DELAY_MS` for timing runs: -1 never purges.
+        let delay = std::env::var("LARP_PURGE_DELAY_MS").ok().and_then(|v| v.parse::<std::ffi::c_long>().ok()).unwrap_or(0);
         // SAFETY: mimalloc's own setter of a plain option, which it reads at
         // each purge; the library is linked as Rust's allocator.
-        unsafe { mi_option_set(PURGE_DELAY, 0) };
-        tracing::info!("allocator: mimalloc gives freed memory back at once (MIMALLOC_PURGE_DELAY=10 for its default)");
+        unsafe { mi_option_set(PURGE_DELAY, delay) };
+        tracing::info!("allocator: mimalloc gives freed memory back after {delay} ms (MIMALLOC_PURGE_DELAY=10 for its default)");
     }
 }
 
@@ -687,8 +690,14 @@ mod counting {
         use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
         pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
+        /// `LARP_MEM_STACKS_RATE=1`: only how many blocks each site makes, not what is alive (no
+        /// block is looked up when it is let go), so that every small block can be counted, and by
+        /// the [`RATE_FRAMES`] frames nearest to it: with all of them the title's own callers make
+        /// more sites than the table holds.
+        pub(in super::super) static RATE: AtomicBool = AtomicBool::new(false);
         pub(in super::super) static LEAST: AtomicUsize = AtomicUsize::new(usize::MAX);
         pub(in super::super) const FRAMES: usize = 20;
+        const RATE_FRAMES: usize = 7;
         pub(in super::super) const SITES: usize = 1 << 14;
         const BLOCKS: usize = 1 << 21;
         const GONE: usize = 1;
@@ -730,9 +739,10 @@ mod counting {
         #[inline(never)]
         fn made_cold(at: usize, size: usize) {
             let mut frames = [std::ptr::null_mut(); FRAMES];
-            // SAFETY: a buffer of FRAMES pointers.
+            let deep = if RATE.load(Relaxed) { RATE_FRAMES } else { FRAMES };
+            // SAFETY: a buffer of FRAMES pointers, `deep` at most.
             let n = unsafe {
-                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, deep as u32, frames.as_mut_ptr(), std::ptr::null_mut())
             } as usize;
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
             for f in &frames[..n] {
@@ -769,9 +779,12 @@ mod counting {
                 SITES_FULL.fetch_add(1, Relaxed);
             }
             let s = &SITE[site];
+            s.made.fetch_add(1, Relaxed);
+            if RATE.load(Relaxed) {
+                return;
+            }
             s.live.fetch_add(size as i64, Relaxed);
             s.blocks.fetch_add(1, Relaxed);
-            s.made.fetch_add(1, Relaxed);
             let mut b = slot_of(at);
             for _ in 0..4096 {
                 let now = AT[b].load(Relaxed);
@@ -788,7 +801,7 @@ mod counting {
 
         #[inline]
         pub(super) fn freed(at: *mut u8, size: usize) {
-            if size < LEAST.load(Relaxed) || !ON.load(Relaxed) {
+            if size < LEAST.load(Relaxed) || !ON.load(Relaxed) || RATE.load(Relaxed) {
                 return;
             }
             freed_cold(at as usize, size);
@@ -836,7 +849,8 @@ mod counting {
 
 /// With `LARP_MEM_STACKS`: the sites holding at least 1 MiB of our blocks,
 /// largest first (`s<hash>` in MB, `_n` blocks, `_made` made since the
-/// start), and each site's frames once, the first time it is written, as
+/// start), the 60 sites that made the most blocks since the report before,
+/// and each site's frames once, the first time it is written, as
 /// offsets in the executable (`x` before an address outside it).
 #[cfg(not(feature = "diagnostics"))]
 fn stacks(t: f64) {
@@ -871,6 +885,23 @@ fn stacks(t: f64) {
         pairs.push(pair(format!("{name}_made"), s.made.load(Relaxed)));
     }
     line(t, "stacks", &pairs);
+    // The sites that made the most blocks since the report before, whatever they hold (what a
+    // draw allocates and lets go is in no line above): blocks a second.
+    static BEFORE: std::sync::Mutex<(f64, Vec<u64>)> = std::sync::Mutex::new((0.0, Vec::new()));
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let made: Vec<u64> = SITE.iter().map(|s| s.made.load(Relaxed)).collect();
+    let (seconds, last) = (t - before.0, std::mem::replace(&mut *before, (t, made.clone())).1);
+    drop(before);
+    let mut busy: Vec<(u64, usize)> = made.iter().zip(last).enumerate().map(|(i, (now, then))| (now - then, i)).filter(|&(n, _)| n > 0).collect();
+    busy.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
+    let all: u64 = busy.iter().map(|&(n, _)| n).sum();
+    busy.truncate(60);
+    let rate = |n: u64| format!("{:.0}", n as f64 / seconds.max(0.001));
+    // (the last site is also where the table puts what it has no room for)
+    let mut pairs = vec![pair("all", rate(all)), pair("last_site_holds_the_rest", format!("s{:016x}", SITE[SITE.len() - 1].hash.load(Relaxed)))];
+    pairs.extend(busy.iter().map(|&(n, i)| pair(format!("s{:016x}", SITE[i].hash.load(Relaxed)), rate(n))));
+    line(t, "stacks made a second", &pairs);
+    sites.extend(busy.iter().map(|&(n, i)| (n as i64, i)));
     for &(_, i) in &sites {
         if SAID[i].swap(true, Relaxed) {
             continue;

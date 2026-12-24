@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`chunk`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -132,8 +132,35 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// buffer holds. 4 MiB, or with `LARP_GEOMETRY_CHUNK_MB=1|2|4` (off by default,
+/// read once) that many MiB: smaller chunks leave less mapped idle on a card
+/// with little memory, at more mapping operations. A value that is not 1, 2 or 4
+/// leaves the 4. With the geometry lane's heaps (`LARP_HEAP_LANES=1`) they
+/// are 8 MiB at least (`LARP_HEAP_LANE_MB`: four 2 MiB chunks). Port of
+/// VGLALALA/vodka-rdna 802c39c009 (vodka v0.8.1 a9d7e41), GPL-3.0; its tight-card
+/// automatic choice and `LARP_GEOMETRY_FULLEST_FIRST` are not taken.
+fn chunk() -> u64 {
+    static CHUNK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let size = chunk_from(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref());
+        if size != CHUNK_NORMAL {
+            tracing::info!("pieces: streamed geometry maps its memory in chunks of {} MiB (LARP_GEOMETRY_CHUNK_MB)", size >> 20);
+        }
+        size
+    })
+}
+
+/// The chunk of 4 MiB the pieces' buffers had before the switch.
+const CHUNK_NORMAL: u64 = 4 << 20;
+
+/// [`chunk`] for a value of `LARP_GEOMETRY_CHUNK_MB`.
+fn chunk_from(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("2") => 2 << 20,
+        _ => CHUNK_NORMAL,
+    }
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -152,7 +179,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        SHADOWS_CHANGES.changed();
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -349,6 +380,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// The changes of [`SHADOWS`], for the threads' own copies of it (`LARP_LOCK_SNAPSHOT=1`).
+static SHADOWS_CHANGES: crate::smallcpu::Changes = crate::smallcpu::Changes::new();
+
+thread_local! {
+    /// The thread's own [`SHADOWS`], weakly: a thread that asks no more keeps no buffer.
+    static OWN_SHADOWS: std::cell::RefCell<crate::smallcpu::Snapshot<Vec<Option<std::sync::Weak<Shadow>>>>> =
+        const { std::cell::RefCell::new(crate::smallcpu::Snapshot::new(Vec::new())) };
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -405,6 +444,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_CHANGES.changed();
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -452,7 +492,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -488,6 +528,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_CHANGES.changed();
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -1013,7 +1054,22 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address) as usize;
+    let shadow = if crate::smallcpu::lock_snapshot() {
+        OWN_SHADOWS.with_borrow_mut(|own| {
+            let own = own.get(
+                &SHADOWS_CHANGES,
+                || SHADOWS.read().unwrap_or_else(|e| e.into_inner()),
+                |now, own| {
+                    own.clear();
+                    own.extend(now.iter().map(|s| s.as_ref().map(Arc::downgrade)));
+                },
+            );
+            own.get(slot).map(|s| s.as_ref().and_then(std::sync::Weak::upgrade))
+        })?
+    } else {
+        SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot)?.clone()
+    };
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -1518,7 +1574,7 @@ pub(crate) fn census() -> Option<String> {
     let free_units: u64 = s.buffers.values().filter_map(|b| b.free.as_ref()).map(|f| f.values().map(|&u| u64::from(u)).sum::<u64>()).sum();
     let resting = s.resting.len();
     let on4: u64 = {
-        let step = CHUNK;
+        let step = chunk();
         let mut held = 0u64;
         let mut next = 0u64;
         for (&address, p) in &s.pieces {
@@ -1859,6 +1915,19 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{ADDRESS, PieceRange};
     use super::*;
+
+    #[test]
+    fn the_geometry_chunk_is_4_mib_unless_one_or_two_are_asked() {
+        assert_eq!(chunk_from(None), 4 << 20);
+        assert_eq!(chunk_from(Some("4")), 4 << 20);
+        assert_eq!(chunk_from(Some(" 2 ")), 2 << 20);
+        assert_eq!(chunk_from(Some("1")), 1 << 20);
+        for other in ["", "0", "3", "8", "x"] {
+            assert_eq!(chunk_from(Some(other)), 4 << 20, "{other}");
+        }
+        assert_eq!(LARGE % (1 << 20), 0);
+        assert_eq!((1u64 << 20) % (64 << 10), 0);
+    }
 
     #[test]
     fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {

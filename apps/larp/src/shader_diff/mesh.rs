@@ -95,6 +95,17 @@ pub struct MeshArgs {
     /// The wave of the companion pass: `console` or `host` (`LARP_MESHVS_FIRST`).
     #[arg(long, default_value = "console")]
     pub first: String,
+    /// Vertices past the group's primitive count leave first (`LARP_MESHVS_EARLY`).
+    #[arg(long)]
+    pub early: bool,
+    /// Loops left with nothing but their counting go (`LARP_MESHVS_TRIM`).
+    #[arg(long)]
+    pub trim: bool,
+    /// The form of an indexed draw (`LARP_MESHVS_INDEXED`): the vertex form runs once for each
+    /// lane of the group, and each corner takes the lane its primitive's word names, as the
+    /// draw's index data does.
+    #[arg(long)]
+    pub indexed: bool,
     /// What the vertex form is compared with: `native` (the mesh form as the adapter runs
     /// it, its waves the adapter's), `broadcast` (the mesh form with every first-lane read
     /// taking what the first lane of the thread's wave has, in two runs), or `auto`:
@@ -149,7 +160,7 @@ impl MeshArgs {
             other => anyhow::bail!("--reference {other}: auto, native or broadcast"),
         };
         anyhow::ensure!(!(self.own && reference == Reference::Broadcast), "--own is of the native reference");
-        Ok(How { flip: self.flip, own: self.own, options: VertexOptions { classes, first }, reference, reference_bits: self.reference_bits })
+        Ok(How { flip: self.flip, own: self.own, options: VertexOptions { classes, first, early: self.early, trim: self.trim, indexed: self.indexed }, reference, reference_bits: self.reference_bits })
     }
 }
 
@@ -219,6 +230,31 @@ pub struct Difference {
 
 fn word(log: &[u8], at: usize) -> u32 {
     log.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// The log an indexed draw of the group would leave, a record for each corner of each
+/// primitive as [`compare`] reads them, from the log of the indexed form, a record for each
+/// lane: a corner's record is that of the lane the mesh form's primitive names; a primitive
+/// that is not drawn, or names a lane past the mesh form's vertices, has no index data.
+fn indexed_draw(mesh: &ProbeLayout, vertex: &ProbeLayout, mesh_log: &[u8], vertex_log: &[u8]) -> Vec<u8> {
+    let record = mesh.slots as usize * 8;
+    let at = |v: usize| vertex.vertices_at as usize + v * record;
+    let mut log = vertex_log.to_vec();
+    for p in 0..vertex.vertices / 3 {
+        let word_at = (mesh.prims_at + p * PRIM_BYTES) as usize;
+        let live = p < mesh.prims && word(mesh_log, word_at + 12) == PRIM_LIVE;
+        for c in 0..3 {
+            let lane = if live { word(mesh_log, word_at + 4 * c) } else { u32::MAX };
+            let to = at(3 * p as usize + c);
+            if lane < mesh.vertices.min(vertex.vertices) {
+                log[to..to + record].copy_from_slice(&vertex_log[at(lane as usize)..][..record]);
+            } else {
+                let state = to + 8 * 8 * mesh.position as usize + 4;
+                log[state..state + 4].copy_from_slice(&NAN_BLOCK.to_le_bytes());
+            }
+        }
+    }
+    log
 }
 
 /// The mesh probe's log against the vertex probe's, for one group.
@@ -309,10 +345,17 @@ pub fn compare(mesh: &ProbeLayout, vertex: &ProbeLayout, mesh_log: &[u8], vertex
     Ok(n)
 }
 
-/// `LARP_DIFF_LANE_LOOP=1` (a tool's switch): see [`run_one`].
-fn lane_loop_mode() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_DIFF_LANE_LOOP").is_ok_and(|v| v == "1"))
+/// `LARP_DIFF_LANE_LOOP=1` or `=2` (a tool's switch): see [`run_one`].
+fn lane_loop_mode() -> Option<larp_shader::emit::LaneLoopStages> {
+    static ON: std::sync::OnceLock<Option<larp_shader::emit::LaneLoopStages>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mesh2 = match std::env::var("LARP_DIFF_LANE_LOOP").ok()?.trim() {
+            "1" => false,
+            "2" => true,
+            _ => return None,
+        };
+        Some(larp_shader::emit::LaneLoopStages { mesh: true, mesh2, compute: false })
+    })
 }
 
 /// Two logs of the mesh form: the same bytes, or the first word that differs. The counts
@@ -518,7 +561,7 @@ fn set_logs(w: &mut World, layout: &ProbeLayout, groups: &[u32], more: &[(usize,
 /// before the run (byte offset in all the logs, value).
 fn logs(warp: &Warp, w: &mut World, p: &ProbeShader, made: &world::Prepared, groups: &[u32], more: &[(usize, u32)], seconds: u64) -> Result<Vec<u8>, String> {
     set_logs(w, &p.layout, groups, more)?;
-    let out = world::execute(warp, w, &p.shader, made, seconds)?;
+    let out = world::execute(warp, w, &p.shader, made, seconds, None)?;
     let name = format!("root uav u{LOG_SLOT}");
     let log = out.parts.into_iter().find(|x| x.0 == name).ok_or("no log came back")?.1;
     // (the program never writes the head of a log: the group it was given is still there)
@@ -589,15 +632,15 @@ impl Refer {
 /// validator, a probe that is no valid DXIL is not run.
 pub fn run_one(warp: &Warp, mut validator: Option<&mut Validator>, hash: &str, bytes: &[u8], groups: &[u32], seeds: u64, how: How, seconds: u64) -> Outcome {
     // `LARP_DIFF_LANE_LOOP=1`: in place of the vertex form, the mesh form translated with
-    // `LARP_SHADER_LANE_LOOP=mesh`, against the mesh form without it (`--reference native`):
-    // the two logs must be the same bytes.
+    // `LARP_SHADER_LANE_LOOP=mesh` (`=2`: `mesh2`), against the mesh form without it
+    // (`--reference native`): the two logs must be the same bytes.
     let loops = lane_loop_mode();
-    let mesh_on = larp_shader::emit::LaneLoopStages { mesh: true, mesh2: false, compute: false };
-    let made = if loops {
+    let made = if let Some(mesh_on) = loops {
         larp_shader::emit::with_lane_loop(mesh_on, || probe::translate_probe(bytes, Probe::Mesh, how.options))
     } else {
         probe::translate_probe(bytes, Probe::Vertex { flip: how.flip }, how.options)
     };
+    let loops = loops.is_some();
     let vertex = match made {
         Ok(p) => p,
         Err(e) => return outcome(Verdict::Refused, e.to_string()),
@@ -689,6 +732,8 @@ pub fn run_one(warp: &Warp, mut validator: Option<&mut Validator>, hash: &str, b
         let (bm, bv) = (mesh.layout.bytes as usize, vertex.layout.bytes as usize);
         for (k, &group) in groups.iter().enumerate() {
             let (gm, gv) = (&log_m[k * bm..(k + 1) * bm], &log_v[k * bv..(k + 1) * bv]);
+            let drawn = if how.options.indexed && !loops { indexed_draw(&mesh.layout, &vertex.layout, gm, gv) } else { Vec::new() };
+            let gv = if drawn.is_empty() { gv } else { &drawn[..] };
             let compared = if loops { same_logs(&mesh.layout, gm, gv) } else { compare(&mesh.layout, &vertex.layout, gm, gv) };
             match compared {
                 Ok(n) => total.add(&n),

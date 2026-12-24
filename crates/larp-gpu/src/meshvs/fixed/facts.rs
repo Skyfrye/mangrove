@@ -402,7 +402,7 @@ fn a_mesh_shader_and_its_vertex_form_draw_the_same_picture() {
         unsafe { bench.device.CreateGraphicsPipelineState(&desc) }.expect("the vertex form's pipeline");
     std::mem::forget(desc);
 
-    let fixed = Fixed::new(&bench.device).expect("the fixed buffers");
+    let fixed = Fixed::new(&bench.device, false).expect("the fixed buffers");
     let records = fixed.records(6).expect("the records of six vertices");
     assert_eq!(fixed.buffers(), 2);
     let _ = fixed.records(6).unwrap();

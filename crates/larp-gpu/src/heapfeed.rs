@@ -78,10 +78,20 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 mod claims;
 mod defer;
+mod gather;
 mod meet;
+pub(crate) mod mirror;
+mod same;
+mod offthread;
 mod snap;
 
 pub use defer::{drain as drain_deferred, put_off, taken as deferred_taken, writeback_defer};
+pub use gather::{drain as drain_gathered, gather, wanted as writeback_gather};
+pub use same::written_pool;
+pub use offthread::{
+    Why as WritebackWait, clock as writeback_clock, copied as writeback_copied, hand_over as writeback_hand_over,
+    minute as writeback_minute, wait as writeback_wait,
+};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +193,18 @@ pub(crate) fn refused(start: u64, len: u64, why: &str) {
 /// Whether the card buffer is made ([`fill`]).
 pub(crate) fn made() -> bool {
     RANGE[1].load(Ordering::Acquire) != 0
+}
+
+/// Set once by [`fill`]: the card buffer is mapped in the card's memory and
+/// announcements write it straight (no mirror, no copy queue, and without
+/// the check's model), so an announcement's bytes are in the card buffer
+/// when it returns and nothing waits for a submission to send them
+/// (`offthread`).
+static FED_DIRECTLY: AtomicBool = AtomicBool::new(false);
+
+/// See [`FED_DIRECTLY`].
+pub(crate) fn fed_directly() -> bool {
+    FED_DIRECTLY.load(Ordering::Acquire)
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap that the fed
@@ -585,7 +607,7 @@ fn written_parallel(at: usize, end: usize, event: Event) -> bool {
         if from >= to {
             return true;
         }
-        (heap.start, from, to, outside(from, to, &feed.cards_own), *direct as usize, *bytes)
+        (heap.start, from, to, cut(from, to, &feed.cards_own), *direct as usize, *bytes)
     };
     copy_side_by_side(start, from, to, pieces, direct, bytes, event, None);
     true
@@ -613,7 +635,7 @@ fn written_shown(at: usize, end: usize, event: Event) -> bool {
     let (from, to) = (at.max(shown.start), end.min(shown.end));
     if from < to {
         let t1 = if timed { tsc() } else { 0 };
-        let pieces = outside(from, to, &shown.cards_own);
+        let pieces = cut(from, to, &shown.cards_own);
         if timed {
             let t2 = tsc();
             SHOWN.tally(slot, TALLY_TIMED + 1, t1 - t0);
@@ -640,7 +662,7 @@ fn copy_side_by_side(
     start: usize,
     from: usize,
     to: usize,
-    pieces: Vec<(usize, usize)>,
+    pieces: impl IntoIterator<Item = (usize, usize)>,
     direct: usize,
     bytes: u64,
     event: Event,
@@ -695,6 +717,7 @@ fn copy_side_by_side(
                 if claims {
                     CLAIMS.lock_taken(slot, || SHOWN.claimed(), done, upto);
                 }
+                same::wrote(done, upto);
                 take(done, (direct + (done - start)) as *mut u8, upto - done);
                 if claims {
                     CLAIMS.lock_left(slot);
@@ -712,11 +735,16 @@ fn copy_side_by_side(
                 done = upto;
             }
             match slot {
+                // With the mirror: noted for the next send; the tallies are
+                // left out of the direct writes' count at the line.
                 Some(slot) => {
+                    if mirror::made() {
+                        mirror::note(offset as u64, len as u64);
+                    }
                     SHOWN.tally(slot, TALLY_DIRECT, 1);
                     SHOWN.tally(slot, TALLY_DIRECT + 1, len as u64);
                 }
-                None => crate::host::fed_written_direct(len as u64),
+                None => direct_written(offset, len),
             }
         }
         kept += len;
@@ -769,6 +797,75 @@ pub fn written_batch(ranges: &[(usize, usize, Event)]) {
     for &(address, len, event) in ranges {
         written(address, len, event);
     }
+}
+
+/// Whether copies can be made under claims ([`written_claimed`],
+/// [`written_near`]).
+fn claims_go() -> bool {
+    writeback_fast() && on() && parallel_on() && snap::on() && !meet::on() && !crate::perfprobe::feedserial()
+}
+
+/// The bytes `ranges` (address, end), all final and in the spans `spans`,
+/// into the card buffer in one go, as [`written_claimed`] copies one build's:
+/// under a claim, here of the spans, whose other bytes no copy of another
+/// thread may touch meanwhile either (which costs that one a wait at most).
+/// `builds`: how many draw record builds are counted with it. False, with
+/// nothing copied or counted, where that cannot be.
+fn written_near(ranges: &[(usize, usize)], spans: &[(usize, usize)], builds: u64) -> bool {
+    if !claims_go() {
+        return false;
+    }
+    let Some(slot) = snap::slot(&SHOWN) else { return false };
+    let Some(shown) = SHOWN.enter(slot) else { return false };
+    copy_near(slot, &shown, ranges, spans, builds)
+}
+
+/// [`written_near`] by the thread that owns `slot`, which holds `shown`.
+fn copy_near(slot: usize, shown: &snap::Snap, ranges: &[(usize, usize)], spans: &[(usize, usize)], builds: u64) -> bool {
+    let whole = |&(a, b): &(usize, usize)| {
+        shown.start <= a
+            && b <= shown.end
+            && claims::claimable(a, b)
+            && (b - shown.start) as u64 <= shown.bytes
+            && !shown.cards_own.iter().any(|&(x, y)| x < b && y > a)
+    };
+    if !spans.iter().all(whole) {
+        return false;
+    }
+    let mut tries = 0;
+    while !CLAIMS.claim(slot, || SHOWN.claimed(), spans, shown.start, STRIPE) {
+        if tries == 4 {
+            return false;
+        }
+        for _ in 0..(1 + slot % 4) << tries {
+            std::hint::spin_loop();
+        }
+        tries += 1;
+    }
+    let mut bytes = 0;
+    for &(a, b) in ranges {
+        // In a span, so in the mapped buffer (checked above), which the feed
+        // holds for the run; no other copy of these bytes runs while they
+        // are claimed, and the mapping is never read.
+        same::wrote(a, b);
+        take(a, (shown.direct + (a - shown.start)) as *mut u8, b - a);
+        bytes += (b - a) as u64;
+    }
+    // With the mirror: the copies noted for the next send.
+    if mirror::made() {
+        for &(a, b) in ranges {
+            mirror::note((a - shown.start) as u64, (b - a) as u64);
+        }
+    }
+    // (The stores that take a claim away wait for the bytes to leave the
+    // processor's write-combining buffers, as every locked store does.)
+    CLAIMS.release(slot, spans.len());
+    let n = ranges.len() as u64;
+    let event = 2 * Event::WriteBack as usize;
+    for (at, n) in [(TALLY_READ, n), (TALLY_DIRECT, n), (TALLY_DIRECT + 1, bytes), (event, n), (event + 1, bytes), (TALLY_BATCH, builds)] {
+        SHOWN.tally(slot, at, n);
+    }
+    true
 }
 
 /// [`written_batch`] under a claim. False, with nothing copied or counted,
@@ -840,6 +937,7 @@ fn written_claimed(ranges: &[(usize, usize, Event)]) -> bool {
         // the run; no other copy of these bytes runs while they are
         // claimed, and the mapping is never read.
         let to = (shown.direct + (a - shown.start)) as *mut u8;
+        same::wrote(a, b);
         if split && b - a <= 1024 {
             let mut own = [0u8; 1024];
             let r0 = tsc();
@@ -852,6 +950,12 @@ fn written_claimed(ranges: &[(usize, usize, Event)]) -> bool {
             SHOWN.tally(slot, TALLY_PARTS + 8, r2 - r1);
         } else {
             take(a, to, b - a);
+        }
+    }
+    // With the mirror: the copies noted for the next send.
+    if mirror::made() {
+        for &(a, b) in pieces {
+            mirror::note((a - shown.start) as u64, (b - a) as u64);
         }
     }
     let t3 = if timed { tsc() } else { 0 };
@@ -1010,6 +1114,7 @@ impl Feed {
             });
             return;
         }
+        same::wrote(from, to);
         // SAFETY: `[offset, offset + len)` lies in the mapped buffer (checked
         // above), which the feed holds for the run.
         let dst = unsafe { at.add(offset) };
@@ -1022,10 +1127,21 @@ impl Feed {
             // SAFETY: `dst` is `len` bytes of the mapping, apart from the
             // model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
-            crate::host::fed_written_direct(len as u64);
+            direct_written(offset, len);
             return;
         }
         take(from, dst, len);
+        direct_written(offset, len);
+    }
+}
+
+/// Bytes `[offset, offset + len)` of the heap were written into its mapped
+/// buffer: counted as written straight into the card buffer, or with
+/// `LARP_FEED_MIRROR=1` noted for the next send ([`mirror`]).
+fn direct_written(offset: usize, len: usize) {
+    if mirror::made() {
+        mirror::note(offset as u64, len as u64);
+    } else {
         crate::host::fed_written_direct(len as u64);
     }
 }
@@ -1049,6 +1165,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
+    // `LARP_FEED_MIRROR=1` with no mapped card buffer: the mirror, made
+    // with no lock held, is the buffer written in its place.
+    let mirror = if shadow.fed_direct().is_none() && mirror::wanted() { mirror::make(len) } else { None };
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -1061,7 +1180,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         // Mapped in the card's memory: written there, the fill too.
-        feed.direct = shadow.fed_direct().map(|(at, bytes)| Direct { at, bytes });
+        feed.direct = shadow.fed_direct().or(mirror).map(|(at, bytes)| Direct { at, bytes });
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -1093,9 +1212,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         let direct = feed.direct.as_ref().map(|d| d.bytes);
+        let mirrored = mirror.is_some() && direct.is_some();
+        if mirrored {
+            mirror::set_on();
+        }
+        #[cfg(feature = "diagnostics")]
+        let checked = feed.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let checked = false;
+        FED_DIRECTLY.store(direct.is_some() && !mirrored && !checked, Ordering::Release);
         drop(feed);
         drop(made);
         match direct {
+            Some(bytes) if mirrored => tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: fed through a mirror (LARP_FEED_MIRROR=1), one buffer of \
+                 {} MB in upload memory at the heap's offsets, written as the heap fed directly is; the ranges written go \
+                 to the card buffer on the copy queue ahead of each submission, those that meet or touch as one copy; \
+                 nothing compared, nothing fetched back, no guards",
+                bytes >> 20
+            ),
             Some(bytes) => tracing::info!(
                 "the title's graphics heap {start:#x}+{len:#x}: fed directly (LARP_FEED_DIRECT=1), one buffer of {} MB \
                  in the card's memory that the CPU maps (a GPU upload heap), the title's announced bytes written straight \
@@ -1160,6 +1295,38 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     out
 }
 
+/// What [`outside`] finds, the whole range alone without a list made for it.
+enum Cut {
+    Whole(usize, usize),
+    Parts(Vec<(usize, usize)>),
+}
+
+impl IntoIterator for Cut {
+    type Item = (usize, usize);
+    type IntoIter = std::iter::Chain<std::option::IntoIter<(usize, usize)>, std::vec::IntoIter<(usize, usize)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let (whole, parts) = match self {
+            Cut::Whole(from, to) => (Some((from, to)), Vec::new()),
+            Cut::Parts(parts) => (None, parts),
+        };
+        whole.into_iter().chain(parts)
+    }
+}
+
+/// [`outside`] for the announcements, thousands a frame: with `LARP_REUSE_ROOM`
+/// a range no part of `skip` meets, as nearly all are, allocates nothing.
+fn cut(from: usize, to: usize, skip: &[(usize, usize)]) -> Cut {
+    if crate::smallcpu::reuse_room() { cut_whole(from, to, skip) } else { Cut::Parts(outside(from, to, skip)) }
+}
+
+fn cut_whole(from: usize, to: usize, skip: &[(usize, usize)]) -> Cut {
+    if from < to && !skip.iter().any(|&(a, b)| a < to && b > from) {
+        return Cut::Whole(from, to);
+    }
+    Cut::Parts(outside(from, to, skip))
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -1210,7 +1377,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let pieces = cut(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
@@ -2181,13 +2348,19 @@ pub(crate) fn line(frames: f64) {
         for (at, c) in c.iter_mut().enumerate().take(TALLY_DIRECT) {
             *c += SHOWN.taken(at);
         }
-        crate::host::fed_written_direct_sum(SHOWN.taken(TALLY_DIRECT), SHOWN.taken(TALLY_DIRECT + 1));
+        let (writes, bytes) = (SHOWN.taken(TALLY_DIRECT), SHOWN.taken(TALLY_DIRECT + 1));
+        // With the mirror they went to the copy queue, counted there.
+        if !mirror::made() {
+            crate::host::fed_written_direct_sum(writes, bytes);
+        }
         shown_line();
     }
     meet::line();
     if !made() {
         return;
     }
+    mirror::line(frames);
+    crate::host::feedscatter::line(frames);
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2315,7 +2488,7 @@ pub(crate) fn end() {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.load(Ordering::Acquire) || (mirror::on() && mirror::noted())
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2323,6 +2496,12 @@ pub(crate) fn queued() -> bool {
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    if mirror::on() {
+        mirror_send(host, number);
+        if !QUEUED.load(Ordering::Acquire) {
+            return;
+        }
+    }
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
@@ -2360,6 +2539,53 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
 }
 
+/// [`send`] with `LARP_FEED_MIRROR=1` ([`mirror`]): the ranges written into
+/// the mirror since the last send, joined, go to the copy queue from the
+/// mirror into the card buffer at the same offsets. No lock of the feed's:
+/// a range is noted only once its bytes are in the mirror, and one noted
+/// while this runs goes with the next send (its announcement had not
+/// returned when this submission began).
+fn mirror_send(host: &crate::host::Host, number: u64) {
+    thread_local! {
+        static RANGES: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (Some(fed), Some(from)) = (FED.get(), mirror::buffer()) else { return };
+    RANGES.with(|cell| {
+        let mut ranges = cell.borrow_mut();
+        ranges.clear();
+        mirror::take(&mut ranges);
+        if ranges.is_empty() {
+            return;
+        }
+        let taken = ranges.len() as u64;
+        let gaps = mirror::join(&mut ranges);
+        mirror::counted(taken, &ranges, gaps);
+        // `LARP_FEED_SCATTER=1`: one compute dispatch in the copy queue's
+        // order (`crate::host::feedscatter`); else, or for a few ranges,
+        // a copy each.
+        if crate::host::feedscatter::wanted() {
+            static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            // SAFETY: plain queries of live buffers.
+            let limit = *LIMIT.get_or_init(|| unsafe { from.GetDesc().Width.min(fed.buffer.GetDesc().Width) });
+            if host.heap_scatter(number, &fed.buffer, from, limit, &ranges) {
+                return;
+            }
+        }
+        let copies: Vec<CopyUp> = ranges
+            .iter()
+            .map(|&(at, len)| CopyUp {
+                class: CopyClass::Heap,
+                to: fed.buffer.clone(),
+                from: from.clone(),
+                offset: at,
+                at,
+                len,
+            })
+            .collect();
+        host.copy_send(number, &copies);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2372,6 +2598,26 @@ mod tests {
         assert_eq!(outside(15, 35, &skip), [(20, 30)]);
         assert_eq!(outside(40, 45, &skip), [(40, 45)]);
         assert_eq!(outside(0, 5, &[]), [(0, 5)]);
+    }
+
+    /// Every range against every pair of skipped ranges (empty and touching ones too) over a few
+    /// addresses: the same parts, and a list only where a skipped range is met.
+    #[test]
+    fn a_cut_is_what_lies_outside() {
+        let mut whole = 0;
+        for bits in 0..8usize.pow(6) {
+            let v: [usize; 6] = std::array::from_fn(|i| bits / 8usize.pow(i as u32) % 8);
+            let (skip, from, to) = ([(v[0], v[1]), (v[2], v[3])], v[4], v[5]);
+            if v[0] > v[1] || v[1] > v[2] || v[2] > v[3] {
+                continue;
+            }
+            for skip in [&skip[..], &skip[..1], &[]] {
+                let cut = cut_whole(from, to, skip);
+                whole += usize::from(matches!(cut, Cut::Whole(..)));
+                assert_eq!(cut.into_iter().collect::<Vec<_>>(), outside(from, to, skip), "{from}..{to} without {skip:?}");
+            }
+        }
+        assert!(whole > 1000);
     }
 
     /// Announcements copied side by side from many threads, over ranges
@@ -2417,5 +2663,53 @@ mod tests {
             let owned = own.iter().any(|&(a, b)| (a..b).contains(&(start + at)));
             assert_eq!(went, if owned { 0 } else { is }, "byte {at:#x} (the card's own: {owned})");
         }
+    }
+
+    /// Builds' ranges copied together under claims of the spans they lie in
+    /// ([`gather`]): the bytes of the ranges and no others, side by side on
+    /// eight threads whose spans meet now and then.
+    #[test]
+    fn gathered_copies_land_whole_and_touch_nothing_between() {
+        const RECORDS: usize = 4096;
+        const EACH: usize = 160;
+        const KEPT: usize = 92;
+        const THREADS: usize = 8;
+        let title: Vec<u8> = (0..RECORDS * EACH).map(|i| 1 + (i % 251) as u8).collect();
+        let mut card = vec![0u8; title.len()];
+        let start = title.as_ptr() as usize;
+        let facts = snap::Snap {
+            start,
+            end: start + title.len(),
+            direct: card.as_mut_ptr() as usize,
+            bytes: title.len() as u64,
+            cards_own: Vec::new(),
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let facts = &facts;
+                scope.spawn(move || {
+                    let slot = SHOWN.claim().expect("a slot");
+                    // Every eighth group of 8 records is this thread's.
+                    for group in (thread..RECORDS / 8).step_by(THREADS) {
+                        let ranges: Vec<_> = (group * 8..group * 8 + 8)
+                            .map(|r| (start + r * EACH, start + r * EACH + KEPT))
+                            .collect();
+                        let span = [(ranges[0].0, ranges[7].1)];
+                        while !copy_near(slot, facts, &ranges, &span, 8) {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        for (at, (&went, &is)) in card.iter().zip(&title).enumerate() {
+            assert_eq!(went, if at % EACH < KEPT { is } else { 0 }, "byte {at:#x}");
+        }
+        // Nothing where the card owns some of it, or outside the heap.
+        let slot = SHOWN.claim().expect("a slot");
+        let owned = snap::Snap { cards_own: vec![(start + 10, start + 20)], ..facts.clone() };
+        assert!(!copy_near(slot, &owned, &[(start, start + 15)], &[(start, start + 15)], 1));
+        let end = start + title.len();
+        assert!(!copy_near(slot, &facts, &[(end - 4, end + 4)], &[(end - 4, end + 4)], 1));
     }
 }

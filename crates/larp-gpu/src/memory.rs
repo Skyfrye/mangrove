@@ -413,6 +413,7 @@ impl Memory {
             self.directory_changed(page as u32);
             return;
         };
+        crate::linkbytes::add(crate::linkbytes::Kind::DirectoryMapped, 8);
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = mapping.add(at);
@@ -433,6 +434,7 @@ impl Memory {
             self.directory_changed(page as u32);
             return;
         };
+        crate::linkbytes::add(crate::linkbytes::Kind::DirectoryMapped, 8);
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = mapping.add(at);

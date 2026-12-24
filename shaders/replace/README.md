@@ -132,6 +132,27 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
+### Tables' constant views read as root constant buffers: `b<n>, space2`
+
+The translation reads a table's constant view at offsets fixed in its code as a root constant buffer
+(`LARP_TABLE_CBV`, on by default; `larp_shader::emit::TABLE_CBV_SPACE`): `b<n> space2` for the n-th such view,
+in the order the program first reads them. A table read only so has **no user-data dword** (its list in `t252`
+cannot be reached), so a replacement reads that view the same way:
+
+```hlsl
+cbuffer TableCbv0 : register(b0, space2) { uint4 rows0[4096]; };   // read row r as rows0[bias0 + r]
+```
+
+The host binds each on 256 bytes at or before the view's bytes; the user-data dword `Other(267)`
+(`USER_CBV_BIAS`) holds, in bits `4n..4n + 4`, the rows of 16 bytes `b<n>` begins before the view. Read only the
+rows the translation reads (a one-view table's view ends at the translation's last row). The `shader replaced`
+line lists them as `table constant views b space2 [register=root parameter/dword/end ...]`.
+
+On NVIDIA every user-data read of a graphics stage's translation adds the dword `Other(266)` (`USER_ZERO`, 0) to
+its row, so the driver cannot fold a stale row (larpcity/larp #2811: black or flickering objects otherwise);
+vertex, pixel and mesh replacements read their user data the same way (`ud[2u + zero].x`, the zero itself read at
+its constant row).
+
 ### Immediate samplers: `s<n>, space0`
 
 `SamplerState s0 : register(s0, space0)` up to the count the interface gives; the host declares them as static

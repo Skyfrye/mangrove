@@ -452,6 +452,7 @@ fn run() {
     let mut pad_before: u16 = 0;
     let mut shown = false;
     let mut was_busy = false;
+    let mut poll = larp_core::menupoll::MenuPoll::from_env();
     loop {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
@@ -468,14 +469,10 @@ fn run() {
             pressed[i] = front && down && !keys_before[i];
             keys_before[i] = down;
         }
-        let mut pad: u16 = 0;
-        for user in 0..4 {
+        let pad = poll.buttons(std::time::Instant::now(), |user| {
             let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
-            if real_pad(user, &mut st) == 0 {
-                pad = st.Gamepad.wButtons;
-                break;
-            }
-        }
+            (real_pad(user, &mut st) == 0).then_some(st.Gamepad.wButtons)
+        });
         let pad_new = pad & !pad_before;
         pad_before = pad;
         let pad_on = |b: u16| front && pad_new & b != 0;
@@ -542,7 +539,7 @@ fn run() {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
         shown = want;
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        std::thread::sleep(std::time::Duration::from_millis(poll.wait_ms(OPEN.load(Relaxed)).into()));
     }
 }
 

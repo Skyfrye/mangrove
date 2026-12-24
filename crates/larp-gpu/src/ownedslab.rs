@@ -513,6 +513,92 @@ pub(crate) fn object_counts() -> (u64, u64) {
     (OBJECT_COUNTS.live.load(Relaxed), OBJECT_COUNTS.kept.load(Relaxed))
 }
 
+/// `LARP_SHADOW_SLABS=1` (off by default; port of VODKA 0.8.1's, on there, adapted there from
+/// larpcity/larp#5400): `crate::shadow`'s mirrored copies of title buffers of [`LARGEST`] or less,
+/// buffers in the PC's memory that the CPU maps, are placed in heaps of that memory shared by many
+/// ([`place_shared`]) instead of each committed on its own: a committed buffer is a call into the
+/// graphics kernel on the thread that binds the view asking for it. Each range is placed once, so
+/// a copy starts zeroed as a committed one did, and the heaps kept stay within twice the copies
+/// alive and [`SLACK`] (past that a copy is committed, as before). (VODKA's switch also places the
+/// buffer objects' copies, which `LARP_BUFOBJ_SLAB` does here already.)
+pub(crate) fn shadow_slabs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::vodka_opt_in(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers")
+}
+
+/// [`COUNTS`] of the mirrored copies placed with [`shadow_slabs`].
+static SHARED_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+    heaps: Vec::new(),
+});
+
+/// [`place`] for a mirrored copy in the PC's memory ([`shadow_slabs`]): a heap the CPU maps
+/// (write-back, the PC's memory) and an offset in it never placed before; `None` (the switch off,
+/// a copy too large, the heaps at their bound or none made) for a copy to commit on its own.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !shadow_slabs() {
+        return None;
+    }
+    let mut gone = None;
+    let placed = SHARED_SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_letting_go(
+        size,
+        OWNED,
+        make_shared,
+        &mut gone,
+    );
+    // After the lock: the heap let go may be released here.
+    drop(gone);
+    placed
+}
+
+/// The bytes of mirrored copies placed and alive ([`place_shared`]), and of their heaps kept.
+pub(crate) fn shared_counts() -> (u64, u64) {
+    (SHARED_COUNTS.live.load(Relaxed), SHARED_COUNTS.kept.load(Relaxed))
+}
+
+/// A heap of [`HEAP`] bytes of the PC's memory that the CPU maps write-back and shaders read and
+/// write, for [`place_shared`]; made zeroed.
+fn make_shared() -> Option<ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no shared heap to place mirrored copies in: each is committed (said once)")
+        });
+        return None;
+    };
+    crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Low);
+    crate::host::name(&heap, || "mirrored copies of title buffers (LARP_SHADOW_SLABS)".to_owned());
+    tracing::debug!(
+        live_mb = SHARED_COUNTS.live.load(Relaxed) >> 20,
+        kept_mb = (SHARED_COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a shared heap made for mirrored copies"
+    );
+    Some(heap)
+}
+
 fn make(name: &'static str) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
@@ -809,4 +895,25 @@ mod tests {
             assert!(kept <= live + live / 2 + 2 * HEAP, "kept {kept} live {live} {bound:?}");
         }
     }
+
+    /// `LARP_SHADOW_SLABS`' shared heaps follow the owned copies' bump placement: a range is never
+    /// placed twice, and the heaps kept stay within twice the copies alive and the slack.
+    #[test]
+    fn mirrored_copies_are_placed_once_each_within_the_bound() {
+        let counts = counts();
+        let mut slabs: Slabs<u32> = Slabs { counts, now: None, heaps: Vec::new() };
+        let mut made = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut kept = Vec::new();
+        for _ in 0..40 {
+            let (heap, at, placed) = slabs.place(LARGEST, OWNED, || { made += 1; Some(made) }).unwrap();
+            assert!(seen.insert((heap, at)), "a range placed twice");
+            kept.push(placed);
+        }
+        assert_eq!(counts.live.load(Relaxed), 40 * LARGEST);
+        assert_eq!(counts.kept.load(Relaxed), u64::from(made) * HEAP);
+        drop(kept);
+        assert_eq!(counts.live.load(Relaxed), 0);
+    }
+
 }

@@ -31,6 +31,7 @@ fn translated(root_srvs: &[u8]) -> Translated {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted: Default::default(),
         },
         used: Vec::new(),
         stores: false,
@@ -38,6 +39,7 @@ fn translated(root_srvs: &[u8]) -> Translated {
         stores_images: false,
         threads: None,
         replaced: false,
+        bound: None,
     }
 }
 

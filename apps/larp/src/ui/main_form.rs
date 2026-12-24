@@ -1,7 +1,7 @@
 // Ported from Ignition's MainForm.cs, (c) 2026 zro, MIT License (licenses/IGNITION-MIT.txt).
 //! `MainForm.cs`, `MainForm.Features.cs` (play time, layouts) and `MainForm.Shells.cs`: the window, the
 //! sidebar, the tabs, the picture, the four shells (classic, showcase, dashboard, library) and the Play
-//! page with its layouts (classic, minimal, centered). The other pages are placeholders for now.
+//! page with its layouts (classic, minimal, centered); the other pages are page views of their own (`page.rs`).
 //! Based on Ignition by zro (MIT).
 
 use std::rc::Rc;
@@ -268,7 +268,16 @@ impl App {
         a.page_views.push((Page::Best, Box::new(super::best_page::BestPage::new())));
         a.page_views.push((Page::Folders, Box::new(super::rafa_pages::FoldersPage::new())));
         a.page_views.push((Page::Reports, Box::new(super::rafa_pages::ReportsPage::new())));
+        a.sync_settings_dir();
         a
+    }
+
+    /// Tells the Settings page which folder the Play page shows (it falls back to it when options.ini names none).
+    pub fn sync_settings_dir(&mut self) {
+        let cmd = format!("play-dir:{}", self.model.game_dir);
+        if let Some((_, v)) = self.page_views.iter_mut().find(|(p, _)| *p == Page::Settings) {
+            v.script(&cmd);
+        }
     }
 
     fn add(&mut self, kind: Kind) -> Id {
@@ -436,7 +445,7 @@ impl App {
             let c = &mut self.ctl[self.ids.foot_right];
             c.font = t.small();
             c.color = Color::rgb(130, 130, 136);
-            c.text = format!("Mangrove v{}  ·  {}", env!("CARGO_PKG_VERSION"), lang::t("Changelog"));
+            c.text = format!("Mangrove {}  ·  {}", super::logic::build_label(), lang::t("Changelog"));
             c.hand = true;
         }
         self.ids.head_kicker = self.label(t.section(), t.p().accent, &t.case("MANGROVE LAUNCHER"));
@@ -511,9 +520,8 @@ impl App {
     pub fn update_hero_text(&mut self) {
         let t = th();
         let m = &self.model;
-        let budget = lang::t("default budget");
-        let sub = format!("{}  ·  {}", lang::f("{0} fps", &[&m.fps]), budget);
-        self.ctl[self.ids.sub].text = sub.clone();
+        // no line under the title: the old "60 fps, default budget" was a fixed stub, not a fact about this PC
+        self.ctl[self.ids.sub].text = String::new();
         self.ctl[self.ids.status].text = if self.running { lang::t("Playing…") } else { lang::t("Ready.") };
         let ok = m.game_ok;
         let folder = if ok { lang::f("Game: {0}", &[&m.game_dir]) } else { lang::f("No game folder yet. Choose the one that holds {0}.", &[&"game_scarlett_master.exe"]) };
@@ -526,7 +534,7 @@ impl App {
         if !self.shelled() {
             let ids = self.ids.tiles.clone();
             if let Kind::Tile(d) = &mut self.ctl[ids[0]].kind {
-                d.title = format!("{}: {}, {}", lang::t("Settings"), lang::f("{0} fps", &[&m.fps]), budget);
+                d.title = lang::t("Settings");
             }
         }
         self.update_shell_state();

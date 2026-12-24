@@ -53,6 +53,10 @@ use crate::ShaderError;
 /// The host's input layout names it; `SV_VertexID` is the form's other input.
 pub const GROUP_SEMANTIC: &str = "LARPGROUP";
 
+/// The bits of an indexed form's index that name the lane ([`VertexOptions::indexed`]): a mesh
+/// group has at most 128 lanes.
+pub const LANE_BITS: u32 = 7;
+
 /// Which classes of mesh programs get a vertex form (`LARP_MESHVS_CLASS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Classes {
@@ -82,6 +86,22 @@ pub enum FirstLane {
 pub struct VertexOptions {
     pub classes: Classes,
     pub first: FirstLane,
+    /// `LARP_MESHVS_EARLY`: a vertex past the primitive count its group states leaves before
+    /// the passes, where the program says the count early enough
+    /// ([`super::bitcode::twice`]). The same outputs: the console draws no such primitive.
+    pub early: bool,
+    /// `LARP_MESHVS_TRIM`: loops of which a pass kept only the counting go
+    /// (`bitcode/opt/empty_loops.rs`), and with `early` what a pass computed for lanes past the
+    /// count alone (`bitcode/opt/known_count.rs`). The same outputs.
+    pub trim: bool,
+    /// `LARP_MESHVS_INDEXED`: the form of an indexed draw whose index data names, for corner
+    /// `c` of triangle `t` of the group, the corner's vertex number, as the mesh's own triangle
+    /// list has it. The program then runs as that vertex's lane alone, once for the triangles
+    /// that share the vertex, and `early` and `trim` have nothing to do.
+    ///
+    /// An index is the vertex's lane in its low [`LANE_BITS`] bits and a group number above
+    /// them, added to the group word's: one draw may hold many groups, or each its own.
+    pub indexed: bool,
 }
 
 impl VertexOptions {
@@ -121,6 +141,48 @@ pub(super) fn with_companion<R>(bits: Option<u32>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// [`VertexOptions::early`], [`VertexOptions::trim`] and [`VertexOptions::indexed`] of the
+    /// vertex form being lowered on this thread.
+    static CUTS: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
+}
+
+/// Runs `f` (the lowering of one vertex form) with [`VertexOptions::early`],
+/// [`VertexOptions::trim`] and [`VertexOptions::indexed`] as `options` has them.
+pub(super) fn with_cuts<R>(options: VertexOptions, f: impl FnOnce() -> R) -> R {
+    struct Restore((bool, bool, bool));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CUTS.set(self.0);
+        }
+    }
+    let _was = Restore(CUTS.replace((options.early, options.trim, options.indexed)));
+    f()
+}
+
+/// Whether the vertex form being lowered loses its empty loops.
+pub(super) fn trim() -> bool {
+    CUTS.get().1
+}
+
+/// Whether the vertex form being lowered is the one of an indexed draw.
+pub(super) fn indexed() -> bool {
+    CUTS.get().2
+}
+
+/// `LARP_MESHVS_WORDS=1` (`larp meshvs build` alone, never in the game): with
+/// [`VertexOptions::indexed`], a form that puts its lane's primitive word in the position's
+/// first column and does nothing else, to read what a program's triangles are made of.
+fn words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESHVS_WORDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the vertex form being lowered marks its group's primitive count.
+pub(super) fn early() -> bool {
+    CUTS.get().0
+}
+
 /// `LARP_MESHVS_ONE_COMPANION=1`: the vertex form's second companion pass runs only for a
 /// corner whose lane is in another console wave than the primitive's; else the first one's
 /// values are taken ([`super::bitcode::twice`]). The same results, less work a corner. One of
@@ -128,6 +190,41 @@ pub(super) fn with_companion<R>(bits: Option<u32>, f: impl FnOnce() -> R) -> R {
 pub(super) fn one_companion() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_MESHVS_ONE_COMPANION").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_MESHVS_HOIST=1`: after the clean-up, a value the vertex form's copies of the body
+/// compute apart is computed once, in the nearest block above them all, where that may run
+/// anywhere (`bitcode::opt` `hoist_shared`: arithmetic, handles, and reads through views that
+/// bound their accesses). The same results, fewer loads a corner, but more values held at a
+/// time: on the card some programs gain and others lose (12-17), so the switch also takes the
+/// programs it is for (hashes of 16 digits, separated by commas). One of [`crate::SWITCHES`].
+/// Off unless set.
+pub(super) fn hoist() -> bool {
+    static FOR: std::sync::OnceLock<Hoist> = std::sync::OnceLock::new();
+    FOR.get_or_init(|| Hoist::parse(&std::env::var("LARP_MESHVS_HOIST").unwrap_or_default())).of(super::by_hash::current_hash())
+}
+
+/// The programs `LARP_MESHVS_HOIST` is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hoist {
+    All,
+    Only(Vec<u64>),
+}
+
+impl Hoist {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "1" => Self::All,
+            v => Self::Only(v.split(',').map(str::trim).filter(|h| h.len() == 16).filter_map(|h| u64::from_str_radix(h, 16).ok()).collect()),
+        }
+    }
+
+    fn of(&self, hash: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(list) => list.contains(&hash),
+        }
+    }
 }
 
 /// The vertex form's inputs, by number.
@@ -250,7 +347,16 @@ impl Shader {
                 self.inputs[GROUP_INPUT as usize].usage |= 1;
                 let i32t = self.t.i32;
                 let args = [self.m.i32(GROUP_INPUT), self.m.i32(0), self.m.i8(0), self.m.undef(i32t)];
-                Some(dx(&mut self.m, block, "loadInput.i32", Attr::ReadNone, i32t, 4, &args))
+                let group = dx(&mut self.m, block, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+                if !indexed() {
+                    return Some(group);
+                }
+                // (an index names its group above the lane's bits: [`LANE_BITS`])
+                let args = [self.m.i32(VERTEX_INPUT), self.m.i32(0), self.m.i8(0), self.m.undef(i32t)];
+                let id = dx(&mut self.m, block, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+                let bits = self.m.i32(LANE_BITS);
+                let on = self.m.bin(block, Bin::LShr, id, bits);
+                Some(self.m.bin(block, Bin::Add, group, on))
             }
             94 => Some(self.m.i32(0)),
             118 => Some(self.m.mark_first(block, args[0])),
@@ -285,10 +391,23 @@ impl Shader {
         let written = self.written_vertices();
         let (void, i32t) = (self.t.void, self.t.i32);
         let columns = self.outputs[position].cols;
+        let mut store_word = |m: &mut Module, block: usize, word: V| {
+            let f32t = m.float();
+            let x = m.cast(block, super::bitcode::Cast::Bitcast, word, f32t);
+            for col in 0..columns {
+                let args = [m.i32(position as u32), m.i32(0), m.i8(col), x];
+                dx(m, block, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
+            }
+        };
         let made = self.m.two_pass(Plan {
             vertex: &mut |m, block| {
                 let args = [m.i32(VERTEX_INPUT), m.i32(0), m.i8(0), m.undef(i32t)];
-                dx(m, block, "loadInput.i32", Attr::ReadNone, i32t, 4, &args)
+                let id = dx(m, block, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+                if !indexed() {
+                    return id;
+                }
+                let lanes = m.i32((1 << LANE_BITS) - 1);
+                m.bin(block, Bin::And, id, lanes)
             },
             corner_of: &mut |m, block, word, vertex| corner_of(m, block, word, vertex, mask, written),
             nan_block: &mut |m, block| {
@@ -308,8 +427,10 @@ impl Shader {
             },
             companion: COMPANION.get(),
             one_companion: one_companion(),
+            indexed: indexed(),
+            word: (indexed() && words()).then_some(&mut store_word),
         });
-        made?;
+        self.count_exit = made?.early;
         self.inputs[VERTEX_INPUT as usize].usage |= 1;
         self.outputs[position].usage |= (1 << columns) - 1;
         // A vertex shader from here on: no group, no lanes. (The first-lane reads set the
@@ -319,6 +440,7 @@ impl Shader {
         self.wave_size = None;
         self.flags &= !flags::WAVE_OPS;
         self.vertex_form = false;
+        self.hoist_copies = hoist();
         Ok(())
     }
 }
@@ -336,7 +458,8 @@ pub struct VertexForm {
     /// `SV_VertexID` and [`GROUP_SEMANTIC`] (an unsigned word for each instance, the
     /// group's number); its outputs are the mesh form's per-vertex outputs.
     pub shader: HostShader,
-    /// The vertices of a group: three for each primitive a lane can export.
+    /// The vertices of a group: three for each primitive a lane can export (of an indexed
+    /// draw's form: the indices of a group).
     pub vertices: u32,
     /// What the program's first-lane reads take.
     pub class: LaneClass,
@@ -358,7 +481,9 @@ pub struct VertexForm {
 pub fn translate_vertex_form(container: &[u8], options: VertexOptions) -> Result<VertexForm, ShaderError> {
     let (class, counts) = mesh_lane_class(container)?;
     let companion = options.companion(class, wave_bits(&counts)).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
-    let shader = with_companion(companion, || lower::with_vertex_form(|| translate_as(container, reuse::Variant::Vertex, false)))?;
+    let shader = with_cuts(options, || {
+        with_companion(companion, || lower::with_vertex_form(|| translate_as(container, reuse::Variant::Vertex, false)))
+    })?;
     Ok(VertexForm { shader, vertices: 3 * counts.max_primitives.min(counts.threads), class })
 }
 
@@ -366,6 +491,18 @@ pub fn translate_vertex_form(container: &[u8], options: VertexOptions) -> Result
 mod tests {
     use super::super::bitcode::twice::tests::eval;
     use super::*;
+
+    #[test]
+    fn the_hoist_switch_names_programs() {
+        assert!(!Hoist::parse("").of(1));
+        assert!(!Hoist::parse("0").of(0));
+        assert!(Hoist::parse(" 1 ").of(0x1234));
+        let two = Hoist::parse("903776ba469c8bac, 0a2ea81ca59d6510");
+        assert!(two.of(0x9037_76ba_469c_8bac) && two.of(0x0a2e_a81c_a59d_6510));
+        assert!(!two.of(0) && !two.of(1));
+        // not a hash of 16 digits: names nothing
+        assert_eq!(Hoist::parse("903776ba,zz3776ba469c8bac"), Hoist::Only(vec![]));
+    }
 
     /// A module with `main`, its first block, and two values to stand for the word and the
     /// vertex id.

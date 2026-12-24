@@ -112,6 +112,8 @@ fn passes_as(m: &mut Module, companion: Option<u32>, one_companion: bool) -> Res
         output: &output,
         companion,
         one_companion,
+        indexed: false,
+        word: None,
     })
 }
 
@@ -169,6 +171,8 @@ struct Run {
     stores: Vec<(u32, u32, u32)>,
     /// The word of the last primitive marker run.
     word: Option<u32>,
+    /// The primitive count marked, if it was.
+    count: Option<u32>,
     /// Per first-lane marker run (its instruction): its operand at the last run.
     firsts: Vec<(u32, u32)>,
 }
@@ -257,6 +261,10 @@ fn run(m: &Module, vid: u32, lane: Option<&Lane<'_>>) -> Run {
                         lane.expect("a primitive marker left");
                         out.word = Some(val(&vals, args[0]));
                         0
+                    } else if name == COUNT {
+                        lane.expect("a count marker left");
+                        out.count = Some(val(&vals, args[0]));
+                        0
                     } else if name.starts_with(FIRST) {
                         let lane = lane.expect("a first-lane marker left");
                         let x = val(&vals, args[0]);
@@ -303,6 +311,10 @@ fn meant(marked: &Module, vid: u32, companion: Option<u32>) -> BTreeMap<(u32, u3
         }
     };
     let nan = || (0..4).map(|col| ((0, col), NAN));
+    // (the count is the first lane's)
+    if run(marked, vid, Some(&Lane { thread: 0, firsts: None })).count.is_some_and(|n| vid / 3 >= n) {
+        return nan().collect();
+    }
     let Some(word) = lane(vid / 3).word else { return nan().collect() };
     if word >> 31 != 0 {
         return nan().collect();
@@ -385,7 +397,7 @@ fn straight(m: &mut Module) {
 #[test]
 fn a_straight_body_runs_twice() {
     let (marked, made, did) = proven(&straight, None, 8);
-    assert_eq!(did, Passes { copies: 2, position_tested: false });
+    assert_eq!(did, Passes { copies: 2, early: None, position_tested: false });
     // Vertex 7 is corner 1 of primitive 2: thread 3.
     let got = stands(&run(&made, 7, None).stores);
     assert_eq!(got[&(0, 0)], 30);
@@ -397,6 +409,67 @@ fn a_straight_body_runs_twice() {
     // The body's five stores once (the vertex pass) and the NaN block's four.
     assert_eq!(calls(&marked, "dx.op.storeOutput"), 5);
     assert_eq!(calls(&made, "dx.op.storeOutput"), 9);
+}
+
+/// The form of an indexed draw: vertex id `v` is lane `v`. Its outputs are what the lane
+/// stores in the marked body, with and without a companion, as made and after the clean-up.
+#[test]
+fn an_indexed_draws_vertex_is_its_lane() {
+    for companion in [None, Some(2)] {
+        let build = |m: &mut Module| {
+            let t = m.mark_thread(0);
+            let twice = bin(m, 0, Bin::Mul, t, 2);
+            let first = m.mark_first(0, twice);
+            let count = m.i32(3);
+            m.mark_count(0, count);
+            let w = word(m, 0, t);
+            m.mark_prim(0, w);
+            let p = m.bin(0, Bin::Add, first, t);
+            store(m, 0, 1, 0, p);
+            // lanes past the fourth have no position
+            let (yes, end) = (m.new_block(), m.new_block());
+            let four = m.i32(4);
+            let few = m.cmp(0, pred::IULT, t, four);
+            m.terminate(0, Term::CondBr(few, yes, end));
+            place(m, yes, p);
+            m.terminate(yes, Term::Br(end));
+            m.terminate(end, Term::Ret);
+        };
+        let mut marked = module();
+        build(&mut marked);
+        let mut made = module();
+        build(&mut made);
+        let did = made
+            .two_pass(Plan {
+                vertex: &mut vertex,
+                corner_of: &mut |_, _, _, _| panic!("no word is read"),
+                nan_block: &mut nan_block,
+                output: &output,
+                companion,
+                one_companion: true,
+                indexed: true,
+                word: None,
+            })
+            .expect("passes");
+        assert_eq!(did, Passes { copies: 1 + u32::from(companion.is_some()), early: None, position_tested: true });
+        for cleaned in [false, true] {
+            if cleaned {
+                made.optimise(opt::ALL, &Extra::default());
+            }
+            assert!(made.no_markers_left());
+            made.check_blocks().unwrap();
+            made.write().expect("bitcode");
+            for lane in 0..8u32 {
+                let firsts = companion.map(|bits| run(&marked, 0, Some(&Lane { thread: lane & !((1 << bits) - 1), firsts: None })).firsts);
+                let meant = run(&marked, 0, Some(&Lane { thread: lane, firsts: firsts.as_deref() })).stores;
+                let mut meant = stands(&meant);
+                if lane >= 4 {
+                    meant.extend((0..4).map(|col| ((0, col), NAN)));
+                }
+                assert_eq!(stands(&run(&made, lane, None).stores), meant, "lane {lane}, companion {companion:?}, cleaned {cleaned}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -417,6 +490,141 @@ fn the_primitive_pass_stores_nothing() {
     }
     assert!(seen > 0);
     assert!(matches!(m.blocks[b].term, Some(Term::CondBr(..))));
+}
+
+/// A group of `n` primitives, the count behind a branch that comes together again, and a
+/// first-lane read before it: the title's shape.
+fn counted(m: &mut Module, n: u32) {
+    let (arm, known, rest, join) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+    let i32t = m.int(32);
+    let t = m.mark_thread(0);
+    let x = bin(m, 0, Bin::Mul, t, 7);
+    let f = m.mark_first(0, x);
+    let zero = m.i32(0);
+    let c = m.cmp(0, pred::EQ, f, zero);
+    m.terminate(0, Term::CondBr(c, arm, known));
+    let y = bin(m, arm, Bin::Add, f, n);
+    m.terminate(arm, Term::Br(known));
+    let count = m.phi(known, i32t);
+    let k = m.i32(n);
+    m.set_phi(count, vec![(k, 0), (y, arm)]);
+    m.mark_count(known, count);
+    // (a lane past the count exports no primitive, as on the console)
+    let live = m.cmp(known, pred::IULT, t, count);
+    m.terminate(known, Term::CondBr(live, rest, join));
+    let w = word(m, rest, t);
+    m.mark_prim(rest, w);
+    m.terminate(rest, Term::Br(join));
+    place(m, join, t);
+    store(m, join, 1, 0, f);
+    m.terminate(join, Term::Ret);
+}
+
+#[test]
+fn a_vertex_past_the_count_leaves_before_the_passes() {
+    for n in [0, 1, 5, 8, 200] {
+        for companion in [None, Some(2)] {
+            let (_, made, did) = proven(&|m| counted(m, n), companion, 8);
+            assert!(did.early.is_some(), "{n} {companion:?}");
+            assert_eq!(did.copies, if companion.is_some() { 4 } else { 2 });
+            // Past the count nothing is stored but the NaN position.
+            if n < 8 {
+                let got = run(&made, 3 * n + 1, None).stores;
+                assert_eq!(got, (0..4).map(|col| (0, col, NAN)).collect::<Vec<_>>(), "{n}");
+            }
+        }
+    }
+}
+
+/// A loop with an iteration limit before the count, as the title's search for a group's
+/// instance: a lane the limit stops leaves the program and does nothing.
+#[test]
+fn a_loop_limit_before_the_count_ends_without_primitives() {
+    let build = |stop: u32| {
+        move |m: &mut Module| {
+            let (head, latch, gone, on, known) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let i32t = m.int(32);
+            let t = m.mark_thread(0);
+            m.terminate(0, Term::Br(head));
+            let i = m.phi(head, i32t);
+            let next = bin(m, head, Bin::Add, i, 1);
+            let four = m.i32(4);
+            let found = m.cmp(head, pred::IUGE, next, four);
+            m.terminate(head, Term::CondBr(found, on, latch));
+            let limit = m.i32(stop);
+            let over = m.cmp(latch, pred::IUGE, next, limit);
+            m.terminate(latch, Term::CondBr(over, gone, head));
+            m.limited_latch(latch);
+            let zero = m.i32(0);
+            m.set_phi(i, vec![(zero, 0), (next, latch)]);
+            m.terminate(gone, Term::Ret);
+            let count = bin(m, on, Bin::Add, next, 1);
+            m.mark_count(on, count);
+            m.terminate(on, Term::Br(known));
+            let w = word(m, known, t);
+            m.mark_prim(known, w);
+            place(m, known, t);
+            m.terminate(known, Term::Ret);
+        }
+    };
+    // Found in the fourth round: five primitives.
+    let (_, made, did) = proven(&build(9), None, 8);
+    assert!(did.early.is_some());
+    // Vertex 4 is corner 1 of primitive 1: thread 2. Vertex 15 is of the sixth.
+    assert_eq!(stands(&run(&made, 4, None).stores)[&(0, 0)], 2);
+    assert_eq!(stands(&run(&made, 15, None).stores)[&(0, 0)], NAN);
+    // Stopped in the second: none.
+    let (_, made, did) = proven(&build(2), None, 8);
+    assert!(did.early.is_some());
+    assert_eq!(run(&made, 0, None).stores, (0..4).map(|col| (0, col, NAN)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_count_not_every_way_passes_is_not_used() {
+    // The first lanes return before the count.
+    let build = |m: &mut Module| {
+        let (gone, on) = (m.new_block(), m.new_block());
+        let t = m.mark_thread(0);
+        let one = m.i32(1);
+        let c = m.cmp(0, pred::IULT, t, one);
+        m.terminate(0, Term::CondBr(c, gone, on));
+        m.terminate(gone, Term::Ret);
+        let four = m.i32(4);
+        m.mark_count(on, four);
+        let w = word(m, on, t);
+        m.mark_prim(on, w);
+        place(m, on, t);
+        m.terminate(on, Term::Ret);
+    };
+    let mut m = module();
+    build(&mut m);
+    let did = passes(&mut m, None).unwrap();
+    assert!(did.early.is_none());
+    assert!(m.no_markers_left());
+    m.check_blocks().unwrap();
+    // In a loop: which round's?
+    let looped = |m: &mut Module| {
+        let (head, exit) = (m.new_block(), m.new_block());
+        let i32t = m.int(32);
+        let t = m.mark_thread(0);
+        m.terminate(0, Term::Br(head));
+        let i = m.phi(head, i32t);
+        m.mark_count(head, i);
+        let next = bin(m, head, Bin::Add, i, 1);
+        let four = m.i32(4);
+        let more = m.cmp(head, pred::IULT, next, four);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        let zero = m.i32(0);
+        m.set_phi(i, vec![(zero, 0), (next, head)]);
+        let w = word(m, exit, t);
+        m.mark_prim(exit, w);
+        place(m, exit, t);
+        m.terminate(exit, Term::Ret);
+    };
+    let mut m = module();
+    looped(&mut m);
+    assert!(passes(&mut m, None).unwrap().early.is_none());
+    m.check_blocks().unwrap();
 }
 
 /// A primitive only from odd threads.
@@ -885,7 +1093,7 @@ fn markers_are_found_and_counted_gone() {
     m.mark_thread(dead);
     m.terminate(dead, Term::Ret);
     assert_eq!(m.type_of(g), m.int(1));
-    assert_eq!(m.markers(), Markers { threads: vec![t], prims: vec![(0, f)], firsts: vec![(0, f, t), (0, g, one)] });
+    assert_eq!(m.markers(), Markers { threads: vec![t], prims: vec![(0, f)], counts: vec![], firsts: vec![(0, f, t), (0, g, one)] });
     assert!(!m.no_markers_left());
     // The declarations alone are markers left too.
     for b in [0, dead] {
@@ -964,9 +1172,11 @@ fn the_passes_validate_as_a_vertex_shader() {
                 output: &output,
                 companion,
                 one_companion,
+                indexed: false,
+                word: None,
             })
             .unwrap();
-        assert_eq!(did, Passes { copies: if companion.is_some() { 4 } else { 2 }, position_tested: true });
+        assert_eq!(did, Passes { copies: if companion.is_some() { 4 } else { 2 }, early: None, position_tested: true });
         s.try_finish().expect("a container")
     };
     let mut containers = vec![build(None, false), build(Some(6), false), build(Some(6), true), build(Some(1), true)];

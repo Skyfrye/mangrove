@@ -516,6 +516,17 @@ pub fn cache_row(cache: &Path) -> Row {
         total
     }
     let bytes = size(&cache.join("pipelines"), &mut 200_000);
+    // `LARP_CACHE_STALE_NOTICE=1`: the last start's translator is not this build's (an update changed the
+    // translation), so the translations in the cache are not served and the next start makes them again.
+    if bytes >= 1 << 20
+        && larp_gpu::shader_cache::stale_notice_on()
+        && larp_gpu::shader_cache::stale_since_last_start(&cache.join("shaders")) == Some(true)
+    {
+        return Row::new(
+            format!("Built ({}), but this update changed the shaders: the next start translates them again, some minutes", gb_or_mb(bytes)),
+            Tone::Warn,
+        );
+    }
     row_for_cache(bytes)
 }
 

@@ -20,6 +20,10 @@
 //! 16.0 (physical), 16.3 / 16.6 -> 15.2 / 15.2 (second bench), 16.9 / 17.9 -> 17.4 / 17.3 (owner
 //! PC). Normal (`jobprio2`) was no better than above normal and worse on 8 threads. Same stills.
 //!
+//! Out of the tester profile since 12-23: recording has become faster, and with the fixed rule the
+//! street frame is longer now (`jobprio3` by turns, 5 pairs in one run, owner PC kept to 8 threads:
+//! +0.57 +- 0.07 ms, to 6 threads: +0.71 +- 0.05): the title's logic often ends the frame there.
+//!
 //! Study word `jobprio<p+2>` (`jobprio3`: above normal) does the same for one bench probe; with
 //! neither the threads have what they asked. Applied at each present ([`at_present`]), so a
 //! thread that asks again, or starts later, is caught at the next frame.
@@ -53,7 +57,9 @@ fn switch() -> Option<i32> {
             // the same, card bound there); on the owner's 16-thread PC the frame rose about 1 ms in
             // every pair (21.7 -> 22.8, 17.2 -> 18.2). So: above normal on 8 logical processors or
             // fewer, the title's own priorities above that.
-            let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+            // The processors the process may run on: `LARP_CPU_EMULATE` stands in for a small PC here too
+            // (until 12-23 this counted the whole PC, so no such test ever had a small PC's priorities).
+            let n = crate::cpus::logical();
             return if n > 0 && n <= AUTO_MOST_THREADS {
                 tracing::info!("LARP_JOB_PRIORITY=auto: {n} logical processors (at most {AUTO_MOST_THREADS}): the title's job threads run at 1, one step under its recording threads");
                 Some(1)
@@ -109,6 +115,11 @@ pub fn update_thread() {
         UPDATE_TID.store(current_tid(), Relaxed);
         ASKS.fetch_add(1, Relaxed);
     }
+}
+
+/// The title's render and update threads (0: not seen yet).
+pub fn roles() -> [u32; 2] {
+    [RENDER_TID.load(Relaxed), UPDATE_TID.load(Relaxed)]
 }
 
 /// At each present: the priority wanted (switch or study word), given to the job threads if it

@@ -13,6 +13,12 @@ pub fn set_present_size(width: u32, height: u32) {
     }
 }
 
+/// Whether the selected output mode is at most `width` by `height`; false
+/// before the title's first settings apply.
+pub(crate) fn fits(width: u32, height: u32) -> bool {
+    SELECTED.get().is_some_and(|&(w, h)| w <= width && h <= height)
+}
+
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
     resolve(SELECTED.get().copied(), scene, overlays)
 }

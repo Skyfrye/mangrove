@@ -295,7 +295,7 @@ pub(crate) fn switched_off() -> bool {
 
 /// Whether the title's builder calls get no host structure: with `LARP_RT=off`
 /// ([`switched_off`]), and with `LARP_SOFT_RT` (no program traces one).
-fn builds_none() -> bool {
+pub(crate) fn builds_none() -> bool {
     switched_off() || larp_shader::emit::sites::soft_rt()
 }
 
@@ -971,7 +971,120 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// The host list that recorded this version, and whether it has been submitted since:
+    /// until then a trace on another list does not see it ([`structure`], `LARP_RT_LIST_VISIBLE`).
+    recorded: Recorded,
+    /// A top level: the earlier versions a trace on another list may still bind, oldest
+    /// first, from the newest one submitted when this one was recorded ([`earlier_of`]).
+    earlier: Vec<Earlier>,
 }
+
+/// `LARP_RT_LIST_VISIBLE=1` (off by default): a direct trace binds the newest version of its top level that its own
+/// host list recorded or that has been submitted, instead of whatever version the map holds at record time. A
+/// version recorded on another host list that is not submitted yet may run after the trace, or never (a list reset
+/// without a submission); a trace over it walks memory nothing has built (garbage hits, page faults, device
+/// removal). A top level keeps the earlier versions another list may still need, pruned at each new version to
+/// those from the newest submitted one. With none visible the trace is treated as over a top level not built yet
+/// (dropped in the title's structure memory, else the empty one; [`drop_unbuilt`]). Costs a flag and a deferred
+/// store per structure version while on. Port of VGLALALA/vodka-rdna 55445547bd (upstream vodka #3295), GPL-3.0.
+fn list_visible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_LIST_VISIBLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Which host list recorded a version of a structure, and whether that list has been submitted
+/// since. Only earlier commands of the same list, and lists submitted before, are ordered before a trace.
+#[derive(Clone)]
+struct Recorded {
+    list: u64,
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Recorded {
+    /// A version recorded on `l` now: submitted when `l` is (its submission-time steps). Without
+    /// the switch, a version every list sees, with no deferred work.
+    fn on(l: &HostList) -> Recorded {
+        if !list_visible() {
+            return Recorded::seen();
+        }
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = submitted.clone();
+        l.defer_host(move || mark.store(true, Ordering::Release));
+        Recorded { list: l.id(), submitted }
+    }
+
+    /// A version every list sees (not recorded on a list: a compacted copy that has run).
+    fn seen() -> Recorded {
+        Recorded { list: 0, submitted: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
+    }
+
+    fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    /// Whether a command recorded on `list` now may see the version.
+    fn visible_to(&self, list: u64) -> bool {
+        self.list == list || self.submitted()
+    }
+}
+
+/// What a trace binds of an earlier version of a top level, held as the version held it.
+#[derive(Clone)]
+struct Earlier {
+    recorded: Recorded,
+    resource: ID3D12Resource,
+    gpu: u64,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    range: Option<Arc<Range>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Earlier {}
+
+/// The earlier versions a new version of the top level `old` was put over keeps: `old`'s, and `old`
+/// itself, from the newest one submitted; none over a bottom level or without the switch.
+fn earlier_of(old: Option<&Structure>) -> Vec<Earlier> {
+    let Some(old) = old.filter(|s| s.top).filter(|_| list_visible()) else { return Vec::new() };
+    let mut earlier = old.earlier.clone();
+    earlier.push(Earlier {
+        recorded: old.recorded.clone(),
+        resource: old.resource.clone(),
+        gpu: old.gpu,
+        span: old.span.clone(),
+        holds: old.holds.clone(),
+        range: old.range.clone(),
+        ranges: old.ranges.clone(),
+    });
+    from_newest_submitted(&mut earlier, |e| e.recorded.submitted());
+    earlier
+}
+
+/// Drops what lies before the newest entry of `versions` (oldest first) that is submitted.
+fn from_newest_submitted<T>(versions: &mut Vec<T>, submitted: impl Fn(&T) -> bool) {
+    if let Some(newest) = versions.iter().rposition(submitted) {
+        versions.drain(..newest);
+    }
+}
+
+/// The version a command recorded on `list` now may see: `Some(None)` the current one,
+/// `Some(Some(i))` `earlier[i]` (the newest that it may), `None` none yet.
+fn visible_version<T>(
+    list: u64,
+    current: &Recorded,
+    earlier: &[T],
+    recorded: impl Fn(&T) -> &Recorded,
+) -> Option<Option<usize>> {
+    if current.visible_to(list) {
+        return Some(None);
+    }
+    earlier.iter().rposition(|e| recorded(e).visible_to(list)).map(Some)
+}
+
+/// Traces bound to an earlier version of their top level, and traces that found no version they may see.
+static EARLIER_BOUND: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
 
 impl Structure {
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
@@ -1091,7 +1204,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        bottom_changed(at);
     }
 }
 
@@ -1099,9 +1212,105 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        bottom_changed(at);
     }
     old
+}
+
+/// `LARP_RT_LIVE_CHUNKED=1` (off by default): the live table ([`Live`]) is remade a 4 MiB page of title addresses
+/// at a time, only the pages whose bottom levels changed, where otherwise every live bottom level is cloned and
+/// sorted again after each single insertion or eviction. While streaming or driving fast that is most of the
+/// table every time; with the pages, a change costs its page and the join of the page lists. Look at the TABLES
+/// rate (the host ray tracing line) before turning it on. Port of AGVibecoder/Kestrel bd35fb485e (via
+/// LarpCeption v2 a521335), GPL-3.0.
+fn incremental_live() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_LIVE_CHUNKED").is_ok_and(|v| v.trim() == "1"))
+}
+
+const LIVE_PAGE: u64 = 4 << 20;
+/// The pages (`address / LIVE_PAGE`) whose bottom levels changed since the last [`live_by_pages`].
+static LIVE_DIRTY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// A bottom level at `address` came, went or changed (its caller holds the map).
+fn bottom_changed(address: u64) {
+    if incremental_live() {
+        LIVE_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).insert(address / LIVE_PAGE);
+    }
+    BOTTOMS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One 4 MiB page of title addresses of a [`Live`] ([`incremental_live`]).
+struct LivePage {
+    table: Vec<u64>,
+    offsets: Vec<u32>,
+    holds: Arc<Holds>,
+    ranges: Vec<Arc<Range>>,
+}
+
+fn collect_page<'a>(entries: impl Iterator<Item = (&'a u64, &'a Structure)>) -> LivePage {
+    let (mut table, mut offsets, mut buffers, mut leases, mut spans, mut ranges) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (&address, structure) in entries.filter(|(_, structure)| !structure.top) {
+        table.extend([address, structure.gpu]);
+        offsets.push(structure.range.as_ref().map_or(NONE, |range| range.at as u32));
+        buffers.push(structure.resource.clone());
+        leases.extend(structure.lease.iter().cloned());
+        spans.extend(structure.span.iter().cloned());
+        ranges.extend(structure.range.iter().cloned());
+    }
+    buffers.sort_unstable_by_key(|resource: &ID3D12Resource| resource.as_raw() as usize);
+    buffers.dedup_by_key(|resource| resource.as_raw() as usize);
+    LivePage { table, offsets, holds: Arc::new(Holds { buffers, leases, spans, pages: Vec::new() }), ranges }
+}
+
+/// [`live`] by 4 MiB pages ([`incremental_live`]).
+fn live_by_pages(kept: &mut Option<(u64, Arc<Live>)>) -> Arc<Live> {
+    let (at, pages) = {
+        let m = map_read();
+        let at = BOTTOMS.load(Ordering::Relaxed);
+        if let Some((made_at, live)) = kept.as_ref()
+            && *made_at == at
+        {
+            return live.clone();
+        }
+        let mut dirty = std::mem::take(&mut *LIVE_DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut pages = kept.as_ref().map(|(_, live)| live.pages.clone()).unwrap_or_default();
+        if let Some(m) = m.as_ref() {
+            // (None kept, or one made without pages: every page is made.)
+            if kept.as_ref().is_none_or(|(_, live)| live.pages.is_empty() && !live.table.is_empty()) {
+                pages.clear();
+                dirty.extend(m.keys().map(|address| address / LIVE_PAGE));
+            }
+            for id in dirty {
+                let first = id * LIVE_PAGE;
+                let page = collect_page(m.range(first..=first.saturating_add(LIVE_PAGE - 1)));
+                if page.table.is_empty() {
+                    pages.remove(&id);
+                } else {
+                    pages.insert(id, Arc::new(page));
+                }
+            }
+        } else {
+            pages.clear();
+        }
+        (at, pages)
+    };
+    let live = Arc::new(Live {
+        table: pages.values().flat_map(|page| page.table.iter().copied()).collect(),
+        offsets: pages.values().flat_map(|page| page.offsets.iter().copied()).collect(),
+        ranges: Arc::new(pages.values().flat_map(|page| page.ranges.iter().cloned()).collect()),
+        holds: Arc::new(Holds {
+            buffers: Vec::new(),
+            leases: Vec::new(),
+            spans: Vec::new(),
+            pages: pages.values().map(|page| page.holds.clone()).collect(),
+        }),
+        pages,
+    });
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    *kept = Some((at, live.clone()));
+    live
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
@@ -1114,6 +1323,8 @@ struct Live {
     offsets: Vec<u32>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
+    /// By 4 MiB page of title addresses, with [`incremental_live`] (else empty).
+    pages: BTreeMap<u64, Arc<LivePage>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1170,6 +1381,9 @@ mod take_stale_tests {
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if incremental_live() {
+        return live_by_pages(&mut kept);
+    }
     let (at, (table, offsets, buffers, leases, spans, ranges)) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
@@ -1190,7 +1404,8 @@ fn live() -> Arc<Live> {
         table,
         offsets,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, pages: Vec::new() }),
+        pages: BTreeMap::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1266,6 +1481,9 @@ struct Holds {
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    /// The pages' holds, with [`incremental_live`].
+    #[allow(dead_code)]
+    pages: Vec<Arc<Holds>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1383,9 +1601,14 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     // (a trace: ordered against structure writes on the other host queue, larp #5507)
     list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
-    {
+    let map = map_read();
+    let mapped = title.and_then(|title| map.as_ref()?.get(&title)).filter(|s| s.top);
+    // The version of it this list may see: its own, or one submitted (`LARP_RT_LIST_VISIBLE`; without it
+    // every version is seen).
+    let version = mapped.and_then(|s| visible_version(list.id(), &s.recorded, &s.earlier, |e| &e.recorded));
+    // What the current version holds stays held either way: an in-place rebuild shares its address, and its
+    // list, submitted after this one was recorded, may still run first.
+    let keep_current = |s: &Structure| {
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1394,6 +1617,31 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(r) = &s.ranges {
             list.hold(Box::new(r.clone()));
         }
+    };
+    if let (Some(s), Some(Some(i))) = (mapped, version) {
+        keep_current(s);
+        let e = &s.earlier[i];
+        list.keep(&e.resource);
+        keep_span(list, &e.span);
+        if let Some(holds) = &e.holds {
+            keep_holds(list, holds);
+        }
+        if let Some(r) = &e.ranges {
+            list.hold(Box::new(r.clone()));
+        }
+        let array = match &e.range {
+            Some(r) => {
+                list.hold(Box::new(r.clone()));
+                pool + r.at
+            }
+            None => pool,
+        };
+        EARLIER_BOUND.fetch_add(1, Ordering::Relaxed);
+        count(hash, P_BOUND_HOST);
+        return Some((e.gpu, array));
+    }
+    if let (Some(s), Some(None)) = (mapped, version) {
+        keep_current(s);
         let array = match &s.range {
             Some(r) => {
                 list.hold(Box::new(r.clone()));
@@ -1404,6 +1652,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // Every version mapped is on lists not submitted yet: as one not built yet.
+    if mapped.is_some() {
+        UNSEEN.fetch_add(1, Ordering::Relaxed);
+    }
+    drop(map);
     // On AMD (`LARP_DROP_UNBUILT_RT`): a top level in the title's structure memory whose first
     // build has not been recorded yet drops the dispatch until it has been, instead of binding
     // the empty one. With a cold driver cache the title's first builds are recorded seconds
@@ -2092,23 +2345,39 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
+        // (`LARP_RT_KEEP_UNTIL_RUN=1`: what the slots held before, kept until this build has
+        // run, [`keep_until_run`]; taken out under the slots' lock, kept with it let go)
+        let mut before: Vec<(Option<Arc<Holds>>, Option<Arc<Span>>)> = Vec::new();
+        let mut slots = heap_slots();
+        if let Some(s) = slots.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+            // a list that binds the slots keeps them too, `heap_structures`). With
+            // `LARP_RT_KEEP_UNTIL_RUN=1` they go once this build has run: a list that binds the
+            // slots from now on keeps only the new bottom levels, and may run before the build.
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
+            let keep = keep_until_run_on();
             for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                let held = std::mem::replace(&mut now.holds, holds.clone());
+                let spanned = std::mem::replace(&mut now.span, span.clone());
+                if keep {
+                    before.push((held, spanned));
+                } else {
+                    if let Some(old) = held {
+                        crate::host::retire(old);
+                    }
+                    if let Some(old) = spanned {
+                        crate::host::retire(old);
+                    }
                 }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
+            }
+            drop(slots);
+            if !before.is_empty() {
+                keep_until_run(l, before);
             }
             return;
         }
@@ -2604,6 +2873,258 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+/// `LARP_RT_COMPACT_PREBUILT` (on unless `0`; 12-19 a 105-minute VIrage session of 45 passes with it on: no
+/// device removal, the card's memory flat at 9.5-9.7 GB, frame times as without): the prebuilt structures the layer builds
+/// for a rehydrate are compacted ([`compact_prebuilt`]): built with `ALLOW_COMPACTION` when the
+/// title does not update them, and copied in the compacting mode into a range of their
+/// compacted size once the card has written it. A compacted structure is the same structure
+/// (D3D12: a compacting copy keeps what a trace finds), in less of the card's memory
+/// (clancy-larp 1e5bc4b6, c479420c, as larp-rtx v0.4.0 carries it, GPL-3.0: 369 of 462 MB of
+/// structures in one run's world were prebuilt there, 185 MB less once compacted). Turns on
+/// [`keep_until_run_on`] too: a compaction lets ranges go more often.
+fn compact_prebuilt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_COMPACT_PREBUILT").map_or(true, |v| v.trim() != "0");
+        if on {
+            tracing::info!(
+                "LARP_RT_COMPACT_PREBUILT (on, =0 off): prebuilt structures (rehydrates) the title does not update are built with \
+                 ALLOW_COMPACTION and compacted once their size is known"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_RT_KEEP_UNTIL_RUN` (on unless `0`, and always with [`compact_prebuilt_on`]): a top level
+/// built or copied over another on a list keeps what the one before held (its bottom levels and
+/// its bytes' span) until that list and every submission before it have run
+/// ([`keep_until_run`], [`put_on`]), and so do the view-heap slots that showed it
+/// ([`shown_built`]). A list recorded after the new record is in place holds only the new
+/// bottom levels, and may run before the build: it then traces the bytes of before, whose
+/// instances name the bottom levels of before; let go at the record, their ranges could hold
+/// another structure by then (a page fault on the card, the device removed). Port of
+/// clancy-larp 14b31330 (as larp-rtx v0.4.0 carries it), GPL-3.0.
+fn keep_until_run_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_KEEP_UNTIL_RUN").map_or(true, |v| v.trim() != "0") || compact_prebuilt_on())
+}
+
+/// `old`, unless it is `new` itself.
+fn unless_same<T>(old: &Option<Arc<T>>, new: &Option<Arc<T>>) -> Option<Arc<T>> {
+    old.clone().filter(|o| !new.as_ref().is_some_and(|n| Arc::ptr_eq(o, n)))
+}
+
+/// Keeps `kept` until `l`'s submission and every submission before it have finished
+/// ([`keep_until_run_on`]).
+fn keep_until_run<T: Clone + Send + 'static>(l: &HostList, kept: T) {
+    l.defer_host(move || crate::host::retire(kept.clone()));
+}
+
+/// [`put`] of a structure whose build or copy is recorded on `l`: with [`keep_until_run_on`],
+/// a top level it takes the place of keeps what it held, its bottom levels and its bytes' span,
+/// until `l` has run ([`keep_until_run`]).
+fn put_on(l: &HostList, m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+    if keep_until_run_on()
+        && s.top
+        && let Some(old) = m.get(&at).filter(|old| old.top)
+    {
+        let holds = unless_same(&old.holds, &s.holds);
+        let span = unless_same(&old.span, &s.span);
+        if holds.is_some() || span.is_some() {
+            KEPT_UNTIL_RUN.fetch_add(1, Ordering::Relaxed);
+            keep_until_run(l, (holds, span));
+        }
+    }
+    put(m, at, s);
+}
+
+/// Top levels whose holds of before were kept until their build had run ([`put_on`]).
+static KEPT_UNTIL_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// Prebuilt structures compacted: how many, their bytes before and after.
+static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The most prebuilt structures compacted ahead of one top-level build, so that a burst of
+/// rehydrates (a drawable streamed in) spreads its copies over a few builds.
+const COMPACT_MOST: usize = 64;
+
+/// A prebuilt structure's compaction recorded on a list: the structure at `at` in `old` is
+/// copied into `new` (`size` bytes). Its map entry is switched to `new` only once that list
+/// has run ([`Switched`]): a list recorded meanwhile, which may run before it, names `old`,
+/// which is whole until then (this holds it).
+#[derive(Clone)]
+struct Compaction {
+    at: u64,
+    old: Arc<Lease>,
+    new: Arc<Lease>,
+    size: u64,
+    /// The build copied: its compacted size's qword. A build of it since (in place, the
+    /// same lease) has another, and the copy is then not mapped.
+    built: (Arc<PostBuild>, u32),
+}
+
+/// Whether `s` is the build `c` copied: the same lease and the same compacted-size qword.
+fn is_compacted_build(s: &Structure, c: &Compaction) -> bool {
+    s.lease.as_ref().is_some_and(|l| Arc::ptr_eq(l, &c.old))
+        && s.compacted.as_ref().is_some_and(|(p, slot)| Arc::ptr_eq(p, &c.built.0) && *slot == c.built.1)
+}
+
+/// Dropped once the list that recorded a [`Compaction`]'s copy, and every submission before
+/// it, has run (`crate::host::retire`): the compaction is ready to be mapped. Only a small
+/// queue of its own is locked here; the next [`compact_prebuilt`] maps it under the map's lock.
+struct Switched(Vec<Compaction>);
+
+impl Drop for Switched {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let mut p = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            p.retain(|w| w.strong_count() > 0 && !self.0.iter().any(|c| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&c.old))));
+            drop(p);
+            COMPACTED_READY.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.0);
+        }
+    }
+}
+
+/// Compactions whose copy has run, to be mapped ([`Switched`]).
+static COMPACTED_READY: Mutex<Vec<Compaction>> = Mutex::new(Vec::new());
+
+/// The ranges a compaction copy recorded and not yet run reads (until its [`Switched`]): a
+/// rehydrate is not built in place into one ([`compact_pending`]), or the copy would compact
+/// that build, whose compacted size may not fit the range taken for the old one. A list that
+/// never runs leaves its entries, which die with their leases.
+static COMPACT_PENDING: Mutex<Vec<std::sync::Weak<Lease>>> = Mutex::new(Vec::new());
+
+/// Whether `lease` is the source of a compaction copy not yet run ([`COMPACT_PENDING`]).
+fn compact_pending(lease: &Arc<Lease>) -> bool {
+    if !compact_prebuilt_on() {
+        return false;
+    }
+    let p = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    !p.is_empty() && p.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(lease)) && w.strong_count() > 0)
+}
+
+/// Maps the compactions whose copy has run: each structure still at its address in the range
+/// it was copied from (the same lease: not built again, not let go) is mapped at its compacted
+/// range. One that was is left as it is, and its compacted range goes (its copy has run, and
+/// nothing names that range).
+fn map_compacted() {
+    let ready = std::mem::take(&mut *COMPACTED_READY.lock().unwrap_or_else(|e| e.into_inner()));
+    if ready.is_empty() {
+        return;
+    }
+    let mut m = map();
+    let Some(m) = m.as_mut() else { return };
+    for c in ready {
+        let Some(old) = m.get(&c.at).filter(|s| is_compacted_build(s, &c)) else { continue };
+        let s = Structure {
+            resource: c.new.resource.clone(),
+            gpu: c.new.gpu,
+            size: c.size,
+            lease: Some(c.new.clone()),
+            span: None,
+            top: false,
+            updatable: old.updatable,
+            build_flags: old.build_flags,
+            geom_sig: old.geom_sig,
+            holds: None,
+            range: old.range.clone(),
+            ranges: None,
+            compactable: false,
+            compacted: None,
+            updated: None,
+            recorded: Recorded::seen(),
+            earlier: Vec::new(),
+        };
+        PREBUILT_COMPACTED[0].fetch_add(1, Ordering::Relaxed);
+        PREBUILT_COMPACTED[1].fetch_add(old.size, Ordering::Relaxed);
+        PREBUILT_COMPACTED[2].fetch_add(c.size, Ordering::Relaxed);
+        put(m, c.at, s);
+    }
+}
+
+/// Before a top-level build on `l` ([`record`], `LARP_RT_COMPACT_PREBUILT=1`): the compactions
+/// whose copy has run are mapped ([`map_compacted`]), and each prebuilt structure (a
+/// rehydrate's, in a [`Lease`]) built with `ALLOW_COMPACTION`, not updatable, whose compacted
+/// size the card has written, at most 90% of its range, is copied in the compacting mode into a
+/// range of that size ([`Compaction`]). Its entry is marked not compactable at once, so it is
+/// copied once; it names the old range until the copy has run. The list holds both ranges (the
+/// copy reads one and writes the other). The ranges are taken with the map's lock let go (a
+/// new slab is a driver call). The copies are ordered behind the builds and reads before them,
+/// and the builds after them, by a UAV barrier on each side (and against the other host queue,
+/// larp #5507, as every structure write).
+fn compact_prebuilt(l: &HostList) {
+    if !compact_prebuilt_on() {
+        return;
+    }
+    map_compacted();
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let wanted: Vec<(u64, u64, Arc<Lease>, (Arc<PostBuild>, u32))> = {
+        let m = map_read();
+        let Some(m) = m.as_ref() else { return };
+        m.iter()
+            .filter(|(_, s)| !s.top && s.compactable && !s.updatable)
+            .filter_map(|(&at, s)| {
+                let lease = s.lease.clone()?;
+                let built = s.compacted.clone()?;
+                s.compacted_size().filter(|&n| n * 10 <= s.size * 9).map(|n| (at, n, lease, built))
+            })
+            .take(COMPACT_MOST)
+            .collect()
+    };
+    if wanted.is_empty() {
+        return;
+    }
+    // The ranges, with no lock of the map's held.
+    let mut taken = Vec::new();
+    for (at, n, old, built) in wanted {
+        let Some(new) = Lease::take(n) else { break };
+        taken.push(Compaction { at, old, new: Arc::new(new), size: n, built });
+    }
+    // Each still the same structure (the same lease) and still compactable: marked, so the
+    // next top-level build does not copy it again. (A range not used goes back with its lease.)
+    let compactions: Vec<Compaction> = {
+        let mut m = map();
+        let Some(m) = m.as_mut() else { return };
+        taken
+            .into_iter()
+            .filter(|c| {
+                let Some(s) = m.get_mut(&c.at) else { return false };
+                let same = s.compactable && is_compacted_build(s, c);
+                if same {
+                    s.compactable = false;
+                    let mut p = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                    p.retain(|w| w.strong_count() > 0);
+                    p.push(Arc::downgrade(&c.old));
+                }
+                same
+            })
+            .collect()
+    };
+    if compactions.is_empty() {
+        return;
+    }
+    // (ordered against traces and builds on the other host queue, larp #5507)
+    l.note_rt_write();
+    // SAFETY: an open list; every buffer named lives while the list holds it (both ranges
+    // below, and their slabs' buffers).
+    unsafe {
+        l4.ResourceBarrier(&[uav_barrier()]);
+        for c in &compactions {
+            l4.CopyRaytracingAccelerationStructure(c.new.gpu, c.old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+        }
+        l4.ResourceBarrier(&[uav_barrier()]);
+    }
+    for c in &compactions {
+        l.keep(&c.old.resource);
+        l.keep(&c.new.resource);
+    }
+    l.hold(Box::new(compactions.clone()));
+    // Mapped once this list has run (each submission of it: one that finds its entry switched
+    // already leaves it).
+    l.defer_host(move || crate::host::retire(Switched(compactions.clone())));
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -2634,6 +3155,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let copies_from = if dedup { COPIES.with(|c| c.borrow().len()) } else { 0 };
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            // (`LARP_RT_COMPACT_PREBUILT=1`) A structure the title does not update is compacted
+            // once built ([`compact_prebuilt`]).
+            if compact_prebuilt_on() && job.flags & 0x1 == 0 {
+                job.flags |= ALLOW_COMPACTION;
+            }
             if dedup && !job.top && job.posts.is_empty() {
                 let standing = standing_lease(dest);
                 match rehydrate_recipe(&job, d + 8, copies_from) {
@@ -2948,7 +3474,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        put(
+        let earlier = if top { earlier_of(m.get(&dest)) } else { Vec::new() };
+        put_on(
+            l,
             m,
             dest,
             Structure {
@@ -2967,6 +3495,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                recorded: Recorded::on(l),
+                earlier,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3257,7 +3787,9 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(fast_trace(), top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            minimize_flags(top, fast_trace_flags(fast_trace(), top, flags), minimized()) as i32,
+        ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3266,6 +3798,62 @@ fn host_inputs(
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() }
         },
     }
+}
+
+/// The card memory budget under which `LARP_RT_MINIMIZE=auto` builds static bottom-level structures to use less
+/// memory: 9 GiB, so 8 GB cards.
+const MINIMIZE_BELOW: u64 = 9 << 30;
+
+/// How `LARP_RT_MINIMIZE` asks static bottom-level structures to be built ([`minimized`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Minimize {
+    /// Unset, empty, `0`, `off`, `false`, `no` or anything else.
+    Off,
+    /// `auto`: on a card whose memory budget is under [`MINIMIZE_BELOW`].
+    Auto,
+    /// `1`, `on`, `true`, `yes`.
+    On,
+}
+
+fn minimize_asked(value: Option<&str>) -> Minimize {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => Minimize::Auto,
+        Some("1" | "on" | "true" | "yes") => Minimize::On,
+        _ => Minimize::Off,
+    }
+}
+
+/// `flags` with D3D12's `MINIMIZE_MEMORY` added where `minimize` is on for the structure: a bottom level the
+/// title builds once and never updates (neither `ALLOW_UPDATE` nor `PERFORM_UPDATE`) and asks no
+/// `PREFER_FAST_TRACE` of. A structure that is updated keeps its flags as they were, so its builds and in-place
+/// updates take the same ones; a top level is rebuilt every frame and is left alone.
+fn minimize_flags(top: bool, flags: u32, minimize: bool) -> u32 {
+    const UPDATE: u32 = 0x1 | 0x20;
+    const FAST_TRACE: u32 = 0x4;
+    const MINIMIZE_MEMORY: u32 = 0x10;
+    if minimize && !top && flags & (UPDATE | FAST_TRACE) == 0 { flags | MINIMIZE_MEMORY } else { flags }
+}
+
+/// Whether static bottom-level structures are built with `MINIMIZE_MEMORY` this run (`LARP_RT_MINIMIZE=1`, or
+/// `auto` under a 9 GiB budget; off by default): decided once, at the first structure, so that every prebuild and
+/// build of the run takes the same flags and the sizes the title was told hold (both go through [`inputs`]).
+/// The saving over the compaction of prebuilt structures is smaller than the fork's quoted 100-250 MB. Port of
+/// DismalWraps/Palmline 482d9bc9dd (from Nimbuuuuu/Luffy a9bff48 and shadder6/SHADDER 02ce6d8), GPL-3.0-or-later.
+fn minimized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = minimize_asked(std::env::var("LARP_RT_MINIMIZE").ok().as_deref());
+        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+        let on = match asked {
+            Minimize::Off => false,
+            Minimize::On => true,
+            Minimize::Auto => budget != 0 && budget < MINIMIZE_BELOW,
+        };
+        if asked != Minimize::Off {
+            tracing::info!(on, budget_mib = budget >> 20, "host ray tracing: LARP_RT_MINIMIZE: static bottom-level structures built with MINIMIZE_MEMORY");
+        }
+        on
+    })
 }
 
 /// `LARP_RT_FAST_TRACE` (opt-in, off by default; DelusionFix): 0 the title's build flags; 1
@@ -3570,6 +4158,12 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
+        // (`LARP_RT_COMPACT_PREBUILT=1`) Prebuilt structures compacted ahead of the top levels
+        // built here (those still name the old ranges, which they hold, until the copies have
+        // run and the map names the new ones).
+        if !rehydrate && jobs.iter().any(|j| j.top) {
+            compact_prebuilt(l);
+        }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -3748,7 +4342,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.as_ref().is_some_and(|l| !compact_pending(l))) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3795,6 +4389,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let Some((resource, gpu, lease)) = placed else {
                 gone(m, job.dest);
                 continue;
+            };
+            // (`LARP_RT_COMPACT_PREBUILT=1`) A compaction of the range chosen in place marked
+            // since (under this lock, so it is seen here): a new range instead, or that copy would
+            // compact this build. Rare: the range is taken with the lock held.
+            let (resource, gpu, lease) = match lease {
+                Some(l) if job.block.is_none() && compact_pending(&l) => match Lease::take(info.ResultDataMaxSizeInBytes) {
+                    Some(n) => (n.resource.clone(), n.gpu, Some(Arc::new(n))),
+                    None => {
+                        gone(m, job.dest);
+                        continue;
+                    }
+                },
+                lease => (resource, gpu, lease),
             };
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
@@ -3886,7 +4493,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
+            let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
+            put_on(
+                l,
                 m,
                 job.dest,
                 Structure {
@@ -3905,6 +4514,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    recorded: Recorded::on(l),
+                    earlier,
                 },
             );
             descs.push((
@@ -4025,7 +4636,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe { l4.ResourceBarrier(&before) };
     // (ordered against traces and builds on the other host queue, larp #5507)
     l.note_rt_write();
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    l.used_pipeline(&"[layer: host ray-tracing builds]".into());
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -4473,7 +5084,7 @@ mod structures_kept_tests {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    l.used_pipeline(&"[layer: position copies]".into());
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
@@ -5810,6 +6421,19 @@ pub(crate) fn report(frames: f64) {
             per(C_NAMED_ENDED),
         );
     }
+    if keep_until_run_on() {
+        // (totals since the start)
+        let c = |i: usize| PREBUILT_COMPACTED[i].load(Ordering::Relaxed);
+        tracing::info!(
+            compacted = c(0),
+            from_mb = c(1) >> 20,
+            to_mb = c(2) >> 20,
+            compact_on = compact_prebuilt_on(),
+            kept_until_run = KEPT_UNTIL_RUN.load(Ordering::Relaxed),
+            "  host ray tracing: prebuilt structures compacted since the start (LARP_RT_COMPACT_PREBUILT), top levels \
+             whose holds of before were kept until their build had run (LARP_RT_KEEP_UNTIL_RUN)"
+        );
+    }
     if rehydrate_dedup_on() {
         let d: [u64; 3] = std::array::from_fn(|i| REHYDRATE_DEDUP[i].swap(0, Ordering::Relaxed));
         tracing::info!(
@@ -6061,7 +6685,26 @@ pub(crate) fn mem_lens(out: &mut Vec<(&'static str, u64)>) {
 
 #[cfg(test)]
 mod fast_trace_tests {
-    use super::fast_trace_flags;
+    use super::{Minimize, fast_trace_flags, minimize_asked, minimize_flags};
+
+    #[test]
+    fn minimize_memory_goes_only_on_static_bottom_levels_without_fast_trace() {
+        const COMPACT: u32 = 0x2;
+        assert_eq!(minimize_flags(false, COMPACT, true), COMPACT | 0x10);
+        assert_eq!(minimize_flags(false, 0, true), 0x10);
+        assert_eq!(minimize_flags(false, COMPACT, false), COMPACT);
+        assert_eq!(minimize_flags(true, COMPACT, true), COMPACT);
+        assert_eq!(minimize_flags(false, 0x1, true), 0x1);
+        assert_eq!(minimize_flags(false, 0x1 | 0x20, true), 0x1 | 0x20);
+        assert_eq!(minimize_flags(false, 0x4 | COMPACT, true), 0x4 | COMPACT);
+        for v in [None, Some(""), Some("0"), Some("maybe")] {
+            assert_eq!(minimize_asked(v), Minimize::Off, "{v:?}");
+        }
+        assert_eq!(minimize_asked(Some(" AUTO ")), Minimize::Auto);
+        for v in ["1", "on", "True", " yes "] {
+            assert_eq!(minimize_asked(Some(v)), Minimize::On, "{v:?}");
+        }
+    }
 
     #[test]
     fn fast_trace_flags_by_mode() {
@@ -6237,5 +6880,103 @@ mod update_compatible_tests {
         assert_eq!(geom_signature(false, 1, &base, |g| g == 0), geom_signature(false, 1, &placed, none));
         assert!(update_compatible((true, true, 0x01, ten), true, 0x21, ten));
         assert!(!update_compatible((true, true, 0x01, ten), true, 0x21, eleven));
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{Recorded, from_newest_submitted, visible_version};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn recorded(list: u64, submitted: bool) -> Recorded {
+        Recorded { list, submitted: Arc::new(AtomicBool::new(submitted)) }
+    }
+
+    fn see(list: u64, current: &Recorded, earlier: &[Recorded]) -> Option<Option<usize>> {
+        visible_version(list, current, earlier, |r| r)
+    }
+
+    #[test]
+    fn direct_trace_ignores_a_foreign_first_build_until_submission() {
+        let first = recorded(10, false);
+        assert_eq!(see(20, &first, &[]), None);
+        assert_eq!(see(10, &first, &[]), Some(None));
+        first.submitted.store(true, Ordering::Release);
+        assert_eq!(see(20, &first, &[]), Some(None));
+    }
+
+    #[test]
+    fn direct_trace_binds_its_own_or_the_newest_submitted_version() {
+        let mut earlier = vec![recorded(10, true)];
+        let own = recorded(20, false);
+        // Its own list sees the new version; another sees the submitted one.
+        assert_eq!(see(20, &own, &earlier), Some(None));
+        assert_eq!(see(40, &own, &earlier), Some(Some(0)));
+        // A rebuild on a third list over the pending one keeps both earlier versions.
+        earlier.push(own.clone());
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 2);
+        let foreign = recorded(30, false);
+        assert_eq!(see(30, &foreign, &earlier), Some(None));
+        assert_eq!(see(20, &foreign, &earlier), Some(Some(1)));
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(0)));
+        // Once the middle one is submitted, it is what other lists see, and the oldest goes.
+        own.submitted.store(true, Ordering::Release);
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(1)));
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].list, 20);
+    }
+
+    #[test]
+    fn a_list_never_submitted_is_never_seen_by_another() {
+        // Reset without a submission: its id is gone, and its flag stays down.
+        let dropped = recorded(10, false);
+        let earlier = vec![recorded(5, true)];
+        for list in [11, 12, 13] {
+            assert_eq!(see(list, &dropped, &earlier), Some(Some(0)));
+        }
+        let mut none_submitted = vec![recorded(1, false), recorded(2, false)];
+        from_newest_submitted(&mut none_submitted, Recorded::submitted);
+        assert_eq!(none_submitted.len(), 2, "nothing is dropped before a submitted version");
+        assert_eq!(see(3, &dropped, &none_submitted), None);
+    }
+}
+
+
+#[cfg(test)]
+mod list_visible_off_tests {
+    use super::{Recorded, visible_version};
+
+    #[test]
+    fn a_version_seen_by_every_list_is_the_current_one() {
+        let none: [Recorded; 0] = [];
+        for list in [1, 2, 99] {
+            assert_eq!(visible_version(list, &Recorded::seen(), &none, |r| r), Some(None));
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_pages_tests {
+    use super::LIVE_PAGE;
+    use std::collections::BTreeMap;
+
+    /// The addresses `live_by_pages` reads for a page, from a map keyed by address: those of that page only, so
+    /// the pages joined in the order of their ids hold every address once, in order.
+    #[test]
+    fn pages_join_to_the_whole_in_the_order_of_the_addresses() {
+        let addresses = [0, 5, LIVE_PAGE - 1, LIVE_PAGE, 3 * LIVE_PAGE + 7, u64::MAX / 2];
+        let map: BTreeMap<u64, ()> = addresses.iter().map(|&a| (a, ())).collect();
+        let ids: std::collections::BTreeSet<u64> = map.keys().map(|a| a / LIVE_PAGE).collect();
+        let joined: Vec<u64> = ids
+            .iter()
+            .flat_map(|&id| {
+                let first = id * LIVE_PAGE;
+                map.range(first..=first.saturating_add(LIVE_PAGE - 1)).map(|(&a, _)| a).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(joined, addresses);
     }
 }

@@ -121,6 +121,9 @@ fn cpu_percent() -> Option<(f32, f32, f32)> {
 /// published. Its threads' times come from one
 /// `NtQuerySystemInformation(SystemProcessInformation)` (no handle per
 /// thread).
+/// For `threadcpu` (`LARP_THREAD_CPU`): every thread of this process with its kernel + user time.
+pub(crate) use cpu::own_threads;
+
 mod cpu {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -278,7 +281,7 @@ mod cpu {
     /// the system asks, and kept): their ids and kernel + user times, into
     /// `out`.
     #[cfg(windows)]
-    pub(super) fn own_threads(buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
+    pub(crate) fn own_threads(buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
         const SYSTEM_PROCESS_INFORMATION: u32 = 5;
         const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
         const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
@@ -313,7 +316,7 @@ mod cpu {
     }
 
     #[cfg(not(windows))]
-    pub(super) fn own_threads(_buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
+    pub(crate) fn own_threads(_buffer: &mut Vec<u64>, out: &mut Vec<(u32, u64)>) {
         out.clear();
     }
 

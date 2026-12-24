@@ -95,6 +95,20 @@ impl BestPage {
             true,
         );
 
+        // the graphics modes, worked out for this PC (`ui_logic::modes`)
+        self.section("GRAPHICS MODES");
+        let now = crate::ui_logic::modes::current(&self.pkg, &scan);
+        for p in crate::ui_logic::modes::plans(&scan) {
+            let mark = if now == Some(p.mode) { "\u{2713} " } else { "" };
+            let mut text = format!("{mark}{}: {}. {}.", lang::t(p.mode.name()).to_uppercase(), lang::t(p.mode.aim()), p.summary());
+            if let Some(w) = &p.warn {
+                text.push(' ');
+                text.push_str(&lang::t(w));
+            }
+            self.doc.add(Row::new(&format!("mode:{}", p.mode.key()), Kind::Advice { text, button: lang::t("USE") }));
+        }
+        self.note(&lang::t("A mode sets several options at once, worked out for this PC from our runs and testers' logs. BALANCED is the list below."), Tone::Normal, true);
+
         self.section("RECOMMENDED");
         self.doc.add(Row::new("useall", Kind::Buttons(vec![Btn { text: lang::t("USE ALL OF THESE"), id: "useall".into(), primary: true }])));
         let picks = self.picks.clone();
@@ -124,7 +138,15 @@ impl BestPage {
             if same || !p.settable {
                 self.doc.add(Row::new("", Kind::Note { text: format!("\u{2713} {text}"), tone: Tone::Good, small: true }));
             } else {
-                let was = larp_settings::describe(p.id, &now);
+                // "Default" says what it gives (the same as `best::same` reads it)
+                let mut was = larp_settings::describe(p.id, &now);
+                if was.eq_ignore_ascii_case("default") {
+                    was = match p.id {
+                        "s:light_mode" | "s:frame_generation" => lang::t("Default (off)"),
+                        "s:upscaler_mode" => lang::t("Default (the console's own size)"),
+                        _ => lang::t("Default (Mangrove's pick)"),
+                    };
+                }
                 let text = format!("{text} {}", lang::f("Now: {0}.", &[&was]));
                 self.doc.add(Row::new(&format!("pick:{}", p.id), Kind::Advice { text, button: lang::t("USE") }));
             }
@@ -209,6 +231,14 @@ impl BestPage {
     }
 
     pub fn apply(&mut self, ev: &Event) -> Result<(), String> {
+        if let Some(m) = ev.id.strip_prefix("mode:").and_then(crate::ui_logic::modes::Mode::from_key) {
+            let scan = self.scan().clone();
+            let n = crate::ui_logic::modes::apply(&self.pkg, m, &scan)?;
+            super::mods_kit::signal(if larp_settings::read(&self.pkg, "o:console").as_deref() == Some("s") { "console-s" } else { "console-x" });
+            self.say(&if n == 0 { lang::f("{0} is already set for this PC.", &[&lang::t(m.name())]) } else { lang::f("{0}: {1} settings changed for this PC. The game uses them the next time it starts.", &[&lang::t(m.name()), &n]) }, Tone::Good);
+            self.rebuild();
+            return Ok(());
+        }
         if let Some(id) = ev.id.strip_prefix("pick:") {
             let p = self.picks.iter().find(|p| p.id == id).cloned().ok_or("no such setting")?;
             self.use_pick(&p)?;
@@ -377,14 +407,14 @@ mod tests {
     use crate::ui_logic::temp;
 
     #[test]
-    fn best_performance_puts_ultra_back_and_takes_this_pcs_picks() {
+    fn best_performance_puts_the_preset_back_and_takes_this_pcs_picks() {
         let root = temp("best-perf");
         let data = root.join("data");
         let pkg = Package::with(&root, None, &data);
         std::fs::create_dir_all(pkg.title_data()).unwrap();
         std::fs::write(pkg.settings_ini(), "[picture]\r\nframe_generation = 3x\r\n").unwrap();
         std::fs::write(pkg.options_ini(), "console = ask\r\n").unwrap();
-        larp_settings::write(&pkg, "s:graphics_preset", "ultra").unwrap();
+        larp_settings::write(&pkg, "s:graphics_preset", "high").unwrap();
         let n = best::best_performance(&pkg, &best::sample_scan(8192)).unwrap();
         let options = std::fs::read_to_string(pkg.options_ini()).unwrap();
         assert!(n >= 2, "{n}");

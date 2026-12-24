@@ -260,6 +260,22 @@
 //! dimmer than super resolution's. Through dense foliage with a light behind
 //! it the picture is a little darker than super resolution's dim glimmer.
 //!
+//! # Without Ray Reconstruction
+//!
+//! Plain super resolution shows two things Ray Reconstruction hides (12-17,
+//! rr-specks: transient bright dots on a tree in the wind 2346-5223 a
+//! capture against 345-552; a mirror's reflection full of white grain).
+//! `LARP_DLSS_GAPS=1` ([`super_gaps`]) gives super resolution the gaps held
+//! as above. `LARP_DLSS_SPARKS` ([`super_sparks`]) holds a lone bright pixel,
+//! the traced light's grain, to a factor ([`SPARK_ALLOW`]) times the second
+//! brightest of its eight neighbours, its hue kept: a line a pixel wide (but
+//! for its two ends), a lamp of two pixels by two and an edge have two such
+//! neighbours and are left, and so is the sky (its stars). A light of one or
+//! two pixels has none or one and is dimmed like the grain: a lamp far off at
+//! night covers one, two or four as the jitter moves, so it can dim and
+//! flicker. The pictures of 12-17 were at Quality's size, not at native. Both
+//! off by default, both in the pass [`tone_in_super`] records.
+//!
 //! # G-buffer size
 //!
 //! In front of a mirror the title draws a second set of six, the mirror's
@@ -653,9 +669,29 @@ fn gaps() -> Option<f32> {
     *GAPS.get_or_init(|| parse_factor(var("LARP_DLSS_RR_GAPS").as_deref(), GAPS_DEFAULT_ON, GAP_ALLOW))
 }
 
+/// `LARP_DLSS_GAPS=1` (off by default): [`gaps`] for super resolution without
+/// Ray Reconstruction (module comment, Without Ray Reconstruction), at the
+/// bound the shader is made with ([`tone_cases`]).
+pub(crate) fn super_gaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| var("LARP_DLSS_GAPS").and_then(|v| parse_switch(&v)).unwrap_or(false))
+}
+
+/// `LARP_DLSS_SPARKS=1`'s bound: a lone bright pixel is given no brighter than
+/// this many times the second brightest of its neighbours.
+const SPARK_ALLOW: f32 = 2.0;
+
+/// `LARP_DLSS_SPARKS` (off by default; `1` on at [`SPARK_ALLOW`], another
+/// number that factor): lone bright pixels held for super resolution without
+/// Ray Reconstruction (module comment, Without Ray Reconstruction).
+pub(crate) fn super_sparks() -> Option<f32> {
+    static SPARKS: OnceLock<Option<f32>> = OnceLock::new();
+    *SPARKS.get_or_init(|| parse_factor(var("LARP_DLSS_SPARKS").as_deref(), false, SPARK_ALLOW))
+}
+
 /// A switch that is off, on at `on`, or a factor; unset or not read, on at
 /// `on` by `default_on`.
-fn parse_factor(v: Option<&str>, default_on: bool, on: f32) -> Option<f32> {
+pub(crate) fn parse_factor(v: Option<&str>, default_on: bool, on: f32) -> Option<f32> {
     let default = default_on.then_some(on);
     let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return default };
     match parse_switch(v) {
@@ -681,6 +717,48 @@ fn tone_compress(c: [f32; 3], white: f32) -> [f32; 3] {
     c.map(|v| v / (white + m))
 }
 
+/// The most the gentler range's return takes (`exp` of it past any half float).
+const LOG_TOP: f32 = 24.0;
+
+/// `LARP_DLSS_TONE_CURVE=log` (read once; off by default): the colour super resolution is given under
+/// `LARP_DLSS_TONE` goes through `ln(1 + m / w)` of its brightest channel instead of `m / (w + m)`.
+///
+/// Why (12-23): the owner's picture under preset M at night had rims of one to two pixels, two to three
+/// times as bright as the side they lie on, along everything bright (a van in headlights, the phone's
+/// icons) with the sharpening off. The return of the range that ends at 1 is as steep as `(w + m)^2 / w^2`:
+/// an overshoot of 5 % of an edge of five times the white comes back as 40 %, at twenty times it as five
+/// times the light. The logarithm's is as steep as `(w + m) / w`: 9 % and 16 %.
+///
+/// Seen (12-23, night, 1712x960 to 2560x1440, two runs each): the range that ends at 1 took the glow off
+/// every lamp and left sparks under them, 8 % darker facing a wall lamp; with the logarithm both runs
+/// look as model K does. The tester profile sets it.
+pub(crate) fn super_log() -> bool {
+    static LOG: OnceLock<bool> = OnceLock::new();
+    *LOG.get_or_init(|| var("LARP_DLSS_TONE_CURVE").is_some_and(|v| v.trim().eq_ignore_ascii_case("log")))
+}
+
+/// `log_compress` and `log_expand` of the tone passes' shader.
+#[cfg(test)]
+fn log_compress(c: [f32; 3], white: f32) -> [f32; 3] {
+    if white <= 0.0 {
+        return c;
+    }
+    let c = c.map(|v| v.max(0.0).min(65504.0));
+    let m = c[0].max(c[1]).max(c[2]) / white;
+    let k = if m > 1e-3 { (1.0 + m).ln() / m } else { 1.0 - 0.5 * m };
+    c.map(|v| v * (k / white))
+}
+#[cfg(test)]
+fn log_expand(t: [f32; 3], white: f32) -> [f32; 3] {
+    if white <= 0.0 {
+        return t;
+    }
+    let t = t.map(|v| v.max(0.0));
+    let y = t[0].max(t[1]).max(t[2]).min(LOG_TOP);
+    let k = if y > 1e-3 { (y.exp() - 1.0) / y } else { 1.0 + 0.5 * y };
+    t.map(|v| (v * (white * k)).min(65504.0))
+}
+
 /// What the output becomes after it (`tone_expand`): the colour again.
 #[cfg(test)]
 fn tone_expand(t: [f32; 3], white: f32) -> [f32; 3] {
@@ -690,6 +768,21 @@ fn tone_expand(t: [f32; 3], white: f32) -> [f32; 3] {
     let t = t.map(|v| v.max(0.0));
     let m = t[0].max(t[1]).max(t[2]).min(TONE_TOP);
     t.map(|v| v * white / (1.0 - m))
+}
+
+/// `lift_give` and `lift_back` of the tone passes' shader.
+#[cfg(test)]
+fn lift_give(c: [f32; 3], knee: f32, gain: f32) -> [f32; 3] {
+    let m = c[0].max(c[1]).max(c[2]);
+    c.map(|v| v * ((gain * knee + m) / (knee + m)))
+}
+#[cfg(test)]
+fn lift_back(t: [f32; 3], knee: f32, gain: f32) -> [f32; 3] {
+    let y = t[0].max(t[1]).max(t[2]);
+    let b = gain * knee - y;
+    let r = (b * b + 4.0 * y * knee).sqrt();
+    let m = if b > 0.0 { 2.0 * y * knee / (b + r) } else { 0.5 * (r - b) };
+    t.map(|v| v * ((knee + m) / (gain * knee + m)))
 }
 
 /// What a pixel is given with `LARP_DLSS_RR_GAPS` (the colour pass's
@@ -708,13 +801,29 @@ fn gap_hold(colours: [[f32; 3]; 9], depths: [f32; 9], inverted: bool, allow: f32
     if pairs >= GAP_PAIRS && top > limit { colours[4].map(|v| v * (limit / top)) } else { colours[4] }
 }
 
+/// What a pixel is given with `LARP_DLSS_SPARKS` (the colour pass's
+/// `spark_hold`): `middle` it, `around` the brightest channels of its eight
+/// neighbours, `sky` whether it is the sky.
+#[cfg(test)]
+fn spark_hold(middle: [f32; 3], around: [f32; 8], sky: bool, allow: f32) -> [f32; 3] {
+    let (mut first, mut second) = (0.0f32, 0.0f32);
+    for l in around {
+        second = second.max(first.min(l));
+        first = first.max(l);
+    }
+    let top = middle.map(|v| v.max(0.0).min(65504.0)).into_iter().fold(0.0f32, f32::max);
+    let limit = second * allow;
+    if !sky && limit > 0.0 && top > limit { middle.map(|v| v * (limit / top)) } else { middle }
+}
+
 /// The colour pass's constants for the shader.
 fn tone_cases() -> String {
     format!(
         "#define TONE_REACH {TONE_REACH:?}\n#define TONE_RATE {TONE_RATE:?}\n#define TONE_FIXED {TONE_FIXED:?}\n#define \
          TONE_TOP {TONE_TOP:?}\n#define INPUT_REACH {INPUT_REACH:?}\n#define INPUT_RAMP {INPUT_RAMP}u\n#define GAP_STEP \
-         {GAP_STEP:?}\n#define GAP_PAIRS {GAP_PAIRS}u\n#define GAP_ALLOW {:?}\n",
-        gaps().unwrap_or(GAP_ALLOW)
+         {GAP_STEP:?}\n#define GAP_PAIRS {GAP_PAIRS}u\n#define GAP_ALLOW {:?}\n#define SPARK_ALLOW {:?}\n#define LOG_TOP {LOG_TOP:?}\n",
+        gaps().unwrap_or(GAP_ALLOW),
+        super_sparks().unwrap_or(SPARK_ALLOW)
     )
 }
 
@@ -1202,9 +1311,12 @@ cbuffer Set : register(b0) {
 #define TONE_ODD 2048u
 #define TONE_RESET 4096u
 #define TONE_APPLY 8192u
+#define TONE_LIFT 262144u
+#define TONE_LOG 524288u
 #define TONE_FRESH 16384u
 #define GAP_APPLY 32768u
 #define TONE_MEASURE 65536u
+#define SPARK_APPLY 131072u
 "#;
 
 /// The guides, at the render size (module comment).
@@ -1519,6 +1631,37 @@ float3 tone_expand(float3 t, float white) {
     t = max(t, 0.0);
     return t * (white / (1.0 - min(tone_max3(t), TONE_TOP)));
 }
+// The gentler range (`TONE_LOG`): ln(1 + m / white) of the brightest channel, so an error of the evaluation comes back as
+// about the same share of the light at any brightness, where the range that ends at 1 multiplies it.
+float3 log_compress(float3 c, float white) {
+    if (white <= 0.0) return c;
+    c = tone_clean(c);
+    float m = tone_max3(c) / white;
+    return c * ((m > 1e-3 ? log(1.0 + m) / m : 1.0 - 0.5 * m) / white);
+}
+float3 log_expand(float3 t, float white) {
+    if (white <= 0.0) return t;
+    t = max(t, 0.0);
+    float y = min(tone_max3(t), LOG_TOP);
+    return min(t * (white * (y > 1e-3 ? (exp(y) - 1.0) / y : 1.0 + 0.5 * y)), 65504.0);
+}
+// The dark parts lifted (`TONE_LIFT`): m * (gain * knee + m) / (knee + m) of the brightest channel, so `gain` times
+// far below the knee and as it is far above; never less steep than the colour, so its inverse makes no error larger.
+float3 lift_give(float3 c, float knee, float gain) {
+    if (knee <= 0.0) return c;
+    c = tone_clean(c);
+    float m = tone_max3(c);
+    return c * ((gain * knee + m) / (knee + m));
+}
+float3 lift_back(float3 t, float knee, float gain) {
+    if (knee <= 0.0) return t;
+    t = max(t, 0.0);
+    float y = tone_max3(t);
+    float b = gain * knee - y;
+    float r = sqrt(b * b + 4.0 * y * knee);
+    float m = b > 0.0 ? 2.0 * y * knee / (b + r) : 0.5 * (r - b);
+    return t * ((knee + m) / (gain * knee + m));
+}
 // The mean (stops) this frame takes, and whether there is one.
 bool tone_mean(out float m) {
     uint p = (flags & TONE_ODD) != 0u ? 1u : 0u;
@@ -1568,6 +1711,26 @@ float3 gap_hold(int2 p, float3 c) {
     return pairs >= GAP_PAIRS && top > limit ? c * (limit / top) : c;
 }
 
+// A pixel brighter than SPARK_ALLOW times the second brightest of its eight
+// neighbours is held to that, its hue kept; the sky as it is (module
+// comment, Without Ray Reconstruction).
+float3 spark_hold(int2 p, float3 c) {
+    int2 last = int2(int(width) - 1, int(height) - 1);
+    float first = 0.0;
+    float second = 0.0;
+    [unroll] for (int i = 0; i < 9; i++) {
+        if (i == 4) continue;
+        int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), last);
+        float l = tone_max3(tone_clean(tone_colour.Load(int3(q, 0)).rgb));
+        second = max(second, min(first, l));
+        first = max(first, l);
+    }
+    float top = tone_max3(tone_clean(c));
+    float limit = second * SPARK_ALLOW;
+    bool sky = gap_near(gap_depth.Load(int3(p, 0))) <= 0.0;
+    return !sky && limit > 0.0 && top > limit ? c * (limit / top) : c;
+}
+
 [numthreads(8, 8, 1)]
 void tone_in(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     if (index == 0u) {
@@ -1592,9 +1755,11 @@ void tone_in(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex) {
         InterlockedAdd(tone_state[uint2(2u, 0u)], asuint(tone_group_sum / int(tone_group_count)));
         InterlockedAdd(tone_state[uint2(3u, 0u)], 1u);
     }
-    if (!inside || (flags & (GAP_APPLY | TONE_APPLY)) == 0u) return;
+    if (!inside || (flags & (GAP_APPLY | TONE_APPLY | SPARK_APPLY)) == 0u) return;
     float3 given = (flags & GAP_APPLY) != 0u ? gap_hold(int2(at.xy), c.rgb) : c.rgb;
-    if ((flags & TONE_APPLY) != 0u) given = tone_compress(given, known ? tone * exp2(m) : 0.0);
+    if ((flags & SPARK_APPLY) != 0u) given = spark_hold(int2(at.xy), given);
+    float level = known ? tone * exp2(m) : 0.0;
+    if ((flags & TONE_APPLY) != 0u) given = (flags & TONE_LIFT) != 0u ? lift_give(given, level, glass) : (flags & TONE_LOG) != 0u ? log_compress(given, level) : tone_compress(given, level);
     tone_compressed[at.xy] = float4(given, c.a);
 }
 "#;
@@ -1634,7 +1799,8 @@ void tone_out(uint3 at : SV_DispatchThreadID) {
 #else
     float4 t = output[at.xy];
 #endif
-    output[at.xy] = float4(tone_expand(t.rgb, known ? tone * exp2(m) : 0.0), t.a);
+    float level = known ? tone * exp2(m) : 0.0;
+    output[at.xy] = float4((flags & TONE_LIFT) != 0u ? lift_back(t.rgb, level, glass) : (flags & TONE_LOG) != 0u ? log_expand(t.rgb, level) : tone_expand(t.rgb, level), t.a);
 }
 "#;
 
@@ -1727,6 +1893,11 @@ const GAP_APPLY: u32 = 32768;
 /// for the input show only. Each group's sum is an atomic add to one texel,
 /// some 58,000 a frame at 1440p, which the gaps alone have no use for.
 const TONE_MEASURE: u32 = 65536;
+/// Lone bright pixels held to their neighbours ([`super_sparks`]).
+const SPARK_APPLY: u32 = 131072;
+/// With [`TONE_APPLY`]: the dark parts lifted ([`super_lift`]) in place of the range that ends at 1.
+const TONE_LIFT: u32 = 262144;
+const TONE_LOG: u32 = 524288;
 
 /// The guide's value for a miss and for the sky.
 const FAR_HIT: f32 = 65504.0;
@@ -2002,7 +2173,7 @@ fn made_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> R
 /// the title's names in `viewed` (0: none): a typed texture's own; a
 /// typeless one's in the view's format, else in the float (`uint`: the
 /// unsigned integer) format of its size; a depth format's first plane.
-fn read_format(own: u32, viewed: u32, uint: bool) -> u32 {
+pub(crate) fn read_format(own: u32, viewed: u32, uint: bool) -> u32 {
     let typed = |f: u32| match f {
         // R32G32B32A32, R16G16B16A16, R32G32, R10G10B10A2, R8G8B8A8,
         // R16G16, R32, R8G8, R16, R8 typeless.
@@ -2524,15 +2695,89 @@ pub(crate) fn tone_in(
     // frame to the next, or Ray Reconstruction's history mixes the two.
     let before = before_wanted();
     let measure = show().is_some_and(|s| s.guides.contains(&SHOW_INPUT));
-    let factor = tone();
+    tone_in_with(list, state, color, output, depth, depth_inverted, render, upscale, reset, tone(), gaps(), false, before, measure, false)
+}
+
+/// Before an evaluation of super resolution (no Ray Reconstruction) with
+/// `color`, `output` and `depth` as [`tone_in`] takes them: with `factor` the
+/// colour in the range that ends at 1 with the white that many times the
+/// scene's mean, the output given its range back by [`tone_out`]
+/// (`crate::dlss`'s `LARP_DLSS_TONE`); the gaps held where [`super_gaps`]
+/// asks and the lone bright pixels where [`super_sparks`] does. Nothing of
+/// Ray Reconstruction's. None of the three: nothing recorded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tone_in_super(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    color: &ID3D12Resource,
+    output: &ID3D12Resource,
+    depth: Option<&ID3D12Resource>,
+    depth_inverted: bool,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    reset: bool,
+    factor: Option<f32>,
+) -> Option<Toned> {
+    let allow = super_gaps().then_some(GAP_ALLOW);
+    let sparks = super_sparks().is_some();
+    let factor = super_lift().map(|l| l[1]).or(factor);
+    if factor.is_none() && allow.is_none() && !sparks {
+        return None;
+    }
+    tone_in_with(list, state, color, output, depth, depth_inverted, render, upscale, reset, factor, allow, sparks, false, false, true)
+}
+
+/// `LARP_DLSS_LIFT=<gain>[:<knee>]` (read once; off by default): super resolution given the dark
+/// parts of the picture `gain` times brighter (1..64), its output given them back exactly; the
+/// knee is this many times the scene's mean (4 by default): well above it nothing changes.
+///
+/// Why (12-23): the title asks for the upscaler's own exposure, one for the whole frame. On a dark
+/// road the lamps set it, and model K smears the asphalt in motion, which Ray Reconstruction keeps.
+/// The range that ends at 1 (`LARP_DLSS_TONE=0.12`) brought the asphalt back but broke the lamps:
+/// its inverse makes the errors of bright pixels larger. This curve's inverse never does.
+fn super_lift() -> Option<[f32; 2]> {
+    static LIFT: OnceLock<Option<[f32; 2]>> = OnceLock::new();
+    *LIFT.get_or_init(|| parse_lift(std::env::var("LARP_DLSS_LIFT").ok().as_deref()))
+}
+
+fn parse_lift(v: Option<&str>) -> Option<[f32; 2]> {
+    let v = v?.trim();
+    let (gain, knee) = v.split_once(':').unwrap_or((v, "4"));
+    let number = |s: &str| s.trim().parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0);
+    let (gain, knee) = (number(gain)?, number(knee)?);
+    (gain > 1.0).then_some([gain.min(64.0), knee.clamp(1.0 / 64.0, 4096.0)])
+}
+
+/// [`tone_in`] with its switches given: `factor` the white over the mean
+/// (none: no range), `allow` the gaps' bound (none: no gaps held), `sparks`
+/// whether lone bright pixels are held, `before`
+/// whether the colour before transparency is asked for, `measure` whether
+/// the scene's mean is measured without either.
+#[allow(clippy::too_many_arguments)]
+fn tone_in_with(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    color: &ID3D12Resource,
+    output: &ID3D12Resource,
+    depth: Option<&ID3D12Resource>,
+    depth_inverted: bool,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    reset: bool,
+    factor: Option<f32>,
+    allow: Option<f32>,
+    sparks: bool,
+    before: bool,
+    measure: bool,
+    lifted: bool,
+) -> Option<Toned> {
     let mut apply = factor.is_some();
     if apply && before {
         colour_off(TONE_WHAT, "the colour before transparency is asked for (LARP_DLSS_RR_TRANSPARENCY=1)");
         apply = false;
     }
-    let allow = gaps();
     // The depth as shaders read it, where it covers the render size.
-    let depth = match (allow, depth) {
+    let depth = match (allow.or(sparks.then_some(GAP_ALLOW)), depth) {
         (None, _) => None,
         // The copy before transparency keeps the gaps' light: a held pixel
         // would differ from it as a transparency does (Gaps in foliage).
@@ -2546,6 +2791,7 @@ pub(crate) fn tone_in(
             None
         }
     };
+    // Either hold reads the depth, and without it neither is taken.
     let mut hold = depth.is_some();
     if !apply && !hold && !measure {
         return None;
@@ -2601,9 +2847,12 @@ pub(crate) fn tone_in(
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
                 white_over_mean = factor,
+                dark_lift = lifted.then(super_lift).flatten().map(|l| l[0]),
+                log_range = lifted && super_log(),
                 applied = apply,
                 gaps_bound_over_nearer = allow,
-                gaps_held = hold,
+                gaps_held = hold && allow.is_some(),
+                sparks_held = hold && sparks,
                 depth_inverted,
                 colour_format,
                 colour_size = format_args!("{}x{}", colour_size[0], colour_size[1]),
@@ -2627,8 +2876,11 @@ pub(crate) fn tone_in(
     if apply {
         flags |= TONE_APPLY;
     }
-    if hold {
+    if hold && allow.is_some() {
         flags |= GAP_APPLY;
+    }
+    if hold && sparks {
+        flags |= SPARK_APPLY;
     }
     if apply || measure {
         flags |= TONE_MEASURE;
@@ -2636,7 +2888,22 @@ pub(crate) fn tone_in(
     if depth_inverted {
         flags |= DEPTH_INVERTED;
     }
-    let set = Set { size: render, flags, tone: factor.unwrap_or(TONE_WHITE), out_width: upscale[0], out_height: upscale[1], ..Default::default() };
+    // Super resolution only (`rr` has its own range): it is what `sparks` and the lift come through.
+    let lift = if apply && lifted { super_lift() } else { None };
+    if lift.is_some() {
+        flags |= TONE_LIFT;
+    } else if apply && lifted && super_log() {
+        flags |= TONE_LOG;
+    }
+    let set = Set {
+        size: render,
+        flags,
+        tone: factor.unwrap_or(TONE_WHITE),
+        glass: lift.map_or(0.0, |l| l[0]),
+        out_width: upscale[0],
+        out_height: upscale[1],
+        ..Default::default()
+    };
     let (base, table) = pass.group();
     let rgba16 = DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32;
     let r32 = DXGI_FORMAT_R32_UINT.0 as u32;
@@ -2930,6 +3197,58 @@ pub(crate) fn before_transparency_for(color: *mut core::ffi::c_void) -> Option<I
     }
 }
 
+/// A one-channel texture of `size` holding `value` (0..1) everywhere, filled by a copy recorded in
+/// `list` the first time (`LARP_DLSS_BIAS_TEST`: what a mask can do at most, before one is made).
+pub(crate) fn even_mask(list: &HostList, size: [u32; 2], value: f32) -> Option<ID3D12Resource> {
+    static MADE: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, t)) = made.as_ref()
+        && *s == size
+    {
+        return Some(t.clone());
+    }
+    let host = crate::host::host()?;
+    let pitch = size[0].max(1).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let bytes = pitch as usize * size[1].max(1) as usize;
+    let (from, at) = host.card_mapped_buffer(crate::hostmem::Pool::Diagnostics, bytes as u64)?;
+    // SAFETY: a mapping of at least `bytes`, written once before any list reads it.
+    unsafe { std::ptr::write_bytes(at.cast::<u8>(), (value.clamp(0.0, 1.0) * 255.0).round() as u8, bytes) };
+    let texture = copy_texture(&host.device, size, DXGI_FORMAT_R8_UNORM)?;
+    let [into, out] = crate::barriers::copied_into(&texture);
+    crate::barriers::record_textures(&list.list, &[into]);
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(&texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&from) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    Width: size[0].max(1),
+                    Height: size[1].max(1),
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            },
+        },
+    };
+    // SAFETY: an open list; both objects are held by the list.
+    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &source, None) };
+    crate::barriers::record_textures(&list.list, &[out]);
+    list.keep(&from);
+    list.keep(&texture);
+    tracing::info!(value, size = format_args!("{}x{}", size[0], size[1]), "DLSS: an even bias mask for a test (LARP_DLSS_BIAS_TEST)");
+    *made = Some((size, texture.clone()));
+    Some(texture)
+}
+
 fn copy_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -3210,6 +3529,29 @@ mod tests {
         (v / step).round() * step
     }
 
+    /// The dark lift comes back exactly, lifts the dark by its gain, leaves the bright, and its
+    /// inverse never makes a difference larger.
+    #[test]
+    fn dark_lift_comes_back() {
+        let (knee, gain) = (0.04f32, 8.0f32);
+        for e in -20..=16 {
+            let c = [2f32.powi(e), 2f32.powi(e) * 0.5, 0.0];
+            let t = lift_give(c, knee, gain);
+            let back = lift_back(t, knee, gain);
+            assert!((back[0] / c[0] - 1.0).abs() < 1e-3 && (back[1] / c[1] - 1.0).abs() < 1e-3, "{c:?} {back:?}");
+            let near = lift_back([t[0] * 1.01, t[1] * 1.01, 0.0], knee, gain);
+            assert!((near[0] - back[0]) / back[0] < 0.045, "1 % of the lifted range is at most {} of the colour at {c:?}", (near[0] - back[0]) / back[0]);
+            assert!(near[0] - back[0] <= t[0] * 0.01 * 1.01);
+        }
+        assert!((lift_give([1e-4; 3], knee, gain)[0] / 1e-4 - gain).abs() < 0.05);
+        assert!((lift_give([100.0; 3], knee, gain)[0] / 100.0 - 1.0).abs() < 0.01);
+        assert_eq!(parse_lift(Some("8")), Some([8.0, 4.0]));
+        assert_eq!(parse_lift(Some("8:2")), Some([8.0, 2.0]));
+        for off in [None, Some(""), Some("0"), Some("1"), Some("x"), Some("8:0")] {
+            assert_eq!(parse_lift(off), None);
+        }
+    }
+
     #[test]
     fn tone_range() {
         let white = 0.37;
@@ -3258,6 +3600,35 @@ mod tests {
     }
 
     #[test]
+    fn log_range() {
+        for white in [0.002, 0.37, 40.0] {
+            for c in [[0.0, 0.0, 0.0], [1e-4, 2e-4, 5e-5], [0.37, 0.2, 0.1], [37.0, 20.0, 1.0], [3000.0, 2000.0, 10.0]] {
+                let t = log_compress(c, white);
+                for (back, tol) in [(log_expand(t, white), 1e-3), (log_expand(t.map(half), white), 1e-2)] {
+                    for (a, b) in c.iter().zip(back) {
+                        assert!((a - b).abs() <= tol * a.max(white * 1e-3), "{c:?} at {white} came back {back:?}");
+                    }
+                }
+            }
+        }
+        // The hue kept; a NaN or a negative is no light; no white: as it is.
+        let t = log_compress([8.0, 4.0, 2.0], 0.37);
+        assert!((t[0] / t[1] - 2.0).abs() < 1e-5 && (t[1] / t[2] - 2.0).abs() < 1e-5);
+        assert_eq!(log_compress([f32::NAN, -1.0, 0.0], 0.37), [0.0; 3]);
+        assert_eq!(log_compress([5.0, 6.0, 7.0], 0.0), [5.0, 6.0, 7.0]);
+        assert_eq!(log_expand([5.0, 6.0, 7.0], 0.0), [5.0, 6.0, 7.0]);
+        assert!(log_expand([f32::INFINITY, 1.0, 900.0], 0.37).iter().all(|v| v.is_finite()));
+        // An overshoot of 5 % of the edge: what comes back over the bright side, in this range and in the one that ends at 1.
+        let over = |n: f32, give: fn([f32; 3], f32) -> [f32; 3], back: fn([f32; 3], f32) -> [f32; 3]| {
+            back(give([n; 3], 1.0).map(|v| v * 1.05), 1.0)[0] / n - 1.0
+        };
+        assert!(over(5.0, log_compress, log_expand) < 0.12 && over(5.0, tone_compress, tone_expand) > 0.35);
+        assert!(over(20.0, log_compress, log_expand) < 0.18 && over(20.0, tone_compress, tone_expand) > 1.0);
+        for line in ["log(1.0 + m) / m : 1.0 - 0.5 * m) / white", "(exp(y) - 1.0) / y : 1.0 + 0.5 * y", "min(tone_max3(t), LOG_TOP)"] {
+            assert!(TONE_MATH.contains(line), "{line}");
+        }
+    }
+    #[test]
     fn tone_shader_matches() {
         assert!(TONE_MATH.contains("return c / (white + tone_max3(c));"));
         assert!(TONE_MATH.contains("return t * (white / (1.0 - min(tone_max3(t), TONE_TOP)));"));
@@ -3272,9 +3643,9 @@ mod tests {
         // The measure's sums: an 8K frame's groups at the measure's ends fit.
         assert!(518_400.0 * 24.0 * f64::from(TONE_FIXED) < f64::from(i32::MAX));
         // The flags apart from the guides' and from each other.
-        let flags = [HAS_ALBEDO, HAS_NORMALS, HAS_SPECULAR, HAS_HIT, HAS_CAMERA, DEPTH_INVERTED, HAS_GLASS, BY_MATERIAL, KEEP_MATERIAL, LOW_FIRST, KEEP_FACING, TONE_ODD, TONE_RESET, TONE_APPLY, TONE_FRESH, GAP_APPLY, TONE_MEASURE];
+        let flags = [HAS_ALBEDO, HAS_NORMALS, HAS_SPECULAR, HAS_HIT, HAS_CAMERA, DEPTH_INVERTED, HAS_GLASS, BY_MATERIAL, KEEP_MATERIAL, LOW_FIRST, KEEP_FACING, TONE_ODD, TONE_RESET, TONE_APPLY, TONE_FRESH, GAP_APPLY, TONE_MEASURE, SPARK_APPLY, TONE_LIFT, TONE_LOG];
         assert_eq!(flags.iter().fold(0, |a, f| a | f).count_ones() as usize, flags.len());
-        for (name, value) in [("TONE_ODD", TONE_ODD), ("TONE_RESET", TONE_RESET), ("TONE_APPLY", TONE_APPLY), ("TONE_FRESH", TONE_FRESH), ("GAP_APPLY", GAP_APPLY), ("TONE_MEASURE", TONE_MEASURE)] {
+        for (name, value) in [("TONE_ODD", TONE_ODD), ("TONE_RESET", TONE_RESET), ("TONE_APPLY", TONE_APPLY), ("TONE_FRESH", TONE_FRESH), ("GAP_APPLY", GAP_APPLY), ("TONE_MEASURE", TONE_MEASURE), ("SPARK_APPLY", SPARK_APPLY), ("TONE_LIFT", TONE_LIFT), ("TONE_LOG", TONE_LOG)] {
             assert!(COMMON.contains(&format!("#define {name} {value}u")), "{name}");
         }
     }
@@ -3337,6 +3708,37 @@ mod tests {
             let c = patch([0; 9], 0.0, 0.0, 300.0, 0.02).0;
             assert_eq!(gap_hold(c, d, true, 1.0), c[4], "slant {gx} {gy}");
         }
+    }
+
+    #[test]
+    fn sparks_held_to_neighbours() {
+        let dark = [0.02f32; 8];
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        // Grain: a lone bright pixel comes down to the factor, its hue kept.
+        assert!(close(spark_hold([2.0, 1.0, 0.5], dark, false, 2.0), [0.04, 0.02, 0.01]));
+        // Beside one other bright pixel it is grain still.
+        let mut pair = dark;
+        pair[3] = 2.0;
+        assert!(close(spark_hold([2.0, 1.0, 0.5], pair, false, 2.0), [0.04, 0.02, 0.01]));
+        // Left: a line through it (two bright neighbours), the sky, a pixel
+        // within the factor, one darker, and one with nothing lit around it.
+        let mut line = dark;
+        (line[3], line[4]) = (2.0, 2.0);
+        let lit = [2.0, 1.0, 0.5];
+        assert_eq!(spark_hold(lit, line, false, 2.0), lit);
+        assert_eq!(spark_hold(lit, dark, true, 2.0), lit);
+        assert_eq!(spark_hold([0.04; 3], dark, false, 2.0), [0.04; 3]);
+        assert_eq!(spark_hold([0.001; 3], dark, false, 2.0), [0.001; 3]);
+        assert_eq!(spark_hold(lit, [0.0; 8], false, 2.0), lit);
+        for line in [
+            "second = max(second, min(first, l));",
+            "float limit = second * SPARK_ALLOW;",
+            "return !sky && limit > 0.0 && top > limit ? c * (limit / top) : c;",
+            "if ((flags & SPARK_APPLY) != 0u) given = spark_hold(int2(at.xy), given);",
+        ] {
+            assert!(TONE_IN.contains(line), "{line}");
+        }
+        assert!(tone_cases().contains("SPARK_ALLOW 2.0"));
     }
 
     #[test]

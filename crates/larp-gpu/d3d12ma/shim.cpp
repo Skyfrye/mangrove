@@ -228,7 +228,17 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
 }
 
-namespace D3D12MA { extern std::atomic<bool> LarpGiveBack; }
+namespace D3D12MA { extern std::atomic<bool> LarpGiveBack; extern std::atomic<bool> LarpMissedLookup; extern std::atomic<UINT64> LarpKeepEmptyBytes; }
+
+// `LARP_KEEP_EMPTY_HEAPS=1` (`texheap.rs`): in give-back mode, empty heaps are kept up to `bytes` (0: none).
+extern "C" void larp_d3d12ma_keep_empty(UINT64 bytes) {
+    D3D12MA::LarpKeepEmptyBytes.store(bytes, std::memory_order_relaxed);
+}
+
+// `LARP_TLSF_MISSED_LOOKUP=1` (`texheap.rs`): a missed free-list lookup no longer restarts the worst-case walk.
+extern "C" void larp_d3d12ma_missed_lookup(int on) {
+    D3D12MA::LarpMissedLookup.store(on != 0, std::memory_order_relaxed);
+}
 
 // The layer's give-back mode (`larp_gpu::cardmem` `give_back`) begins (`on` not 0) or ends: while it runs a heap
 // that empties is let go at once, as when the process is over the system's budget, with no empty one kept.

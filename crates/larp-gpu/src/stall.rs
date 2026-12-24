@@ -303,6 +303,9 @@ pub(crate) fn start() {
 /// 1000 draws/frame or 1000 total draws have elapsed) so startup pauses do not
 /// exhaust the dump budget before mid-run gameplay stalls; set
 /// `LARP_STALL_MS_ALL=1` to include loading screens as well.
+///
+/// `LARP_STALL_SPREAD=1`: the budget is spread over the first 36 minutes in the world
+/// ([`allowed`]): in the owner's session of 12-23 all 16 were gone after three.
 fn short_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(ms) = std::env::var("LARP_STALL_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) else {
@@ -314,6 +317,7 @@ fn short_start() {
         .filter(|&n| n > 0)
         .unwrap_or(16);
     let include_loading = std::env::var("LARP_STALL_MS_ALL").is_ok_and(|v| v == "1");
+    let spread = std::env::var("LARP_STALL_SPREAD").is_ok_and(|v| v.trim() == "1");
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-stall-short".into()).spawn(move || {
             let mut frame = crate::frame::current();
@@ -321,6 +325,8 @@ fn short_start() {
             let mut in_world = include_loading;
             let mut since = std::time::Instant::now();
             let (mut said, mut total) = (0u32, 0u32);
+            // When the world was first there: the spread budget counts from then.
+            let mut world_since = None;
             while total < max_dumps {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let now = crate::frame::current();
@@ -336,6 +342,10 @@ fn short_start() {
                     continue;
                 }
                 let at = since.elapsed().as_millis() as u64;
+                let minutes = world_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() / 60;
+                if said == 0 && spread && total >= allowed(minutes, max_dumps) {
+                    continue;
+                }
                 if (said == 0 && at >= ms) || (said == 1 && at >= 2 * ms) {
                     said += 1;
                     total += 1;
@@ -348,6 +358,15 @@ fn short_start() {
             }
         });
     });
+}
+
+/// How many of `max` reports may have been started `minutes` into the world (`LARP_STALL_SPREAD`):
+/// a quarter at once, then the rest evenly until minute 36. A frame's second report belongs to its
+/// first and is never held back.
+fn allowed(minutes: u64, max: u32) -> u32 {
+    let first = max.div_ceil(4);
+    let rest = u64::from(max - first);
+    first + (rest * minutes.min(36) / 36) as u32
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -482,5 +501,20 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::allowed;
+
+    #[test]
+    fn a_quarter_at_once_and_all_by_minute_36() {
+        assert_eq!((allowed(0, 16), allowed(2, 16), allowed(3, 16)), (4, 4, 5));
+        assert_eq!((allowed(18, 16), allowed(36, 16), allowed(600, 16)), (10, 16, 16));
+        for max in 1..40 {
+            assert!(allowed(0, max) >= 1 && allowed(36, max) == max);
+            assert!((0..60).all(|m| allowed(m, max) <= allowed(m + 1, max)));
+        }
     }
 }

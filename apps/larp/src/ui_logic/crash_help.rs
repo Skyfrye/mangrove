@@ -75,14 +75,14 @@ pub const ENTRIES: &[Entry] = &[
 
 /// The problems people bring, as (problem, solution).
 pub const COMMON: &[(&str, &str)] = &[
-    ("Pipelines compile again every time I start the game",
-     "Close the game with its own close button, not Task Manager: what was compiled is written when it closes. Start from the same folder every time (cache\\ lives in it), keep antivirus cleanup away from cache\\, and expect one full compile after a driver or a build that changes shaders."),
+    ("Shaders compile again every time I start the game",
+     "Close the game with its own close button, not Task Manager, so it can save what it compiled. Always start it from the same folder, don't let antivirus clean the game's cache folder, and expect one long compile after a graphics driver update or a new build."),
     ("Moving to a new build lost my compiled shaders",
-     "Use the Builds page: a build in the library keeps its own cache\\. Saves are in %LOCALAPPDATA%\\mangrove\\data and stay when a build is replaced."),
+     "Use the Versions page to switch builds: each build in your library keeps its own compiled shaders. Your saves are kept apart and stay when you switch."),
     ("The controller or keyboard does not respond at the title screen",
-     "Wait until the pipeline counter at the top has finished: input is held until then. Close Steam and DS4Windows; Xbox, DualShock 4 and DualSense pads are read directly."),
+     "Wait until the shader counter at the top has finished: input is held until then. Close Steam and DS4Windows; Xbox, DualShock 4 and DualSense pads are read directly."),
     ("My key bindings are ignored",
-     "Edit them on the Controls page: bindings.ini must sit next to options.ini."),
+     "Change them in Settings, Controls (the Keys button on the Library page), not by editing files."),
     ("The game runs on my laptop's built-in graphics",
      "Windows Settings, System, Display, Graphics: add mangrove.exe and set it to High performance (the Settings page can set it)."),
     ("Stutter every few seconds, or long loads",
@@ -90,12 +90,12 @@ pub const COMMON: &[(&str, &str)] = &[
     ("Windows Defender flags mangrove.exe",
      "A false positive: the program is unsigned and patches the game in memory. Its source is public on GitHub if you would rather build it yourself."),
     ("My GTX 10 or 16 series card does not work",
-     "The game needs DirectX 12 Ultimate (ray tracing, mesh shaders, shader model 6.6). Those cards do not have it."),
+     "The game needs DirectX 12 Ultimate (GeForce RTX or Radeon RX 6000 and newer). Older cards do not have it."),
     ("How do I play full screen?", "Press Alt+Enter in the game for borderless full screen."),
     ("I am stuck in first-person view", "Press V, or turn First person off on the Mods page."),
     ("The game stopped starting after I added or installed a mod",
      "Press All mods off on the Mods page (Mods on brings back the ones that were on), then turn the mods back on one at a time. A mod that is off is not loaded."),
-    ("The Play button says Choose a folder", "Pick the folder that holds game_scarlett_master.exe, together with its .rpf files."),
+    ("The Play button says Choose a folder", "Pick the folder you installed the game in: the one that holds game_scarlett_master.exe."),
 ];
 
 /// What the typed text names: an exit code (decimal, negative or 0x hex, "exit -1073741819") or a

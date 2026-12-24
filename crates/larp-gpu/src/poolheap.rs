@@ -674,6 +674,35 @@ fn pack_lowest_first(items: &[Item], shares: &[Vec<bool>], heaps: usize) -> Pack
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
+/// `LARP_ALIAS_OWN_FORMATS=26` (a list of DXGI format numbers; unset or empty: none, as before): members of the alias
+/// pool of these formats get memory of their own where the title has them share a page. 26 is R11G11B10_FLOAT, the
+/// scene colour the water samples a frame later: in shared memory a neighbour can overwrite it (coloured dots and
+/// blue fringe on waterlines, shown on an RTX 3060 and an RTX 5060 in the forks). The pool is used only on cards
+/// under 10 GiB (`crate::cardmem::share_pool`); about 20 MB more at 1440p. Port of the idea of
+/// VGLALALA/vodka-rdna 56eaa08019 (LARP_ALIAS_OWN, default 26 there) without its byte accounting, GPL-3.0.
+fn own_formats() -> &'static [i32] {
+    static OWN: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| parse_formats(std::env::var("LARP_ALIAS_OWN_FORMATS").ok().as_deref()))
+}
+
+/// The DXGI format numbers in `text`, separated by commas or spaces; what is not a number is left out.
+fn parse_formats(text: Option<&str>) -> Vec<i32> {
+    text.map(|t| t.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse().ok()).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod own_formats_tests {
+    use super::parse_formats;
+
+    #[test]
+    fn formats_are_a_list_of_numbers() {
+        assert_eq!(parse_formats(None), Vec::<i32>::new());
+        assert_eq!(parse_formats(Some("")), Vec::<i32>::new());
+        assert_eq!(parse_formats(Some("26")), vec![26]);
+        assert_eq!(parse_formats(Some("26, 2;x 10")), vec![26, 10]);
+    }
+}
+
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
@@ -751,12 +780,25 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    // `LARP_ALIAS_OWN_FORMATS`: members of these formats overlap no other member.
+    let own_formats = own_formats();
+    let apart: Vec<bool> = ones.iter().map(|o| own_formats.contains(&o.desc.Format.0)).collect();
     for there in by_page.values() {
         for &i in there {
             for &j in there {
-                shares[i][j] = i != j;
+                shares[i][j] = i != j && !apart[i] && !apart[j];
             }
         }
+    }
+    if apart.iter().any(|&a| a) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "alias pool: {} members of the formats {:?} get memory of their own (LARP_ALIAS_OWN_FORMATS)",
+                apart.iter().filter(|&&a| a).count(),
+                own_formats
+            );
+        });
     }
     let heaps_n = if one_heap { 1 } else { 3 };
     let items: Vec<Item> = ones.iter().map(|o| Item { size: o.size, alignment: o.alignment, heap: o.heap }).collect();

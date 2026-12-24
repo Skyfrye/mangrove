@@ -5,7 +5,7 @@
 use super::gdip::{Graphics, Image, RectF};
 
 /// The owner's Mangrove logo (`apps/larp/art/mangrove-logo.png`), in the program.
-const LOGO_PNG: &[u8] = include_bytes!("../../art/mangrove-logo.png");
+pub(super) const LOGO_PNG: &[u8] = include_bytes!("../../art/mangrove-logo.png");
 
 thread_local! {
     static LOGO: std::rc::Rc<Option<Image>> = std::rc::Rc::new(Image::from_encoded(LOGO_PNG));
@@ -13,6 +13,32 @@ thread_local! {
 
 /// Draws the logo fitted and centred in `r`, keeping its proportions.
 pub fn draw(g: &Graphics, r: RectF, opacity: f32) {
+    draw_logo(g, r, opacity, Some((0.0, 0.0)));
+}
+
+/// The window's logo drawn on a canvas moved to `origin` (window pixels; a control's own canvas, as the
+/// Showcase, Dashboard and Library designs' brand button): where the splash's M lands all the same.
+pub fn draw_at(g: &Graphics, r: RectF, opacity: f32, origin: (f32, f32)) {
+    draw_logo(g, r, opacity, Some(origin));
+}
+
+thread_local! {
+    /// While watched ([`watch`]): where the window's logo was first drawn (the picture's own rectangle).
+    static SEEN: std::cell::Cell<Option<Option<RectF>>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on, note where the window's logo is drawn (the splash flies its M there: `splash.rs`).
+pub fn watch() {
+    SEEN.with(|s| s.set(Some(None)));
+}
+
+/// Where the window's logo was first drawn since [`watch`] (window pixels), and stops watching.
+pub fn seen() -> Option<RectF> {
+    SEEN.with(|s| s.take().flatten())
+}
+
+/// `home`: where the canvas's origin is in the window, for [`seen`].
+fn draw_logo(g: &Graphics, r: RectF, opacity: f32, home: Option<(f32, f32)>) {
     if opacity <= 0.0 {
         return;
     }
@@ -20,9 +46,17 @@ pub fn draw(g: &Graphics, r: RectF, opacity: f32) {
         let Some(img) = l.as_ref() else { return };
         let sc = (r.w / img.w as f32).min(r.h / img.h as f32);
         let (w, h) = (img.w as f32 * sc, img.h as f32 * sc);
+        let at = RectF::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
+        if let Some((ox, oy)) = home {
+            SEEN.with(|s| {
+                if s.get() == Some(None) {
+                    s.set(Some(Some(RectF::new(at.x + ox, at.y + oy, at.w, at.h))));
+                }
+            });
+        }
         g.smooth(true);
         g.high_quality_images(true);
-        g.draw_image(img, RectF::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), RectF::new(0.0, 0.0, img.w as f32, img.h as f32), opacity);
+        g.draw_image(img, at, RectF::new(0.0, 0.0, img.w as f32, img.h as f32), opacity);
     });
 }
 

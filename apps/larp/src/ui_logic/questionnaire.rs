@@ -18,7 +18,7 @@ use super::Package;
 
 /// The title of the dialog and its questions, as the page shows them.
 pub const TITLE: &str = "How did it play?";
-pub const RATING_QUESTION: &str = "How did this run feel?";
+pub const RATING_QUESTION: &str = "How did this run feel? (1 is bad, 5 is great)";
 pub const PROBLEMS_QUESTION: &str = "Did you see any of these?";
 pub const FROZE_QUESTION: &str = "Did the game freeze or crash?";
 pub const NOTE_QUESTION: &str = "Anything else? (optional)";

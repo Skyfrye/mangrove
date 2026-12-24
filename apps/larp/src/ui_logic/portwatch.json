@@ -48,18 +48,19 @@
    "name": "Custom Radio Station",
    "author": "kunaiss",
    "category": "fun",
-   "summary": "",
+   "summary": "Your own music as the Custom station on the radio wheel: local files, YouTube and SoundCloud links, Plex, Subsonic or Spotify. A VISE plugin: it goes into VISE's plugins folder. On the first YouTube link it downloads yt-dlp, Deno and FFmpeg from GitHub.",
    "licence": "",
    "page": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station",
    "install": {
     "kind": "zip",
-    "version": "v1.7.2",
+    "version": "v1.9.3",
+    "vise_plugins": "GTA6-Custom-Radio/plugins",
     "files": [
      {
       "name": "GTA6-Custom-Radio.zip",
-      "url": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station/releases/download/v1.7.2/GTA6-Custom-Radio.zip",
-      "size": 17696002,
-      "sha256": "6532082fe9ee9a36d08a1e597cb169fcec3650e04aa26c492ee461697205ab8f"
+      "url": "https://github.com/kunaiss/GTA-6-Custom-Radio-Station/releases/download/v1.9.3/GTA6-Custom-Radio.zip",
+      "size": 17919172,
+      "sha256": "096c1287c386a83a696c6a9255f43cd58d2e17b8bf51e6d599090dd1403ae03d"
      }
     ]
    }
@@ -351,7 +352,7 @@
    "summary": "",
    "licence": "MIT",
    "page": "https://github.com/trevaun23/ViceNET",
-   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+   "why_not": "a VISE mod with no download Mangrove can check: put its files in mods\\VISE\\plugins\\ yourself"
   },
   {
    "id": "vicki-mod",
@@ -527,7 +528,7 @@
    "summary": "",
    "licence": "",
    "page": "https://github.com/letilav0/VISE",
-   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+   "why_not": "VISE comes with Mangrove: it is mods\\VISE\\ in the list of the mods folder above"
   },
   {
    "id": "xmp",
@@ -877,20 +878,9 @@
    "author": "ACDevkit",
    "category": "menus",
    "summary": "Story-mode mod menu for VIctory, foxhound, Darner, larp and more.",
-   "licence": "",
+   "licence": "MIT",
    "page": "https://github.com/ACDevkit/Kerosene",
-   "install": {
-    "kind": "zip",
-    "version": "v0.11.0-alpha",
-    "files": [
-     {
-      "name": "Kerosene-0.11.0-alpha-larp.zip",
-      "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.11.0-alpha/Kerosene-0.11.0-alpha-larp.zip",
-      "size": 5883760,
-      "sha256": "62445e2197a55662655d963144290cd380a122e01d7e3689a072107523ceb257"
-     }
-    ]
-   }
+   "why_not": "Kerosene comes with Mangrove from build 65: mods\\VISE\\plugins\\Kerosene.asi with its Kerosene folder, built from its 0.14.1 source; VISE starts it. Menu F4 (Mangrove keeps F6, F7, F9 and F10)."
   },
   {
    "id": "larp-trainer",
@@ -1329,20 +1319,9 @@
    "author": "gorys4121",
    "category": "other",
    "summary": "Larp FFB mod, like name suggests brings force feedback to gta 6",
-   "licence": "",
+   "licence": "GPL-3.0",
    "page": "https://github.com/gorys4121/Larp-FFB-mod",
-   "install": {
-    "kind": "zip",
-    "version": "1.0.0",
-    "files": [
-     {
-      "name": "WheelFFB-v1.0.0.zip",
-      "url": "https://github.com/gorys4121/Larp-FFB-mod/releases/download/1.0.0/WheelFFB-v1.0.0.zip",
-      "size": 112117,
-      "sha256": "2ae8b8f77bc10a76c6f568d809a9e973859482c6d59145dddd899df4ceae8855"
-     }
-    ]
-   }
+   "why_not": "WheelFFB comes with Mangrove from build 65: mods\\WheelFFB\\, built from its 3.1.0 source (GPL-3.0, the source is in mods\\WheelFFB\\licenses); the game loads it at the start. F8 opens its settings window."
   },
   {
    "id": "larp-turkce",
@@ -1496,7 +1475,7 @@
    "summary": "Kerosene addon: your PC's music plays in your car when the radio is off",
    "licence": "MIT",
    "page": "https://github.com/Yannam-Builds/spotify-radio-kerosene",
-   "why_not": "needs VISE or Kerosene, which Mangrove does not run"
+   "why_not": "a Kerosene addon, and no download Mangrove can check: Kerosene comes with Mangrove from build 65, and its addons go beside it in mods\\VISE\\plugins"
   },
   {
    "id": "vicecam",

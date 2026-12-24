@@ -43,6 +43,8 @@ pub struct SettingsPage {
     /// The reset button was pressed once: the next press resets (`resetgfx`).
     confirm_reset: bool,
     k: f32,
+    /// The folder the Play page shows: shown here when options.ini names no game folder of its own.
+    play_dir: Option<std::path::PathBuf>,
 }
 
 fn launcher_ini() -> std::path::PathBuf {
@@ -60,9 +62,9 @@ const SHORT: usize = 14;
 /// broke the picture or the game); F10 in the game edits every one, and RESET GRAPHICS TO
 /// DEFAULTS puts them all back.
 pub(crate) const SIMPLE: &[(&str, &[&str])] = &[
-    ("Display", &["s:frame_rate", "s:reflex", "s:frame_warp"]),
+    ("Display", &["o:frame_rate", "s:reflex", "s:frame_warp"]),
     ("Upscaling and frame generation", &["s:upscaler", "s:upscaler_mode", "s:frame_generation"]),
-    ("Look", &["w:LARP_LOW_LOOK", "s:motion_blur", "s:depth_of_field", "s:heat_haze", "s:gamma", "s:first_person_fov"]),
+    ("Look", &["w:LARP_LOW_LOOK", "s:motion_blur", "s:depth_of_field", "s:heat_haze", "s:indoor_light", "s:gamma", "s:first_person_fov"]),
     ("Start", &["o:console", "o:survey", "s:test_fixes"]),
 ];
 
@@ -88,6 +90,7 @@ impl SettingsPage {
             pending_scroll: None,
             confirm_reset: false,
             k: 1.0,
+            play_dir: None,
         }
     }
 
@@ -143,9 +146,10 @@ impl SettingsPage {
         doc_first(&mut self.doc, "Game", "Game", true);
         self.build_rows();
         self.section("GAME FOLDER");
-        let dir = self.pkg.game_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-        self.doc.add(Row::new("gamedir", Kind::Field { value: dir.clone(), browse: Some(lang::t("BROWSE…")) }));
-        let ok = self.pkg.game_folder_ok();
+        let shown_dir = self.shown_game_dir();
+        let dir = shown_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+        self.doc.add(Row::new("gamedir", Kind::Field { value: dir.clone(), browse: Some(lang::t("BROWSE…")) }).hint("C:\\Games\\...\\GTA6 folder"));
+        let ok = shown_dir.as_ref().is_some_and(|d| d.join(crate::ui_logic::GAME_EXE_NAME).is_file());
         let (msg, tone) = if ok {
             (lang::t("The game is in this folder."), Tone::Good)
         } else if dir.trim().is_empty() {
@@ -234,15 +238,24 @@ impl SettingsPage {
             self.section("WHAT MANGROVE CAN USE HERE");
             self.note(&(text + &card.map_or(String::new(), |c| format!("\n{}", lang::f("Judged for {0}.", &[&c.shown()])))));
         }
-        let n = self.recs.len();
+        // the graphics modes, worked out for this PC (`ui_logic::modes`)
+        self.section("GRAPHICS MODE");
+        let now = scan.as_ref().and_then(|sc| crate::ui_logic::modes::current(&self.pkg, sc));
         self.doc.add(Row::new(
-            "userecs",
-            Kind::Buttons(vec![
-                Btn { text: lang::t("USE RECOMMENDED FOR THIS PC"), id: "userecs".into(), primary: false },
-                Btn { text: lang::t("RESET GRAPHICS TO DEFAULTS"), id: "resetgfx".into(), primary: false },
-            ]),
+            "modes",
+            Kind::Buttons(
+                crate::ui_logic::modes::ALL
+                    .iter()
+                    .map(|m| Btn { text: lang::t(m.name()).to_uppercase(), id: format!("mode:{}", m.key()), primary: now == Some(*m) })
+                    .collect(),
+            ),
         ));
-        self.note(&if n == 0 { lang::t("The rules have no setting to suggest for this PC.") } else { lang::f("Mangrove looks at this PC (card, video memory, screen) and has {0} settings to suggest, each with its reason under the row. They replace only the settings you press Use on, or all of them here.", &[&n]) });
+        let line = match (now, scan.as_ref()) {
+            (Some(m), Some(sc)) => format!("{}: {}.", lang::t(m.aim()), crate::ui_logic::modes::plan(m, sc).summary()),
+            _ => lang::t("Custom: your own settings."),
+        };
+        self.note(&format!("{line} {}", lang::t("LOW gives the most frames, BALANCED frames and picture, HIGH the best picture that plays well. Each first puts every setting back (ours and the game's own), then sets its own for this PC; the options below still change one by one.")));
+        self.doc.add(Row::new("resetgfx", Kind::Buttons(vec![Btn { text: lang::t("RESET GRAPHICS TO DEFAULTS"), id: "resetgfx".into(), primary: false }])));
     }
 
     fn short_values(o: &larp_settings::LarpOption) -> bool {
@@ -311,7 +324,7 @@ impl SettingsPage {
         if o.id == "o:build_library" {
             self.doc.add(Row::new("", Kind::Note { text: lang::sentence(&label), tone: Tone::Normal, small: false }));
             self.doc.add(Row::new(&id, Kind::Field { value: cur.clone(), browse: Some(lang::t("BROWSE…")) }));
-        } else if o.id == "s:frame_rate" {
+        } else if o.id == "s:frame_rate" || o.id == "o:frame_rate" {
             let labels = o.choices.iter().map(|(v, t)| if v == "default" { lang::t("Default") } else { format!("{t} fps") }).chain((idx >= o.choices.len()).then(|| cur.clone())).collect();
             self.doc.add(Row::new(&id, Kind::Option { label, w: Widget::Slider(labels) }).index(idx));
         } else if (o.key == "upscaler" || o.key == "frame_generator") && o.choices.len() <= 6 && matches!(o.id.as_str(), "s:upscaler" | "s:frame_generator") {
@@ -352,14 +365,17 @@ impl SettingsPage {
         let ci = design::PALETTES.iter().position(|p| p.code == d.p.code).unwrap_or(0);
         self.doc.add(Row::new("colors", Kind::Option { label: lang::sentence(&lang::t("COLORS")), w: Widget::Picker(colors) }).index(ci));
         self.note(&lang::t("Any colors work with any design. Mangrove starts again with them."));
-        self.section("PLAY PAGE LAYOUT");
-        let layouts = ["classic", "minimal", "centered"];
-        let li = ini.get("layout").and_then(|l| layouts.iter().position(|x| x.eq_ignore_ascii_case(l))).unwrap_or(0);
-        let r = Row::new("layout", Kind::Wide(Widget::Pills(layouts.iter().map(|l| lang::t(&l.to_uppercase())).collect()))).index(li);
-        let mut r = r;
-        r.enabled = !d.shelled();
-        self.doc.add(r);
-        self.note(&if d.shelled() { lang::f("{0} lays out the window its own way. These layouts are for the Classic design.", &[&lang::t(d.style.name)]) } else { lang::t("Classic puts Play on the left with shortcut tiles beside it. Minimal shows only the left column. Centered puts everything in the middle, over the picture.") });
+        let on = super::splash::wanted();
+        self.doc.add(Row::new("splash", Kind::Check { text: lang::t("Play the opening animation when Mangrove starts"), on }));
+        self.note(&lang::t("The M rising out of the water, about 3 seconds. A click or a key skips it."));
+        // the Rafa design lays the window out its own way: its Play page has no layouts to pick from
+        if !d.shelled() {
+            self.section("PLAY PAGE LAYOUT");
+            let layouts = ["classic", "minimal", "centered"];
+            let li = ini.get("layout").and_then(|l| layouts.iter().position(|x| x.eq_ignore_ascii_case(l))).unwrap_or(0);
+            self.doc.add(Row::new("layout", Kind::Wide(Widget::Pills(layouts.iter().map(|l| lang::t(&l.to_uppercase())).collect()))).index(li));
+            self.note(&lang::t("Classic puts Play on the left with shortcut tiles beside it. Minimal shows only the left column. Centered puts everything in the middle, over the picture."));
+        }
         self.section("VERSION");
         let on = ini.get("show_version").is_some_and(|v| v == "1");
         self.doc.add(Row::new("showver", Kind::Check { text: lang::t("Show Mangrove's version under the logo"), on }));
@@ -426,20 +442,15 @@ impl SettingsPage {
             self.rebuild();
             return Ok(());
         }
+        if let Some(m) = id.strip_prefix("mode:").and_then(crate::ui_logic::modes::Mode::from_key) {
+            let scan = self.scan.clone().unwrap_or_else(crate::pcscan::scan);
+            let n = crate::ui_logic::modes::apply(&self.pkg, m, &scan)?;
+            super::mods_kit::signal(if larp_settings::read(&self.pkg, "o:console").as_deref() == Some("s") { "console-s" } else { "console-x" });
+            self.say(&if n == 0 { lang::f("{0} is already set for this PC.", &[&lang::t(m.name())]) } else { lang::f("{0}: {1} settings changed for this PC. The game uses them the next time it starts.", &[&lang::t(m.name()), &n]) }, Tone::Good);
+            self.rebuild();
+            return Ok(());
+        }
         match id {
-            "userecs" => {
-                let mut n = 0;
-                let ids: Vec<String> = self.opts.keys().cloned().collect();
-                for oid in ids {
-                    if let Some(r) = larp_settings::recommendation(&self.recs, &oid) {
-                        if larp_settings::write(&self.pkg, &oid, &r.value).is_ok() {
-                            n += 1;
-                        }
-                    }
-                }
-                self.say(&lang::f("Picked {0} settings for this PC.", &[&n]), Tone::Good);
-                self.rebuild();
-            }
             "resetgfx" if !confirmed => {
                 self.confirm_reset = true;
                 self.say(&lang::t("Press RESET GRAPHICS TO DEFAULTS again: every Graphics and Quality option goes back to its default (the console's own values). The console, folders, controls and mods stay."), Tone::Normal);
@@ -491,6 +502,10 @@ impl SettingsPage {
                 write_launcher(&[("layout", l.to_owned())])?;
                 self.need_restart();
             }
+            "splash" => {
+                write_launcher(&[("splash", if ev.index == 1 { "on" } else { "off" }.to_owned())])?;
+                self.say(&lang::t("Saved. It counts from the next start."), Tone::Good);
+            }
             "showver" => {
                 write_launcher(&[("show_version", if ev.index == 1 { "1" } else { "0" }.to_owned())])?;
                 self.say(&lang::t("Saved."), Tone::Good);
@@ -500,6 +515,11 @@ impl SettingsPage {
         Ok(())
     }
 
+    /// The folder shown under GAME FOLDER: the one options.ini names, else the one the Play page shows.
+    fn shown_game_dir(&self) -> Option<std::path::PathBuf> {
+        self.pkg.game_dir.clone().or_else(|| self.play_dir.clone())
+    }
+
     pub fn set_game_dir(&mut self, dir: &str) -> Result<(), String> {
         let mut ini = crate::play::launcher::ini::Ini::load(&self.pkg.options_ini());
         ini.set(None, "game_dir", dir.trim());
@@ -507,6 +527,8 @@ impl SettingsPage {
         self.pkg.game_dir = self.pkg.read_game_dir();
         self.say(&lang::t("Saved."), Tone::Good);
         self.rebuild();
+        // the Play page follows (the window handles this signal)
+        super::mods_kit::signal("game-folder");
         Ok(())
     }
 
@@ -681,7 +703,19 @@ impl PageView for SettingsPage {
 
     /// `scroll:<group>`: opened at a group (the Rafa design's language pill opens Launcher).
     fn script(&mut self, cmd: &str) {
-        if let Some(g) = cmd.strip_prefix("scroll:") {
+        if let Some(d) = cmd.strip_prefix("play-dir:") {
+            // the Play page's folder (set at the start, and again when the folder is changed elsewhere)
+            let dir = (!d.trim().is_empty()).then(|| std::path::PathBuf::from(d.trim()));
+            if let Some(g) = self.pkg.read_game_dir() {
+                self.pkg.game_dir = Some(g);
+            }
+            if self.play_dir != dir {
+                self.play_dir = dir;
+            }
+            if self.built {
+                self.rebuild();
+            }
+        } else if let Some(g) = cmd.strip_prefix("scroll:") {
             self.scroll_to(g);
         }
     }
@@ -703,6 +737,26 @@ mod tests {
         p.recs_ready = true;
         p.rebuild();
         (p, root)
+    }
+
+    #[test]
+    fn the_game_folder_falls_back_to_the_play_pages() {
+        let (mut p, root) = page("settings-playdir");
+        let value = |p: &SettingsPage| match &p.doc.row("gamedir").unwrap().kind {
+            Kind::Field { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(value(&p), "");
+        let game = root.join("GTA6");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join(crate::ui_logic::GAME_EXE_NAME), b"x").unwrap();
+        PageView::script(&mut p, &format!("play-dir:{}", game.display()));
+        assert_eq!(value(&p), game.display().to_string());
+        let note = |p: &SettingsPage| match &p.doc.row("gamedir-status").unwrap().kind {
+            Kind::Note { text, .. } => text.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(note(&p), lang::t("The game is in this folder."));
     }
 
     fn ev(p: &SettingsPage, id: &str, value: &str) -> Event {
@@ -744,10 +798,14 @@ mod tests {
     fn a_choice_is_written_to_the_file_the_option_lives_in_and_the_rest_stays() {
         let (mut p, root) = page("set-write");
         // settings.ini
-        let e = ev(&p, "s:frame_rate", "60");
+        let e = ev(&p, "s:upscaler_mode", "quality");
         p.apply(&e).unwrap();
         let text = std::fs::read_to_string(p.pkg.settings_ini()).unwrap();
-        assert!(text.contains("; mine") && text.contains("future_key = 7") && text.contains("frame_rate = 60"), "{text}");
+        assert!(text.contains("; mine") && text.contains("future_key = 7") && text.contains("upscaler_mode = quality"), "{text}");
+        // the frame-rate cap is the one the game is started with (options.ini)
+        let e = ev(&p, "o:frame_rate", "90");
+        p.apply(&e).unwrap();
+        assert!(std::fs::read_to_string(p.pkg.options_ini()).unwrap().contains("frame_rate = 90"));
         // options.ini (a launcher key) and a switch in its switches list
         let e = ev(&p, "o:console", "s");
         p.apply(&e).unwrap();
@@ -756,9 +814,9 @@ mod tests {
         let opts = std::fs::read_to_string(p.pkg.options_ini()).unwrap();
         assert!(opts.contains("console = s") && opts.contains("LARP_LOW_LOOK=1") && opts.contains("LARP_SECTION_MB=2") && opts.starts_with("; options"), "{opts}");
         // the rows follow what the files say
-        assert_eq!(larp_settings::read(&p.pkg, "s:frame_rate").as_deref(), Some("60"));
-        let row = p.doc.row("item:s:frame_rate").unwrap();
-        assert_eq!(p.choices["item:s:frame_rate"][row.index], "60");
+        assert_eq!(larp_settings::read(&p.pkg, "s:upscaler_mode").as_deref(), Some("quality"));
+        let row = p.doc.row("item:s:upscaler_mode").unwrap();
+        assert_eq!(p.choices["item:s:upscaler_mode"][row.index], "quality");
         // the game folder goes to options.ini's game_dir
         let game = root.join("game");
         std::fs::create_dir_all(&game).unwrap();
@@ -772,24 +830,24 @@ mod tests {
     #[test]
     fn reset_graphics_takes_two_presses_and_keeps_the_launcher_keys() {
         let (mut p, root) = page("set-reset");
-        for (id, v) in [("s:frame_rate", "60"), ("o:console", "s")] {
+        for (id, v) in [("s:upscaler_mode", "quality"), ("o:console", "s")] {
             let e = ev(&p, id, v);
             p.apply(&e).unwrap();
         }
         // set elsewhere (F10, an older launcher): not on the page, and reset all the same
-        for (id, v) in [("s:graphics_preset", "ultra"), ("w:LARP_FG_GATE", "30")] {
+        for (id, v) in [("s:graphics_preset", "high"), ("w:LARP_FG_GATE", "30")] {
             larp_settings::write(&p.pkg, id, v).unwrap();
         }
         let press = Event { id: "resetgfx".into(), index: 0, text: String::new() };
         p.apply(&press).unwrap();
-        assert_eq!(larp_settings::read(&p.pkg, "s:graphics_preset").as_deref(), Some("ultra"), "one press only asks");
+        assert_eq!(larp_settings::read(&p.pkg, "s:graphics_preset").as_deref(), Some("high"), "one press only asks");
         // another event in between takes the first press back
-        let e = ev(&p, "s:frame_rate", "60");
+        let e = ev(&p, "s:upscaler_mode", "quality");
         p.apply(&e).unwrap();
         p.apply(&press).unwrap();
-        assert_eq!(larp_settings::read(&p.pkg, "s:graphics_preset").as_deref(), Some("ultra"));
+        assert_eq!(larp_settings::read(&p.pkg, "s:graphics_preset").as_deref(), Some("high"));
         p.apply(&press).unwrap();
-        for id in ["s:frame_rate", "s:graphics_preset"] {
+        for id in ["s:upscaler_mode", "s:graphics_preset"] {
             assert_eq!(larp_settings::read(&p.pkg, id).as_deref(), Some("default"), "{id}");
         }
         assert_eq!(larp_settings::read(&p.pkg, "w:LARP_FG_GATE").as_deref(), Some(""));
@@ -805,12 +863,12 @@ mod tests {
     #[test]
     fn a_recommendation_row_appears_while_the_value_differs_and_use_writes_it() {
         let (mut p, root) = page("set-rec");
-        p.recs = vec![Rec { name: "frame_rate".into(), value: "60".into(), why: "a 60 Hz screen.".into() }];
+        p.recs = vec![Rec { name: "upscaler_mode".into(), value: "quality".into(), why: "a 1440p screen.".into() }];
         p.rebuild();
-        assert!(p.doc.row("rec:s:frame_rate").is_some());
-        p.apply(&Event { id: "rec:s:frame_rate".into(), index: 0, text: String::new() }).unwrap();
-        assert_eq!(larp_settings::read(&p.pkg, "s:frame_rate").as_deref(), Some("60"));
-        assert!(p.doc.row("rec:s:frame_rate").is_none());
+        assert!(p.doc.row("rec:s:upscaler_mode").is_some());
+        p.apply(&Event { id: "rec:s:upscaler_mode".into(), index: 0, text: String::new() }).unwrap();
+        assert_eq!(larp_settings::read(&p.pkg, "s:upscaler_mode").as_deref(), Some("quality"));
+        assert!(p.doc.row("rec:s:upscaler_mode").is_none());
         // a recommendation for an option the page does not show is not offered here
         p.recs = vec![Rec { name: "light_mode".into(), value: "on".into(), why: "a small card.".into() }];
         p.rebuild();

@@ -45,8 +45,14 @@ pub enum If {
     Laptop,
     /// The processor has fewer logical processors than this (and they were read).
     LogicalBelow(u32),
+    /// The processor has at least this many logical processors (and they were read).
+    LogicalAtLeast(u32),
     /// The game's card's name has this (upper case), and the card is known.
     CardNameHas(&'static str),
+    /// The card's name has any of these in it (upper case).
+    CardNameHasAny(&'static [&'static str]),
+    /// Not a laptop.
+    Desktop,
     /// The PC has less memory than this, MB (and it was read).
     RamMbBelow(u64),
     /// The player's settings.ini sets this key to one of these values.
@@ -82,10 +88,20 @@ pub struct Rule {
     pub source: &'static str,
 }
 
-/// The switch the 12 GB class's rules wait for (`idle-step-12gb`, `frame-generation-12gb`):
+/// The switch the 12 GB class's rules wait for (`idle-step-12gb`, `frame-generation-12gb`,
+/// `heap-lanes-12gb`, `tile-moves-12gb`, `texture-compaction-near-12gb`, `large-card-hold-12gb`):
 /// `LARP_AUTO_12GB=1` in options.ini's switches or the launcher's environment. Unset, a 12 GB card
-/// starts as it did before them.
+/// starts as it did before them, except for the three heap switches (`heap-lanes-12gb`,
+/// `tile-moves-12gb`, `texture-compaction-near-12gb`): those are on unless the gate is `0` (12-18:
+/// 0.5 GB less on the card for an hour, same frame times and pictures; the owner keeps an
+/// improvement whose picture stays perfect).
 pub const GATE_12GB: &str = "LARP_AUTO_12GB";
+
+/// The switch the 16 GB class's rules wait for (`heap-lanes-16gb`, `tile-moves-16gb`,
+/// `texture-compaction-near-16gb`): `LARP_AUTO_16GB=1` in options.ini's switches or the launcher's
+/// environment. Since 12-18 they are on unless it is `0` (`LARP_AUTO_16GB=0` turns them off): 0.6 GB
+/// less on the card, the same pictures.
+pub const GATE_16GB: &str = "LARP_AUTO_16GB";
 
 /// The rules, in order: the first rule that gives a setting or a switch decides it.
 pub static RULES: &[Rule] = &[
@@ -121,6 +137,13 @@ pub static RULES: &[Rule] = &[
         source: "tester log build 29 12-10 (9950X3D, 240 Hz, DLSS frame generation); fps-loop NOTES 12-10 16:40",
     },
     Rule {
+        id: "long-frame-load",
+        when: &[],
+        then: Then::Switch("LARP_FRAME_LOAD", "1"),
+        why: "for each in-world frame of 40 ms or more (200 at most), the processor time of each kind of thread, the page faults and the disk reads beside the ordinary frames': the owner's drops were mostly the title's update thread waiting on its own jobs (12-21 stack dumps), and the stacks cannot tell slower jobs from page faults or descheduling",
+        source: "owner play logs 12-21 (play-prev.log: 66 of 79 long frames title-cpu); titlecpu analysis 12-21",
+    },
+    Rule {
         id: "textures-s-6gb",
         when: &[If::SeriesS, If::CardMbAtMost(6656)],
         then: Then::Setting("texture_detail", "2"),
@@ -153,6 +176,15 @@ pub static RULES: &[Rule] = &[
     // (crisp-water-s-small-card), its two thirds on 8.5-11.5 GB cards (crisp-scale-s-10gb) and the
     // Series X look on a Series S of 16 GB (x-look-s-16gb), all from 12-11 to 12-17, are gone, as are
     // two thirds and Ray Reconstruction by default on Series S cards of 11.5 GB or more (larp-gpu).
+    Rule {
+        id: "wires-solid-plain-dlss",
+        // Ray Reconstruction and the title's own upscaler average the holes out and would draw the
+        // whole wires too dark; FSR was not looked at.
+        when: &[If::CardNameHas("RTX"), If::PlayerLeaves("upscaler", &["off", "0", "fsr", "2", "dlss rr", "3"]), If::PlayerLeaves("LARP_DLSS_RR", &["1"])],
+        then: Then::Switch("LARP_WIRES_SOLID", "3"),
+        why: "the title draws near overhead wires with half their pixels missing in every frame, which plain DLSS shows as dotted lines in motion",
+        source: "RTX 5080 bench 12-22 (fm-w1, fm-w2, fm-k0 against fm-rr by day, fn-k against fn-rr by night)",
+    },
     Rule {
         id: "console-mip-bias",
         // Every PC. Until 12-15 cards under 11.5 GB got LARP_MIP_SECOND_FIX=1 (crisp-mip-small-card).
@@ -252,6 +284,56 @@ pub static RULES: &[Rule] = &[
         source: "tester logs 12-17 (3070 laptop, i7-12700H; 5050 laptop, i7-14650HX, 1217b, c and e); asynccpu-1217 runs (perf-1216\\asynccpu; gamemem notes async-compute.md)",
     },
     Rule {
+        id: "async-compute-off-few-processors",
+        when: &[
+            If::Desktop,
+            If::LogicalBelow(12),
+            If::CardNameHasAny(&["RTX 4070 TI", "RTX 4080", "RTX 4090", "RTX 5070 TI", "RTX 5080", "RTX 5090"]),
+        ],
+        then: Then::Switch("LARP_ASYNC_COMPUTE", "0"),
+        why: "a strong card beside fewer than 12 logical processors waits for them: without async compute a frame of the street takes \
+              0.73 +- 0.14 ms less and its processor time 4.5 +- 1.3 ms less, the water's the same within the error (RTX 5080 with 8, \
+              Series S at 720p). The card pays 0.3-0.5 ms for it, so a weaker card keeps async compute",
+        source: "as14 12-22, three pairs in turn, the second test PC (perf-1221\\AFTER-65.md)",
+    },
+    Rule {
+        id: "index-data-step",
+        when: &[
+            If::Desktop,
+            If::LogicalAtLeast(12),
+            If::CardNameHasAny(&["RTX 4080", "RTX 4090", "RTX 5070 TI", "RTX 5080", "RTX 5090"]),
+        ],
+        then: Then::Switch("LARP_MESHVS_INDEXED", "2"),
+        why: "mesh groups drawn with shared corners: a frame of the street takes 1.33 +- 0.05 ms less where the card ends the \
+              frame, the water's 0.21 +- 0.12 less, the pictures the same (RTX 5080, Series X at 2560x1440). It costs about 10 ms \
+              of processor time a frame over all threads (the driver's background shader work), so a PC with fewer than 12 \
+              logical processors, a laptop or a weaker card keeps the title's form. Only an RTX 5080 was tried, the others are \
+              taken to be like it; 12 GB cards wait until their device removals are explained",
+        source: "tc runs 12-22, three pairs in turn in build 66's program (perf-1221\\indexed\\DESIGN.md)",
+    },
+    Rule {
+        id: "soft-rt-gtx",
+        when: &[If::CardNameHas("GTX")],
+        then: Then::Switch("LARP_SOFT_RT", "1"),
+        why: "software ray tracing named when the game starts on a GTX card (no DXR tier 1.1: the layer would find that only \
+              once its device is made, after the replacement shaders were chosen): the four shadow-ray passes that do not \
+              translate then run their no-query variant (every ray misses) instead of being refused by the card and \
+              dropped every frame, their shadow masks left as they were",
+        source: "GTX 1660 Ti tester log build 61 12-20 (tier 1.0; 002e93a6cc2aa355, 0e64f14fae060d04, 96ccb14ef981fd85, \
+                 dbdbf36298727135 refused 'The parameter is incorrect', no fallback translation); soft-RT runs on the second \
+                 bench PC (room20-1221)",
+    },
+    Rule {
+        id: "soft-rt-miss-gtx",
+        when: &[If::CardNameHas("GTX")],
+        then: Then::Switch("LARP_SOFT_RT_MISS", "1"),
+        why: "under software ray tracing every node test answers an empty node, so the title's walks end at their first \
+              node: they walked unbuilt structure memory up to 2^20 steps a lane, and the card was removed",
+        source: "GTX 1660 Ti tester log build 61 12-20 (5 device removals in crashes.log, region errors at structure pages \
+                 beside buffers the GPU owns); corpus check 59 of 64 node-test programs validate (12-21); soft-RT runs on \
+                 the second bench PC (room20-1221)",
+    },
+    Rule {
         id: "rt-positions-small-card",
         when: &[If::CardMbAtMost(8704)],
         then: Then::Switch("LARP_RT_POSITIONS", "0"),
@@ -276,7 +358,7 @@ pub static RULES: &[Rule] = &[
         source: "fps-loop NOTES 12-09 (01:25, t20, 19:35 tester logs); rework STUTTER.md fix 2 (b28, b29)",
     },
     // The 12 GB class (a card of more than 10 GB and 12.5 GB or less of its own; the system's
-    // budget of it is 10.2 to 11.3 GB). Both rules wait for `LARP_AUTO_12GB=1` ([`GATE_12GB`]) in
+    // budget of it is 10.2 to 11.3 GB). Its rules wait for `LARP_AUTO_12GB=1` ([`GATE_12GB`]) in
     // options.ini's switches or the environment: off until a 12 GB card has played with them.
     Rule {
         id: "idle-step-12gb",
@@ -299,6 +381,91 @@ pub static RULES: &[Rule] = &[
         ),
         why: "a tester's RTX 4070 Ti (12 GB) at 1920x1080 with 2x went over its budget 10 minutes into a play: two               texture levels were taken and frame generation switched off (0.2 GB came back), and the card stayed               over to the end",
         source: "tester log build 53 12-16 (RTX 4070 Ti, 98 min); perf-1216 cardmem12-1217.md",
+    },
+    // The same two switches for the 8 GB class, whose cards fill first. No gate: a value in
+    // options.ini's switches comes before a rule's as everywhere. Not the third (textures moved
+    // near the target): the console's own texture sizes leave little there.
+    Rule {
+        id: "heap-lanes-8gb",
+        when: &[If::CardMbAtMost(8704)],
+        then: Then::Switch("LARP_HEAP_LANES", "1"),
+        why: "as heap-lanes-12gb: a tester's RTX 5050 laptop (8 GB) held 0.5-0.8 GB free in placed-buffer heaps of mixed \
+              pieces through half an hour of give-back mode, with 300 frames of over 50 ms in its worst ten minutes",
+        source: "tester log build 66 12-22 (RTX 5050 laptop, Series S at 1920x1080); f8-off / f8-on 12-22 (perf-1221\\indexed\\full8.sh)",
+    },
+    Rule {
+        id: "tile-moves-8gb",
+        when: &[If::CardMbAtMost(8704)],
+        then: Then::Switch("LARP_TILE_COMPACT", "1"),
+        why: "as tile-moves-12gb: with the rule above the emptiest heap of geometry and positions chunks is emptied and goes back",
+        source: "tester log build 66 12-22 (RTX 5050 laptop, Series S at 1920x1080); f8-off / f8-on 12-22 (perf-1221\\indexed\\full8.sh)",
+    },
+    // The layer's own free heap space given back near the target (cardmem-big-1218): three
+    // switches that work together, on unless the gate is `0`.
+    Rule {
+        id: "heap-lanes-12gb",
+        when: &[If::CardMbAbove(10240), If::CardMbAtMost(12800), If::PlayerLeaves(GATE_12GB, &["0"])],
+        then: Then::Switch("LARP_HEAP_LANES", "1"),
+        why: "the card's placed-buffer heaps hold one kind of piece each (placed buffers, geometry chunks, \
+              positions, structure tiles), so a heap is not kept by one piece of another kind's life: a tester's \
+              RTX 4070 Ti held 1.7 GB free in heaps of mixed pieces while texture levels were taken",
+        source: "tester log build 53 12-16; perf-1216 cardmem-big-1218.md (cmb-base2 / cmb-new2, an hour each)",
+    },
+    Rule {
+        id: "tile-moves-12gb",
+        when: &[If::CardMbAbove(10240), If::CardMbAtMost(12800), If::PlayerLeaves(GATE_12GB, &["0"])],
+        then: Then::Switch("LARP_TILE_COMPACT", "1"),
+        why: "within 1 GB of the target the geometry and positions chunks move out of their emptiest heap, which \
+              then goes back: an hour as the tester's settings on an emulated 12 GB card held 512 MB less on \
+              the card (8,410 against 8,922 MB) with the same frame times and pictures",
+        source: "perf-1216 cardmem-big-1218.md (cmb-base2 / cmb-new2, 12-18)",
+    },
+    Rule {
+        id: "texture-compaction-near-12gb",
+        when: &[If::CardMbAbove(10240), If::CardMbAtMost(12800), If::PlayerLeaves(GATE_12GB, &["0"])],
+        then: Then::Switch("LARP_TEXHEAP_COMPACT_NEAR", "1"),
+        why: "within 1 GB of the target the streamed textures' heaps are compacted as on cards of 10 GB or less: \
+              0.45-1.2 GB was free in them on the tester's 4070 Ti",
+        source: "tester log build 53 12-16; perf-1216 cardmem-big-1218.md (cmb-new2)",
+    },
+    Rule {
+        id: "large-card-hold-12gb",
+        when: &[If::CardMbAbove(10240), If::CardMbAtMost(12800), If::PlayerChose(GATE_12GB, &["1"])],
+        then: Then::Switch("LARP_SMALL_HOLD", "1"),
+        why: "the card keeps the large card's memory steps while other programs hold some of it: its budget sits \
+              just over the 10 GB line (a tester's 10,514 MB), so a browser or a call taking 0.3 GB made it a \
+              small card (a texture level more with frame generation, levels at the target, frame generation off \
+              first) for as long as they held it; now only a budget under 9 GB does",
+        source: "perf-1216 cardmem-big-1218.md (cmb-c-base, 12-18)",
+    },
+    // The 16 GB class (more than 12.5 GB and 16.5 GB or less of its own; the system's budget of
+    // it is 13.9 to 15.2 GB): the same three switches, on unless their own gate is `0`
+    // (`LARP_AUTO_16GB=0`, [`GATE_16GB`]). No hold: its budget is far from the 10 GB line.
+    Rule {
+        id: "heap-lanes-16gb",
+        when: &[If::CardMbAbove(12800), If::CardMbAtMost(16896), If::PlayerLeaves(GATE_16GB, &["0"])],
+        then: Then::Switch("LARP_HEAP_LANES", "1"),
+        why: "a 16 GB tester's card held 1.4-1.6 GB free in the layer's placed-buffer heaps for 20 minutes, through \
+              four give-backs, and three texture levels and frame generation were taken with 1.5 GB free in all; \
+              one kind of piece a heap lets the emptiest go",
+        source: "tester log build 59 12-18 (16 GB card, 2560x1440, DLSS RR, FG 2x); perf-1216 cardmem-big-1218.md \
+                 (cmb-16-base / cmb-16-new)",
+    },
+    Rule {
+        id: "tile-moves-16gb",
+        when: &[If::CardMbAbove(12800), If::CardMbAtMost(16896), If::PlayerLeaves(GATE_16GB, &["0"])],
+        then: Then::Switch("LARP_TILE_COMPACT", "1"),
+        why: "within 1 GB of the target the geometry and positions chunks move out of their emptiest heap, which \
+              then goes back: as the 16 GB tester's settings on an RTX 5080 the card held 0.6 GB less at 5 and 10 \
+              minutes (12,943 and 12,829 MB against 13,575 and 13,441) with the same pictures",
+        source: "perf-1216 cardmem-big-1218.md (cmb-16-base / cmb-16-new, 12-18)",
+    },
+    Rule {
+        id: "texture-compaction-near-16gb",
+        when: &[If::CardMbAbove(12800), If::CardMbAtMost(16896), If::PlayerLeaves(GATE_16GB, &["0"])],
+        then: Then::Switch("LARP_TEXHEAP_COMPACT_NEAR", "1"),
+        why: "within 1 GB of the target the streamed textures' heaps are compacted as on cards of 10 GB or less",
+        source: "perf-1216 cardmem-big-1218.md (cmb-16-new, 12-18)",
     },
     Rule {
         id: "multi-frame-generation",
@@ -436,7 +603,13 @@ fn holds(cond: If, scan: &Scan, series_s: Option<bool>, player: &Player) -> bool
         If::OnBattery => scan.on_battery(),
         If::Laptop => scan.laptop().is_some(),
         If::LogicalBelow(n) => scan.topology.as_ref().is_some_and(|t| t.logical > 0 && t.logical < n),
+        If::LogicalAtLeast(n) => scan.topology.as_ref().is_some_and(|t| t.logical >= n),
         If::CardNameHas(part) => scan.card.as_ref().is_some_and(|c| c.name.to_ascii_uppercase().contains(part)),
+        If::CardNameHasAny(parts) => scan.card.as_ref().is_some_and(|c| {
+            let name = c.name.to_ascii_uppercase();
+            parts.iter().any(|part| name.contains(part))
+        }),
+        If::Desktop => scan.laptop().is_none(),
         If::RamMbBelow(mb) => scan.ram_mb > 0 && scan.ram_mb < mb,
         If::PlayerSets(key, values) => {
             player.find(key).is_some_and(|(_, v, from)| from == "settings.ini" && values.iter().any(|w| w.eq_ignore_ascii_case(v)))
@@ -573,6 +746,7 @@ pub fn rule_names() -> Vec<&'static str> {
         .collect();
     // (A gate is the player's too: read from the environment as a rule's switch is.)
     names.push(GATE_12GB);
+    names.push(GATE_16GB);
     names.sort_unstable();
     names.dedup();
     names
@@ -596,16 +770,51 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_stays_on_with_a_strong_laptop_processor() {
+    fn async_compute_goes_off_where_the_processor_ends_the_frame() {
         let has_set = |d: &Decision, k: &str, v: &str| d.switches.iter().any(|s| *s == (k, v));
         let mut s = laptop_5050();
         for (logical, off) in [(20, true), (24, false), (0, false)] {
             s.topology = Some(crate::pcscan::Topology { logical, ..Default::default() });
             assert_eq!(has_set(&decide(&s, true, &Player::default()), "LARP_ASYNC_COMPUTE", "0"), off, "{logical}");
         }
-        let mut desktop = pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303);
-        desktop.topology = Some(crate::pcscan::Topology { logical: 8, ..Default::default() });
-        assert!(!has_set(&decide(&desktop, true, &Player::default()), "LARP_ASYNC_COMPUTE", "0"));
+        // On a desktop only a strong card gives it up, and only beside few processors.
+        for (card, mb, logical, off) in [
+            ("NVIDIA GeForce RTX 5080", 16_303, 8, true),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", 16_376, 8, true),
+            ("NVIDIA GeForce RTX 5080", 16_303, 12, false),
+            ("NVIDIA GeForce RTX 5080", 16_303, 0, false),
+            ("NVIDIA GeForce RTX 4070 SUPER", 12_282, 8, false),
+            ("NVIDIA GeForce RTX 3060", 12_288, 8, false),
+        ] {
+            let mut desktop = pc(card, NVIDIA, mb);
+            desktop.topology = Some(crate::pcscan::Topology { logical, ..Default::default() });
+            assert_eq!(has_set(&decide(&desktop, true, &Player::default()), "LARP_ASYNC_COMPUTE", "0"), off, "{card}, {logical}");
+        }
+    }
+
+    #[test]
+    fn the_index_data_step_goes_on_for_strong_desktops_only() {
+        let on = |s: &Scan, p: &Player| decide(s, false, p).switches.contains(&("LARP_MESHVS_INDEXED", "2"));
+        for (card, vendor, mb, logical, want) in [
+            ("NVIDIA GeForce RTX 5080", NVIDIA, 16_303, 16, true),
+            ("NVIDIA GeForce RTX 4080 SUPER", NVIDIA, 16_376, 12, true),
+            ("NVIDIA GeForce RTX 4070 Ti", NVIDIA, 12_282, 12, false),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", NVIDIA, 16_376, 16, false),
+            ("NVIDIA GeForce RTX 5080", NVIDIA, 16_303, 8, false),
+            ("NVIDIA GeForce RTX 5080", NVIDIA, 16_303, 0, false),
+            ("NVIDIA GeForce RTX 5080 Laptop GPU", NVIDIA, 16_303, 24, false),
+            ("NVIDIA GeForce RTX 4070 SUPER", NVIDIA, 12_282, 16, false),
+            ("AMD Radeon RX 9070 XT", AMD, 16_304, 16, false),
+        ] {
+            let mut s = pc(card, vendor, mb);
+            assert!(!on(&s, &Player::default()), "{card}: processors not read");
+            s.topology = Some(crate::pcscan::Topology { logical, ..Default::default() });
+            assert_eq!(on(&s, &Player::default()), want, "{card}, {logical}");
+            // The player's own value stays.
+            let mut p = Player::default();
+            p.add("LARP_MESHVS_INDEXED", "0", "options.ini");
+            assert!(!on(&s, &p), "{card}, {logical}");
+        }
     }
 
     fn has(d: &Decision, needle: &str) -> bool {
@@ -639,6 +848,15 @@ mod tests {
             assert!(!matches!(r.then, Then::Setting("frame_warp", _) | Then::Switch("LARP_FRAME_WARP", _)), "{}", r.id);
         }
         assert!(!rule_names().contains(&"LARP_FRAME_WARP"));
+    }
+
+    #[test]
+    fn gtx_cards_get_software_ray_tracing_that_misses() {
+        let has_set = |d: &Decision, k: &str, v: &str| d.switches.iter().any(|s| *s == (k, v));
+        let gtx = decide(&pc("NVIDIA GeForce GTX 1660 Ti", NVIDIA, 5966), true, &Player::default());
+        assert!(has_set(&gtx, "LARP_SOFT_RT", "1") && has_set(&gtx, "LARP_SOFT_RT_MISS", "1"));
+        let rtx = decide(&pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303), true, &Player::default());
+        assert!(!rtx.switches.iter().any(|s| s.0 == "LARP_SOFT_RT" || s.0 == "LARP_SOFT_RT_MISS"));
     }
 
     #[test]
@@ -726,11 +944,30 @@ mod tests {
     }
 
     #[test]
+    fn wires_are_drawn_whole_under_plain_dlss_only() {
+        let wires = |player: &Player, scan: &Scan| decide(scan, true, player).switches.contains(&("LARP_WIRES_SOLID", "3"));
+        assert!(wires(&Player::default(), &laptop_5050()));
+        assert!(!wires(&Player::default(), &pc("NVIDIA GeForce GTX 1660 Ti", NVIDIA, 6_144)));
+        for (name, value, whole) in [
+            ("upscaler", "dlss", true),
+            ("upscaler", "dlss rr", false),
+            ("upscaler", "fsr", false),
+            ("LARP_UPSCALER", "off", false),
+            ("LARP_DLSS_RR", "1", false),
+            ("LARP_WIRES_SOLID", "0", false),
+        ] {
+            let mut player = Player::default();
+            player.add(name, value, "options.ini switches");
+            assert_eq!(wires(&player, &laptop_5050()), whole, "{name}={value}");
+        }
+    }
+
+    #[test]
     fn every_pc_gets_the_standing_switches() {
         let d = decide(&Scan::default(), false, &Player::default());
         assert_eq!(
             d.switches,
-            vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_MIP_SECOND_FIX", "0")]
+            vec![("LARP_D3D12_DRED", "faults"), ("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_FRAME_LOAD", "1"), ("LARP_MIP_SECOND_FIX", "0")]
         );
         assert!(has(&d, "auto: LARP_D3D12_DRED=faults because"));
     }
@@ -752,7 +989,7 @@ mod tests {
         let mut player = Player::default();
         player.add("LARP_D3D12_DRED", "1", "the environment");
         let d = decide(&Scan::default(), false, &player);
-        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_MIP_SECOND_FIX", "0")]);
+        assert_eq!(d.switches, vec![("LARP_SECTION_MB", "2"), ("LARP_STALL_MS", "70"), ("LARP_FRAME_LOAD", "1"), ("LARP_MIP_SECOND_FIX", "0")]);
         assert!(has(&d, "auto: LARP_D3D12_DRED left to the player: the environment has LARP_D3D12_DRED=1"));
     }
 
@@ -853,6 +1090,16 @@ mod tests {
         let d = decide(&ti, false, &gated);
         assert!(has_set(&d, "LARP_PRESSURE_IDLE", "1"));
         assert!(has(&d, "auto: LARP_PRESSURE_IDLE=1 because"));
+        assert!(has_set(&d, "LARP_SMALL_HOLD", "1"));
+        assert!(!has_set(&decide(&ti, false, &fg), "LARP_SMALL_HOLD", "1"), "the hold waits for the gate");
+        // The three heap switches: on without the gate too, off with LARP_AUTO_12GB=0.
+        let mut off = fg.clone();
+        off.add(GATE_12GB, "0", "options.ini switches");
+        for (k, v) in [("LARP_HEAP_LANES", "1"), ("LARP_TILE_COMPACT", "1"), ("LARP_TEXHEAP_COMPACT_NEAR", "1")] {
+            assert!(has_set(&d, k, v), "{k}");
+            assert!(has_set(&decide(&ti, false, &fg), k, v), "{k} without the gate");
+            assert!(!has_set(&decide(&ti, false, &off), k, v), "{k} with the gate at 0");
+        }
         assert!(has(&d, "auto: warning: frame generation as an Xbox Series X on a card of 12.5 GB or less"));
         assert!(!d.switches.iter().any(|s| s.0 == "LARP_FRAME_GENERATION"));
         assert!(!d.settings.iter().any(|s| s.0 == "frame_generation"));
@@ -873,6 +1120,56 @@ mod tests {
             let d = decide(&other, false, &gated);
             assert!(!has_set(&d, "LARP_PRESSURE_IDLE", "1"));
             assert!(!has(&d, "card of 12.5 GB or less"));
+        }
+    }
+
+    /// The 16 GB class's rules: the three switches unless their gate is 0, no hold or idle step, and
+    /// neither gate reaches the other class.
+    #[test]
+    fn the_16gb_rules_are_on_unless_their_own_gate_is_0() {
+        let big = pc("NVIDIA GeForce RTX 5080", NVIDIA, 16_303);
+        let ti = pc("NVIDIA GeForce RTX 4070 Ti", NVIDIA, 12_282);
+        let has_set = |d: &Decision, k: &str| d.switches.iter().any(|s| s.0 == k && s.1 == "1");
+        let three = ["LARP_HEAP_LANES", "LARP_TILE_COMPACT", "LARP_TEXHEAP_COMPACT_NEAR"];
+        let mut g16 = Player::default();
+        g16.add(GATE_16GB, "1", "options.ini switches");
+        let mut off16 = Player::default();
+        off16.add(GATE_16GB, "0", "options.ini switches");
+        let mut off12 = Player::default();
+        off12.add(GATE_12GB, "0", "options.ini switches");
+        let d = decide(&big, false, &g16);
+        for k in three {
+            assert!(has_set(&d, k), "{k}");
+            assert!(has_set(&decide(&big, false, &Player::default()), k), "{k} without the gate");
+            assert!(!has_set(&decide(&big, false, &off16), k), "{k} with the 16 GB gate at 0");
+            assert!(has_set(&decide(&big, false, &off12), k), "{k}: the 12 GB gate at 0 leaves a 16 GB card");
+            assert!(has_set(&decide(&ti, false, &off16), k), "{k}: the 16 GB gate at 0 leaves a 12 GB card");
+        }
+        assert!(!has_set(&d, "LARP_SMALL_HOLD"));
+        assert!(!has_set(&d, "LARP_PRESSURE_IDLE"));
+        // The player's own switch wins.
+        let mut own = g16.clone();
+        own.add("LARP_TILE_COMPACT", "0", "options.ini switches");
+        let d = decide(&big, false, &own);
+        assert!(!d.switches.iter().any(|s| s.0 == "LARP_TILE_COMPACT"));
+        assert!(has_set(&d, "LARP_HEAP_LANES"));
+    }
+
+    /// The 8 GB class's two heap switches: on as either console, the player's own value first, and a
+    /// card not read or of 10 GB keeps the build's own.
+    #[test]
+    fn an_8gb_card_gives_its_part_filled_heaps_back() {
+        let none = Player::default();
+        let set = |d: &Decision, k: &str| d.switches.iter().find(|s| s.0 == k).map(|s| s.1);
+        for k in ["LARP_HEAP_LANES", "LARP_TILE_COMPACT"] {
+            for s in [true, false] {
+                assert_eq!(set(&decide(&laptop_5050(), s, &none), k), Some("1"), "{k}");
+                assert_eq!(set(&decide(&pc("NVIDIA GeForce RTX 3080", NVIDIA, 10_240), s, &none), k), None, "{k} at 10 GB");
+            }
+            assert_eq!(set(&decide(&Scan::default(), true, &none), k), None, "{k} with no card read");
+            let mut own = Player::default();
+            own.add(k, "0", "options.ini switches");
+            assert_eq!(set(&decide(&laptop_5050(), true, &own), k), None, "{k} left to the player");
         }
     }
 
@@ -905,17 +1202,27 @@ mod tests {
         assert_eq!(rule_names(), vec![
                 "LARP_ASYNC_COMPUTE",
                 "LARP_AUTO_12GB",
+                "LARP_AUTO_16GB",
                 "LARP_CARD_MARGIN_MB",
                 "LARP_D3D12_DRED",
                 "LARP_DLSS_PRESET",
+                "LARP_FRAME_LOAD",
                 "LARP_GIVE_BACK",
+                "LARP_HEAP_LANES",
+                "LARP_MESHVS_INDEXED",
                 "LARP_MIP_SECOND_FIX",
                 "LARP_PRESSURE_IDLE",
                 "LARP_RENDER_FLOOR",
                 "LARP_RT_POSITIONS",
                 "LARP_SECTION_MB",
+                "LARP_SMALL_HOLD",
+                "LARP_SOFT_RT",
+                "LARP_SOFT_RT_MISS",
                 "LARP_STALL_MS",
-                "LARP_TEXTURE_DETAIL"
+                "LARP_TEXHEAP_COMPACT_NEAR",
+                "LARP_TEXTURE_DETAIL",
+                "LARP_TILE_COMPACT",
+                "LARP_WIRES_SOLID"
             ]);
     }
 }

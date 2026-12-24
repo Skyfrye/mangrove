@@ -26,6 +26,7 @@ mod file;
 mod keytab;
 mod menu;
 pub mod gfxtab;
+pub mod nativetabs;
 pub mod gfxtext;
 pub mod steppers;
 pub mod titlemenu;
@@ -37,10 +38,10 @@ mod reads;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, RESTART_LIST, SETTINGS, Setting, TAB_AT_START, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, RESTART_LIST, SETTINGS, Setting, TAB_AT_START, Target, When, size, size_of};
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -145,6 +146,84 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Motion blur under frame generation (`LARP_FG_MOTION_BLUR=1`; port of
+/// skuza-oss/vodka PR 4580, GPL-3.0): the title's blur is as long as one of
+/// its frames, and frame generation shows each of them as `n + 1` pictures,
+/// the generated ones interpolated from the blurred colour with the
+/// unblurred motion vectors. The smear crosses the edges the vectors keep
+/// sharp, which the generation draws out into double and triple copies
+/// behind whatever the camera follows at speed (a driven vehicle). So while
+/// `n` frames are asked to be generated to each, the blur's scale (the
+/// file's or the title's) is divided by `n + 1`: the blur of one shown
+/// picture.
+const BLUR_SCALE_KEY: &str = "motion_blur_scale";
+/// The divisor the title's current block was given (0: none yet, before
+/// the title's first apply; 1: unscaled).
+static BLUR_DIVISOR_PUT: AtomicU32 = AtomicU32::new(0);
+/// The bits of the scaled value last written, so an apply does not take
+/// it for the title's own (0: none written).
+static BLUR_PUT_BITS: AtomicU32 = AtomicU32::new(0);
+
+fn blur_scaling_on_by(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn blur_scaling_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = blur_scaling_on_by(std::env::var("LARP_FG_MOTION_BLUR").ok().as_deref());
+        if on {
+            println!(
+                "settings       motion blur divided by the pictures shown of each frame under frame generation (LARP_FG_MOTION_BLUR=1)"
+            );
+        }
+        on
+    })
+}
+
+/// What the blur's scale is divided by now: from the frame generation
+/// asked for, not the one running (0 in the menus, on with the first
+/// gameplay frame: following it would apply the title's whole block again
+/// at that frame, which rebuilds its post effects).
+fn blur_divisor() -> u32 {
+    if blur_scaling_on() { larp_gpu::dlssfg::asked_each() + 1 } else { 1 }
+}
+
+/// The blur's scale for a divisor.
+fn scaled_blur(base: f64, divisor: u32) -> f64 {
+    base / f64::from(divisor.max(1))
+}
+
+/// Frame generation was turned on, off or to another count since the
+/// title's block was last given the blur.
+fn blur_due() -> bool {
+    let put = BLUR_DIVISOR_PUT.load(Ordering::Relaxed);
+    put != 0 && put != blur_divisor()
+}
+
+/// Puts the blur's scale for the current divisor into `block`, if there is
+/// one to put (a divisor other than 1, or one put before to take back);
+/// the divisor it put, if it did.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn put_blur(block: *mut u8, opts: &[Opt]) -> Option<u32> {
+    let divisor = blur_divisor();
+    // Settled for this divisor even when nothing can be put, so the
+    // manager's condition does not try again every frame.
+    BLUR_DIVISOR_PUT.store(divisor, Ordering::Relaxed);
+    if divisor == 1 && BLUR_PUT_BITS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let o = opts.iter().find(|o| o.def.key == BLUR_SCALE_KEY)?;
+    let base = o.written().or(o.title)?;
+    let v = scaled_blur(base, divisor);
+    // SAFETY: the caller's block; the option is a field inside it.
+    unsafe { put(block, o.def.target, v) };
+    BLUR_PUT_BITS.store(if divisor == 1 { 0 } else { (v as f32).to_bits() }, Ordering::Relaxed);
+    Some(divisor)
+}
 
 /// Output size accepted by the title's own upscaler on each console profile:
 /// `3840x2160` on Series X (TAA2) and `1920x1080` on Series S (shipping FSR 4,
@@ -393,6 +472,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             },
         },
         // On or off, or 1 / 0.
+        // Off, on (the usual share), or a share up to 2.
+        Target::IndoorLight => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(0.8),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v))),
+        },
         Target::LightMode => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -459,6 +549,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::RefreshRate => crate::refresh::ask(value.unwrap_or(0.0) as u32),
         Target::LightMode => crate::light::set(value == Some(1.0)),
+        Target::IndoorLight => larp_gpu::indoor_light::ask(value),
         // At default: Light mode's while it was on at the start, else none.
         Target::RenderFloor => larp_gpu::dlss::ask_floor(value.unwrap_or_else(crate::light::render_floor)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => {}
@@ -490,6 +581,7 @@ fn ours_status(target: Target) -> String {
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::RefreshRate => crate::refresh::status(),
         Target::LightMode => crate::light::status(),
+        Target::IndoorLight => larp_gpu::indoor_light::status(),
         Target::RenderFloor => larp_gpu::dlss::status(),
         Target::Field { .. } | Target::OutputSize { .. } | Target::Preset { .. } => String::new(),
     }
@@ -516,6 +608,180 @@ fn give(s: &mut State, o: usize, to: Pick) -> When {
         When::Start(_) => {}
     }
     when
+}
+
+/// The pages of options F10 shows, in its order (its last page, Keys, is
+/// the mouse and keyboard's: `keytab`).
+pub const MENU_PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+
+/// Whether F10 shows option `def` on page `page`: every option of the page
+/// but one given at the launch alone ([`Setting::at_launch`]).
+pub fn on_menu_page(def: &Setting, page: Page) -> bool {
+    def.page == page && !def.at_launch()
+}
+
+/// The options F10 shows on page `page`, as indices into [`SETTINGS`] (the
+/// state's options are in the same order), in F10's order.
+pub fn menu_options(page: Page) -> Vec<usize> {
+    (0..SETTINGS.len()).filter(|&i| on_menu_page(&SETTINGS[i], page)).collect()
+}
+
+/// Whether an option's choices are exactly off and on (an on/off switch).
+pub fn is_switch(def: &Setting) -> bool {
+    matches!(def.choices, [off, on] if off.value == 0.0 && on.value == 1.0 && off.text == "off" && on.text == "on")
+}
+
+/// An option of F10's as F10 shows it, read from the state, for another view
+/// of the same options (the pause menu's native tabs, [`nativetabs`]).
+pub struct Shown {
+    /// F10's picks of the option: its default first ("default (...)",
+    /// "title (...)"), then its choices.
+    pub picks: Vec<String>,
+    /// The file's value, as an index into `picks`.
+    pub at: usize,
+    /// The environment's value when a variable fixes the option for this
+    /// run (until a change): its text and the variable.
+    pub env: Option<(String, &'static str)>,
+    /// The number the option runs with as the file (or the environment)
+    /// has it, its default's resolved where it can be known: the launcher's
+    /// choice for this PC, the layer's own default, or the title's value.
+    pub value: Option<f64>,
+    /// The number of the option's default, where it can be known.
+    pub default: Option<f64>,
+    /// When a change takes effect in this run.
+    pub when: When,
+    /// F10's line on the selected option's state: the value this run keeps
+    /// while a change waits for the next start, or how the layer's option
+    /// stands; empty with nothing to say.
+    pub status: String,
+    /// No hooks for this build: a change of one of the title's fields reaches
+    /// the file only.
+    pub unhooked: bool,
+}
+
+/// The default's number of option `o`, where it can be known.
+fn default_value(o: &Opt) -> Option<f64> {
+    if let Some(a) = o.auto {
+        return Some(o.def.choices[a].value);
+    }
+    match o.def.target.layer_default() {
+        Some(text) => o.def.choices.iter().find(|c| c.text == text).map(|c| c.value),
+        None => o.title,
+    }
+}
+
+/// Option `index` (into [`SETTINGS`]) as F10 shows it; `None` before the
+/// settings are loaded.
+pub fn shown(index: usize) -> Option<Shown> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let o = s.opts.get(index)?;
+    let picks = std::iter::once(o.text(None)).chain(o.def.choices.iter().map(|c| c.text.to_owned())).collect();
+    let when = o.when(s.live);
+    let status = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+        format!("This run: {}.", o.text(o.running))
+    } else {
+        ours_status(o.def.target)
+    };
+    let default = default_value(o);
+    let value = match &o.env {
+        Some((_, v)) => Some(*v),
+        None => o.wanted.map(|i| o.def.choices[i].value).or(default),
+    };
+    Some(Shown {
+        picks,
+        at: o.wanted.map_or(0, |i| i + 1),
+        env: o.env.as_ref().map(|(text, _)| (text.clone(), o.def.env.unwrap_or("the environment"))),
+        value,
+        default,
+        when,
+        status,
+        unhooked: s.manager.is_none() && o.def.target.in_block(),
+    })
+}
+
+/// Option `index` (into [`SETTINGS`]) set to `to` (`None`: default) the way
+/// F10 sets it ([`change`]), by a view other than F10 named `from` for the
+/// log. `Err`: the change was refused or the settings are not loaded, why.
+pub fn set_option(index: usize, to: Option<usize>, from: &str) -> Result<(), String> {
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("the settings are not loaded")?;
+    if index >= s.opts.len() || to.is_some_and(|i| i >= s.opts[index].def.choices.len()) {
+        return Err(format!("no such option or choice ({index}, {to:?})"));
+    }
+    change(s, index, to, from)
+}
+
+/// Options changed ([`change`]) since the title's Settings screen was last
+/// built, each with what the title's current block held for it before:
+/// the screen hands over its own copy of the block when it closes, which
+/// would put the old values back ([`screen_set`]).
+static SCREEN_CHANGES: Mutex<Vec<(usize, Option<f64>)>> = Mutex::new(Vec::new());
+
+/// The title's Settings screen is built (again): its copy of the block
+/// holds every change made before.
+pub(crate) fn screen_opened() {
+    SCREEN_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The title's current settings block, while the manager is known.
+fn current_block(s: &State) -> Option<*const u8> {
+    let manager = MANAGER_AT.load(Ordering::Acquire);
+    let m = s.manager?;
+    (manager != 0).then(|| (manager + m.current_at) as *const u8)
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start. F10's change
+/// (`from` "menu"), also the pause menu's native tabs' ([`set_option`]).
+/// `Err`: refused, why (for the view to say).
+fn change(s: &mut State, o: usize, to: Pick, from: &str) -> Result<(), String> {
+    // The title's own upscaler takes only its console's output size: refused while this run's
+    // size is ours (a tester's crash at 2560x1440 on a Series S, 2026-12-08).
+    if matches!(s.opts[o].def.target, Target::Upscaler)
+        && to.is_some_and(|i| s.opts[o].def.choices[i].value == 0.0)
+        && output_is_ours(s)
+    {
+        println!("settings       {from}: {} off refused: the output size is not the console's", s.opts[o].def.key);
+        return Err("The game's own upscaler takes only the console's output size: kept as it is.".to_owned());
+    }
+    let opt = &mut s.opts[o];
+    if opt.wanted == to && opt.env.is_none() {
+        return Ok(());
+    }
+    // the start's variable gives way to the player's choice for the rest of the run
+    if let Some((text, _)) = opt.env.take() {
+        println!("settings       {from}: {} was {text} from {}; F10's choice overrides it", opt.def.key, opt.def.env.unwrap_or("the environment"));
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    opt.wanted = to;
+    if def.target.in_block() {
+        // SAFETY: the manager's current block, BLOCK_SIZE bytes.
+        let before = current_block(s).and_then(|b| unsafe { get(b, def.target) });
+        let mut changes = SCREEN_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if !changes.iter().any(|&(c, _)| c == o) {
+            changes.push((o, before));
+        }
+    }
+    let text = to.map_or("default", |i| def.choices[i].text);
+    s.file.set(def.key, text, def.page);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    let when = match give(s, o, to) {
+        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
+                .to_owned()
+        }
+        When::Now => "at once".to_owned(),
+        When::Reset => "at once, by the title's frame reset".to_owned(),
+        When::Start(why) => format!("at the next start ({why})"),
+    };
+    let opt = &s.opts[o];
+    println!("settings       {from}: {} {} -> {}, {when}; {saved}", def.key, was, opt.text(to));
+    nativetabs::changed();
+    Ok(())
 }
 
 /// The title's settings manager, as its update's condition was last asked
@@ -1097,6 +1363,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
+            | Target::IndoorLight
             | Target::RenderFloor
             | Target::Ultrawide => None,
         }
@@ -1144,6 +1411,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlssPreset
             | Target::RefreshRate
             | Target::LightMode
+            | Target::IndoorLight
             | Target::RenderFloor
             | Target::Ultrawide => {}
         }
@@ -1207,6 +1475,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        // Our scaled blur in the block is not the title's own value ([`put_blur`]).
+        let ours_scaled = o.def.key == BLUR_SCALE_KEY
+            && o.title.is_some()
+            && BLUR_PUT_BITS.load(Ordering::Relaxed) != 0
+            && (was as f32).to_bits() == BLUR_PUT_BITS.load(Ordering::Relaxed);
         // Neither DLSS nor FSR answers: the title's own upscaler takes only its console's output
         // size (Series X: 3840x2160, Series S: 1920x1080; a tester's crash at 2560x1440 on a
         // Series S, 2026-12-08).
@@ -1263,6 +1536,7 @@ pub unsafe fn applying(block: *mut u8) {
             larp_gpu::frame::set_rate_cap(floor(o.def.key, written, was).unwrap_or(was) as u32);
         }
         match floor(o.def.key, written, was) {
+            None if ours_scaled => {}
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1285,6 +1559,13 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    // SAFETY: the caller's block, writable.
+    if let Some(divisor) = unsafe { put_blur(block, &s.opts) }
+        && divisor != 1
+        && first
+    {
+        ours.push(format!("motion_blur_scale / {divisor} (frame generation)"));
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
@@ -1615,7 +1896,9 @@ pub unsafe fn asking(manager: usize) {
             reads::arm(manager, current_at);
         }
     }
-    if !QUEUED.load(Ordering::Acquire) {
+    // Frame generation turned on, off or to another count: the blur follows.
+    let blur_due = blur_due();
+    if !QUEUED.load(Ordering::Acquire) && !blur_due {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1660,6 +1943,16 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    // A queued blur scale is the unscaled one: scaled again. Not before the
+    // title's first apply, which reads its own value.
+    if s.applied {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        if let Some(divisor) = unsafe { put_blur(block, &s.opts) }
+            && blur_due
+        {
+            given.push(format!("motion_blur_scale / {divisor} (frame generation)"));
         }
     }
     QUEUED.store(false, Ordering::Release);
@@ -1732,6 +2025,34 @@ pub unsafe fn screen_set(manager: usize, block: *const u8) -> Option<Vec<u128>> 
     // SAFETY: our copy, BLOCK_SIZE bytes at least.
     let out = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast::<u8>(), BLOCK_SIZE) };
     out.copy_from_slice(new);
+    // Changes made by F10 or the pause menu's native tabs while the screen was
+    // up ([`change`]): the screen's copy holds the values from before them.
+    // Where it still holds that value (the screen did not change the field
+    // itself), the current block's goes in its place, so the copy does not
+    // put the old one back.
+    let mut patched = Vec::new();
+    for &(o, before) in SCREEN_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let Some(opt) = s.opts.get(o) else { continue };
+        let target = opt.def.target;
+        // SAFETY: the caller's block and the current one, BLOCK_SIZE bytes each.
+        let (incoming, running) = unsafe { (get(block, target), get(current, target)) };
+        if incoming == running || (before.is_some() && incoming != before) {
+            continue;
+        }
+        if let Some(v) = running {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(out.as_mut_ptr(), target, v) };
+            patched.push(format!("{} {}", opt.def.key, opt.number(v)));
+        }
+    }
+    if !patched.is_empty() {
+        println!(
+            "settings       the title's Settings screen hands back its copy: kept what was changed while it was up: {}",
+            patched.join(", ")
+        );
+    }
+    let patched_block = out.to_vec();
+    let new: &[u8] = &patched_block;
     // Defense-in-depth: if any changed graphics-tab numeric field arrives with
     // an off-choice value (e.g. when `LARP_GRAPHICS_STEPPERS=0` or changed via
     // another path), snap it directionally to the next real choice and write
@@ -1806,7 +2127,7 @@ pub unsafe fn screen_set(manager: usize, block: *const u8) -> Option<Vec<u128>> 
             println!("settings       the title's Settings screen snapped numeric choices: {}", snapped_live.join(", "));
             return Some(copy);
         }
-        return None;
+        return (!patched.is_empty()).then_some(copy);
     }
     let saved = if !kept {
         "the file has them already".to_owned()
@@ -2082,6 +2403,25 @@ mod floor_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn motion_blur_is_one_shown_picture_long_under_frame_generation() {
+        assert_eq!(super::scaled_blur(1.0, 1), 1.0);
+        assert_eq!(super::scaled_blur(1.0, 2), 0.5);
+        assert_eq!(super::scaled_blur(1.5, 4), 0.375);
+        assert_eq!(super::scaled_blur(1.0, 0), 1.0);
+        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == super::BLUR_SCALE_KEY).unwrap();
+        assert!(matches!(def.target, super::Target::Field { kind: larp_game::settings::Kind::F32, .. }));
+        assert_eq!(def.when, larp_game::settings::When::Now);
+    }
+
+    #[test]
+    fn motion_blur_scaling_is_turned_on_only_by_1() {
+        assert!(super::blur_scaling_on_by(Some("1")) && super::blur_scaling_on_by(Some(" 1 ")));
+        for value in [None, Some("0"), Some("on"), Some("")] {
+            assert!(!super::blur_scaling_on_by(value), "{value:?}");
         }
     }
 

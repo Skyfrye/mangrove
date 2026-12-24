@@ -15,6 +15,10 @@ pub fn zoom_for(w: i32, h: i32) -> f32 {
 }
 
 pub fn render_png(design: &str, page: &str, out: &Path, game_dir: &Path) -> Result<(), String> {
+    // `splash:<ms>`: a frame of the start-up splash; `splash:svg`: its design master
+    if let Some(what) = page.strip_prefix("splash:") {
+        return super::splash::shot(what, out);
+    }
     super::design::force(design, None);
     let ini = super::package::read_ini(&super::package::launcher_ini());
     super::lang::load(ini.get("language").map_or("en", String::as_str));
@@ -25,6 +29,9 @@ pub fn render_png(design: &str, page: &str, out: &Path, game_dir: &Path) -> Resu
     // `mods:open`, `saves:window` ...: the page, then what is done on it (see `PageView::script`; `dialog`,
     // `accounts` and `account-edit` open the popups); `reshade` is the Mods page's ReShade sub-page
     let page = if page == "reshade" { "mods:reshade-preview" } else { page };
+    // `fly:<ms>`: the Play page with the splash's M that far into its flight to the logo
+    let fly_ms = page.strip_prefix("fly:").map(|v| v.parse::<f32>().map_err(|_| format!("fly:{v}: a time in milliseconds"))).transpose()?;
+    let page = if fly_ms.is_some() { "play" } else { page };
     let (page, steps) = page.split_once(':').unwrap_or((page, ""));
     let controls = page == "controls" || page == "controls-controller";
     let controller = page == "controls-controller";
@@ -33,7 +40,8 @@ pub fn render_png(design: &str, page: &str, out: &Path, game_dir: &Path) -> Resu
     let sample = sample_package();
     super::mods_kit::set_package(Some(sample.clone()));
     super::mods_kit::set_game_running(Some(false));
-    let (w, h) = (1400, 860);
+    // LARP_SHOT_SIZE=WxH: another window size (the splash fly-in checks at a smaller or larger window)
+    let (w, h) = super::splash::shot_size().unwrap_or((1400, 860));
     let mut app = App::new(PlayModel::read(game_dir, false), 96.0 * zoom_for(w, h));
     app.width = w;
     app.height = h;
@@ -108,6 +116,7 @@ pub fn render_png(design: &str, page: &str, out: &Path, game_dir: &Path) -> Resu
     if page == Page::Settings {
         // LARP_SHOT_SCROLL=<group title> scrolls the card to that group (Game, Graphics, Launcher...)
         let mut sp = super::settings_page::SettingsPage::new();
+        super::page::PageView::script(&mut sp, &format!("play-dir:{}", app.model.game_dir));
         if let Ok(g) = std::env::var("LARP_SHOT_SCROLL") {
             sp.scroll_to(&g);
         }
@@ -129,7 +138,22 @@ pub fn render_png(design: &str, page: &str, out: &Path, game_dir: &Path) -> Resu
         // the page's tab as it ends up marked, not at the start of its fade
         c.sel.finish();
     }
+    // LARP_SHOT_LANG=open: the Rafa design's language menu open
+    if std::env::var_os("LARP_SHOT_LANG").is_some() {
+        if let Some(r) = app.rafa.as_mut() {
+            r.open_language_menu();
+        }
+    }
+    super::mark::watch();
+    let over = super::window::shot_console_popup(&mut app);
     let buf = super::window::render(&mut app);
+    if let Some(draw) = over {
+        draw(buf);
+    }
+    let logo = super::mark::seen().map(|r| [r.x, r.y, r.w, r.h]);
+    if let Some(ms) = fly_ms {
+        return super::splash::fly_shot(w, h, buf.bits(), logo, ms, out);
+    }
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for px in buf.bits().chunks_exact(4) {
         rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);

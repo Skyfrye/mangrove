@@ -197,7 +197,7 @@ fn log_named() -> String {
 }
 
 /// options.ini's keys, their defaults and what each says, in the file's order.
-pub(crate) const OPTIONS: [(&str, &str, &str); 22] = [
+pub(crate) const OPTIONS: [(&str, &str, &str); 24] = [
     ("game_dir", "", "the game's folder, the one with game_scarlett_master.exe (found or asked for at the first start)"),
     ("console", "ask", "the console the launcher window starts with: ask (the one suggested for this PC), x (Xbox Series X) or s (Xbox Series S)"),
     ("frame_rate", "60", "the frame rate cap: 30, 40, 60, 90 or 120 (90 and 120 for fast cards and frame generation on a high refresh display)"),
@@ -211,11 +211,13 @@ pub(crate) const OPTIONS: [(&str, &str, &str); 22] = [
     ("texture_detail", "auto", "auto (one or two levels down on cards with little memory) or full"),
     ("upscalers", "ask", "DLSS, frame generation and FSR libraries while they are missing: ask (once), skip"),
     ("gpu_watch", "on", "Windows' GPU events added to the game's log (mangrove-logs\\play.log in the game's folder): on or off"),
-    ("nvprofile", "ask", "on NVIDIA cards (or with switches = LARP_NV_PROFILE=1; LARP_NV_PROFILE=0 never): NVIDIA's shader heap setting (1 GiB) for mangrove-game.exe: ask (Windows' administrator prompt once, while it is not set) or skip"),
+    ("nvprofile", "ask", "on NVIDIA cards (or with switches = LARP_NV_PROFILE=1; LARP_NV_PROFILE=0 never): NVIDIA's shader heap setting (2 GiB; 1 GiB before build 61) for mangrove-game.exe: ask (Windows' administrator prompt once, while it is not set) or skip"),
+    ("nvprofile_removal", "0", "the launcher writes it: the unix time of the newest device removal in crashes.log that nvprofile = skip was turned back to ask for (one more question per new removal)"),
     ("pc_checks", "ask", "Windows settings that slow or close the game (pagefile, GPU scheduling): ask (offer the fix while one is wrong) or skip; the log has them either way"),
     ("rebar_notice", "ask", "the notice that Resizable BAR is off (the card's memory is then not written straight from the processor): ask (shown once, then this says shown) or shown"),
     ("link_notice", "ask", "the notice that the graphics card runs on 4 or fewer of its slot's 16 PCIe lanes: ask (shown once, then this says shown) or shown"),
     ("build", "", "the build PLAY starts: the path of its mangrove.exe (empty: this program); chosen in the launcher's Builds page (builds.rs)"),
+    ("build_chosen_by", "", "the launcher writes it: the build number of the program that chose `build` (a choice of an older build made before a newer one was put in is cleared at its start)"),
     ("build_folders", "", "more folders to look for builds in, separated by | (the Builds page adds them)"),
     ("build_library", "", "the folder builds are kept in (downloads, unpacked zips, added builds), outside the game's folder; empty: %LOCALAPPDATA%\\mangrove\\builds (the Builds page changes it)"),
     ("survey", "ask", "the small questionnaire after a run (how it played, picture problems): ask or off"),
@@ -925,7 +927,10 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
         Some(3) => "not an NVIDIA card".into(),
         Some(2) if opt.lower("nvprofile") == "skip" => "not set (options.ini: nvprofile = skip)".into(),
         Some(2) if !dialogs() => "not set (no dialogs: no administrator prompt)".into(),
-        Some(2) => match run_as_admin(exe, "nvprofile --write") {
+        Some(2) => match run_as_admin(
+            exe,
+            if std::env::var("LARP_NV_GLOBAL_CACHE").is_ok_and(|v| v.trim() == "1") { "nvprofile --write --global-cache" } else { "nvprofile --write" },
+        ) {
             Ok(0) => "set now, as administrator".into(),
             Ok(c) => format!("not set (exit {c} as administrator)"),
             Err(e) => {
@@ -936,6 +941,53 @@ fn nvprofile(exe: &Path, opt: &mut Options, say: &mut Say) -> String {
         },
         c => format!("not set (exit {c:?})"),
     }
+}
+
+/// The unix time of the newest device removal in `logs`' crashes.log (a report naming a removed
+/// device), if there is one.
+fn last_removal(logs: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(logs.join("crashes.log")).ok()?;
+    let (mut at, mut newest) = (None, None);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("unix time ") {
+            at = rest.split(',').next().and_then(|t| t.trim().parse::<u64>().ok());
+        } else if line.contains("device removed") || line.contains("removed device") {
+            newest = newest.max(at);
+        }
+    }
+    newest
+}
+
+/// After a declined administrator prompt options.ini says `nvprofile = skip`, and the driver keeps
+/// its 512 MiB shader heap. A 6 GB GTX 1660 Ti tester (build 61, 12-20) had 5 device removals with
+/// no page fault after declining it; their live pipeline blobs reached 468 MB within 3 minutes. A
+/// device removal in crashes.log newer than the last one asked about turns `skip` back to `ask`
+/// (once per removal), after a message that says why Windows will ask.
+fn ask_heap_again(logs: &Path, opt: &mut Options, say: &mut Say) {
+    if opt.lower("nvprofile") != "skip" {
+        return;
+    }
+    let Some(at) = last_removal(logs) else { return };
+    if at <= opt.get("nvprofile_removal").trim().parse::<u64>().unwrap_or(0) {
+        return;
+    }
+    opt.set("nvprofile_removal", &at.to_string(), say);
+    if !dialogs() {
+        say.line(&format!("nvprofile: a device removal at unix time {at} since nvprofile = skip; not asked again (no dialogs)"));
+        return;
+    }
+    opt.set("nvprofile", "ask", say);
+    say.line(&format!(
+        "nvprofile: asked again: crashes.log has a device removal at unix time {at} since the shader heap question was declined"
+    ));
+    message(
+        APP,
+        "The last game session ended with the graphics card being reset by Windows (\"device removed\").\n\n\
+         The likely cause is NVIDIA's shader heap: the driver's default (512 MB) is too small for this game. \
+         Windows will now ask once for administrator rights to raise it for the game's program (mangrove-game.exe) only. \
+         Nothing else is changed.\n\nSay Yes to fix it; No keeps the default and asks again only after another reset.",
+        false,
+    );
 }
 
 /// The game's run folder, in the game's folder ([`run_copy`]).
@@ -1327,6 +1379,8 @@ pub fn run(args: Args) -> Result<()> {
     }
     let policy = dialogs_policy();
     let _ = DIALOGS.set(policy.is_ok());
+    // (For the launcher's process alone. The game runs in one of its own, `larp run`, whose hook writes to the log and
+    // opens no box, so none holds a thread of the game: `larp_loader::log_crashes_to`.)
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         before(info);
@@ -1577,7 +1631,7 @@ pub(crate) fn launcher_folders() -> Option<(PathBuf, PathBuf)> {
 /// The start's program and switches as PLAY would make them now (`compile_command`, `bench_start`).
 fn start_env(series_s: bool, count: bool) -> Result<(CompileFrom, PathBuf, Vec<(String, String)>), String> {
     let c = COMPILE_FROM.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the launcher window is not open")?;
-    if let Some(other) = crate::builds::chosen(&c.options_ini)
+    if let Some(other) = crate::builds::chosen_for_start(&c.options_ini).0
         && !other.to_string_lossy().eq_ignore_ascii_case(&c.exe.to_string_lossy())
     {
         return Err(format!("another build plays ({}): it compiles at its own start", other.display()));
@@ -1901,7 +1955,11 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     // (scripts and the hand-off itself): a named console runs this program, as before.
     if args.console.is_none() {
         let over = crate::builds::HandOver { options_ini: options_ini.clone(), this_start: this_start.clone(), env: picked_env.clone() };
-        match crate::builds::hand_off(crate::builds::chosen(&options_ini).as_deref(), &exe, series_s, args.intro, &over) {
+        let (chosen, stale) = crate::builds::chosen_for_start(&options_ini);
+        if let Some(line) = stale {
+            say.line(&line);
+        }
+        match crate::builds::hand_off(chosen.as_deref(), &exe, series_s, args.intro, &over) {
             Some(Ok(code)) => {
                 say.line(&format!("build: handed over to the chosen program; it ended with {code}"));
                 return Ok(code);
@@ -1923,6 +1981,9 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
             exe.clone()
         }
     };
+    if nv_profile {
+        ask_heap_again(&logs, &mut opt, &mut say);
+    }
     let nv = if nv_profile {
         format!("shader heap setting {} ({why})", nvprofile(&program, &mut opt, &mut say))
     } else {
@@ -1972,7 +2033,7 @@ fn launch(args: Args, no_dialogs: Option<&str>) -> Result<i32> {
     // options.ini's `pc_icons = on/off` wins over it.
     let prompts = std::fs::read_to_string(&bindings)
         .ok()
-        .and_then(|text| larp_pc_icons::bindings::read(&text).ok())
+        .and_then(|text| larp_pc_icons::bindings::read(&larp_pc_icons::bindings::without_bad_lines(&text).0).ok())
         .and_then(|b| b.setting("ButtonPrompts").map(|v| v.trim().to_ascii_lowercase()))
         .unwrap_or_default();
     let want_icons = match icons_opt.as_str() {
@@ -2448,4 +2509,25 @@ pub fn shot_game_dir() -> PathBuf {
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { dir.parent().map(Path::to_path_buf).unwrap_or(dir) } else { dir };
     find_game_folder(&root).unwrap_or(root)
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::last_removal;
+
+    #[test]
+    fn newest_removal_of_crashes_log() {
+        let dir = std::env::temp_dir().join(format!("larp-removal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(last_removal(&dir), None);
+        std::fs::write(
+            dir.join("crashes.log"),
+            "unix time 100, process 1\nlarp: host GPU failure: host GPU device removed after 1 submissions\n\n\
+             unix time 300, process 2\nlarp: panicked at something else\n\n\
+             unix time 200, process 3\nlarp: host GPU failure: a placed buffer's creation on a removed device: x\n",
+        )
+        .unwrap();
+        assert_eq!(last_removal(&dir), Some(200));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

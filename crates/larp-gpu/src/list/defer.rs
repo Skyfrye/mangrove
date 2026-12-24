@@ -47,7 +47,9 @@
 //! Each is a part of the list without waits (`super::Part`), with its draw
 //! state, which goes with it to its submission. So when a list is closed,
 //! and before anything else is recorded into it, it is exactly what it is
-//! without the keeping, cut into more host lists.
+//! without the keeping, cut into more host lists. With `LARP_DEFER_LATE=1`
+//! ([`closes_late`]) that holds not at the close but when the list is
+//! submitted or reset ([`settle`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -55,6 +57,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+mod ahead;
 
 use super::{List, Part, This, fresh_list, spare_state};
 use crate::descriptor::RtvRecord;
@@ -119,14 +123,55 @@ mod piece_tests {
         assert_eq!(super::piece_default(false), 128);
         assert_eq!(super::piece_default(true), 512);
     }
+
+    #[test]
+    fn calls_are_kept_early_on_a_large_card_that_asks() {
+        assert!(super::early_allowed(Some("auto"), false) && super::early_allowed(Some(" auto "), false));
+        assert!(!super::early_allowed(Some("auto"), true));
+        for set in [None, Some(""), Some("1"), Some("32")] {
+            assert!(!super::early_allowed(set, false), "{set:?}");
+        }
+    }
 }
 
 /// Draws a list records the usual way before its calls are kept
 /// (`LARP_DEFER_START`, as a piece): a short list is not worth a piece.
+/// `auto`: [`EARLY_START`] while closes are late ([`closes_late`]) on a card
+/// of 10 GB or more (each piece takes bind tables of its own), whatever the
+/// piece, else as a piece. Bench probe word for one start: `flag=ds<n>`.
 fn start_draws() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| env_u32("LARP_DEFER_START", seg_draws()))
+    static N: OnceLock<(u32, bool)> = OnceLock::new();
+    let (set, auto) = *N.get_or_init(|| {
+        let small = crate::host::host().is_some_and(|h| crate::cardmem::small_system(h.adapter_memory()));
+        let early = early_allowed(std::env::var("LARP_DEFER_START").ok().as_deref(), small);
+        (env_u32("LARP_DEFER_START", seg_draws()), early)
+    });
+    let set = if auto && closes_late() { set.min(EARLY_START) } else { set };
+    let epoch = crate::perfprobe::epoch();
+    if epoch == 0 {
+        return set;
+    }
+    // (The words are read once a probe: this is asked at every draw.)
+    static WORD: AtomicU64 = AtomicU64::new(0);
+    let kept = WORD.load(Relaxed);
+    if kept >> 32 == u64::from(epoch) {
+        return kept as u32;
+    }
+    let now = crate::perfprobe::word_num("ds").map_or(set, |n| n.clamp(1, 1 << 20) as u32);
+    WORD.store(u64::from(epoch) << 32 | u64::from(now), Relaxed);
+    now
 }
+
+/// Whether `LARP_DEFER_START` (`set`) lets calls be kept from [`EARLY_START`] on.
+fn early_allowed(set: Option<&str>, small_card: bool) -> bool {
+    set.is_some_and(|v| v.trim() == "auto") && !small_card
+}
+
+/// The draws a list whose close is late records itself, with `LARP_DEFER_START=auto`: 8 of the
+/// lighting's indirect calls. Beside late closes from [`seg_draws`] on, with the early frame start
+/// (12-23, the owner's settings, a card-bound frame): street 0.03 ms shorter, water 0.15, its
+/// slowest 1 % 1.4 ms.
+const EARLY_START: u32 = 32;
 
 /// What an indirect execution counts as against [`seg_draws`] and
 /// [`start_draws`] (`LARP_DEFER_EI_WEIGHT`, 4): one costs the layer several
@@ -186,6 +231,21 @@ pub(super) struct Slot {
     /// close; and the total of its last recording.
     stats: Stats,
     last_total: u32,
+    /// The keeping its close ended without waiting for the pieces
+    /// ([`closes_late`]): [`settle`] ends it.
+    left: Option<Box<Capture>>,
+}
+
+impl Slot {
+    /// The list is freed, maybe with pieces still out: none is recorded any
+    /// more when the memory they read (the list's own among it) may go.
+    pub(super) fn abandon(&mut self) {
+        for segment in self.left.take().iter().flat_map(|c| &c.segments) {
+            if !segment.claim() {
+                segment.wait();
+            }
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -252,11 +312,14 @@ struct Side {
     calls: Vec<Option<Call>>,
 }
 
-/// The calls of one piece and what the title had set where it begins.
+/// The calls of one piece and what the title had set where it begins;
+/// `compute`: the piece is recorded into a compute host list (a list of the
+/// title's async compute, [`keeps_compute`]).
 struct Batch {
     start: Prime,
     ops: Vec<Op>,
     side: Side,
+    compute: bool,
 }
 
 /// What a piece was recorded into: closed, and the draw state that named
@@ -281,8 +344,37 @@ struct Segment {
     waiter: Mutex<Option<std::thread::Thread>>,
 }
 
+/// Pieces made and not recorded yet ([`pieces_out`]).
+static OUT: AtomicU64 = AtomicU64::new(0);
+
+/// How many pieces of the title's lists are not recorded yet. With closes that do not wait
+/// ([`closes_late`]) some may be out after the last of the title's recording threads is done.
+pub fn pieces_out() -> u64 {
+    OUT.load(Acquire)
+}
+
+/// The title let go of its last reference to a resource (0) or a pipeline (1). Counted while
+/// pieces are out: one of them may still follow a pointer to it (the API forbids the title to let go of what a
+/// list not run yet names, so none should; a count of 0 in play says that none does).
+pub(crate) fn freed(kind: usize) {
+    if OUT.load(Relaxed) != 0 {
+        FREED[kind].fetch_add(1, Relaxed);
+    }
+}
+static FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        // (Given up unrecorded: its list was let go of.)
+        if !*self.done.get_mut() {
+            OUT.fetch_sub(1, Release);
+        }
+    }
+}
+
 impl Segment {
     fn new(batch: Box<Batch>) -> Segment {
+        OUT.fetch_add(1, Relaxed);
         Segment {
             batch: Mutex::new(Some(batch)),
             claimed: AtomicBool::new(false),
@@ -296,8 +388,24 @@ impl Segment {
         !self.claimed.swap(true, Acquire)
     }
 
-    /// Records the piece on this thread (it was claimed).
+    /// Records the piece on this thread (it was claimed). Whatever happens in it, it is done after it: the title's
+    /// submitting thread waits for it ([`wait`](Segment::wait)) without an end.
     fn record(&self) {
+        let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.record_calls()));
+        if recorded.is_err() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!("deferred recording: opening or closing a piece's list panicked; the piece is left out"));
+        }
+        self.done.store(true, Release);
+        OUT.fetch_sub(1, Release);
+        if let Some(t) = self.waiter.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            t.unpark();
+        }
+    }
+
+    fn record_calls(&self) {
+        #[cfg(test)]
+        assert!(!PANIC_FOR_TEST.get(), "asked for by a test");
         let started = std::time::Instant::now();
         let batch = self.batch.lock().unwrap_or_else(|e| e.into_inner()).take();
         let timed = times();
@@ -310,24 +418,27 @@ impl Segment {
                 spent[step] += now.duration_since(*at).as_nanos() as u64;
                 *at = now;
             };
-            let host = fresh_list(false)?;
+            let host = fresh_list(batch.compute)?;
             let mut state = spare_state();
-            let Batch { start, ops, mut side } = *batch;
+            let Batch { start, ops, mut side, .. } = *batch;
             let ops = sort_piece(ops, &side, &start);
             lap(0, &mut at, &mut spent);
             let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 state.prime(&start, &host);
+                let mut ahead = ahead::Ahead::new();
                 if timed {
                     lap(1, &mut at, &mut spent);
-                    for op in &ops {
+                    for (i, op) in ops.iter().enumerate() {
                         let step = step_of(op);
+                        ahead.before(&ops, i, &state);
                         apply(*op, &mut side, &host, &mut state);
                         lap(step, &mut at, &mut spent);
                         counted[step] += 1;
                     }
                     state.flush_multidraw(&host);
                 } else {
-                    for op in &ops {
+                    for (i, op) in ops.iter().enumerate() {
+                        ahead.before(&ops, i, &state);
                         apply(*op, &mut side, &host, &mut state);
                     }
                     state.flush_multidraw(&host);
@@ -354,10 +465,6 @@ impl Segment {
         }
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
         COUNTS[RECORD_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        self.done.store(true, Release);
-        if let Some(t) = self.waiter.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            t.unpark();
-        }
     }
 
     fn wait(&self) {
@@ -383,13 +490,29 @@ struct Capture {
     /// Draws and indirect executions kept (for the report).
     kept: u32,
     indirect: u32,
+    /// The list records into compute host lists ([`keeps_compute`]): so do
+    /// its pieces.
+    compute: bool,
+    /// The title's occlusion queries begun among the calls kept and not
+    /// ended yet, by heap and index ([`query`]): a piece ends only where
+    /// none is open, so a query's Begin and End fall in one piece.
+    queries: Vec<(usize, u32)>,
 }
 
 impl Capture {
+    fn new(prime: Prime, compute: bool) -> Capture {
+        Capture { prime, open: None, draws: 0, segments: Vec::new(), kept: 0, indirect: 0, compute, queries: Vec::new() }
+    }
+
     fn batch(&mut self) -> &mut Batch {
-        let prime = &self.prime;
+        let (prime, compute) = (&self.prime, self.compute);
         self.open.get_or_insert_with(|| {
-            Box::new(Batch { start: prime.clone(), ops: Vec::with_capacity(4 * seg_draws() as usize), side: Side::default() })
+            Box::new(Batch {
+                start: prime.clone(),
+                ops: Vec::with_capacity(4 * seg_draws() as usize),
+                side: Side::default(),
+                compute,
+            })
         })
     }
 
@@ -403,6 +526,7 @@ impl Capture {
         self.kept += 1;
         self.draws += weight;
         if self.draws >= seg_draws()
+            && self.queries.is_empty()
             && let Some(batch) = self.open.take()
         {
             self.draws = 0;
@@ -448,22 +572,186 @@ fn drawn_as(this: This, indirect: bool) {
     list.defer.stats.immediate += 1;
     list.defer.stats.indirect += u32::from(indirect);
     list.defer.draws += if indirect { ei_weight() } else { 1 };
-    // (Not a compute list that records into compute host lists
-    // (`LARP_ASYNC_COMPUTE=1`): its pieces are direct host lists.)
-    if list.defer.draws < start_draws()
-        || list.defer.capture.is_some()
-        || !matches!(list.kind, 0 | 2)
-        || crate::queues::compute_list(list.kind)
-    {
-        return;
+    begin_keeping(list, true);
+}
+
+/// The calls of `list` are kept from here, if it has drawn [`start_draws`]
+/// times, runs draws (not a copy list) and has no query open on its host
+/// list (`draw`: asked by a draw, counted when a query stops it).
+fn begin_keeping(list: &mut List, draw: bool) -> bool {
+    // (A compute list that records into compute host lists
+    // (`LARP_ASYNC_COMPUTE=1`) only with `LARP_DEFER_COMPUTE`: its pieces
+    // are then compute host lists.)
+    if list.defer.draws < start_draws() || list.defer.capture.is_some() || !matches!(list.kind, 0 | 2) {
+        return false;
     }
-    let Some(host) = list.host.as_ref() else { return };
+    let compute = crate::queues::compute_list(list.kind);
+    if compute && !keeps_compute() {
+        return false;
+    }
+    let Some(host) = list.host.as_ref() else { return false };
+    if host.compute() != compute {
+        return false;
+    }
     if host.queries().open() {
-        return;
+        if draw {
+            COUNTS[QUERY_OPEN].fetch_add(1, Relaxed);
+        }
+        return false;
     }
     let prime = list.state.lock().unwrap_or_else(|e| e.into_inner()).title_set();
-    list.defer.capture = Some(Box::new(Capture { prime, open: None, draws: 0, segments: Vec::new(), kept: 0, indirect: 0 }));
+    list.defer.capture = Some(Box::new(Capture::new(prime, compute)));
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    if compute {
+        COUNTS[COMPUTE_LISTS].fetch_add(1, Relaxed);
+    }
+    true
+}
+
+/// `LARP_DEFER_QUERIES=1` (off by default; with `LARP_DEFER` on): the
+/// title's `BeginQuery` and `EndQuery` are kept in their place among the
+/// calls kept, and recorded into the piece's host list
+/// (`crate::query::begin` / `end`) when it is recorded, instead of ending
+/// the keeping; a `BeginQuery` on a list that has drawn enough begins it.
+/// A piece then ends only where no query kept is open ([`Capture::drawn`]),
+/// so each query's segments and answer stay on one host list. With async
+/// compute off the lighting phase (render phase 1, the longest job of the
+/// frame) wraps its draws in occlusion queries, so none of its 3.7 ms of
+/// recording calls was kept (phasesplit 12-18). Bench probe words for one
+/// start: `flag=dq` keeps them while the switch is off, `flag=nodq` not
+/// while it is on.
+fn keeps_queries() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER_QUERIES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("deferred recording: the title's occlusion queries are kept in their place, not ending the keeping (LARP_DEFER_QUERIES=1)");
+        }
+        on
+    });
+    compute_kept(on, crate::perfprobe::word("dq"), crate::perfprobe::word("nodq"))
+}
+
+/// The title's `BeginQuery` (`begin`) or `EndQuery` of query `index` in
+/// `heap` on list `this`: kept in its place if the list's calls are kept
+/// (or, a Begin, begin to be) and [`keeps_queries`]. Else false: the
+/// caller records it the usual way (which ends the keeping).
+pub(super) fn query(this: This, begin: bool, heap: This, kind: u32, index: u32) -> bool {
+    if this.is_null() || !on() || !keeps_queries() {
+        return false;
+    }
+    let list = list_of(this);
+    if list.defer.capture.is_none() && !(begin && begin_keeping(list, false)) {
+        return false;
+    }
+    let Some(c) = list.defer.capture.as_deref_mut() else { return false };
+    let key = (heap as usize, index);
+    note_query(&mut c.queries, key, begin);
+    let heap = key.0;
+    let b = c.batch();
+    b.ops.push(Op::Call(b.side.calls.len() as u32));
+    b.side.calls.push(Some(Box::new(move |host: &crate::host::HostList| {
+        if begin {
+            crate::query::begin(host, heap as This, kind, index);
+        } else {
+            crate::query::end(host, heap as This, kind, index);
+        }
+    })));
+    COUNTS[QUERIES].fetch_add(1, Relaxed);
+    true
+}
+
+/// The queries open among the calls kept, after a Begin (`begin`) or an
+/// End of `key`: a query begun again stays once; an End of one not begun
+/// among them changes nothing.
+fn note_query(open: &mut Vec<(usize, u32)>, key: (usize, u32), begin: bool) {
+    match (open.iter().position(|&k| k == key), begin) {
+        (None, true) => open.push(key),
+        (Some(at), false) => {
+            open.remove(at);
+        }
+        _ => {}
+    }
+}
+
+/// `LARP_DEFER_COMPUTE=1` (off by default; with `LARP_DEFER` on): the
+/// title's async compute lists (`LARP_ASYNC_COMPUTE=1`, recorded into
+/// compute host lists) are kept and recorded in pieces by the pool too,
+/// each piece a compute host list of its own, submitted in order on the
+/// list's compute queue. With async compute on, the lighting phase (render
+/// phase 1, title +0x15b4aa0, the longest job of the frame) records most
+/// of its dispatches into such a list on one recording thread (phasesplit
+/// 12-18). Bench probe words for one start: `flag=dc` keeps them while the
+/// switch is off, `flag=nodc` not while it is on.
+fn keeps_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFER_COMPUTE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("deferred recording: the title's async compute lists too, in compute host lists (LARP_DEFER_COMPUTE=1)");
+        }
+        on
+    });
+    compute_kept(on, crate::perfprobe::word("dc"), crate::perfprobe::word("nodc"))
+}
+
+/// [`keeps_compute`] of the switch and the probe's words.
+fn compute_kept(switch: bool, word_on: bool, word_off: bool) -> bool {
+    if switch { !word_off } else { word_on }
+}
+
+#[cfg(test)]
+mod compute_tests {
+    use super::compute_kept;
+
+    #[test]
+    fn the_switch_keeps_compute_lists_unless_a_word_says_not() {
+        assert!(compute_kept(true, false, false));
+        assert!(compute_kept(true, true, false));
+        assert!(!compute_kept(true, false, true));
+    }
+
+    #[test]
+    fn off_only_the_word_keeps_them() {
+        assert!(!compute_kept(false, false, false));
+        assert!(compute_kept(false, true, false));
+        assert!(!compute_kept(false, false, true));
+    }
+
+    #[test]
+    fn queries_kept_are_open_from_begin_to_end_once_each() {
+        let mut open = Vec::new();
+        super::note_query(&mut open, (1, 0), false);
+        assert!(open.is_empty());
+        super::note_query(&mut open, (1, 0), true);
+        super::note_query(&mut open, (1, 0), true);
+        super::note_query(&mut open, (1, 1), true);
+        assert_eq!(open, vec![(1, 0), (1, 1)]);
+        super::note_query(&mut open, (1, 0), false);
+        assert_eq!(open, vec![(1, 1)]);
+        super::note_query(&mut open, (1, 1), false);
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn a_piece_ends_only_with_no_query_open() {
+        let mut c = super::Capture::new(super::Prime::default(), false);
+        c.queries.push((1, 0));
+        c.push(super::Op::SyncWait);
+        for _ in 0..super::seg_draws() + 4 {
+            c.drawn(1);
+        }
+        assert!(c.segments.is_empty() && c.open.is_some());
+    }
+
+    #[test]
+    fn a_compute_capture_makes_compute_pieces() {
+        let mut c = super::Capture::new(super::Prime::default(), true);
+        assert!(c.batch().compute);
+        c.compute = false;
+        c.open = None;
+        assert!(!c.batch().compute);
+    }
 }
 
 // The calls kept: each returns whether it kept the call (else the caller
@@ -682,8 +970,7 @@ pub(super) fn keep_for_test(this: This) -> bool {
     if !on() {
         return false;
     }
-    list_of(this).defer.capture =
-        Some(Box::new(Capture { prime: Prime::default(), open: None, draws: 0, segments: Vec::new(), kept: 0, indirect: 0 }));
+    list_of(this).defer.capture = Some(Box::new(Capture::new(Prime::default(), false)));
     true
 }
 
@@ -1025,6 +1312,12 @@ fn sort_plan(
             // What the next run starts from: after a cut, the state at the last draw.
             run.entry = match last {
                 Some(at) if cut => run.snaps[at * run_width(&run)..].to_vec(),
+                // (its room kept for the state copied into it below)
+                _ if crate::smallcpu::reuse_room() => {
+                    let mut entry = std::mem::take(&mut run.entry);
+                    entry.clear();
+                    entry
+                }
                 _ => Vec::new(),
             };
             run.start = if cut { run.draws.last().map_or(run.start, |d| d.0 as usize + 1) } else { i + 1 };
@@ -1266,15 +1559,199 @@ pub(super) fn drain(this: This, why: Why) {
     if this.is_null() || !on() {
         return;
     }
+    if list_of(this).defer.left.is_some() {
+        settle(this);
+        return;
+    }
     let list = list_of(this);
     let Some(mut capture) = list.defer.capture.take() else {
         return;
     };
-    let started = std::time::Instant::now();
+    if why == Why::Close && closes_late() && (capture.open.is_some() || !capture.segments.is_empty()) {
+        let out = OUT.load(Relaxed);
+        COUNTS[OUT_AT].fetch_add(out, Relaxed);
+        if out <= late_most() {
+            leave(list, capture);
+            return;
+        }
+        COUNTS[HELPED].fetch_add(1, Relaxed);
+    }
     if why == Why::Other {
         note_drain(std::panic::Location::caller());
     }
+    finish(list, &mut capture, why);
+}
+
+/// `LARP_DEFER_LATE=1` (off by default; with `LARP_DEFER` on): the title's
+/// close of a list whose calls are kept hands the last piece to the pool as
+/// well and returns; its pieces are collected, and what the pool has not
+/// begun recorded, ahead of the list's submission ([`settle`]), on the
+/// thread that submits. The recording threads spent 8.3 ms a frame together
+/// at those closes, 1.8 to 2.0 of it waiting (street, 12-22), and about 1.1
+/// on the one that ends last (render phase 1), which every frame waits for.
+/// The title keeps what its list reads as it is until the list has run, so
+/// a piece may be recorded at any time before the submission (the module
+/// header). `auto`: with 12 logical processors or more. Never while DLSS Ray
+/// Reconstruction answers: what it notes of the G-buffer, the reflections
+/// and the glass goes by the order of recording (`crate::rr`), and a piece
+/// recorded after the upscaler's list would leave it the last frame's. Bench
+/// probe words for one start: `flag=dl` closes late while the switch is off,
+/// `flag=nodl` not while it is on.
+fn closes_late() -> bool {
+    #[cfg(test)]
+    if LATE_FOR_TEST.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::cpus::on_or_wide(std::env::var("LARP_DEFER_LATE").ok().as_deref());
+        if on {
+            tracing::info!("deferred recording: a list's close does not wait for its pieces, its submission does (LARP_DEFER_LATE)");
+        }
+        on
+    });
+    compute_kept(on, crate::perfprobe::word("dl"), crate::perfprobe::word("nodl")) && crate::dlss::upscaler() != crate::dlss::DLSS_RR
+}
+
+/// `LARP_DEFER_LATE_MOST=<n>` (unset: no limit; study word `lm<n>`): with
+/// [`closes_late`], a close leaves its pieces only while no more than `n`
+/// pieces of any list are out (handed over and not recorded yet). With more
+/// the pool is behind, and the title's thread helps it as it does without
+/// late closes: it records its last piece and those of the list the pool has
+/// not begun. On the drive of 12-23 (10,000 draws a frame, 14 of 16
+/// processors busy) late closes made no frame shorter on average and let
+/// their length swing: 58 to 80 sudden long frames in 40 s against 7.
+fn late_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let most = late_most_of(std::env::var("LARP_DEFER_LATE_MOST").ok().as_deref());
+        if most != u64::MAX {
+            tracing::info!(most, "deferred recording: a close leaves its pieces only while no more are out (LARP_DEFER_LATE_MOST)");
+        }
+        most
+    });
+    crate::perfprobe::word_num("lm").unwrap_or(most)
+}
+
+fn late_most_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::*;
+
+    #[test]
+    fn late_closes_have_no_limit_unless_one_is_named() {
+        assert_eq!(late_most_of(None), u64::MAX);
+        assert_eq!(late_most_of(Some("")), u64::MAX);
+        assert_eq!(late_most_of(Some(" 6 ")), 6);
+        assert_eq!(late_most_of(Some("0")), 0);
+    }
+
+    /// A piece whose recording panics is done, and counted down once; so is
+    /// one given up unrecorded.
+    #[test]
+    fn a_piece_is_done_whatever_happens_in_it() {
+        let piece = || {
+            Segment::new(Box::new(Batch { start: Prime::default(), ops: Vec::new(), side: Side::default(), compute: false }))
+        };
+        // (Other tests may have pieces out at the same time: only this one's own are looked at.)
+        let failed = Arc::new(piece());
+        assert!(failed.claim() && !failed.claim());
+        let recorder = failed.clone();
+        std::thread::spawn(move || {
+            PANIC_FOR_TEST.set(true);
+            recorder.record();
+        })
+        .join()
+        .unwrap();
+        failed.wait();
+        assert!(failed.done.load(Relaxed) && failed.out.lock().unwrap().is_none());
+        assert!(pieces_out() < 1 << 32, "counted down once each: never below none");
+        drop(failed);
+        drop(piece());
+        assert!(pieces_out() < 1 << 32);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A piece recorded on this thread panics.
+    static PANIC_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's closes are late, whatever the switch says.
+    pub(super) static LATE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the tests: whether the close of list `this` left it pieces to end.
+#[cfg(test)]
+pub(super) fn left_for_test(this: This) -> bool {
+    list_of(this).defer.left.is_some()
+}
+
+/// For the tests: the calls of list `this` kept so far go to the pool as a
+/// piece.
+#[cfg(test)]
+pub(super) fn piece_for_test(this: This) {
+    if let Some(c) = list_of(this).defer.capture.as_deref_mut() {
+        c.drawn(seg_draws());
+    }
+}
+
+/// The title's close of `list` without waiting for its pieces
+/// ([`closes_late`]).
+fn leave(list: &mut List, mut capture: Box<Capture>) {
+    if let Some(batch) = capture.open.take() {
+        let segment = Arc::new(Segment::new(batch));
+        capture.segments.push(segment.clone());
+        COUNTS[PIECES].fetch_add(1, Relaxed);
+        pool().push(segment);
+    }
+    COUNTS[LEFT].fetch_add(1, Relaxed);
+    let stats = &mut list.defer.stats;
+    (stats.kept, stats.indirect, stats.pieces) =
+        (stats.kept + capture.kept, stats.indirect + capture.indirect, stats.pieces + capture.segments.len() as u32);
+    // (The title's close closes nothing more.)
+    list.defer.closed = true;
+    list.defer.left = Some(capture);
+}
+
+/// The pieces of list `this` that its close left to the pool
+/// ([`closes_late`]) are waited for and become its parts, closed. Before
+/// anything reads the host side of a closed list: its submission, its
+/// reset. Nothing for any other list.
+pub(super) fn settle(this: This) {
+    if this.is_null() || !on() {
+        return;
+    }
+    let list = list_of(this);
+    let Some(mut capture) = list.defer.left.take() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let parts = finish(list, &mut capture, Why::Close);
+    for (sum, ns) in SETTLE_PARTS.iter().zip(parts) {
+        sum.fetch_add(ns, Relaxed);
+    }
+    // (No last piece to be the list's host list: an open one is.)
+    if !std::mem::take(&mut list.defer.closed)
+        && let Some(host) = list.host.as_ref()
+    {
+        host.close();
+    }
+    COUNTS[SETTLE_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// Every piece of `capture`, the calls kept of `list`, is recorded, and the
+/// list's host lists become the parts they make ([`drain`]). The ns taken by
+/// the pieces recorded here, waiting for those begun, and waiting for the
+/// heap pass ([`SETTLE_PARTS`]).
+fn finish(list: &mut List, capture: &mut Capture, why: Why) -> [u64; 3] {
+    let started = std::time::Instant::now();
     COUNTS[DRAINS].fetch_add(1, Relaxed);
+    // (Queries kept and still open: their pieces' closes give them the old
+    // answer, a million samples, so nothing is culled by them.)
+    COUNTS[QUERY_LOST].fetch_add(capture.queries.len() as u64, Relaxed);
     // The last piece here, and every one the pool has not begun.
     if let Some(batch) = capture.open.take() {
         let segment = Arc::new(Segment::new(batch));
@@ -1290,6 +1767,7 @@ pub(super) fn drain(this: This, why: Why) {
             segment.record();
         }
     }
+    let here_ns = started.elapsed().as_nanos() as u64;
     let waited = std::time::Instant::now();
     for segment in &capture.segments {
         segment.wait();
@@ -1326,13 +1804,15 @@ pub(super) fn drain(this: This, why: Why) {
         // before the list's host list (said once).
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("deferred recording: no host list after the pieces; they are dropped (said once)"));
-        return;
+        return [here_ns, wait_ns, 0];
     };
+    let passed = std::time::Instant::now();
     // (`LARP_HEAP_PASS_HELPER`: the open host list moves below; a heap pass
     // handed over for it has ended first. Off, one load.)
     if let Some(open) = list.host.as_ref() {
         crate::heappasshelp::wait_list(std::ptr::from_ref(open) as usize);
     }
+    let pass_ns = passed.elapsed().as_nanos() as u64;
     if let Some(before) = list.host.replace(tail.host) {
         before.close();
         let waits = std::mem::take(&mut list.gate);
@@ -1350,6 +1830,7 @@ pub(super) fn drain(this: This, why: Why) {
     COUNTS[DRAIN_NS].fetch_add(drain_ns, Relaxed);
     LONGEST_NS[1].fetch_max(drain_ns, Relaxed);
     report();
+    [here_ns, wait_ns, pass_ns]
 }
 
 /// List `this` is closed (after [`drain`]): its counts go to the report's
@@ -1401,10 +1882,39 @@ impl Pool {
                     queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            follow_priority();
             if segment.claim() {
                 segment.record();
             }
         }
+    }
+}
+
+/// Study word `dp<n>` (0 to 2, or 15: time critical): the calling thread of
+/// the pool runs at that priority while a probe has the word, else at the one
+/// it began with (`LARP_DEFER_PRIORITY`). Looked at once a probe.
+fn follow_priority() {
+    use std::cell::Cell;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY};
+    let epoch = crate::perfprobe::epoch();
+    if epoch == 0 {
+        return;
+    }
+    thread_local! {
+        /// The probe last looked at, the priority at the first look.
+        static SEEN: Cell<(u32, i32)> = const { Cell::new((0, 0)) };
+    }
+    let (at, first) = SEEN.get();
+    if at == epoch {
+        return;
+    }
+    // SAFETY: the calling thread's own handle.
+    unsafe {
+        let thread = GetCurrentThread();
+        let first = if at == 0 { GetThreadPriority(thread) } else { first };
+        SEEN.set((epoch, first));
+        let n = crate::perfprobe::word_num("dp").and_then(|n| i32::try_from(n).ok()).filter(|n| (0..=2).contains(n) || *n == 15);
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY(n.unwrap_or(first)));
     }
 }
 
@@ -1436,7 +1946,7 @@ fn pool() -> &'static Pool {
                         windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
                     );
                 }
-                // `LARP_DEFER_PRIORITY=<n>` (-2 to 2; unset: ABOVE_NORMAL as above).
+                // `LARP_DEFER_PRIORITY=<n>` (-2 to 2, or 15: time critical; unset: ABOVE_NORMAL as above).
                 crate::host::thread_priority_from("LARP_DEFER_PRIORITY", "deferred recording");
                 if let Some(start) = ON_THREAD.get() {
                     start();
@@ -1459,7 +1969,25 @@ const RECORD_NS: usize = 6;
 const SPLIT: usize = 7;
 /// Calls kept in their place ([`call`]).
 const CALLS: usize = 11;
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Of [`LISTS`], async compute lists ([`keeps_compute`]).
+const COMPUTE_LISTS: usize = 12;
+/// Queries kept ([`query`]), draws not kept because a query was open on
+/// the host list, kept queries still open at a drain (the old answer).
+const QUERIES: usize = 13;
+const QUERY_OPEN: usize = 14;
+const QUERY_LOST: usize = 15;
+/// Closes that waited for no piece ([`closes_late`]), and the time their
+/// submissions then took to have them all.
+const LEFT: usize = 16;
+const SETTLE_NS: usize = 17;
+/// Of the closes that could have left their pieces, those that did not
+/// ([`late_most`]), and the pieces out at all of them together.
+const HELPED: usize = 18;
+const OUT_AT: usize = 19;
+static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// Of [`SETTLE_NS`]: recording pieces the pool had not begun, waiting for those
+/// begun, waiting for the heap pass ([`finish`]).
+static SETTLE_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Since the report's last line, ns: the longest single wait of a drain for
 /// the pool's pieces, and the longest drain (STUTTER.md log line 7).
 static LONGEST_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1493,8 +2021,9 @@ fn report() {
     }
     *last = Some(now);
     drop(last);
-    let [lists, pieces, here, drains, wait, drain, record, one, few, more, most, calls] =
+    let [lists, pieces, here, drains, wait, drain, record, one, few, more, most, calls, compute_lists, queries, query_open, query_lost, left, settling, helped, out_at] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64);
+    let settled: [f64; 3] = std::array::from_fn(|i| SETTLE_PARTS[i].swap(0, Relaxed) as f64 / secs / 1e6);
     let [longest_wait, longest_drain] = std::array::from_fn(|i| LONGEST_NS[i].swap(0, Relaxed) as f64 / 1e6);
     let mut lines = std::mem::take(&mut *DRAIN_LINES.lock().unwrap_or_else(|e| e.into_inner()));
     lines.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -1512,11 +2041,16 @@ fn report() {
         })
         .collect();
     tracing::info!(
-        "deferred recording, per second: {:.0} lists kept, {:.0} pieces ({:.0} recorded by the list's thread), {:.0} \
+        "deferred recording, per second: {:.0} lists kept ({:.0} async compute), {:.0} pieces ({:.0} recorded by the list's thread), {:.0} \
          drains ({:?} not at a close: file, line, count), {:.0} other calls kept, list threads waiting {:.1} ms and draining {:.1} ms, \
          pieces recorded in {:.1} ms; drains of 1, 2-3, 4-7, 8+ pieces {:.0} {:.0} {:.1} {:.1}; the longest single wait \
-         of a drain for its pieces {:.2} ms, the longest drain {:.2} ms",
+         of a drain for its pieces {:.2} ms, the longest drain {:.2} ms; {:.0} queries kept, {:.0} draws not kept with a query open, \
+         {:.1} kept queries open at a drain; {:.0} closes left their pieces to the submission, which took {:.1} ms to have them, \
+         {:.0} did not (more than LARP_DEFER_LATE_MOST were out), {:.1} pieces out at each of the two on average; \
+         while pieces were out the title freed {} resources and {} pipelines; of the submissions' time {:.1} ms went to pieces \
+         the pool had not begun, {:.1} ms to waiting for those begun, {:.1} ms to waiting for the heap pass",
         lists / secs,
+        compute_lists / secs,
         pieces / secs,
         here / secs,
         drains / secs,
@@ -1530,7 +2064,19 @@ fn report() {
         more / secs,
         most / secs,
         longest_wait,
-        longest_drain
+        longest_drain,
+        queries / secs,
+        query_open / secs,
+        query_lost / secs,
+        left / secs,
+        settling / secs / 1e6,
+        helped / secs,
+        out_at / (left + helped).max(1.0),
+        FREED[0].swap(0, Relaxed),
+        FREED[1].swap(0, Relaxed),
+        settled[0],
+        settled[1],
+        settled[2]
     );
     if times() {
         let steps: Vec<String> = (0..8)
@@ -1545,12 +2091,112 @@ fn report() {
             .collect();
         tracing::info!("deferred recording, the pieces' recording by step, ms per second: {}", steps.join(", "));
     }
+    crate::draw::constants_report(secs);
     tracing::info!(
         "deferred recording: {:.1} lists a second closed with 256 draws or more; the largest: {}",
         long as f64 / secs,
         top.join(" | ")
     );
     sort_report();
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    /// Before and after of reading tables of a dozen records that another core has just written, as
+    /// a bind reads them ([`crate::descriptor::raw_record`], the count of writes first), in an order
+    /// the processor cannot foresee, with some work between two (`--ignored --nocapture`). Read
+    /// apart, a table's records are asked for by the processor itself all at once; read one after
+    /// the other, each waits for the one before, as it does where the work on an entry is longer
+    /// than what the processor looks ahead over. A bind lies between the two. The walk without a
+    /// read is taken off: a look at the clock costs as much as what is measured.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn timing_of_records_asked_for_ahead() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const TABLES: usize = 7_000;
+        const RECORDS: usize = 12;
+        const BYTES: usize = 512;
+        // (As many tables as a piece binds: what the writer leaves is still in its own cache.)
+        const PIECE: usize = 100;
+        let room = vec![0u64; (TABLES * BYTES + 64) / 8];
+        let first = (room.as_ptr() as u64).next_multiple_of(64);
+        // (Each table once, in jumps of a number that shares no factor with 7,000.)
+        let table = |n: usize| first + ((n * 2_741 % TABLES) * BYTES) as u64;
+        // Nanoseconds a table: `reads` none, apart or one after the other.
+        let walk = |reads: Option<bool>, ahead: usize| {
+            // Whose turn it is: the writer's at 2 n for piece n, the reader's at 2 n + 1.
+            let turn = AtomicUsize::new(0);
+            let wait = |at: usize| {
+                while turn.load(Ordering::Acquire) != at {
+                    std::hint::spin_loop();
+                }
+            };
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for piece in 0..TABLES / PIECE {
+                        wait(2 * piece);
+                        for n in piece * PIECE..(piece + 1) * PIECE {
+                            for k in 0..RECORDS as u64 {
+                                let at = table(n) + k * 32;
+                                let _writing = crate::descriptor::writing(at);
+                                // SAFETY: inside `room`; the reader waits for its turn.
+                                unsafe { std::ptr::write_volatile(at as *mut [u32; 8], [k as u32; 8]) };
+                            }
+                        }
+                        turn.store(2 * piece + 1, Ordering::Release);
+                    }
+                });
+                let none = std::hint::black_box(0u64);
+                let mut spent = 0;
+                for piece in 0..TABLES / PIECE {
+                    wait(2 * piece + 1);
+                    let from = std::time::Instant::now();
+                    let end = (piece + 1) * PIECE;
+                    for n in piece * PIECE..end {
+                        if ahead != 0 && n + ahead < end {
+                            crate::draw::prefetch_records(table(n + ahead), Some(RECORDS));
+                        }
+                        for k in 0..2_000u64 {
+                            std::hint::black_box(k);
+                        }
+                        let mut last = 0u64;
+                        for k in 0..RECORDS as u64 {
+                            let Some(in_turn) = reads else { break };
+                            let after = if in_turn { last & none } else { 0 };
+                            let read = crate::descriptor::raw_record(table(n) + k * 32 + after).quads();
+                            last = read[3];
+                            std::hint::black_box(read);
+                        }
+                    }
+                    spent += from.elapsed().as_nanos() as u64;
+                    turn.store(2 * piece + 2, Ordering::Release);
+                }
+                spent as f64 / TABLES as f64
+            })
+        };
+        const AHEAD: [usize; 4] = [0, 1, 2, 4];
+        const ROUNDS: usize = 21;
+        let middle = |mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            (all[ROUNDS / 2], all[ROUNDS / 4], all[ROUNDS * 3 / 4])
+        };
+        for in_turn in [false, true] {
+            let mut took = [const { Vec::new() }; 4];
+            // (Each round begins with another distance.)
+            for round in 0..ROUNDS {
+                for i in 0..4 {
+                    let i = (i + round) % 4;
+                    took[i].push(walk(Some(in_turn), AHEAD[i]) - walk(None, 0));
+                }
+            }
+            for (ahead, took) in AHEAD.into_iter().zip(took) {
+                let (half, low, high) = middle(took);
+                let how = if in_turn { "one after the other" } else { "apart" };
+                println!("read {how}, asked for {ahead} tables ahead: {half:6.1} ns a table ({low:.1} to {high:.1})");
+            }
+        }
+        drop(room);
+    }
 }
 
 #[cfg(test)]

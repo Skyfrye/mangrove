@@ -449,7 +449,11 @@ fn drain_held(force_by: Force) {
                     Some(_) => None,
                 };
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => {
+                        if all && crate::fence::value(fence.as_this()) < value {
+                            crate::host::wait_forced();
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
@@ -459,6 +463,9 @@ fn drain_held(force_by: Force) {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
                             }
+                        }
+                        if met.is_none() {
+                            crate::host::wait_forced();
                         }
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -741,10 +748,22 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // (`LARP_DEFER_LATE`: nor before the pieces the lists' closes left are
+    // recorded; they may hand over heap passes, so first)
+    if count > 0 {
+        // SAFETY: the title passes `count` lists.
+        crate::list::settle(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    }
     // (`LARP_HEAP_PASS_HELPER`: no submission begins before a heap pass
-    // handed over has recorded its refreshes; off, one load)
-    crate::heappasshelp::wait_all();
+    // handed over has recorded its refreshes, or with `LARP_HEAP_PASS_LISTS`
+    // none that holds a list reading what the pass makes ready; off, one load)
+    crate::heappasshelp::wait_for(|| {
+        // SAFETY: the title passes `count` lists, closed, their pieces settled above.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        lists.iter().any(|&l| crate::list::picks(l))
+    });
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    crate::longframe::watch_thread();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };

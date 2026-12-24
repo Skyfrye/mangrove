@@ -46,7 +46,7 @@ pub fn hand_over(pkg: &Package, this_start: Vec<(String, String)>, env: Vec<(Str
 /// off (no choice, or the choice is this program, or this already is a hand-off). Some(Err): it
 /// did not start, this program plays instead.
 pub fn start(pkg: &Package, own_exe: &Path, series_s: bool, intro: bool, over: &HandOver) -> Option<Result<i32, String>> {
-    let chosen = chosen(pkg);
+    let chosen = builds::chosen_for_start(&pkg.options_ini()).0;
     builds::hand_off(chosen.as_deref(), own_exe, series_s, intro, over)
 }
 

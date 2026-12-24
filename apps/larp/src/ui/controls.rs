@@ -673,7 +673,8 @@ impl Control {
         let g = c.g;
         g.smooth(true);
         if !hide_mark {
-            super::mark::draw(g, RectF::new(0.0, 0.0, self.b.h as f32, self.b.h as f32), 1.0);
+            // the window's logo in these designs: the splash's M lands here
+            super::mark::draw_at(g, RectF::new(0.0, 0.0, self.b.h as f32, self.b.h as f32), 1.0, (c.ox as f32, c.oy as f32));
         }
         if mark_only {
             return;

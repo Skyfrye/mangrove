@@ -82,13 +82,13 @@ pub fn density_switched() -> bool {
 }
 
 /// Menyoo DX12 was loaded and its settings file sets people (`peds`) or cars (`cars`) itself:
-/// those parts are left to it (`apps/larp` `menyoo`, at its load).
-pub fn menyoo_sets(peds: bool, cars: bool) {
+/// those parts are left to it (`apps/larp` `menyoo`, at its load). `said`: with which lines.
+pub fn menyoo_sets(peds: bool, cars: bool, said: &str) {
     MENYOO_PEDS.store(peds, Ordering::Relaxed);
     MENYOO_CARS.store(cars, Ordering::Relaxed);
     if peds || cars {
         tracing::info!(
-            "light: Menyoo DX12's settings set {}; ours leave {} to it",
+            "light: Menyoo DX12's settings set {} ({said}); ours leave {} to it",
             match (peds, cars) {
                 (true, true) => "people and cars",
                 (true, false) => "people",
@@ -293,10 +293,10 @@ mod tests {
         assert_eq!(d[3].1, PRESET.vehicles);
         assert_eq!(d[5].1, PRESET.parked);
         assert!(d.iter().all(|n| NATIVES.contains(&n.0)));
-        menyoo_sets(true, false);
+        menyoo_sets(true, false, "ped_density 0.40");
         let d = densities();
         assert!(d[..3].iter().all(Option::is_none) && d[3..].iter().all(Option::is_some), "Menyoo's people win");
-        menyoo_sets(false, false);
+        menyoo_sets(false, false, "");
         set(false);
         assert!(densities().iter().all(Option::is_none));
     }

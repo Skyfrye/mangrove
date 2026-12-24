@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
     ID3D12Device, ID3D12Device2, ID3D12PipelineState,
 };
-use windows::core::Result;
+use windows::core::{Interface, Result};
 
 /// The description of one creation call.
 pub(crate) enum Desc<'a> {
@@ -19,11 +19,31 @@ pub(crate) enum Desc<'a> {
 }
 
 /// Creates the pipeline `desc` describes: guarded on an AMD host ([`enabled`]), directly
-/// otherwise.
+/// otherwise. With `LARP_PIPELINE_WARM=1` it is then set once on the calling thread's own
+/// list (`super::warm`).
 ///
 /// # Safety
 /// The description and everything it points at are valid for the D3D12 call.
 pub(crate) unsafe fn create(desc: Desc<'_>) -> Result<ID3D12PipelineState> {
+    let device: Option<ID3D12Device> = match &desc {
+        Desc::Compute(device, _) | Desc::Graphics(device, _) => Some((*device).clone()),
+        Desc::Stream(device, _) => device.cast().ok(),
+    };
+    let graphics = !matches!(desc, Desc::Compute(..));
+    // SAFETY: the caller's.
+    let made = unsafe { create_cold(desc) };
+    if made.is_ok() {
+        crate::drvtime::made(graphics);
+    }
+    if let (Some(device), Ok(pso)) = (device, &made) {
+        super::warm::warm(&device, pso);
+    }
+    made
+}
+
+/// # Safety
+/// As [`create`].
+unsafe fn create_cold(desc: Desc<'_>) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if enabled() {
         // SAFETY: the same preconditions as the direct call below.

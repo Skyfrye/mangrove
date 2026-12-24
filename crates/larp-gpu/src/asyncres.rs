@@ -169,9 +169,19 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// The lists must be closed, valid for this queue, and their resources
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // `LARP_WRITEBACK_OFFTHREAD=1`: the write-back job's ranges handed to our
+    // copier are in the fed heap's card buffer before any list can read
+    // them (one load when none is outstanding; `crate::heapfeed::offthread`).
+    crate::heapfeed::writeback_wait(crate::heapfeed::WritebackWait::Submission);
     gate(queue);
-    // SAFETY: the caller meets ExecuteCommandLists' requirements.
-    unsafe { queue.ExecuteCommandLists(lists) };
+    // (`LARP_SUBMIT_STALL_FEED=1`: the watchdog is fed while the driver call lasts, [`crate::submitfeed`].)
+    let _submitting = crate::submitfeed::enter();
+    // (Study words `xe<n>`, `xl<n>`: more lists behind each of these.)
+    let padded = crate::listslope::padded(queue, lists);
+    // SAFETY: the caller meets ExecuteCommandLists' requirements; the study's
+    // lists are closed ones of ours, none sent again within some frames.
+    unsafe { queue.ExecuteCommandLists(padded.as_deref().unwrap_or(lists)) };
+    crate::listslope::more_calls(queue);
 }
 
 fn gate(queue: &ID3D12CommandQueue) {

@@ -9,6 +9,16 @@
 //!   `MenyooDX12.dll` is never one of them (`menyoo.rs` loads it from the run folder). The folder
 //!   is the package root's (`LARP_MANGROVE_DIR`, which the launcher passes), or the one beside this
 //!   program when it is run directly; the game never makes it.
+//! - VISE (github.com/letilav0/VISE, the script extender most VISE and ViceHook mods need): a
+//!   mods subfolder with `vise_core.dll` at its top (`mods::plugins_in` gives only that file) is
+//!   started as VISE's own proxy would start it ([`start_vise`]): told where the title is
+//!   (`vise_core_set_game_image`) and booted on its folder (`vise_core_bootstrap`), so it loads
+//!   that folder's `plugins\` itself (VISE plugins, and ViceHook plugins through VISE's
+//!   `ViceHook.dll` bridge) and writes its `vise.log` there. Nothing of it runs without that
+//!   folder.
+//! - Mangrove's switches stay the player's: a `LARP_*` environment variable a mod set, changed or
+//!   removed while it loaded is put back, with a line saying which (12-21: the car-logos mod's
+//!   `carswap.dll` sets `LARP_D3D12_DRED=1`, which makes every GPU command dearer).
 //! - The trainer's table ([`TABLE`], `mangrove_mods_api::ModsTable`, its address in
 //!   `MANGROVE_MODS_TABLE`, set by `menyoo.rs` before Menyoo loads): the Mods submenu of
 //!   Mangrove's Menyoo plugin lists `mods::list` (the built-in mods, the Protagonist Swap engine,
@@ -17,7 +27,7 @@
 //!   menu's F6 and the first-person key, when they were on at this start. Everything else counts
 //!   at the next start; nothing is unloaded.
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, OsString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -87,8 +97,84 @@ fn load_library(path: &Path) -> Result<usize, u32> {
     }
 }
 
-/// Loads the mods folder's mods that are on (`run.rs`, after Mangrove's hooks, before title code).
-pub fn load_folder_mods() {
+/// The `LARP_*` environment variables (Mangrove's switches) and their values now.
+fn switches_now() -> Vec<(OsString, OsString)> {
+    let mut v: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(k, _)| k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_")).collect();
+    v.sort();
+    v
+}
+
+/// What to do so the switches are `before` again: (name, the value to put back, or None to
+/// remove it) for each a mod set, changed or removed.
+fn switch_fixes(before: &[(OsString, OsString)], now: &[(OsString, OsString)]) -> Vec<(OsString, Option<OsString>)> {
+    let value = |list: &[(OsString, OsString)], k: &OsString| list.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let mut fixes = Vec::new();
+    for (k, v) in now {
+        match value(before, k) {
+            Some(old) if &old == v => {}
+            old => fixes.push((k.clone(), old)),
+        }
+    }
+    for (k, v) in before {
+        if value(now, k).is_none() {
+            fixes.push((k.clone(), Some(v.clone())));
+        }
+    }
+    fixes
+}
+
+/// Puts back every `LARP_*` switch a mod (`who`) changed while it loaded.
+fn put_back_switches(before: &[(OsString, OsString)], who: &str) {
+    for (k, old) in switch_fixes(before, &switches_now()) {
+        let now = std::env::var_os(&k).map_or_else(|| "removed".to_owned(), |v| format!("set to {}", v.to_string_lossy()));
+        // SAFETY: before title code runs, as `menyoo.rs`'s set_var; no thread of ours reads the
+        // environment while the mods load.
+        unsafe {
+            match &old {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+        let was = old.map_or_else(|| "not set".to_owned(), |v| v.to_string_lossy().into_owned());
+        tracing::warn!("mods: {who} {now} {}; put back ({was}): mods do not change Mangrove's switches", k.to_string_lossy());
+    }
+}
+
+/// VISE's core library: a mods subfolder with it at its top is a VISE install.
+fn is_vise_core(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(store::VISE_CORE))
+}
+
+/// Starts VISE from its folder (`core` is its `vise_core.dll`): loads the library, tells it where
+/// the title is mapped and boots it on its folder, as VISE's `xinput1_4.dll` proxy does. VISE's
+/// worker thread then loads the folder's plugins (its log: `vise.log` there). The module's
+/// address, or why not.
+fn start_vise(core: &Path, base: usize, size: u64) -> Result<usize, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let module = load_library(core).map_err(|e| format!("did not load (Windows error {e})"))?;
+    let handle = module as windows_sys::Win32::Foundation::HMODULE;
+    // SAFETY: a loaded module and NUL-ended names.
+    let (image, boot) = unsafe { (GetProcAddress(handle, c"vise_core_set_game_image".as_ptr().cast()), GetProcAddress(handle, c"vise_core_bootstrap".as_ptr().cast())) };
+    let Some(boot) = boot else { return Err("loaded, but it has no vise_core_bootstrap: not VISE's core library".to_owned()) };
+    if let Some(image) = image {
+        // SAFETY: VISE's `void vise_core_set_game_image(const void*, uint64_t)` (core_runtime.h).
+        let image: unsafe extern "C" fn(*const core::ffi::c_void, u64) = unsafe { std::mem::transmute(image) };
+        unsafe { image(base as *const _, size) };
+    }
+    let dir = core.parent().ok_or("no folder")?;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: VISE's `int vise_core_bootstrap(const wchar_t* root_dir)`; it copies the path.
+    let boot: unsafe extern "C" fn(*const u16) -> i32 = unsafe { std::mem::transmute(boot) };
+    match unsafe { boot(wide.as_ptr()) } {
+        0 => Err(format!("vise_core_bootstrap refused ({}\\vise.log says why)", dir.display())),
+        _ => Ok(module),
+    }
+}
+
+/// Loads the mods folder's mods that are on (`run.rs`, after Mangrove's hooks, before title code;
+/// the title is mapped at `base`, `size` bytes, for VISE).
+pub fn load_folder_mods(base: usize, size: u64) {
     let Some(root) = root() else {
         tracing::info!("mods: the Mangrove folder is not known, no mods loaded");
         return;
@@ -105,13 +191,26 @@ pub fn load_folder_mods() {
     let mut loaded = 0;
     for (name, plugins) in &load {
         for p in plugins {
-            match load_library(p) {
-                Ok(module) => {
-                    loaded += 1;
-                    tracing::info!("mods: {name}: loaded {} (module {module:#x})", p.display());
+            let before = switches_now();
+            if is_vise_core(p) {
+                match start_vise(p, base, size) {
+                    Ok(module) => {
+                        loaded += 1;
+                        let dir = p.parent().unwrap_or(p);
+                        tracing::info!("mods: {name}: VISE started from {} (module {module:#x}); it loads {}\\plugins itself and logs to vise.log there", dir.display(), dir.display());
+                    }
+                    Err(why) => tracing::warn!("mods: {name}: VISE ({}) {why}; the game starts without it", p.display()),
                 }
-                Err(err) => tracing::warn!("mods: {name}: {} did not load (Windows error {err}); the game starts without it", p.display()),
+            } else {
+                match load_library(p) {
+                    Ok(module) => {
+                        loaded += 1;
+                        tracing::info!("mods: {name}: loaded {} (module {module:#x})", p.display());
+                    }
+                    Err(err) => tracing::warn!("mods: {name}: {} did not load (Windows error {err}); the game starts without it", p.display()),
+                }
             }
+            put_back_switches(&before, &format!("{name} ({})", p.file_name().map_or_else(String::new, |f| f.to_string_lossy().into_owned())));
         }
     }
     tracing::info!("mods: {loaded} plugin{} loaded from {}", if loaded == 1 { "" } else { "s" }, dir.display());
@@ -282,6 +381,18 @@ mod tests {
         // a file that is not a library: the Windows error, never a stop
         assert!(load_library(&m.join("a.asi")).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn switches_a_mod_set_changed_or_removed_are_put_back() {
+        let s = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let before = [s("LARP_FRAME_RATE", "120"), s("LARP_X", "1")];
+        // carswap.dll's LARP_D3D12_DRED=1, a changed value and a removed one
+        let now = [s("LARP_D3D12_DRED", "1"), s("LARP_FRAME_RATE", "60")];
+        let fixes = switch_fixes(&before, &now);
+        assert_eq!(fixes, [(OsString::from("LARP_D3D12_DRED"), None), (OsString::from("LARP_FRAME_RATE"), Some(OsString::from("120"))), (OsString::from("LARP_X"), Some(OsString::from("1")))]);
+        assert!(switch_fixes(&before, &before).is_empty());
+        assert!(is_vise_core(Path::new("C:\\m\\mods\\VISE\\VISE_CORE.DLL")) && !is_vise_core(Path::new("C:\\m\\mods\\VISE\\ViceHook.dll")));
     }
 
     #[test]

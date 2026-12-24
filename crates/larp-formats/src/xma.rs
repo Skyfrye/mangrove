@@ -11,6 +11,7 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+mod fast;
 mod tables;
 
 use std::sync::OnceLock;
@@ -130,6 +131,44 @@ pub struct PacketCursor {
 /// from one read to the next of the same buffer; the same frame and next
 /// start as [`read_frame`] whatever `cursor` holds.
 pub fn read_frame_with_cursor(data: &[u8], start: usize, cursor: &mut PacketCursor) -> Option<Frame> {
+    carried(data, start, cursor, |known| {
+        read_frame_known(data, start, known).map(|(frame, number)| {
+            let next = frame.next;
+            (frame, next, number)
+        })
+    })
+}
+
+/// Where a frame gathered by [`read_frame_into`] is: [`Frame`] without its bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameAt {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
+/// [`read_frame_with_cursor`] with the frame's bits put in `out` (its earlier content dropped),
+/// in whole words instead of one bit at a time: the same bits, then a few bytes of zeros.
+pub fn read_frame_into(data: &[u8], start: usize, cursor: &mut PacketCursor, out: &mut Vec<u8>) -> Option<FrameAt> {
+    carried(data, start, cursor, |known| {
+        let bits = Cursor { data, pos: start }.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        let end = fast::gather(data, start, bits, out)?;
+        let (next, number) = next_frame(data, start, end, known);
+        Some((FrameAt { bits, start, next }, next, number))
+    })
+}
+
+/// One read by `read` (given the frame's number in its packet where `cursor` knows it; returns
+/// what it read, the next frame's start and its number), with `cursor` carried over it.
+fn carried<T>(
+    data: &[u8],
+    start: usize,
+    cursor: &mut PacketCursor,
+    read: impl FnOnce(Option<u32>) -> Option<(T, Option<usize>, Option<u32>)>,
+) -> Option<T> {
     let packet_index = start / PACKET_BITS;
     let known = (cursor.data_ptr == data.as_ptr() as usize
         && cursor.data_len == data.len()
@@ -137,11 +176,11 @@ pub fn read_frame_with_cursor(data: &[u8], start: usize, cursor: &mut PacketCurs
         && cursor.packet_index == packet_index)
         .then_some(cursor.frame_index)
         .flatten();
-    let Some((frame, next_number)) = read_frame_known(data, start, known) else {
+    let Some((frame, next, next_number)) = read(known) else {
         *cursor = PacketCursor::default();
         return None;
     };
-    *cursor = match frame.next {
+    *cursor = match next {
         Some(next_bit) => PacketCursor {
             data_ptr: data.as_ptr() as usize,
             data_len: data.len(),
@@ -258,14 +297,18 @@ fn next_frame(data: &[u8], start: usize, end: usize, known: Option<u32>) -> (Opt
 
 // Bitstream reading inside a frame.
 
-struct Bits<'a> {
+/// `F`: read by the quick ways of [`fast`] (`Decoder::set_fast`), to the same bits.
+struct Bits<'a, const F: bool> {
     data: &'a [u8],
     pos: usize,
     end: usize,
 }
 
-impl Bits<'_> {
+impl<const F: bool> Bits<'_, F> {
     fn peek32(&self) -> u32 {
+        if F {
+            return fast::peek32(self.data, self.pos);
+        }
         let mut v = 0u64;
         let byte = self.pos / 8;
         for i in 0..5 {
@@ -305,6 +348,8 @@ impl Bits<'_> {
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// The same asked by a code's first bits, for the quick way.
+    lookup: fast::Lookup,
 }
 
 impl Vlc {
@@ -315,12 +360,23 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let lookup = fast::Lookup::new(|v| codes.partition_point(|c| c.0 <= v) - 1, |i| (codes[i].1, codes[i].2));
+        Vlc { codes, lookup }
     }
 
-    fn read(&self, bits: &mut Bits) -> i32 {
+    fn read<const F: bool>(&self, bits: &mut Bits<F>) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+        let i = if F {
+            match self.lookup.find(v) {
+                Ok((symbol, len)) => {
+                    bits.pos += len;
+                    return symbol;
+                }
+                Err((first, last)) => first + self.codes[first..=last].partition_point(|c| c.0 <= v) - 1,
+            }
+        } else {
+            self.codes.partition_point(|c| c.0 <= v) - 1
+        };
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
         symbol
@@ -357,7 +413,7 @@ fn codes() -> &'static Codes {
 }
 
 /// `ff_wma_get_large_val`.
-fn large_value(bits: &mut Bits) -> u32 {
+fn large_value<const F: bool>(bits: &mut Bits<F>) -> u32 {
     let mut n = 8;
     if bits.bit() {
         n += 8;
@@ -382,7 +438,7 @@ fn log2(v: usize) -> u32 {
 /// a step before, and a long run of ones wrapped).
 ///
 /// Ported from larpcity/larp d48a918f (#6906).
-fn decode_quant_step(b: &mut Bits<'_>) -> Result<i32, Error> {
+fn decode_quant_step<const F: bool>(b: &mut Bits<'_, F>) -> Result<i32, Error> {
     // Quantisation step (16-bit samples: 90 * 16 >> 4).
     let step = b.signed(6);
     if b.overread() {
@@ -530,6 +586,37 @@ impl Channel {
     }
 }
 
+/// A value of the decoder's state as a word, there and back ([`Decoder::state`]).
+trait Kept {
+    fn pass(&mut self, each: &mut dyn FnMut(&mut u32));
+}
+
+macro_rules! kept {
+    ($($t:ty: $to:expr, $from:expr;)*) => {$(
+        impl Kept for $t {
+            fn pass(&mut self, each: &mut dyn FnMut(&mut u32)) {
+                let mut word: u32 = $to(*self);
+                each(&mut word);
+                *self = $from(word);
+            }
+        }
+    )*};
+}
+
+kept! {
+    usize: |v: usize| v as u32, |w: u32| w as usize;
+    i32: |v: i32| v as u32, |w: u32| w as i32;
+    u32: |v: u32| v, |w: u32| w;
+    bool: u32::from, |w: u32| w != 0;
+    f32: f32::to_bits, f32::from_bits;
+}
+
+impl<T: Kept, const N: usize> Kept for [T; N] {
+    fn pass(&mut self, each: &mut dyn FnMut(&mut u32)) {
+        self.iter_mut().for_each(|v| v.pass(each));
+    }
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -549,6 +636,8 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    /// Frames are decoded by the quick ways ([`fast`]).
+    fast: bool,
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -613,11 +702,74 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            fast: false,
         }
+    }
+
+    /// Whether the frames from here on are decoded by the quick ways: tables where the plain way
+    /// works out an angle, a power or a code again, and an inverse transform in single precision.
+    /// What a decoder keeps between frames is the same either way, so it may change at any frame.
+    pub fn set_fast(&mut self, on: bool) {
+        self.fast = on;
     }
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Everything decoding has changed in this decoder, as bytes: with the channel count and the
+    /// sample rate, all [`Decoder::from_state`] needs to go on where this one is.
+    pub fn state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.clone().each_word(&mut |word| out.extend(word.to_le_bytes()));
+        out
+    }
+
+    /// The decoder whose [`Decoder::state`] is `state`; `None` if its length is not a state's.
+    pub fn from_state(channels: usize, sample_rate: u32, state: &[u8]) -> Option<Decoder> {
+        let mut decoder = Decoder::new(channels, sample_rate);
+        let (words, rest) = state.as_chunks::<4>();
+        let mut words = words.iter();
+        let mut short = !rest.is_empty();
+        decoder.each_word(&mut |word| match words.next() {
+            Some(w) => *word = u32::from_le_bytes(*w),
+            None => short = true,
+        });
+        (!short && words.next().is_none()).then_some(decoder)
+    }
+
+    /// Calls `each` with every value decoding changes, as a word, and takes the word back.
+    fn each_word(&mut self, each: &mut dyn FnMut(&mut u32)) {
+        for ch in &mut self.ch {
+            ch.prev_block_len.pass(each);
+            ch.transmit_coefs.pass(each);
+            ch.num_subframes.pass(each);
+            ch.subframe_len.pass(each);
+            ch.cur_subframe.pass(each);
+            ch.decoded_samples.pass(each);
+            ch.quant_step.pass(each);
+            ch.reuse_sf.pass(each);
+            ch.scale_factor_step.pass(each);
+            ch.max_scale_factor.pass(each);
+            ch.saved_scale_factors.pass(each);
+            ch.scale_factor_idx.pass(each);
+            ch.scale_factors.pass(each);
+            ch.table_idx.pass(each);
+            ch.num_vec_coeffs.pass(each);
+            ch.coeffs.pass(each);
+            ch.out.pass(each);
+        }
+        self.subframe_len.pass(each);
+        self.channels_for_cur_subframe.pass(each);
+        self.channel_indexes.pass(each);
+        self.num_bands.pass(each);
+        self.table_idx.pass(each);
+        self.esc_len.pass(each);
+        self.transmit_num_vec_coeffs.pass(each);
+        self.transform.pass(each);
+        self.transform_band.pass(each);
+        self.parsed_all_subframes.pass(each);
+        self.fast.pass(each);
     }
 
     /// Forgets the overlap with earlier frames (a new stream or a seek).
@@ -628,7 +780,11 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
+        if self.fast { self.decode_as::<true>(data, bits, out) } else { self.decode_as::<false>(data, bits, out) }
+    }
+
+    fn decode_as<const F: bool>(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+        let mut b = Bits::<F> {
             data,
             pos: 0,
             end: bits,
@@ -641,9 +797,14 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        if F {
+            let frame = |c: usize| self.ch[c].out.first_chunk::<FRAME_SAMPLES>().expect("a frame and a half");
+            fast::to_pcm(frame(0), (self.channels == 2).then(|| frame(1)), out);
+        } else {
+            for i in 0..FRAME_SAMPLES {
+                for c in 0..self.channels {
+                    out.push(to_i16(self.ch[c].out[i]));
+                }
             }
         }
         for c in 0..self.channels {
@@ -663,7 +824,7 @@ impl Decoder {
         self.reset();
     }
 
-    fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
+    fn frame<const F: bool>(&mut self, b: &mut Bits<F>, len: usize) -> Result<(), Error> {
         self.tile_header(b)?;
         // Post-processing transform.
         if self.channels > 1 && b.bit() && b.bit() {
@@ -697,7 +858,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn subframe_length(&self, b: &mut Bits, offset: usize) -> Result<usize, Error> {
+    fn subframe_length<const F: bool>(&self, b: &mut Bits<F>, offset: usize) -> Result<usize, Error> {
         if offset == FRAME_SAMPLES - MIN_SUBFRAME {
             return Ok(MIN_SUBFRAME);
         }
@@ -710,7 +871,7 @@ impl Decoder {
         Ok(len)
     }
 
-    fn tile_header(&mut self, b: &mut Bits) -> Result<(), Error> {
+    fn tile_header<const F: bool>(&mut self, b: &mut Bits<F>) -> Result<(), Error> {
         let mut num_samples = [0usize; 2];
         let mut contains = [false; 2];
         let mut channels_for_cur_subframe = self.channels;
@@ -759,7 +920,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn channel_transform(&mut self, b: &mut Bits) -> Result<(), Error> {
+    fn channel_transform<const F: bool>(&mut self, b: &mut Bits<F>) -> Result<(), Error> {
         self.transform = false;
         if self.channels == 1 {
             return Ok(());
@@ -789,7 +950,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn coefficients(&mut self, b: &mut Bits, c: usize) -> Result<(), Error> {
+    fn coefficients<const F: bool>(&mut self, b: &mut Bits<F>, c: usize) -> Result<(), Error> {
         let codes = codes();
         let table = b.bit() as usize;
         let (run, level): (&[u16], &[f32]) = if table == 1 {
@@ -885,7 +1046,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn scale_factors(&mut self, b: &mut Bits) -> Result<(), Error> {
+    fn scale_factors<const F: bool>(&mut self, b: &mut Bits<F>) -> Result<(), Error> {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
@@ -941,7 +1102,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn subframe(&mut self, b: &mut Bits) -> Result<(), Error> {
+    fn subframe<const F: bool>(&mut self, b: &mut Bits<F>) -> Result<(), Error> {
         let mut offset = FRAME_SAMPLES;
         let mut subframe_len = FRAME_SAMPLES;
         let mut total_samples = FRAME_SAMPLES * self.channels;
@@ -1050,7 +1211,7 @@ impl Decoder {
         // Where this subframe's samples go in the channel output.
         let at = offset + FRAME_SAMPLES / 2;
         if transmit_coeffs {
-            self.inverse_channel_transform();
+            self.inverse_channel_transform::<F>();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
@@ -1065,12 +1226,17 @@ impl Decoder {
                             .saturating_sub(sf[band])
                             .saturating_mul(ch.scale_factor_step),
                     );
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = if F { fast::factor(exp) } else { 10f32.powf(exp as f32 / 20.0) };
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
                     }
                 }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                let (from, to) = (&tmp[..subframe_len], &mut ch.out[at..at + subframe_len]);
+                if F {
+                    fast::imdct_half(fast::plan(subframe_len), from, to);
+                } else {
+                    imdct_half(from, to, scale);
+                }
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -1087,7 +1253,8 @@ impl Decoder {
                 start += (winlen - subframe_len) / 2;
                 winlen = subframe_len;
             }
-            window_overlap(&mut ch.out[start..start + winlen], &windows()[log2(winlen) as usize - 7]);
+            let (block, window) = (&mut ch.out[start..start + winlen], &windows()[log2(winlen) as usize - 7]);
+            if F { fast::window_overlap(block, window) } else { window_overlap(block, window) }
             ch.prev_block_len = subframe_len;
         }
 
@@ -1104,7 +1271,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn inverse_channel_transform(&mut self) {
+    fn inverse_channel_transform<const F: bool>(&mut self) {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
@@ -1112,7 +1279,15 @@ impl Decoder {
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
             let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
-            if self.transform_band[band] {
+            if F {
+                // The same sums over two slices, which the compiler does four at a time.
+                let pairs = a.coeffs[range.clone()].iter_mut().zip(&mut b.coeffs[range]);
+                if self.transform_band[band] {
+                    pairs.for_each(|(l, r)| (*l, *r) = (*l - *r, *l + *r));
+                } else {
+                    pairs.for_each(|(l, r)| (*l, *r) = (*l * (181.0 / 128.0), *r * (181.0 / 128.0)));
+                }
+            } else if self.transform_band[band] {
                 for y in range {
                     let (l, r) = (a.coeffs[y], b.coeffs[y]);
                     (a.coeffs[y], b.coeffs[y]) = (l - r, l + r);
@@ -1157,7 +1332,7 @@ mod cursor_tests {
     /// A stream of `packets` packets, each holding frames of `lens` bits
     /// (a frame crossing into the next packet where they do not fit), the
     /// packet headers written for them.
-    fn stream(packets: usize, lens: &[usize]) -> Vec<u8> {
+    pub(super) fn stream(packets: usize, lens: &[usize]) -> Vec<u8> {
         let mut data = vec![0u8; packets * PACKET_BYTES];
         let put = |data: &mut Vec<u8>, at: usize, v: u32, n: usize| {
             for i in 0..n {
@@ -1289,7 +1464,7 @@ mod quant_step_tests {
                 (31, 30, 151),
             ] {
                 let (data, end) = quant_step_bits(offset, step, &[ext], 0, true);
-                let mut b = Bits { data: &data, pos: offset, end };
+                let mut b = Bits::<false> { data: &data, pos: offset, end };
                 let got = decode_quant_step(&mut b);
                 assert_eq!(got, Ok(want), "offset={offset} step={step} ext={ext}");
                 assert_eq!(b.pos, end, "offset={offset} step={step} ext={ext}");
@@ -1299,7 +1474,7 @@ mod quant_step_tests {
             // Non-extended 6-bit steps right at the 6-bit boundary (`b.pos + 6 == b.end`).
             for (step, want) in [(-31, 59), (0, 90), (30, 120)] {
                 let (data, end) = quant_step_bits(offset, step, &[], 0, true);
-                let mut b = Bits { data: &data, pos: offset, end };
+                let mut b = Bits::<false> { data: &data, pos: offset, end };
                 assert_eq!(decode_quant_step(&mut b), Ok(want));
                 assert_eq!(b.pos, end);
                 assert!(!b.overread());
@@ -1312,7 +1487,7 @@ mod quant_step_tests {
         for trailing in [0usize, 11] {
             for (step, want) in [(-32, -11i32), (31, 190i32)] {
                 let (data, end) = quant_step_bits(2, step, &[31, 31, 7], trailing, true);
-                let mut b = Bits { data: &data, pos: 2, end };
+                let mut b = Bits::<false> { data: &data, pos: 2, end };
                 assert_eq!(decode_quant_step(&mut b), Ok(want), "step={step} trailing={trailing}");
                 assert_eq!(b.pos, 2 + 6 + 15);
                 assert!(!b.overread());
@@ -1325,7 +1500,7 @@ mod quant_step_tests {
         // Fewer than 6 bits for the initial delta.
         let data = [0u8; 4];
         for end in 0..6 {
-            let mut b = Bits { data: &data, pos: 0, end };
+            let mut b = Bits::<false> { data: &data, pos: 0, end };
             assert_eq!(decode_quant_step(&mut b), Err(Error("quant step")), "end={end}");
         }
 
@@ -1334,7 +1509,7 @@ mod quant_step_tests {
             for chunks in [&[][..], &[31][..], &[31, 31][..]] {
                 for rem in 0..=4 {
                     let (data, end) = quant_step_bits(1, step, chunks, rem, true);
-                    let mut b = Bits { data: &data, pos: 1, end };
+                    let mut b = Bits::<false> { data: &data, pos: 1, end };
                     assert_eq!(
                         decode_quant_step(&mut b),
                         Err(Error("quant step")),
@@ -1351,7 +1526,7 @@ mod quant_step_tests {
         for step in [31i32, -32i32] {
             let mut data = vec![0xffu8; 64 * 1024];
             set_bits(&mut data, 0, 6, step as u32 & 0x3f);
-            let mut b = Bits {
+            let mut b = Bits::<false> {
                 data: &data,
                 pos: 0,
                 end: data.len() * 8,
@@ -1364,7 +1539,7 @@ mod quant_step_tests {
         chunks.push(7);
         for (step, want) in [(31i32, 121 + 1000 * 31 + 7), (-32i32, 58 - (1000 * 31 + 7))] {
             let (data, end) = quant_step_bits(0, step, &chunks, 0, false);
-            let mut b = Bits { data: &data, pos: 0, end };
+            let mut b = Bits::<false> { data: &data, pos: 0, end };
             assert_eq!(decode_quant_step(&mut b), Ok(want));
         }
     }

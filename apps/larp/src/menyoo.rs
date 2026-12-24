@@ -82,8 +82,8 @@ pub fn load() {
         );        // Menyoo wins over our people and cars (`larp_hle::light`) where its own settings set them.
         let ini = exe_dir.as_deref().map(|d| d.join("menyooStuff").join("menyooConfig.ini"));
         let text = ini.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let (peds, cars) = larp_game::light::menyoo_population(&text);
-        larp_hle::light::menyoo_sets(peds, cars);
+        let set = larp_game::light::menyoo_population(&text);
+        larp_hle::light::menyoo_sets(set.peds, set.cars, &set.said);
     }
 }
 

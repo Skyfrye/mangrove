@@ -836,9 +836,63 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     set_floored(thread, priority, priority_floor())
 }
 
+/// `THREAD_PRIORITY_TIME_CRITICAL`: never capped ([`title_priority_max`]), the title's audio
+/// mixer runs at it.
+const TIME_CRITICAL: i32 = 15;
+
+/// `LARP_TITLE_PRIORITY_MAX` (port of VODKA 0.8.1's, MiniXS #501; on there by default, off
+/// here): unset, `0` or `off`, no cap (as before); `on` or `auto`, VODKA's default: the title's
+/// thread priorities capped at `THREAD_PRIORITY_ABOVE_NORMAL` (+1) on a PC of 12 logical
+/// processors or fewer (the title's high-priority worker threads otherwise starve the layer's
+/// submission and recording threads on a 6-core, 12-thread CPU), none past that; a number, the cap
+/// itself (-2 to 15) on any PC. `THREAD_PRIORITY_TIME_CRITICAL` is never capped.
+fn title_priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let logical = bound_to()
+            .map(|m| m.count_ones() as usize)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let max = priority_max_of(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(), logical);
+        if let Some(max) = max {
+            tracing::info!(
+                max_priority = max,
+                logical,
+                "thread placement: the title's thread priorities capped (LARP_TITLE_PRIORITY_MAX; VODKA 0.8.1 port, off unless set; time-critical kept)"
+            );
+        }
+        max
+    })
+}
+
+/// [`title_priority_max`] of the variable's value on a PC of `logical` processors.
+fn priority_max_of(value: Option<&str>, logical: usize) -> Option<i32> {
+    let v = value?.trim();
+    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("true") {
+        return (logical <= 12).then_some(1);
+    }
+    match v.parse::<i32>() {
+        Ok(n) => Some(n.clamp(-2, 15)),
+        Err(_) => {
+            tracing::warn!("LARP_TITLE_PRIORITY_MAX={v} is none of off, auto and a number: no cap");
+            None
+        }
+    }
+}
+
+/// `asked` under `max` ([`title_priority_max`]), but time-critical as asked.
+fn capped(asked: i32, max: Option<i32>) -> i32 {
+    match max {
+        Some(max) if asked < TIME_CRITICAL && asked > max => max,
+        _ => asked,
+    }
+}
+
 /// [`SetThreadPriority`] with `floor`.
 fn set_floored(thread: *mut c_void, priority: i32, floor: Option<i32>) -> i32 {
-    let given = floored(priority, floor);
+    let given = capped(floored(priority, floor), title_priority_max());
     // SAFETY: the handle the title passed (a pseudo handle names the caller).
     larp_gpu::jobprio::asked(unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) }, given);
     if given != priority {
@@ -852,6 +906,24 @@ fn set_floored(thread: *mut c_void, priority: i32, floor: Option<i32>) -> i32 {
         });
     }
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, given)
+}
+
+/// `LARP_PRIORITY_BOOST=keep` (or `1`; port of VODKA 0.8.1's, which keeps them by default): the
+/// title's call that turns Windows' wake boosts off for the process is answered as done and the
+/// boosts stay on (a thread woken from a wait gets its short boost, as the layer's threads that
+/// wait on fences do). Unset: passed to the system as before.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        let keep = std::env::var("LARP_PRIORITY_BOOST")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "keep" | "true"));
+        tracing::info!(keep, "thread placement: the title asked to turn the process's priority boosts off (LARP_PRIORITY_BOOST=keep keeps them; VODKA 0.8.1 port)");
+        keep
+    });
+    if keep && disable != 0 {
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -868,6 +940,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadAffinityMask),
             hle_export!(CreateThread),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
         ],
     }
 }
@@ -875,6 +948,24 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_priority_cap_is_off_unless_asked_and_keeps_time_critical() {
+        assert_eq!(priority_max_of(None, 8), None);
+        assert_eq!(priority_max_of(Some("0"), 8), None);
+        assert_eq!(priority_max_of(Some("off"), 8), None);
+        assert_eq!(priority_max_of(Some("auto"), 8), Some(1));
+        assert_eq!(priority_max_of(Some(" on "), 12), Some(1));
+        assert_eq!(priority_max_of(Some("on"), 16), None);
+        assert_eq!(priority_max_of(Some("2"), 32), Some(2));
+        assert_eq!(priority_max_of(Some("99"), 8), Some(15));
+        assert_eq!(priority_max_of(Some("-9"), 8), Some(-2));
+        assert_eq!(capped(2, Some(1)), 1);
+        assert_eq!(capped(1, Some(1)), 1);
+        assert_eq!(capped(-2, Some(1)), -2);
+        assert_eq!(capped(TIME_CRITICAL, Some(1)), TIME_CRITICAL);
+        assert_eq!(capped(2, None), 2);
+    }
 
     #[test]
     fn the_core_floor_is_off_unless_asked() {

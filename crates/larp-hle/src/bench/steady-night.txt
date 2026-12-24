@@ -1,0 +1,42 @@
+# steady-night (bench-1218, LARP_BENCH=steady-night): the steady bench, night street. Needs LARP_BENCH_STEADY=1 and LARP_BENCH_ANGLES=degrees
+# (angles here are the numbers the title takes: radians). One start runs:
+#   1. old-* : the two stops of street-night-hold40 as the normal bench runs them (nothing cleared), for the
+#      old bench's spread from the same starts;
+#   2. warm  : the sweep flown once, untimed (a fixed warm-up of the path's streaming);
+#   3. st-street, st-waterlow, st-sweep: the timed steady stops and the timed sweep, ambient vehicles and peds
+#      cleared (flags 0x38, every second through settle and hold);
+#   4. cap, cap0: the sweep saved whole (every frame), at time scale 1 and 0.
+# The steady clock holds the game's times at one instant and steps 16 ms a frame from the bench's begin on.
+clock 22 0
+weather sunny
+wind 0
+fov 50
+start 8
+settle 6
+hold 30
+clear 1500
+clear_every 1
+clear_hold 1
+steady 16
+stop old-street -2352.71 -5522.37 37.02 -0.2618 3.9270
+stop old-waterlow -2352.71 -5522.37 19.02 -0.1047 0.7854
+clear_flags 0x38
+flight warm 400
+point -2342.10 -5511.76 37.02 -0.2618 3.6652
+point -2363.32 -5532.98 33.00 -0.2200 4.1888
+point -2352.71 -5522.37 19.02 -0.1047 7.0686
+stop st-street -2352.71 -5522.37 37.02 -0.2618 3.9270
+stop st-waterlow -2352.71 -5522.37 19.02 -0.1047 0.7854
+flight st-sweep 400
+point -2342.10 -5511.76 37.02 -0.2618 3.6652
+point -2363.32 -5532.98 33.00 -0.2200 4.1888
+point -2352.71 -5522.37 19.02 -0.1047 7.0686
+flight cap 400 all
+point -2342.10 -5511.76 37.02 -0.2618 3.6652
+point -2363.32 -5532.98 33.00 -0.2200 4.1888
+point -2352.71 -5522.37 19.02 -0.1047 7.0686
+time_scale 0
+flight cap0 400 all
+point -2342.10 -5511.76 37.02 -0.2618 3.6652
+point -2363.32 -5532.98 33.00 -0.2200 4.1888
+point -2352.71 -5522.37 19.02 -0.1047 7.0686

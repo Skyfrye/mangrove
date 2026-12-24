@@ -27,8 +27,10 @@
 //! a script running, the way the title's scripts call them. Native ids and signatures: the GTA VI
 //! NativeDB (ScriptHook VI's, CC BY 4.0) as Kerosene's `natives.h` carries it.
 
+pub mod frameclock;
 pub mod natives;
 pub mod scenario;
+pub mod steady;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -52,6 +54,14 @@ static LIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// (the money menu's queued action), and whether one asked for the tick to be put in.
 static TICK_CALLBACKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 static TICK_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What others add to a stop's end line (each text empty or begun with "; ").
+static END_TEXTS: Mutex<Vec<fn() -> String>> = Mutex::new(Vec::new());
+
+/// Adds `text` to every stop's end line.
+pub fn add_end_text(text: fn() -> String) {
+    END_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+}
 
 /// Asks for the tick to be put in by [`install`] (call before it), as Light mode does.
 pub fn want_tick() {
@@ -202,6 +212,13 @@ static TITLE_CAMERAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    // The steady clock's patch (`LARP_BENCH_STEADY=1` in bench mode; nothing otherwise), and the
+    // frame clock for VIrage runs (`LARP_BENCH_FRAME_CLOCK=<ms>`, which puts the patch in by itself).
+    if larp_gpu::bench::on() || frameclock::step_ms().is_some() {
+        // SAFETY: the caller's promise.
+        unsafe { steady::install(base) };
+        frameclock::install(base);
+    }
     // Light mode's people and cars, or a density switch (`crate::light`).
     let light = crate::light::on() || crate::light::density_switched();
     let scenario = if larp_gpu::bench::on() {
@@ -433,6 +450,8 @@ enum Phase {
     Trying { index: usize, cam: i32, frame: u64 },
     /// At step `index`.
     Step { index: usize, stage: Stage, since: Instant },
+    /// After the last step, while the pictures of a flight saved whole are written.
+    Draining { since: Instant },
     Done,
 }
 
@@ -507,6 +526,14 @@ struct Bench {
     car_at: [f32; 3],
     car_checked: Instant,
     car_stood: u32,
+    /// Seconds in a row the vehicle has not moved at all, pushes or not: the game stands (a dialog).
+    car_frozen: u32,
+    /// Seconds into the current step at its last repeated clear.
+    cleared: f32,
+    /// The steady clock moves the game's times to each step's base (`steady`).
+    steady: bool,
+    /// A flight was saved whole (the end waits for its pictures).
+    saved_whole: bool,
 }
 
 fn wrap180(a: f32) -> f32 {
@@ -531,6 +558,16 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn show(v: [f32; 3]) -> String {
     format!("{:.2} {:.2} {:.2}", v[0], v[1], v[2])
+}
+
+/// Frames a flight saved whole takes past its own: the pictures come a few presents behind the
+/// game frame that placed the camera.
+const WHOLE_MARGIN: u64 = 8;
+
+/// Whether the repeated clear is due: `every` seconds since the last (`last`, seconds into the
+/// stage), while settling, or in the timed part too with `in_hold`.
+fn repeat_due(every: f32, last: f32, held: f32, timed: bool, in_hold: bool) -> bool {
+    every > 0.0 && (!timed || in_hold) && held >= last + every
 }
 
 impl Bench {
@@ -568,6 +605,10 @@ impl Bench {
             car_at: [0.0; 3],
             car_checked: now,
             car_stood: 0,
+            car_frozen: 0,
+            cleared: 0.0,
+            steady: false,
+            saved_whole: false,
         }
     }
 
@@ -609,11 +650,20 @@ impl Bench {
         }
         if !matches!(self.phase, Phase::Waiting | Phase::Done) {
             self.hold_conditions();
+            if self.steady {
+                // The paused clock still follows a jump of the game's time (run st-dlaa-1: 22:00
+                // read 01:43 after a jump of 519 s), one frame after it: set it every frame.
+                let (ch, cm) = self.scen.clock;
+                self.call(id::SET_CLOCK_TIME, Args::new().int(ch).int(cm).int(0).bool(false));
+            }
         }
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Waiting => self.phase = self.wait(now),
             Phase::Trying { index, cam, frame: made } => self.phase = self.try_camera(index, cam, made, frame),
             Phase::Step { index, stage, since } => self.phase = self.run(index, stage, since, frame, now),
+            Phase::Draining { since } => {
+                self.phase = if now.duration_since(since) >= Duration::from_secs(5) { self.finish() } else { Phase::Draining { since } };
+            }
             Phase::Done => {}
         }
     }
@@ -707,7 +757,7 @@ impl Bench {
         );
         let (ch, cm) = self.scen.clock;
         self.call(id::SET_CLOCK_TIME, Args::new().int(ch).int(cm).int(0).bool(false));
-        self.call(id::PAUSE_CLOCK, Args::new().bool(true).bool(false));
+        self.call(id::PAUSE_CLOCK, Args::new().bool(!self.scen.clock_runs).bool(false));
         self.set_weather();
         let wind = self.scen.wind;
         self.call(id::SET_WIND_SPEED, Args::new().float(wind));
@@ -720,18 +770,31 @@ impl Bench {
         }
         let (h2, m2) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
         tracing::info!(
-            "bench: conditions set: clock {ch:02}:{cm:02} paused (reads {h2:02}:{m2:02}), weather {} ({:#010x}), wind {}, \
+            "bench: conditions set: clock {ch:02}:{cm:02} paused (reads {h2:02}:{m2:02}), weather {}{} ({:#010x}), wind {}, \
              no peds or traffic made, player invincible and frozen",
             self.scen.weather,
+            if self.scen.weather_forced { " forced" } else { "" },
             joaat(&self.scen.weather),
             self.scen.wind
         );
+        if self.scen.steady > 0.0 {
+            if steady::patched() {
+                steady::fix_step(self.scen.steady);
+                tracing::info!("bench steady: a fixed step of {} ms every frame from now on", self.scen.steady);
+            } else {
+                tracing::warn!("bench steady: the scenario asks for a fixed step but LARP_BENCH_STEADY=1 is not set (or the patch failed): the title's real time steps");
+            }
+            self.steady = true;
+        }
     }
 
     fn set_weather(&mut self) {
         let hash = joaat(&self.scen.weather);
-        // SET_WEATHER_TYPE(type, persist, ..., blend 0): as Kerosene's Time & Weather applies one.
-        self.call(id::SET_WEATHER_TYPE, Args::new().uint(hash).bool(true).bool(false).bool(true).float(0.0).bool(false).bool(false));
+        // SET_WEATHER_TYPE(type, persist, force, ..., blend 0): as Kerosene's Time & Weather applies
+        // one. With `force` clear a blend of 0 only moves the schedule to a day that shows the type
+        // (nothing where the season has none); set, the type itself is forced.
+        let force = self.scen.weather_forced;
+        self.call(id::SET_WEATHER_TYPE, Args::new().uint(hash).bool(true).bool(force).bool(true).float(0.0).bool(false).bool(false));
     }
 
     /// Every frame once begun: no new peds or vehicles.
@@ -880,6 +943,12 @@ impl Bench {
         let moved = dist(at, self.car_at);
         self.car_at = at;
         self.car_stood = if moved < 1.0 { self.car_stood + 1 } else { 0 };
+        // A push gives it 10 m/s, so a vehicle at the same place for ten seconds is a game that
+        // stands (a "couldn't save" screen, 12-22): the stop's frame times are not a drive's.
+        self.car_frozen = if moved < 0.01 { self.car_frozen + 1 } else { 0 };
+        if self.car_frozen == 10 {
+            tracing::warn!("bench: drive: THE GAME STANDS: the vehicle has not moved at all for 10 s, pushes included; the frame times from here are not a drive's");
+        }
         let cam = self.vec(id::GET_FINAL_RENDERED_CAM_COORD, Args::new());
         tracing::info!(
             "bench: drive: vehicle at {} moved {moved:.1} m in a second; player {:.1} m from it; camera {:.2} m from the player, {:+.2} m above",
@@ -1021,10 +1090,25 @@ impl Bench {
 
     fn begin_step(&mut self, index: usize, now: Instant) -> Phase {
         let Some(step) = self.scen.steps.get(index).cloned() else {
+            if self.saved_whole {
+                tracing::info!("bench: 5 s for the pictures of the flights saved whole to be written");
+                return Phase::Draining { since: now };
+            }
             return self.finish();
         };
+        self.cleared = 0.0;
+        let scale = self.scen.time_scale.get(index).copied().unwrap_or(1.0);
+        let before = if index == 0 { 1.0 } else { self.scen.time_scale.get(index - 1).copied().unwrap_or(1.0) };
+        if scale != before {
+            self.call(id::SET_TIME_SCALE, Args::new().float(scale));
+            tracing::info!("bench: SET_TIME_SCALE {scale}");
+        }
         if let Some(Some(probe)) = self.scen.probes.get(index) {
             larp_gpu::perfprobe::set(probe);
+        }
+        if let Some(&Some(part)) = self.scen.upscaler_scale.get(index) {
+            tracing::info!("bench: the upscaler's render part {part} is asked for");
+            larp_gpu::dlss::ask_scale(f64::from(part));
         }
         // (nothing in a run without `LARP_MESHVS=1`)
         if let Some(Some(words)) = self.scen.meshvs.get(index) {
@@ -1052,7 +1136,11 @@ impl Bench {
         self.set_weather();
         if self.scen.clear > 0.0 {
             let r = self.scen.clear;
-            self.call(id::CLEAR_AREA, Args::new().vec3(view.pos).float(r).int(0));
+            let flags = self.scen.clear_flags.get(index).copied().unwrap_or(0);
+            self.call(id::CLEAR_AREA, Args::new().vec3(view.pos).float(r).u64(flags));
+            if flags != 0 {
+                tracing::info!("bench: CLEAR_AREA radius {r} flags {flags:#x}");
+            }
         }
         let (h, m) = (self.int(id::GET_CLOCK_HOURS, Args::new()), self.int(id::GET_CLOCK_MINUTES, Args::new()));
         let (kind, name) = match &step {
@@ -1094,12 +1182,29 @@ impl Bench {
         let name = match step {
             Step::Stop { name, .. } | Step::Flight { name, .. } | Step::Drive { name, .. } => name.clone(),
         };
+        // The clear repeated (`clear_every`): while settling, and with `clear_hold` through the hold
+        // or the flight too; at the step's first view.
+        let timed = !matches!(stage, Stage::Settle);
+        if self.scen.clear > 0.0 && repeat_due(self.scen.clear_every, self.cleared, held, timed, self.scen.clear_hold) {
+            self.cleared = held;
+            let view = match step {
+                Step::Stop { view, .. } => Some(view.at(self.origin)),
+                Step::Flight { points, .. } => Some(points[0].at(self.origin)),
+                Step::Drive { .. } => None,
+            };
+            if let Some(view) = view {
+                let flags = self.scen.clear_flags.get(index).copied().unwrap_or(0);
+                self.call(id::CLEAR_AREA, Args::new().vec3(view.pos).float(self.scen.clear).u64(flags));
+            }
+        }
         match stage {
             Stage::Settle => {
                 if held < self.scen.settle {
                     return Phase::Step { index, stage: Stage::Settle, since };
                 }
+                self.cleared = 0.0;
                 larp_gpu::bench::begin();
+                cpu_begin();
                 larp_gpu::pathstamps::begin();
                 larp_gpu::perfprobe::census_reset();
                 larp_gpu::meshvs::reset();
@@ -1109,6 +1214,8 @@ impl Bench {
                         if let Some(dir) = std::env::var_os("LARP_BENCH_DIR") {
                             larp_loader::cpuwall_begin(&name, std::path::Path::new(&dir), larp_gpu::bench::since_present_us);
                         }
+                        larp_loader::frame_load_window_begin();
+                        larp_loader::cpu_sample_window(Some(&name));
                         tracing::info!("bench: stop {name} begin (hold {:.1} s)", self.scen.hold);
                         Phase::Step { index, stage: Stage::Hold { frame, draws }, since: now }
                     }
@@ -1123,6 +1230,7 @@ impl Bench {
                     return Phase::Step { index, stage: Stage::Hold { frame: f0, draws }, since };
                 }
                 self.end_window("stop", &name, f0, draws, frame);
+                self.jump_time(index, "a stop's pictures");
                 match larp_gpu::bench::burst(&name) {
                     Some(first) => {
                         tracing::info!("bench: capture {name} frames {first}..{}", first + larp_gpu::bench::BURST_FRAMES - 1);
@@ -1139,15 +1247,28 @@ impl Bench {
                 Phase::Step { index, stage: Stage::Capture { first }, since }
             }
             Stage::Fly { k, frame: f0, draws } => {
-                let Step::Flight { frames, captures, points, .. } = step else { unreachable!() };
+                let Step::Flight { frames, captures, points, all, .. } = step else { unreachable!() };
                 let pts: Vec<View> = points.iter().map(|p| p.at(self.origin)).collect();
+                if k == 0 {
+                    self.jump_time(index, "a flight's first frame");
+                }
+                // A flight saved whole: one burst from its first frame on, with a few frames of
+                // margin either side for the pictures' delay behind the game frame.
+                if *all && k == 0 {
+                    let len = u64::from(*frames) + WHOLE_MARGIN;
+                    if let Some(first) = larp_gpu::bench::burst_of(&name, len) {
+                        self.saved_whole = true;
+                        tracing::info!("bench: capture {name} frames {first}..{} (the flight saved whole)", first + len - 1);
+                    }
+                }
                 let v = along(&pts, k as f32 / (*frames - 1) as f32);
                 if k % 8 == 0 {
                     self.place_player(v, true);
                     self.call(id::SET_FOCUS_POS_AND_VEL, Args::new().vec3(v.pos).vec3([0.0; 3]));
                 }
                 self.aim(v);
-                if captures.contains(&k)
+                if !*all
+                    && captures.contains(&k)
                     && let Some(first) = larp_gpu::bench::burst(&format!("{name}-{k:04}"))
                 {
                     tracing::info!("bench: capture {name}-{k:04} frames {first}..{}", first + larp_gpu::bench::BURST_FRAMES - 1);
@@ -1161,6 +1282,14 @@ impl Bench {
         }
     }
 
+    /// With the steady clock: the game's times forward to step `index`'s base (`steady::jump`).
+    fn jump_time(&mut self, index: usize, why: &str) {
+        if self.steady {
+            // SAFETY: the mapped image the natives were found in; inside the tick.
+            unsafe { steady::jump(IMAGE.load(Ordering::Relaxed), steady::base_ms(index), why) };
+        }
+    }
+
     fn end_window(&mut self, kind: &str, name: &str, f0: u64, d0: u64, frame: u64) {
         let times = larp_gpu::bench::end();
         larp_gpu::pathstamps::end(name);
@@ -1168,11 +1297,17 @@ impl Bench {
         if let Some(dir) = std::env::var_os("LARP_BENCH_DIR") {
             larp_gpu::perfprobe::census_dump(std::path::Path::new(&dir), name, frame.saturating_sub(f0));
             larp_gpu::meshvs::dump(std::path::Path::new(&dir), name, frame.saturating_sub(f0));
+            // (every frame's time, one a line: what a stop's slowest frames have in common)
+            let all: String = times.iter().map(|t| format!("{t}\n")).collect();
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("frames-{name}.txt")), all);
         }
         let draws = (larp_gpu::frame::draws().saturating_sub(d0)) as f64 / frame.saturating_sub(f0).max(1) as f64;
+        let cpu = cpu_text(frame.saturating_sub(f0)) + &larp_loader::frame_load_window_end();
+        let cpu = END_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).iter().fold(cpu, |t, f| t + &f());
+        larp_loader::cpu_sample_window(None);
         let line = match stats(&times) {
             Some(s) => format!(
-                "{kind} {name} end: {} frames, median {:.2} ms, avg {:.2}, 95% {:.2}, 99% {:.2}, longest {:.2}; {draws:.0} draws a frame",
+                "{kind} {name} end: {} frames, median {:.2} ms, avg {:.2}, 95% {:.2}, 99% {:.2}, longest {:.2}; {draws:.0} draws a frame{cpu}",
                 s.frames, s.median, s.avg, s.p95, s.p99, s.max
             ),
             None => format!("{kind} {name} end: no frames presented"),
@@ -1182,6 +1317,10 @@ impl Bench {
     }
 
     fn finish(&mut self) -> Phase {
+        if self.steady {
+            self.steady = false;
+            steady::end();
+        }
         if let Camera::Script(cam) = self.camera {
             self.call(id::SET_CAM_ACTIVE, Args::new().int(cam).bool(false));
             self.call(id::DESTROY_CAM, Args::new().int(cam).bool(false));
@@ -1219,9 +1358,91 @@ impl Bench {
     }
 }
 
+/// The process's processor time (user and kernel, 100 ns units) at the
+/// window's begin ([`cpu_begin`]), for [`cpu_text`].
+static CPU_AT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The process's user and kernel time now (100 ns units), and the clock
+/// (100 ns units since an arbitrary start).
+fn process_times() -> Option<(u64, u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current process's pseudo handle and four FILETIMEs.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let n = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // (From 1: 0 at the begin is a window never begun, `cpu_text`.)
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let clock = START.get_or_init(Instant::now).elapsed().as_nanos() as u64 / 100 + 1;
+    (ok != 0).then(|| (n(user), n(kernel), clock))
+}
+
+/// A window begins: the process's times now.
+fn cpu_begin() {
+    if let Some((user, kernel, clock)) = process_times() {
+        for (slot, v) in CPU_AT.iter().zip([user, kernel, clock]) {
+            slot.store(v, Ordering::Relaxed);
+        }
+    }
+    BEHIND_AT.store(larp_gpu::cardmem::behind_ms(), Ordering::Relaxed);
+}
+
+/// [`larp_gpu::cardmem::behind_ms`] when the window began ([`cpu_begin`]).
+static BEHIND_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The window's processor time a frame, every thread of the process added up
+/// (the whole work the PC does for the game), as `; process CPU <ms> a frame
+/// (<threads> threads busy), kernel <ms>`; empty without a begin.
+fn cpu_text(frames: u64) -> String {
+    let (Some((user, kernel, clock)), true) = (process_times(), frames > 0) else {
+        return String::new();
+    };
+    let [u0, k0, c0] = [0, 1, 2].map(|i| CPU_AT[i].load(Ordering::Relaxed));
+    if c0 == 0 || clock <= c0 {
+        return String::new();
+    }
+    let behind = larp_gpu::cardmem::behind_ms().saturating_sub(BEHIND_AT.load(Ordering::Relaxed));
+    cpu_line(user.saturating_sub(u0), kernel.saturating_sub(k0), clock - c0, frames) + &behind_text(behind, clock - c0)
+}
+
+/// `; behind other windows <n>% of the hold` when the game's window spent at
+/// least 1% of the window (`wall`, 100 ns units) behind others for `behind_ms`
+/// milliseconds; empty otherwise.
+fn behind_text(behind_ms: u64, wall: u64) -> String {
+    let pct = behind_ms as f64 * 1e4 / wall.max(1) as f64 * 100.0;
+    if pct < 1.0 {
+        return String::new();
+    }
+    format!("; behind other windows {:.0}% of the hold (Windows runs it slower: not a player's timing)", pct.min(100.0))
+}
+
+/// [`cpu_text`]'s words from the window's user and kernel time, its length
+/// (all three in 100 ns units) and its frames.
+fn cpu_line(user: u64, kernel: u64, wall: u64, frames: u64) -> String {
+    let ms = |t: u64| t as f64 / 1e4 / frames as f64;
+    format!(
+        "; process CPU {:.2} ms a frame ({:.2} threads busy), kernel {:.2}",
+        ms(user + kernel),
+        (user + kernel) as f64 / wall as f64,
+        ms(kernel)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_process_cpu_words() {
+        // 2 s of user and 0.5 s of kernel time over 1 s and 100 frames.
+        assert_eq!(cpu_line(20_000_000, 5_000_000, 10_000_000, 100), "; process CPU 25.00 ms a frame (2.50 threads busy), kernel 5.00");
+        assert_eq!(behind_text(0, 100_000_000), "");
+        assert_eq!(behind_text(50, 100_000_000), "");
+        assert_eq!(behind_text(5_000, 100_000_000), "; behind other windows 50% of the hold (Windows runs it slower: not a player's timing)");
+        // The first window's begin is a begin (its clock is not 0).
+        assert!(process_times().is_some_and(|(_, _, clock)| clock > 0));
+    }
 
     #[test]
     fn stats_of_a_window() {
@@ -1230,6 +1451,15 @@ mod tests {
         assert_eq!(s.max, 40.0);
         assert_eq!(s.avg, 25.0);
         assert!(stats(&[]).is_none());
+    }
+
+    #[test]
+    fn the_clear_repeats_only_where_asked() {
+        assert!(!repeat_due(0.0, 0.0, 5.0, false, true));
+        assert!(repeat_due(1.0, 0.0, 1.0, false, false));
+        assert!(!repeat_due(1.0, 1.0, 1.5, false, false));
+        assert!(!repeat_due(1.0, 0.0, 2.0, true, false));
+        assert!(repeat_due(1.0, 0.0, 2.0, true, true));
     }
 
     #[test]

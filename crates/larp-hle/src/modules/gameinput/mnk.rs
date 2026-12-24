@@ -142,6 +142,8 @@ struct Wheel {
     /// Delta short of a whole notch.
     rest: i32,
     queue: VecDeque<u8>,
+    /// Whole notches since the last [`Wheel::take_steps`] (up positive): a held trigger's steps.
+    steps: i32,
     /// The key being pressed, and until when (ms).
     now: Option<(u8, u64)>,
     /// No new press before this (ms).
@@ -157,12 +159,18 @@ impl Wheel {
         self.rest = self.rest.saturating_add(delta);
         let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
         let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
+        self.steps = self.steps.saturating_add(if key == WHEEL_UP { n as i32 } else { -(n as i32) });
         self.rest %= WHEEL_DELTA;
         for _ in 0..n {
             if self.queue.len() < WHEEL_QUEUE_MAX {
                 self.queue.push_back(key);
             }
         }
+    }
+
+    /// The whole notches turned since the last call (up positive).
+    fn take_steps(&mut self) -> i32 {
+        std::mem::take(&mut self.steps)
     }
 
     /// The pseudo key pressed at `ms`, if any.
@@ -187,6 +195,83 @@ impl Wheel {
 fn wheel() -> MutexGuard<'static, Wheel> {
     static WHEEL: OnceLock<Mutex<Wheel>> = OnceLock::new();
     WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A trigger's pressure from the wheel (user 12-19, a drill whose gauge is on the right button, LT:
+/// "clicking on mouse is either on or off no slow work"). A key held on a trigger presses it
+/// fully, as before; while it is held each wheel notch also sets that trigger's pressure
+/// [`LEVEL_STEP`] up or down (RT's when both are held). The wheel still presses what it is bound
+/// to (aiming: the scope's zoom). Never on the menus. A press within [`LEVEL_KEEP`] of the release
+/// goes on at the level it left; later, fully. `LARP_MNK_TRIGGER_WHEEL=0`: off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TriggerWheel {
+    level: [f32; 2],
+    held: [bool; 2],
+    released: [Option<Instant>; 2],
+    /// The trigger the next poll's notches set (0 LT, 1 RT).
+    target: Option<usize>,
+}
+
+/// A notch's step of a trigger's pressure, and the least pressure.
+const LEVEL_STEP: f32 = 0.05;
+const LEVEL_MIN: f32 = 0.05;
+/// A let-go trigger keeps its level this long for the next press.
+const LEVEL_KEEP: Duration = Duration::from_secs(3);
+
+impl Default for TriggerWheel {
+    fn default() -> Self {
+        TriggerWheel { level: [1.0; 2], held: [false; 2], released: [None; 2], target: None }
+    }
+}
+
+impl TriggerWheel {
+    /// `notches` (up positive) on trigger `i`: its new level.
+    fn nudge(&mut self, i: usize, notches: i32) -> f32 {
+        let l = (self.level[i] + notches as f32 * LEVEL_STEP).clamp(LEVEL_MIN, 1.0);
+        self.level[i] = (l / LEVEL_STEP).round() * LEVEL_STEP;
+        self.level[i]
+    }
+
+    /// The triggers' keys held at this poll (`held`) in `ctx`, at `now`: the levels to press them
+    /// with, and the trigger the next poll's notches go to.
+    fn update(&mut self, held: [bool; 2], ctx: Context, now: Instant) -> [f32; 2] {
+        for i in 0..2 {
+            if held[i] && !self.held[i] {
+                let kept = self.released[i].is_some_and(|t| now.saturating_duration_since(t) <= LEVEL_KEEP);
+                if !kept {
+                    self.level[i] = 1.0;
+                }
+            } else if !held[i] && self.held[i] {
+                self.released[i] = Some(now);
+            }
+        }
+        self.held = held;
+        self.target = if ctx == Context::Menu {
+            None
+        } else if held[1] {
+            Some(1)
+        } else if held[0] {
+            Some(0)
+        } else {
+            None
+        };
+        [if held[0] { self.level[0] } else { 0.0 }, if held[1] { self.level[1] } else { 0.0 }]
+    }
+}
+
+fn trigger_wheel() -> MutexGuard<'static, TriggerWheel> {
+    static STATE: OnceLock<Mutex<TriggerWheel>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_MNK_TRIGGER_WHEEL` (on; `0` off): [`TriggerWheel`].
+fn trigger_wheel_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MNK_TRIGGER_WHEEL").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "LARP_MNK_TRIGGER_WHEEL: the wheel sets a held trigger's pressure (=0: off)");
+        on
+    })
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
@@ -479,6 +564,24 @@ impl Config {
         })
     }
 
+    /// [`Config::parse`] for the start: what does not read is left out, a line on each such place,
+    /// and the rest holds. (A file read again in play is still refused whole: the keys of before stay.)
+    fn parse_at_start(text: String) -> Result<(Config, Vec<String>), String> {
+        if let Ok(c) = Config::parse(text.clone()) {
+            return Ok((c, Vec::new()));
+        }
+        let (kept, mut said) = model::without_bad_lines(&text);
+        let mut good = String::new();
+        for line in kept.lines() {
+            match Config::parse(line.to_owned()) {
+                Ok(_) => good.push_str(line),
+                Err(e) => said.push(e),
+            }
+            good.push('\n');
+        }
+        Config::parse(good).map(|c| (c, said))
+    }
+
     fn table(&self, ctx: Context) -> &Table {
         &self.tables[ctx as usize]
     }
@@ -503,8 +606,12 @@ fn read_config(path: &Path) -> Result<Config, String> {
 fn config() -> Option<Arc<Config>> {
     LOADED.get_or_init(|| {
         let path = active_path()?;
-        match read_config(&path) {
-            Ok(c) => {
+        let read = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(Config::parse_at_start);
+        match read {
+            Ok((c, said)) => {
+                for s in said {
+                    tracing::warn!("mouse and keyboard: bindings.ini: left out: {s}");
+                }
                 tracing::info!(
                     file = %path.display(),
                     sensitivity = c.sensitivity,
@@ -958,6 +1065,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         ui_pad = super::menumouse::pad(ui, physical);
         static START: OnceLock<Instant> = OnceLock::new();
         let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
+        // A held trigger's pressure steps with the notches (`TriggerWheel`): the last poll's target.
+        let steps = wheel().take_steps();
+        if let Some(i) = trigger_wheel_on().then(|| trigger_wheel().target).flatten()
+            && steps != 0
+        {
+            let level = trigger_wheel().nudge(i, steps);
+            if let Some(skipped) = log_gate(&TRIGGER_LOG, now) {
+                tracing::info!(trigger = if i == 0 { "LT" } else { "RT" }, level, skipped, "mouse and keyboard: trigger pressure from the wheel");
+            }
+        }
         let wheel_key = wheel().poll(ms);
         pressed.extend(keys.iter().map(|k| k.virtual_key));
         if ui == UiMode::None {
@@ -1068,6 +1185,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let t = b.table(ctx);
     let r = t.resolve(&held_keys, &chords);
     let axes = r.axes.map(|a| f32::from(u8::from(a)));
+    let trigger_levels = if trigger_wheel_on() {
+        trigger_wheel().update([axes[0] != 0.0, axes[1] != 0.0], ctx, now)
+    } else {
+        [axes[0], axes[1]]
+    };
     let moving = axes[2..6].iter().any(|a| *a != 0.0);
     let sprint_wanted = ctx.on_foot() && moving && r.sprint;
     // The first-person key: each press switches the view (not on the
@@ -1165,8 +1287,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let sprint_buttons = if focus_latched() { 0 } else { sprint_buttons };
     Some(PadState {
         buttons: ui_pad.buttons | keyed | sprint_buttons,
-        left_trigger: axes[0].max(ui_pad.left_trigger),
-        right_trigger: axes[1].max(ui_pad.right_trigger),
+        left_trigger: trigger_levels[0].max(ui_pad.left_trigger),
+        right_trigger: trigger_levels[1].max(ui_pad.right_trigger),
         left_x: left[0],
         left_y: left[1],
         right_x: right[0],
@@ -1318,6 +1440,7 @@ static FIRE_HELD: AtomicBool = AtomicBool::new(false);
 const LOG_GAP: Duration = Duration::from_millis(250);
 const FIRE_LOG_GAP: Duration = Duration::from_secs(2);
 static CONTEXT_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+static TRIGGER_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
 static CAPTURE_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
 static FIRE_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
 
@@ -1959,6 +2082,44 @@ fn fixed_script_held(now: Instant) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
 
+    /// The wheel sets a held trigger's pressure: RT while held, else LT; a
+    /// press within the keep goes on at its level, a later one fully.
+    #[test]
+    fn wheel_notches_count_as_steps_and_still_press() {
+        let mut w = Wheel::default();
+        w.scroll(-3 * WHEEL_DELTA);
+        w.scroll(WHEEL_DELTA / 2);
+        assert_eq!(w.take_steps(), -3);
+        assert_eq!(w.take_steps(), 0);
+        assert_eq!(w.poll(0), Some(WHEEL_DOWN), "the notch still presses its key");
+    }
+
+    #[test]
+    fn the_wheel_sets_a_held_triggers_pressure() {
+        let t0 = Instant::now();
+        let mut w = TriggerWheel::default();
+        assert_eq!(w.update([false, true], Context::OnFoot, t0), [0.0, 1.0], "a press is full");
+        assert_eq!(w.target, Some(1));
+        assert!((w.nudge(1, -8) - 0.6).abs() < 1e-6, "8 notches down: 60 %");
+        assert!((w.update([false, true], Context::OnFoot, t0)[1] - 0.6).abs() < 1e-6);
+        assert!((w.nudge(1, -40) - LEVEL_MIN).abs() < 1e-6, "never below the least");
+        w.nudge(1, 7);
+        w.update([false, false], Context::OnFoot, t0 + Duration::from_secs(1));
+        assert_eq!(w.target, None, "nothing held: the wheel is the wheel's");
+        let again = w.update([false, true], Context::OnFoot, t0 + Duration::from_secs(2))[1];
+        assert!((again - 0.4).abs() < 1e-6, "a press within the keep goes on at 40 %: {again}");
+        w.update([false, false], Context::OnFoot, t0 + Duration::from_secs(3));
+        assert_eq!(w.update([false, true], Context::OnFoot, t0 + Duration::from_secs(10))[1], 1.0, "later: full");
+        w.update([false, false], Context::OnFoot, t0 + Duration::from_secs(11));
+        w.update([true, false], Context::Aiming, t0 + Duration::from_secs(11));
+        assert_eq!(w.target, Some(0), "LT held (the aim's context): LT, the wheel zooms a scope too");
+        w.update([true, false], Context::Vehicle, t0 + Duration::from_secs(11));
+        assert_eq!(w.target, Some(0), "LT alone in a vehicle: LT");
+        w.update([true, true], Context::Menu, t0 + Duration::from_secs(11));
+        assert_eq!(w.target, None, "never on a menu");
+    }
+
+
     #[test]
     fn focus_chord_presses_both_sticks_together() {
         let t0 = Instant::now();
@@ -2024,6 +2185,16 @@ mod tests {
         for (i, c) in Context::ALL.into_iter().enumerate() {
             assert_eq!(c as usize, i);
         }
+    }
+
+    #[test]
+    fn at_the_start_a_bad_line_or_value_is_left_out() {
+        let bad = "Sensitivity = fast\nInvertY = 1\nA = Space\nNosuch = B\n";
+        assert!(Config::parse(bad.to_owned()).is_err());
+        let (c, said) = Config::parse_at_start(bad.to_owned()).unwrap();
+        assert!(c.aim.invert_y && c.sensitivity == 0.045, "{}", c.sensitivity);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(Config::parse_at_start("InvertY = 1\n".to_owned()).unwrap().1.is_empty());
     }
 
     #[test]

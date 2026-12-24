@@ -15,6 +15,15 @@ use super::plan::{LIST_ENTRIES, Rng, UserPlan};
 use super::warp::{self, Warp};
 use super::{HEAP_SLOTS, MEMORY_BASE_SLOT};
 
+/// A line of `SHADER_DIFF_TRACE`.
+macro_rules! tr {
+    ($l:expr) => {
+        if std::env::var_os("SHADER_DIFF_TRACE").is_some() {
+            eprintln!("trace: {}", $l);
+        }
+    };
+}
+
 /// Where the harness keeps the title's own fixed slots (`set_view_title_limit`): the end of
 /// the title's slots, the view of title memory in place and the loop report.
 pub const TITLE_LIMIT: u32 = HEAP_SLOTS - 4;
@@ -376,6 +385,7 @@ pub fn build(hash: &str, seed: u64, h: &HostShader, up: &UserPlan, analyses: &[&
                 fixed.insert(i, p);
                 continue;
             }
+            tr!(format!("site {} dwords {:?} kind {} fixed {:?}", s.at, s.dwords, s.props.kind(), s.fixed));
             for &d in &s.dwords {
                 let p = match wants.get(&d) {
                     Some(old) => match merged(*old, s.props) {
@@ -589,13 +599,6 @@ struct Made {
 }
 
 /// Runs `dxil` (the translation of `h`) in `w` and returns what it wrote.
-macro_rules! tr {
-    ($l:expr) => {
-        if std::env::var_os("SHADER_DIFF_TRACE").is_some() {
-            eprintln!("trace: {}", $l);
-        }
-    };
-}
 
 pub struct Prepared {
     root: ID3D12RootSignature,
@@ -611,7 +614,189 @@ pub fn prepare(warp: &Warp, h: &HostShader, dxil: &[u8]) -> Result<Prepared, Str
     Ok(Prepared { root, pso })
 }
 
-pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u64) -> Result<Outputs, String> {
+/// A bound form's binding layout (`shaders/replace/README.md`, "Bound forms"; the layer's
+/// `shader_replace::Bound`), read from the four files beside a replacement: run as the layer binds
+/// it in game. Root constant views `b<reg>` space1 at the translation's table constant view of the
+/// same entry (whose bias rows the harness's user data makes 0: the same bytes from row 0), root raw
+/// views `t<reg>` space1 at the raw view the entry's list word names (the harness's views begin at
+/// their buffers' first byte: shift 0), and one-view tables in space2 at the slot the list word
+/// names. The bias dword leaves the user data; the shifts dword joins it (zeros).
+#[derive(Debug, Clone, Default)]
+pub struct BoundRun {
+    pub cbvs: Vec<(u8, u8, u32)>,
+    pub shift: u32,
+    pub srvs: Vec<(u8, u8, u32, u32)>,
+    pub tsrvs: Vec<(u8, u8, u32)>,
+    pub tuavs: Vec<(u8, u8, u32)>,
+    /// It reads the lists (`t252`), as a one-view table as in game, the shifts (`t253`), and the strides (`t255`).
+    pub tables: bool,
+    pub shifts: bool,
+    pub strides: bool,
+}
+
+impl BoundRun {
+    /// The layout of the replacement `<hash>.compute.*` in `dir`, if it has one.
+    pub fn read(dir: &std::path::Path, hash: &str) -> Result<Option<BoundRun>, String> {
+        let file = |ext: &str| std::fs::read_to_string(dir.join(format!("{hash}.compute.{ext}"))).ok();
+        let (Some(cbvs), Some(srvs), Some(tsrvs), Some(tuavs)) = (file("cbvs"), file("srvs"), file("tsrvs"), file("tuavs")) else {
+            return Ok(None);
+        };
+        let rows = |t: &str| -> Vec<Vec<String>> {
+            t.lines()
+                .map(|l| l.split('#').next().unwrap_or("").split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        let num = |s: &str| s.parse::<u32>().map_err(|e| format!("bound layout {s:?}: {e}"));
+        let mut b = BoundRun::default();
+        for r in rows(&cbvs) {
+            b.cbvs.push((num(&r[0])? as u8, num(&r[1])? as u8, num(&r[2])?));
+        }
+        for r in rows(&srvs) {
+            if r[0] == "shift" {
+                b.shift = num(&r[1])?;
+            } else {
+                b.srvs.push((num(&r[0])? as u8, num(&r[1])? as u8, num(&r[2])?, num(&r[3])?));
+            }
+        }
+        for r in rows(&tsrvs) {
+            if r.get(3).is_some_and(|s| s == "raw") {
+                return Err("bound layout: raw one-view tables are not run here".to_owned());
+            }
+            b.tsrvs.push((num(&r[0])? as u8, num(&r[1])? as u8, num(&r[2])?));
+        }
+        for r in rows(&tuavs) {
+            b.tuavs.push((num(&r[0])? as u8, num(&r[1])? as u8, num(&r[2])?));
+        }
+        Ok(Some(b))
+    }
+
+    /// Its user data dwords: the translation's without the bias dword, with the shifts dword.
+    fn user_dwords(&self, h: &HostShader) -> u32 {
+        let bias = larp_shader::RootType::Other(larp_shader::emit::USER_CBV_BIAS);
+        let top = h.user_data.iter().filter(|u| u.root != bias).map(|u| u32::from(u.index) + 1).chain([self.shift + 1]).max().unwrap_or(1);
+        top.next_multiple_of(4)
+    }
+}
+
+/// The pipeline of the bound form `dxil` of `h`'s program on WARP: its root signature as the
+/// layer makes it in game (`pipeline/host.rs`: the lists a one-view table, then the root views of
+/// the layout, then its one-view tables), with `h`'s static samplers.
+pub fn prepare_bound(warp: &Warp, h: &HostShader, b: &BoundRun, dxil: &[u8]) -> Result<Prepared, String> {
+    use larp_shader::emit::{PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = vec![D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: b.user_dwords(h) } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut table = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, kind: D3D12_DESCRIPTOR_RANGE_TYPE, reg: u32, space: u32| {
+        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: kind,
+            NumDescriptors: 1,
+            BaseShaderRegister: reg,
+            RegisterSpace: space,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        }));
+        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("pushed");
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    };
+    let root_view = |kind: D3D12_ROOT_PARAMETER_TYPE, reg: u32| D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: reg, RegisterSpace: ROOT_CBV_SPACE, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    if b.tables {
+        table(&mut params, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, u32::from(SLOT_TABLES), ROOT_CBV_SPACE);
+    }
+    if b.shifts {
+        params.push(root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, u32::from(SLOT_SHIFTS)));
+    }
+    if b.strides {
+        params.push(root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, u32::from(SLOT_STRIDES)));
+    }
+    for c in &b.cbvs {
+        params.push(root_view(D3D12_ROOT_PARAMETER_TYPE_CBV, u32::from(c.0)));
+    }
+    for s in &b.srvs {
+        params.push(root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, u32::from(s.0)));
+    }
+    for t in &b.tsrvs {
+        table(&mut params, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, u32::from(t.0), PROMOTED_TABLE_SRV_SPACE);
+    }
+    for u in &b.tuavs {
+        table(&mut params, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, u32::from(u.0), PROMOTED_TABLE_SRV_SPACE);
+    }
+    let size: u32 = params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum();
+    if size > 64 {
+        return Err(format!("the bound form's root signature takes {size} dwords, past 64 (the layer would run the translation)"));
+    }
+    let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = h
+        .static_samplers
+        .iter()
+        .enumerate()
+        .map(|(n, d)| {
+            let [u, v, w] = d.address.map(|a| D3D12_TEXTURE_ADDRESS_MODE(a as i32));
+            D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(d.filter as i32),
+                AddressU: u,
+                AddressV: v,
+                AddressW: w,
+                MipLODBias: d.mip_lod_bias,
+                MaxAnisotropy: d.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(d.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(d.border as i32),
+                MinLOD: d.min_lod,
+                MaxLOD: d.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }
+        })
+        .collect();
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: the description points at live arrays.
+    let root: ID3D12RootSignature = unsafe {
+        let mut blob = None;
+        let mut error: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            let why = error.map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned()).unwrap_or_default();
+            return Err(format!("bound root signature: {e} {why}"));
+        }
+        let blob = blob.ok_or("no root signature blob")?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        warp.device().CreateRootSignature(0, bytes).map_err(|e| format!("bound root signature: {e}"))?
+    };
+    drop(ranges);
+    let pso = warp.host.compute_pipeline_with(&root, dxil).map_err(|e| format!("WARP refused the pipeline: {e}"))?;
+    tr!("bound pipeline made");
+    Ok(Prepared { root, pso })
+}
+
+pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u64, bound: Option<&BoundRun>) -> Result<Outputs, String> {
     let d = warp.device();
     let (root, pso) = (&p.root, &p.pso);
     // resources
@@ -686,7 +871,7 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
     // SAFETY: plain D3D12 calls on live objects; every descriptor is written into the heap's range.
     unsafe {
         let heap: ID3D12DescriptorHeap = d
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: HEAP_SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: HEAP_SLOTS + 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
             .map_err(|e| format!("world.rs:{}: {}", line!(), dev_err(e)))?;
         let sheap: ID3D12DescriptorHeap = d
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: SAMPLERS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
@@ -789,6 +974,80 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
         }
         list.SetDescriptorHeaps(&[Some(heap.clone()), Some(sheap.clone())]);
         list.SetComputeRootSignature(root);
+        if let Some(b) = bound {
+            // (the lists' view one past the harness's slots, for the one-view table of t252)
+            let lists_len = (lists_bytes.len().max(4096) / 4) as u32;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: lists_len, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            };
+            d.CreateShaderResourceView(Some(&lists), Some(&desc), at(HEAP_SLOTS as usize));
+            let gstart = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let gpu = |i: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gstart + u64::from(i) * step as u64 };
+            let n = b.user_dwords(h) as usize;
+            let mut values = w.user.clone();
+            values.resize(n.max(values.len()), 0);
+            values[b.shift as usize] = 0;
+            list.SetComputeRoot32BitConstants(0, n as u32, values.as_ptr().cast(), 0);
+            // the slot the list word of entry `entry` of table root parameter `slot` names
+            let word = |slot: u8, entry: u32| -> Result<u32, String> {
+                let u = h
+                    .user_data
+                    .iter()
+                    .find(|u| u.root == larp_shader::RootType::Table && u.slot == slot)
+                    .ok_or_else(|| format!("bound layout: table {slot} is no table of the translation"))?;
+                let at = (w.user[u.index as usize].wrapping_add(32 * entry) >> 5) as usize;
+                let s = w.lists.get(at).copied().ok_or_else(|| format!("bound layout: {slot}/{entry} past the lists"))?;
+                tr!(format!("bound {slot}/{entry}: user dword {} = {:#x}, list word {at} = slot {s}: {:?}", u.index, w.user[u.index as usize], w.heap.get(s as usize)));
+                Ok(s)
+            };
+            let mut idx = 1u32;
+            if b.tables {
+                list.SetComputeRootDescriptorTable(idx, gpu(HEAP_SLOTS));
+                idx += 1;
+            }
+            if b.shifts {
+                list.SetComputeRootShaderResourceView(idx, warp::gpu_va(&zeros));
+                idx += 1;
+            }
+            if b.strides {
+                list.SetComputeRootShaderResourceView(idx, warp::gpu_va(&strides));
+                idx += 1;
+            }
+            for &(reg, slot, entry) in &b.cbvs {
+                let k = h
+                    .table_cbvs
+                    .iter()
+                    .position(|&(s, dword, _)| s == slot && dword == entry * 8)
+                    .ok_or_else(|| format!("bound layout: b{reg} = {slot}/{entry} is no table constant view of the translation"))?;
+                list.SetComputeRootConstantBufferView(idx, warp::gpu_va(&made[w.table_cbv[k]].resource));
+                idx += 1;
+            }
+            for &(reg, slot, entry, _need) in &b.srvs {
+                let s = word(slot, entry)?;
+                let va = match w.heap.get(s as usize) {
+                    Some(View::RawSrv(r)) | Some(View::Cbv(r)) => warp::gpu_va(&made[*r].resource),
+                    Some(View::None | View::NullRawSrv) | None => warp::gpu_va(&zeros),
+                    Some(v) => {
+                        let name = match v {
+                            View::TexSrv { res, .. } | View::TypedSrv { res, .. } | View::StructSrv { res, .. } => w.resources[*res].name.clone(),
+                            _ => String::new(),
+                        };
+                        return Err(format!("bound layout: t{reg} = {slot}/{entry} names {v:?} ({name}) at slot {s}, no raw view"));
+                    }
+                };
+                list.SetComputeRootShaderResourceView(idx, va);
+                idx += 1;
+            }
+            for &(_, slot, entry) in b.tsrvs.iter().chain(&b.tuavs) {
+                list.SetComputeRootDescriptorTable(idx, gpu(word(slot, entry)?.min(HEAP_SLOTS - 1)));
+                idx += 1;
+            }
+            tr!("recorded to dispatch (bound)");
+            list.Dispatch(w.dispatch[0], w.dispatch[1], w.dispatch[2]);
+        } else {
         let n = h.user_data_dwords().max(1) as usize;
         let mut values = w.user.clone();
         values.resize(n.max(values.len()), 0);
@@ -843,6 +1102,7 @@ pub fn execute(warp: &Warp, w: &World, h: &HostShader, p: &Prepared, seconds: u6
                 }
             }
             None => list.Dispatch(w.dispatch[0], w.dispatch[1], w.dispatch[2]),
+        }
         }
         // read back everything written
         let mut sizes: Vec<(usize, u64, u64)> = Vec::new();

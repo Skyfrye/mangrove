@@ -739,6 +739,50 @@ pub fn read(text: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+/// A bindings file's text with what does not read left out, and a line on each such place: for a
+/// start, where there is no earlier map to keep and one bad line must not turn the keys off
+/// (VODKA 0.9.0 #5182's idea). The readable keys of a list stay; a section that does not read
+/// goes with its lines, as those would land in the section before it.
+pub fn without_bad_lines(text: &str) -> (String, Vec<String>) {
+    let (mut kept, mut said) = (String::new(), Vec::new());
+    let (mut in_section, mut skip) = (false, false);
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        // (The line at its own place, so the message has its number.)
+        let alone = |l: &str| read(&format!("{}{l}", "\n".repeat(i)));
+        if line.starts_with('[') {
+            match alone(raw) {
+                Ok(_) => (in_section, skip) = (true, false),
+                Err(e) => {
+                    said.push(format!("{e} (its lines are left out too)"));
+                    skip = true;
+                }
+            }
+        }
+        if skip {
+            kept.push('\n');
+            continue;
+        }
+        match alone(raw) {
+            Ok(b) if b.settings.is_empty() || !in_section => kept.push_str(raw),
+            Ok(_) => said.push(format!("line {}: settings go above the first section: {}", i + 1, raw.trim())),
+            Err(e) => {
+                said.push(e);
+                if let Some((left, right)) = line.split_once('=')
+                    && name(left).is_some()
+                {
+                    let keys: Vec<&str> = right.split(',').map(str::trim).filter(|k| !k.is_empty() && Entry::parse(k).is_ok()).collect();
+                    if !keys.is_empty() {
+                        kept.push_str(&format!("{left}= {}", keys.join(", ")));
+                    }
+                }
+            }
+        }
+        kept.push('\n');
+    }
+    (kept, said)
+}
+
 /// [`DEFAULTS`] read.
 fn defaults() -> &'static Bindings {
     static D: std::sync::OnceLock<Bindings> = std::sync::OnceLock::new();
@@ -2152,6 +2196,19 @@ DpadRight = Right
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_bad_line_is_left_out_and_the_rest_kept() {
+        assert_eq!(without_bad_lines("A = Space\n[Vehicle]\nA = X\n"), ("A = Space\n[Vehicle]\nA = X\n".to_owned(), vec![]));
+        let (kept, said) = without_bad_lines("InvertY = 1\nA = Space, Nokey\nNosuch = B\nB = C\n[Boat]\nA = Y\n[Vehicle]\nA = X\nnonsense\nInvertY = 0\n");
+        assert_eq!(kept, "InvertY = 1\nA = Space\n\nB = C\n\n\n[Vehicle]\nA = X\n\n\n");
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert!(said[0].starts_with("line 2: ") && said[1].starts_with("line 3: ") && said[4].starts_with("line 10: "), "{said:?}");
+        let b = read(&kept).unwrap();
+        assert_eq!(b.keys(Context::OnFoot, "A"), vec![0x20]);
+        assert_eq!(b.keys(Context::Vehicle, "A"), vec![b'X']);
+        assert_eq!(b.setting("InvertY"), Some("1"));
     }
 
     #[test]

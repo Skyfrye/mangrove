@@ -245,6 +245,17 @@ pub struct WcHeapWrites {
     ///   current member's SRV, transition it to the SRV state, or release
     ///   it: no copy or unordered view reaches a member.
     pub object_rings: [Function; 1],
+    /// The functions that fill the first items of a taken buffer between its
+    /// lock and its unlock, and count them:
+    /// - `cell_grid_fill(grid, writer)`, the ray-traced lights' grid: the
+    ///   cells index items below the count only;
+    /// - `tlas_build_prepare(args)`: one instance description each for some
+    ///   of the `args` instances, and the build is given no more than it
+    ///   wrote.
+    pub counted_fills: [CountedFill; 2],
+    /// `rt_scene_fill`: writes the scene's rings between their locks and
+    /// unlocks, each from its start and as far as its count says.
+    pub scene_fill: SceneFill,
     /// `gbuf_release(buf)`: what a buffer object's destructor calls while
     /// its memory or resource is set; passes `gbuf_release_parts` the
     /// memory only when the buffer allocated it (mem_flags bit 2), so a
@@ -252,6 +263,49 @@ pub struct WcHeapWrites {
     pub buffer_release: Function,
     /// The rings and the thread state of the open-lock diagnostic.
     pub watched_rings: WatchedRings,
+}
+
+/// Where a counted fill's first argument names the buffer it fills.
+#[derive(Debug, Clone, Copy)]
+pub enum FilledTo {
+    /// The offset of a pointer to the buffer.
+    Buffer(usize),
+    /// The offset of a pointer to a ring, one of whose members it is.
+    Ring(usize),
+}
+
+/// A function that fills the first items of a buffer and counts them.
+#[derive(Debug, Clone, Copy)]
+pub struct CountedFill {
+    /// At most two arguments.
+    pub fill: Function,
+    pub to: FilledTo,
+    /// The offset of the count in the first argument (a dword, set before
+    /// the unlock) and its bits: no item past it is written.
+    pub filled: usize,
+    pub mask: u32,
+    /// Bytes of an item.
+    pub item: usize,
+}
+
+/// A ring filled as far as a count says.
+#[derive(Debug, Clone, Copy)]
+pub struct FilledRing {
+    /// Offset in the image of the global that holds it.
+    pub ring: usize,
+    /// Offsets in the image of its counts, and their bytes: the least of
+    /// them was written (one: twice the same).
+    pub counts: [(usize, u8); 2],
+    /// Bytes of an item.
+    pub item: usize,
+}
+
+/// The function that fills a number of rings.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneFill {
+    /// At most four arguments.
+    pub fill: Function,
+    pub rings: &'static [FilledRing],
 }
 
 /// The two rings whose write lock stays open while the render side
@@ -808,6 +862,37 @@ pub struct SettingsMenu {
     /// for the graphics tab goes into the Settings screen's table here
     /// (`larp_hle::settings::gfxtext`).
     pub resource_place: Function,
+    /// `settings_menu_fill_tabs(screen)`: the screen's tab list (+0xED8)
+    /// emptied and its tabs added, one `add_category` each (its only
+    /// caller, +0x23A551C, builds the screen). The pause menu's native tabs
+    /// (`larp_hle::settings::nativetabs`) are appended after it when no
+    /// display tab came.
+    pub fill_tabs: Function,
+    /// `settings_menu_fill_rows(page, &category)`: the page model's
+    /// sections (count +0x21C, list +0x220, 0x20 bytes each) emptied, its
+    /// category (+0x22C) set and the rows whose metadata names it made, the
+    /// page's counts set last (`set_row_count`, `set_visible_item_count` on
+    /// +0x228). A tab of the native tabs gets its rows after it.
+    pub fill_rows: Function,
+    /// `settings_menu_update(screen)`: the screen's frame update; its rows
+    /// synced again first when the screen's flag (+0x1B8C) is set. The
+    /// native tabs set it after a change.
+    pub screen_update: Function,
+    /// `text_lookup(context, hash, flag) -> text`: a text key looked up in
+    /// every text table loaded, the text or null. The native tabs' keys
+    /// (`nativetabs::text`) are answered in its place.
+    pub text_lookup: Function,
+    /// `settings_menu_restore_row(screen)`: the screen's Restore default
+    /// (X): the focused row (its index among the shown rows at +0x1B70)
+    /// found and, by its type test (vtable slot 3), its settings field set
+    /// back through the field binding at +0x40, or the title's built-in
+    /// toggle given its setter. The native tabs' rows are put back by the
+    /// layer instead (`nativetabs::restore_begin`).
+    pub restore_row: Function,
+    /// `settings_menu_restore_all(screen)`: the screen's Restore all (Y):
+    /// every row of the shown tab visited as [`SettingsMenu::restore_row`]
+    /// does the focused one.
+    pub restore_all: Function,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1952,6 +2037,49 @@ const HOOKS: &[Hooks] = &[Hooks {
                 rip_relative: &[],
             },
         ],
+        counted_fills: [
+            CountedFill {
+                fill: Function {
+                    rva: 0xA0_5CE0,
+                    // Four pushes and the frame's allocation.
+                    entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00],
+                    rip_relative: &[],
+                },
+                to: FilledTo::Buffer(0x28),
+                filled: 0x24,
+                mask: !0,
+                item: 4,
+            },
+            CountedFill {
+                fill: Function {
+                    rva: 0x7_5480,
+                    // Four pushes (r15, r14, r13, r12).
+                    entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                    rip_relative: &[],
+                },
+                to: FilledTo::Ring(8),
+                filled: 0x10,
+                mask: 0x3FF_FFFF,
+                item: 64,
+            },
+        ],
+        scene_fill: SceneFill {
+            fill: Function {
+                rva: 0x16E_F290,
+                // Four pushes (r15, r14, r13, r12).
+                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                rip_relative: &[],
+            },
+            rings: &[
+                // Records appended one at a time (`count++`) by the fill and
+                // what it calls.
+                FilledRing { ring: 0x840_6368, counts: [(0x840_D918, 2), (0x840_D918, 2)], item: 116 },
+                // The others are copied whole from an array and its count.
+                FilledRing { ring: 0x840_6410, counts: [(0x840_6478, 2), (0x840_643C, 2)], item: 68 },
+                FilledRing { ring: 0x840_6418, counts: [(0x840_644C, 4), (0x840_644C, 4)], item: 48 },
+                FilledRing { ring: 0x840_6370, counts: [(0x840_C804, 4), (0x840_C804, 4)], item: 176 },
+            ],
+        },
         buffer_release: Function {
             rva: 0x4FA_FDB0,
             // A push and the frame's allocation.
@@ -2109,6 +2237,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         row_make: Function { rva: 0x23A_1050, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         // push r15, r14, r13.
         resource_place: Function { rva: 0x4E9_5360, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi, rdi; sub rsp, 58h.
+        fill_tabs: Function { rva: 0x23A_5590, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58], rip_relative: &[] },
+        // push r15, r14, r13.
+        fill_rows: Function { rva: 0x239_D470, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi; sub rsp, 20h.
+        screen_update: Function { rva: 0x23A_5BF0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        text_lookup: Function { rva: 0x375_D280, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40], rip_relative: &[] },
+        // push rsi, rdi; sub rsp, 58h.
+        restore_row: Function { rva: 0x23A_70B0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58], rip_relative: &[] },
+        // push rsi; sub rsp, 50h.
+        restore_all: Function { rva: 0x23A_6F10, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.

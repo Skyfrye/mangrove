@@ -16,7 +16,7 @@
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-use super::{IndexView, Root, SlotTable, State, UploadBlock, VertexView, set};
+use super::{IndexView, Root, SlotTable, State, UploadBlock, VertexView, clear_used, set};
 use crate::descriptor::RtvRecord;
 use crate::host::HostList;
 use crate::tablefill::Described;
@@ -204,12 +204,17 @@ impl State {
         self.heaps = p.heaps;
         self.graphics.clone_from(&p.graphics);
         self.compute.clone_from(&p.compute);
+        let used = clear_used();
         for (slots, tables) in self.table_slots.iter_mut().zip(&p.tables) {
-            slots.iter_mut().for_each(SlotTable::forget);
+            slots.iter_mut().filter(|s| !used || s.set()).for_each(SlotTable::forget);
             if slots.len() < tables.len() {
                 slots.resize_with(tables.len(), SlotTable::default);
             }
             for (slot, &(table, described)) in slots.iter_mut().zip(tables) {
+                // (A slot with nothing bound stays as forgotten: no look at its list.)
+                if used && table == 0 && described == Described::None {
+                    continue;
+                }
                 (slot.table, slot.described, slot.built.made, slot.built.prior) = (table, described, false, false);
             }
         }

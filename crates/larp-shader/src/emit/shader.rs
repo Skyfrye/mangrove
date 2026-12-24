@@ -203,6 +203,15 @@ pub const USER_ZERO: u32 = 0x10a;
 /// binds a constant buffer on 256 bytes; a console constant view begins on
 /// 16.
 pub const USER_CBV_BIAS: u32 = 0x10b;
+/// `RootType::Other` code of a user-data dword the host sets: for the raw
+/// buffer promoted out of a table to `t<n>` of [`PROMOTED_TABLE_SRV_SPACE`]
+/// (`LARP_PROMOTE_TABLE_SRVS`, registers `0..` before the other views), bits
+/// `2n..2n + 2` are the bytes by which the host's raw view begins before the
+/// console's view, over 4 (the slot's entry in [`SLOT_SHIFTS`]). vodka's
+/// `USER_PROMOTED_SRV_SHIFTS` (0x10b there, taken here by [`USER_CBV_BIAS`];
+/// raw table `t<n>` there at field `15 - n`). Port of skuza-oss/vodka v0.8.1
+/// (da4549a), GPL-3.0.
+pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10c;
 /// Register space of the table constant views a program reads as root
 /// constant buffers (`LARP_TABLE_CBV`): `b<n>`, n in the order the program
 /// first reads them ([`super::HostShader::table_cbvs`]).
@@ -210,6 +219,22 @@ pub const TABLE_CBV_SPACE: u32 = 2;
 /// The end of the bytes a table constant view read as a root constant
 /// buffer may be read to: its 64 KiB less the 15 rows its bias may add.
 pub const TABLE_CBV_END: u32 = 65536 - 15 * 16;
+/// Register space of the bindings promoted out of a stage's tables
+/// (`LARP_PROMOTE_BINDINGS`, [`super::abi`]): views `t<n>`, UAVs `u<n>` and
+/// samplers `s<n>`, each a root descriptor table of its own
+/// ([`super::HostShader::promoted_table_srvs`], `promoted_table_uavs`,
+/// `promoted_samplers`). The same number as [`TABLE_CBV_SPACE`], whose
+/// registers are `b<n>`: no register is in both. Port of skuza-oss/vodka v0.8.1
+/// (da4549a) `emit/shader.rs`, GPL-3.0.
+pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
+/// vodka's first register of promoted root CBVs (`b<128 + n>` in
+/// [`ROOT_CBV_SPACE`]) and of promoted root SRVs (`t<128 + n>`): kept for its
+/// numbering, unused here (`LARP_PROMOTE_CBVS` and `LARP_PROMOTE_SRVS` read
+/// both kinds as this tree's table constant views read as root constant
+/// buffers, [`TABLE_CBV_SPACE`]: a root SRV reads without bounds checks).
+pub const PROMOTED_CBV_BASE: u8 = 128;
+/// See [`PROMOTED_CBV_BASE`].
+pub const PROMOTED_SRV_BASE: u8 = 128;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -341,6 +366,8 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// The quad-masked variant of a pixel program (`super::translate_quad_masked`).
+    pub quad_mask: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -354,6 +381,12 @@ pub(crate) struct Shader {
     /// and the first-lane reads, and [`Shader::end_vertex_form`] ends it. False for every
     /// other shader, the mesh form of the same program included.
     pub vertex_form: bool,
+    /// A vertex form's early exit ([`super::bitcode::twice::Passes::early`]).
+    pub(super) count_exit: Option<V>,
+    /// The copies of a vertex form's body get one instruction for each value they share
+    /// after the clean-up (`LARP_MESHVS_HOIST`, [`super::bitcode::opt`] `hoist_shared`):
+    /// set by [`Shader::end_vertex_form`] when the switch is on.
+    pub hoist_copies: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -372,9 +405,19 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Views promoted out of their tables (`LARP_PROMOTE_BINDINGS`), `t<n>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`]: register, shape, component type, handle.
+    pub table_srvs: Vec<(u8, u8, u8, V)>,
+    /// Promoted table samplers, `s<n>` there: register, comparison, handle.
+    pub table_samplers: Vec<(u8, bool, V)>,
+    /// Promoted table UAVs, `u<n>` there: register, shape, component type,
+    /// handle.
+    pub table_uavs: Vec<(u8, u8, u8, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV globally coherent (`lower::coherent_views_enabled`, `LARP_COHERENT_VIEWS`).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -465,6 +508,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.set_pixel_stage(pixel);
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -494,12 +538,15 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            quad_mask: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
             keep_outputs: None,
             vertex_form: false,
+            count_exit: None,
+            hoist_copies: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -508,8 +555,12 @@ impl Shader {
             table_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_srvs: Vec::new(),
+            table_samplers: Vec::new(),
+            table_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -779,6 +830,64 @@ impl Shader {
         h
     }
 
+    /// The handle of the view promoted to `t<reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`] (a root descriptor table of its own),
+    /// annotated with `props` (a texture's or typed buffer's), made in the
+    /// entry block. Port of skuza-oss/vodka v0.8.1 `Shader::table_srv_handle`,
+    /// GPL-3.0.
+    pub fn table_srv_handle(&mut self, reg: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = (props.1 & 0xFF) as u8;
+        if let Some(&(.., h)) = self.table_srvs.iter().find(|r| r.0 == reg && r.1 == shape && r.2 == comp_type) {
+            return h;
+        }
+        let h = self.table_binding(reg, 0);
+        let h = self.annotate(self.entry, h, props.0, props.1);
+        if shape == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.table_srvs.push((reg, shape, comp_type, h));
+        h
+    }
+
+    /// The handle of the promoted table sampler `s<reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], a comparison sampler with `cmp`.
+    pub fn table_sampler_handle(&mut self, reg: u8, cmp: bool) -> V {
+        if let Some(&(.., h)) = self.table_samplers.iter().find(|r| r.0 == reg && r.1 == cmp) {
+            return h;
+        }
+        let h = self.table_binding(reg, 3);
+        let h = self.annotate(self.entry, h, 14 | if cmp { 0x8000 } else { 0 }, 0);
+        self.table_samplers.push((reg, cmp, h));
+        h
+    }
+
+    /// The handle of the promoted table UAV `u<reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], annotated with `props` (the UAV bit
+    /// set).
+    pub fn table_uav_handle(&mut self, reg: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = (props.1 & 0xFF) as u8;
+        if let Some(&(.., h)) = self.table_uavs.iter().find(|r| r.0 == reg && r.1 == shape && r.2 == comp_type) {
+            return h;
+        }
+        let h = self.table_binding(reg, 1);
+        let h = self.annotate(self.entry, h, props.0 | 0x1000, props.1);
+        self.table_uavs.push((reg, shape, comp_type, h));
+        h
+    }
+
+    /// `createHandleFromBinding` of register `reg` of `class` (0 SRV, 1 UAV,
+    /// 3 sampler) in [`PROMOTED_TABLE_SRV_SPACE`], in the entry block.
+    fn table_binding(&mut self, reg: u8, class: u8) -> V {
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(class)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f])
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -806,6 +915,35 @@ impl Shader {
         self.annotate(block, h, 14 | cmp, 0)
     }
 
+    /// The undefined pointer to the HLSL class a promoted texture or typed
+    /// buffer view of `shape` is declared with (`RW` for a UAV), of four
+    /// unsigned integers for component type 5 and four floats otherwise; and
+    /// the component type its metadata names. As the HLSL compiler declares
+    /// them (vodka's `try_finish`).
+    fn typed_view_type(&mut self, shape: u8, comp_type: u8, uav: bool) -> (V, u32) {
+        let uint = comp_type == 5;
+        let elem = if uint { self.t.i32 } else { self.t.f32 };
+        let vec4 = self.m.vector(4, elem);
+        let class = match shape {
+            1 => "Texture1D",
+            2 => "Texture2D",
+            4 => "Texture3D",
+            5 => "TextureCube",
+            6 => "Texture1DArray",
+            7 => "Texture2DArray",
+            9 => "TextureCubeArray",
+            _ => "Buffer",
+        };
+        let name = format!(
+            "class.{}{class}<vector<{}, 4> >",
+            if uav { "RW" } else { "" },
+            if uint { "uint" } else { "float" }
+        );
+        let ty = self.m.named_struct(&name, vec![vec4]);
+        let p = self.m.ptr(ty);
+        (self.m.undef(p), if uint { 5 } else { 9 })
+    }
+
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
@@ -829,6 +967,9 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // `LARP_HEAP_NONUNIFORM` (off by default): chosen programs' handles take a non-uniform
+        // index whatever its kind.
+        let nonuniform = super::nonuniform::for_index(index, nonuniform);
         // On AMD hosts (`LARP_HEAP_FIRST_LANE`) a pixel program's uniform index that is not a
         // constant is read from the first lane before the clamp below: amdxc64 could otherwise
         // make an address outside the view heap of it and lose the device (larp #151, #636).
@@ -887,6 +1028,8 @@ impl Shader {
         } else {
             props.0
         };
+        // (`LARP_COHERENT_VIEWS`, bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -992,10 +1135,68 @@ impl Shader {
         // Phase 4's passes (`emit::phase4`, each off unless its switch is
         // set) add no feature use.
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        let extra = super::phase4::Phase4::of(super::by_hash::current_hash()).extra(passes);
+        let mut extra = super::phase4::Phase4::of(super::by_hash::current_hash()).extra(passes);
+        // The vodka ports `LARP_SHADER_OPT` names by vodka's bits (none by default).
+        extra.passes |= super::bitcode::opt::ports_with(passes, super::shader_opt_ports());
+        // The program's clean-up profile (`LARP_SHADER_PROFILES`, none by default).
+        let passes = super::by_hash::profiled(passes, &mut extra);
         let cleaned = passes != 0 || extra.passes != 0;
         if cleaned {
             self.m.optimise(passes, &extra);
+            // `LARP_MESHVS_HOIST`: what the vertex form's copies share, computed once, and the
+            // clean-up again. (A second round found nothing more in the nine heaviest class B
+            // programs, 12-17.)
+            let full = super::bitcode::opt::DEAD | super::bitcode::opt::FOLD | super::bitcode::opt::REUSE;
+            if self.hoist_copies && passes & full == full {
+                let t = std::time::Instant::now();
+                let done = self.m.hoist_shared();
+                let hoisted = t.elapsed();
+                if done.merged != 0 {
+                    self.m.optimise(passes, &extra);
+                }
+                // (`LARP_MESHVS_HOIST_TRACE=1`: what it did and its times, to stderr; the
+                // output does not depend on it)
+                if std::env::var_os("LARP_MESHVS_HOIST_TRACE").is_some() {
+                    eprintln!(
+                        "meshvs hoist: merged {} moved {} in {:.1} ms, clean-up {:.1} ms",
+                        done.merged,
+                        done.moved,
+                        hoisted.as_secs_f64() * 1e3,
+                        (t.elapsed() - hoisted).as_secs_f64() * 1e3
+                    );
+                }
+            }
+            // The vertex form's copies (`LARP_MESHVS_TRIM`): tests of the primitive count the
+            // early exit settled, and loops left with nothing but their counting; then what
+            // only they read and the branches around them.
+            if super::vertex_form::trim() {
+                loop {
+                    let mut changed = self.count_exit.is_some_and(|past| self.m.settle_known_count(past));
+                    changed |= self.m.drop_empty_loops() != 0;
+                    if !changed {
+                        break;
+                    }
+                    self.m.optimise(passes, &super::bitcode::opt::Extra::default());
+                }
+            }
+            // vodka's lighting gates (`LARP_SHADER_OPT` bit 32768), in a compute program.
+            if extra.passes & super::bitcode::opt::LIGHT_GATES != 0
+                && self.threads.is_some()
+                && self.mesh.is_none()
+                && !self.pixel
+            {
+                self.m.guard_material_work();
+            }
+            // vodka's pixel gates on wave-uniform conditions (`LARP_PIXEL_WAVE_SKIP`).
+            if self.pixel && super::bitcode::opt::pixel_wave_skip_enabled() {
+                self.m.guard_pixel_material_work();
+            }
+            // vodka's wave-uniform folds (`LARP_WAVE_UNIFORM_OPT`), over the final code.
+            if super::bitcode::opt::wave_uniform_opt_enabled()
+                && self.m.fold_uniform_wave_reads(self.pixel, crate::emit::lower::host_nvidia())
+            {
+                self.m.clean_after_fold();
+            }
             if super::stats_on() {
                 super::note_stats(self.m.stats());
             }
@@ -1018,6 +1219,15 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            // (a vodka port's wave operations: the lighting gates' votes in a program that had none)
+            if extra.passes & super::bitcode::opt::PORTS != 0 && used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            // `LARP_EARLY_DEPTH_RECOVER` (off by default): a pixel program the clean-up left
+            // with no discard, store to a view or depth export takes its tests first.
+            if super::bitcode::opt::early_depth_recover_enabled() && self.can_recover_early_depth() {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1031,6 +1241,9 @@ impl Shader {
             || !self.table_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.table_srvs.is_empty()
+            || !self.table_samplers.is_empty()
+            || !self.table_uavs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1104,7 +1317,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || !self.table_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -1142,10 +1355,42 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
+                // The promoted views (after the root SRVs: their ids are
+                // the list's next).
+                for (reg, shape, comp_type, _) in self.table_srvs.clone() {
+                    let id = list.len() as u32;
+                    // (a raw buffer, `LARP_PROMOTE_TABLE_SRVS`: no element type, as a root SRV)
+                    let (v, extra) = if shape == 11 {
+                        (u, None)
+                    } else {
+                        let (v, extra) = self.typed_view_type(shape, comp_type, false);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, extra))];
+                        (v, Some(self.m.md_node(extra)))
+                    };
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(v)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(i32c(&mut self, 0)),
+                        extra,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        // (PSV0's raw SRV for a raw buffer, else a typed one)
+                        kind: if shape == 11 { 4 } else { 3 },
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: u32::from(shape),
+                    });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1179,10 +1424,36 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+                // The promoted UAVs (after the root UAVs).
+                for (reg, shape, comp_type, _) in self.table_uavs.clone() {
+                    let id = list.len() as u32;
+                    let (u, extra) = self.typed_view_type(shape, comp_type, true);
+                    let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, extra))];
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        Some(self.m.md_node(extra)),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 6,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: u32::from(shape),
+                    });
+                }
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
-            if self.samplers > 0 {
+            if self.samplers > 0 || !self.table_samplers.is_empty() {
                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
@@ -1208,6 +1479,34 @@ impl Shader {
                         dxil_kind: 14,
                     });
                 }
+                // The promoted table samplers, a register once (a register
+                // is one kind of sampler: the lowering promotes none used
+                // both ways).
+                let mut declared: Vec<u8> = Vec::new();
+                for (reg, cmp, _) in self.table_samplers.clone() {
+                    if declared.contains(&reg) {
+                        continue;
+                    }
+                    declared.push(reg);
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(cmp))),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 1,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: 14,
+                    });
+                }
                 samplers = Some(self.m.md_node(list));
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
@@ -1215,7 +1514,7 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 => 3,
                 _ => 2,
             });
         }
@@ -1224,9 +1523,10 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut view_id_deps: Option<Vec<u128>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
+            // every output is declared to depend on every input, unless `LARP_EXACT_VIEW_ID`
+            // finds the exact sets (a vertex or pixel program). Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -1234,19 +1534,24 @@ impl Shader {
                     .unwrap_or(0)
             };
             let (ni, no) = (scalars(&self.inputs), scalars(&self.outputs));
+            if self.mesh.is_none() && self.geometry.is_none() {
+                view_id_deps = self.m.view_id_deps(&self.inputs, &self.outputs, ni, no);
+            }
             let mut view = vec![ni, no];
             // Mesh shaders have no inputs: then the primitive outputs' count.
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
+            for i in 0..ni {
                 for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+                    let word = match view_id_deps.as_deref() {
+                        Some(deps) => ((deps[i as usize] >> (32 * k)) & u128::from(u32::MAX)) as u32,
+                        None => {
+                            let bits = (no - 32 * k).min(32);
+                            if bits == 32 { u32::MAX } else { (1 << bits) - 1 }
+                        }
+                    };
+                    view.push(word);
                 }
             }
             // A geometry shader lists four streams: the other three have
@@ -1351,10 +1656,18 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        // (`LARP_JOIN_EDGES=1`: empty join edges bypassed first)
+        if Module::join_edges_enabled() {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         // `LARP_SHADER_FAST_FLAGS`, for a listed program: on the module as it is written.
         if super::by_hash::current_lowering().fast_flags {
             self.mark_fast();
+        } else if super::lower::port_fast_fp() {
+            // (vodka's FAST_FP: the same flags on every program, not logged)
+            let colours = self.colour_outputs();
+            self.m.mark_fast(&colours);
         }
         // Count mode of `LARP_MESHVS` ([`super::mesh_lane_class`]): what the lanes of this mesh
         // module share. Asked for by that function alone; the module is not changed.
@@ -1433,6 +1746,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
@@ -1502,20 +1816,25 @@ impl Shader {
         self.m.replace_const(old, new);
     }
 
+    /// The outputs a flagged value may reach ([`Self::mark_fast`]): a pixel program's
+    /// floating-point render targets.
+    fn colour_outputs(&self) -> Vec<u32> {
+        let pixel = self.pixel && self.mesh.is_none() && self.geometry.is_none() && self.threads.is_none();
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| pixel && e.kind == 16 && e.comp == 9)
+            .map(|(id, _)| id as u32)
+            .collect()
+    }
+
     /// `LARP_SHADER_FAST_FLAGS`: marks the module's floating-point arithmetic that reaches no
     /// decision (`bitcode::fast`) and says how much in the log. Only a pixel program's
     /// floating-point render targets (kind 16, component type 9) are outputs a flagged value
     /// may reach: a mesh, vertex or geometry program's outputs are positions or what the next
     /// stage reads, and a compute program has none.
     fn mark_fast(&mut self) {
-        let pixel = self.pixel && self.mesh.is_none() && self.geometry.is_none() && self.threads.is_none();
-        let colours: Vec<u32> = self
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| pixel && e.kind == 16 && e.comp == 9)
-            .map(|(id, _)| id as u32)
-            .collect();
+        let colours = self.colour_outputs();
         let n = self.m.mark_fast(&colours);
         eprintln!(
             "FAST-FLAGS {:016x}: {} of {} float operations flagged ({} more held by multiply guards)",
@@ -1524,6 +1843,17 @@ impl Shader {
             n.float_ops,
             n.held_by_guards
         );
+    }
+
+    /// Whether a pixel program, as the clean-up left it, can take its depth and stencil tests
+    /// before it (`LARP_EARLY_DEPTH_RECOVER`): no quad mask, no discard, no write to a view, no
+    /// raster-ordered view, and no depth, coverage or stencil export.
+    fn can_recover_early_depth(&self) -> bool {
+        if !self.pixel || self.quad_mask || self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20)) {
+            return false;
+        }
+        let (discard, writes, rovs) = self.m.early_depth_blockers();
+        !discard && !writes && !rovs
     }
 
     fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {

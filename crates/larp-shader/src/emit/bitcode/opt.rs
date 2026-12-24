@@ -52,8 +52,42 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+mod hoist;
+
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, BuildHasherDefault};
+
+// The vodka ports ([`PORTS`]), each in a file of its own; `vodka` holds what they share.
+mod bindless;
+mod dom_loads;
+mod early_depth;
+mod empty_loops;
+pub(crate) use early_depth::early_depth_recover_enabled;
+mod exec;
+use exec::{exec_cleanup_enabled, exec_edges_enabled};
+mod half;
+mod inputs;
+use inputs::{gfx_reg_enabled, input_casts_enabled, local_inputs_enabled};
+mod nextgen;
+use nextgen::nextgen_codegen_enabled;
+mod reads;
+use reads::{forward_raw_lanes_enabled, material_reads_enabled};
+mod guarded;
+pub(crate) use guarded::pixel_wave_skip_enabled;
+pub(crate) use wave_uniform::enabled as wave_uniform_opt_enabled;
+pub(crate) use quad_fold::lower_idioms_enabled;
+mod guards;
+mod idioms;
+mod int_range;
+mod known_count;
+pub(super) mod ping_pong;
+mod pressure;
+mod quad_fold;
+mod view_id;
+mod wave32;
+mod wave_uniform;
+mod wide;
+mod vodka;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -139,11 +173,63 @@ pub const PHASE4: u32 = BITS
     | LICM;
 const _: () = assert!(ALL & PHASE4 == 0);
 
+// Ports of skuza-oss/vodka's clean-up passes (v0.8.1, da4549a; GPL-3.0), each off unless
+// `LARP_SHADER_OPT` names it by vodka's own bit (`emit::shader_opt_ports`), which gives them
+// in [`Extra`]. Outside [`ALL`] and [`PHASE4`]; like phase 4's they run only with [`DEAD`]
+// and [`FOLD`]. Bits 1 to 64 of `LARP_SHADER_OPT` mean the same in both trees.
+
+/// vodka's `INT_RANGE` (its bit 128): unsigned address clamps and masks that integer bounds
+/// show to change nothing are left out, and chains of integer casts become one cast
+/// (`opt/int_range.rs`).
+pub const INT_RANGE: u32 = 1 << 21;
+/// vodka's `IDIOMS` (its bit 1024): bitfield extracts, bit counts, lane counts, uniform and
+/// quad lane reads and Wave32 ballot tests as the native operations, and `i32` joins of
+/// float bits as `f32` joins (`opt/idioms.rs`).
+pub const IDIOMS: u32 = 1 << 22;
+/// vodka's `GUARDS` (its bit 2048): a select, `and` or `or` whose condition is known where
+/// every use of its result needs it gives the side taken there (`opt/guards.rs`).
+pub const GUARDS: u32 = 1 << 23;
+/// vodka's `WIDE` (its bit 4096): adjacent raw view reads of one block between stores read
+/// as one wider read (`opt/wide.rs`).
+pub const WIDE: u32 = 1 << 24;
+/// vodka's `DOM_LOADS` (its bit 8192): a raw view read gives the result of the same read in
+/// a block above it while every path between them stores nothing (in [`Module::merge`]).
+pub const DOM_LOADS: u32 = 1 << 25;
+/// vodka's lighting gates (`opt/guarded.rs`, under its `GUARDS`; here `LARP_SHADER_OPT` bit
+/// 32768): the private work a select alone reads moved behind a branch on the select's
+/// condition (wave-uniform, or any lane of a compute wave).
+pub const LIGHT_GATES: u32 = 1 << 26;
+/// vodka's `FAST_FP` (its bit 512): float folds that may change a result's last bit
+/// (`opt/fast_fp.rs`).
+pub const FAST_FP: u32 = 1 << 27;
+/// vodka's `FAST_MUL_LEGACY` (its bit 256): the console's legacy multiplies (`0 * x = 0`) as
+/// the host's multiply, in the lowering (as `LARP_SHADER_PLAIN_MUL` for every program).
+pub const HOST_MUL: u32 = 1 << 28;
+/// Every vodka port.
+pub const PORTS: u32 = INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LIGHT_GATES | FAST_FP | HOST_MUL;
+const _: () = assert!(PORTS & (ALL | PHASE4) == 0);
+
+/// An opt-in switch of a port of skuza-oss/vodka's passes (v0.8.1, GPL-3.0), which vodka runs
+/// unless told not to: on only when the variable is set to something other than nothing, `0`,
+/// `off`, `false` or `no`.
+pub(crate) fn port_switch_on(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let v = v.trim();
+        !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// The vodka ports among `wanted` ([`PORTS`] bits) that run with the module passes `passes`:
+/// none unless those hold [`DEAD`] and [`FOLD`].
+pub(crate) fn ports_with(passes: u32, wanted: u32) -> u32 {
+    if passes & (DEAD | FOLD) == DEAD | FOLD { wanted & PORTS } else { 0 }
+}
+
 /// The phase-4 passes [`Module::optimise`] runs besides its `passes`, and
 /// their levels (`emit::phase4`). The default runs none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Extra {
-    /// Their bits (of [`PHASE4`]).
+    /// Their bits (of [`PHASE4`]), and the vodka ports' (of [`PORTS`]).
     pub passes: u32,
     /// [`EDGE_BLOCKS`]'s level: 1 drops the blocks that only forward a
     /// branch's side to a join, 2 also makes a block whose one way in is
@@ -354,6 +440,8 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry's is itself; `usize::MAX`: not reached).
+    idom: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -505,11 +593,19 @@ impl Module {
     /// the phase-4 passes `extra` names (only with [`DEAD`] and [`FOLD`]).
     pub(crate) fn optimise(&mut self, passes: u32, extra: &Extra) {
         debug_assert!(
-            extra.passes & !PHASE4 == 0
+            extra.passes & !(PHASE4 | PORTS) == 0
                 && (extra.passes == 0 || passes & (DEAD | FOLD) == DEAD | FOLD),
             "phase-4 passes {:#x} with {passes:#x}",
             extra.passes
         );
+        // The vodka ports go with the module's passes from here on (no bit of theirs is one of
+        // [`ALL`]): [`Self::merge`] runs those of them that fold as it walks.
+        let ports = extra.passes & PORTS;
+        let passes = passes | ports;
+        // `LARP_CLASS_CONE_MUL`: the exact products noted for a class check that no check reads.
+        if passes & DEAD != 0 {
+            self.relax_class_products();
+        }
         let mut rounds = Rounds {
             effects: self.effects(),
             ..Rounds::default()
@@ -554,6 +650,96 @@ impl Module {
                     break;
                 }
             }
+        }
+        // vodka's `LARP_EXEC_CLEANUP` and `LARP_EXEC_EDGES` (off by default): the votes a branch
+        // edge settles, in a program that is not a pixel program, then a clean-up round.
+        if passes & (FOLD | DEAD) == FOLD | DEAD
+            && !self.blocks.is_empty()
+            && !self.pixel_stage
+            && exec_cleanup_enabled()
+            && self.fold_exec_masks(exec_edges_enabled())
+        {
+            dead_clean = self.settle_port(passes, &mut rounds);
+        }
+        // vodka's INT_RANGE: the reads of one shifted view take one bound, which a round of
+        // the merging then shares.
+        if passes & (INT_RANGE | REUSE) == INT_RANGE | REUSE && self.share_view_shift_bounds() {
+            self.merge(passes, &mut rounds);
+            dead_clean = false;
+        }
+        // vodka's GUARDS: the selects whose condition every use of their result decides, over
+        // what the rounds left (each run can show more), then a merge round.
+        if passes & GUARDS != 0 && !self.blocks.is_empty() {
+            if !dead_clean {
+                self.drop_dead_insts(&rounds.effects);
+                dead_clean = true;
+            }
+            let mut guarded = false;
+            for _ in 0..3 {
+                if !self.remove_guarded_selects() {
+                    break;
+                }
+                guarded = true;
+            }
+            if guarded {
+                self.merge(passes, &mut rounds);
+                dead_clean = false;
+            }
+        }
+        // vodka's WIDE: rows of constant buffers read once, sums of aligned bases shared (a merge
+        // round shares them), then the raw view reads of one base widened. `LARP_BINDLESS_WIDE`:
+        // the heap handles of a block made one first, the reads through them widened too, and a
+        // lookup loop over 176-byte records scanned by the lanes together (`opt/bindless.rs`).
+        if passes & WIDE != 0 && !self.blocks.is_empty() {
+            let bindless = bindless::bindless_wide();
+            let mut wide = self.fuse_cbuffer_rows(true);
+            if bindless && passes & DEAD != 0 {
+                self.local_heap_values();
+                wide = true;
+            }
+            if self.reassociate_aligned_add_or() {
+                self.merge(passes, &mut rounds);
+                wide = true;
+            }
+            // (aggressive in a program whose profile asks, `LARP_SHADER_PROFILES`)
+            if self.widen_regions(super::super::by_hash::profile_wide(), bindless) || wide {
+                dead_clean = false;
+            }
+            if bindless && passes & FOLD != 0 && self.rewrite_interval_scan_loops() {
+                rounds.tree = None;
+                self.merge(passes, &mut rounds);
+                if self.prune() {
+                    rounds.tree = None;
+                }
+                dead_clean = false;
+            }
+        }
+        // vodka's `LARP_MATERIAL_READS` and `LARP_FORWARD_RAW_LANES` (off by default): texture
+        // reads a block repeats, raw lanes forwarded out of a wider read, then a clean-up round.
+        if passes & (LOADS | DEAD) == LOADS | DEAD && !self.blocks.is_empty() {
+            let mut ported = material_reads_enabled() && self.reuse_material_reads();
+            ported |= forward_raw_lanes_enabled() && self.forward_raw_lanes();
+            if ported {
+                dead_clean = self.settle_port(passes, &mut rounds);
+            }
+        }
+        // vodka's IDIOMS, after the rounds: joins of float bits read only as floats, as floats.
+        if passes & (IDIOMS | DEAD) == IDIOMS | DEAD && !self.blocks.is_empty() && self.retype_float_joins() {
+            dead_clean = false;
+        }
+        // `LARP_LOWER_IDIOMS`: differences of quad reads in the blocks the lowering found whole
+        // as the fine derivative.
+        if passes & DEAD != 0 && lower_idioms_enabled() && !self.whole_quad.is_empty() && self.fold_quad_derivatives() {
+            dead_clean = false;
+        }
+        // vodka's `LARP_NEXTGEN_CODEGEN` (off by default; with `FAST_FP`, as there): exact idioms.
+        if passes & (FOLD | DEAD) == FOLD | DEAD
+            && passes & FAST_FP != 0
+            && !self.blocks.is_empty()
+            && nextgen_codegen_enabled()
+            && self.simplify_nextgen_idioms()
+        {
+            dead_clean = self.settle_port(passes, &mut rounds);
         }
         // Phase 4: guard runs (`LARP_SHADER_GUARD_RUNS`), then a clean-up round.
         if extra.passes & GUARD_RUNS != 0 {
@@ -622,11 +808,57 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+            // vodka's register-pressure relief (`LARP_REMATERIALIZE`, `LARP_SCHED_LOADS`, off
+            // by default), over the final code: values computed again where they are last
+            // used, reads moved up over the arithmetic in front of them.
+            if passes & REUSE != 0 && !self.blocks.is_empty() {
+                let (remat, schedule) = (pressure::remat_enabled(), pressure::sched_enabled());
+                if remat || schedule {
+                    self.relieve_pressure(remat, schedule);
+                }
+            }
+            // vodka's pixel-program register relief (`LARP_GFX_REG_OPT`, off by default, and
+            // `LARP_LOCAL_INPUTS`, `LARP_INPUT_CASTS` with it), last, so that no pass after it
+            // finds a value moved from where it merged or folded it.
+            if passes & REUSE != 0 && self.pixel_stage && gfx_reg_enabled() && !self.blocks.is_empty() {
+                self.sink_stage_inputs();
+                if local_inputs_enabled() {
+                    self.local_inputs(input_casts_enabled());
+                }
+            }
         }
         // Phase 4, last: the blocks left empty.
         if extra.passes & EDGE_BLOCKS != 0 {
             self.drop_forwarders(extra.edge_level >= 2);
         }
+    }
+
+    /// A clean-up round after a vodka port that changed the module (`opt/exec.rs`,
+    /// `opt/reads.rs`, `opt/nextgen.rs`): merging, a branch gone one way, what nothing reads
+    /// and the blocks left empty, up to twice. Returns whether the dead code is dropped as the
+    /// module stands (the caller's `dead_clean`).
+    fn settle_port(&mut self, passes: u32, rounds: &mut Rounds) -> bool {
+        rounds.tree = None;
+        let mut dead_clean = false;
+        for _ in 0..2 {
+            let mut changed = self.merge(passes, rounds);
+            changed |= self.retype_float_phis();
+            if self.prune() {
+                rounds.tree = None;
+                changed = true;
+            }
+            let reached = Some(self.drop_dead_insts(&rounds.effects));
+            dead_clean = true;
+            if self.simplify_cfg(reached) {
+                rounds.tree = None;
+                dead_clean = false;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        dead_clean
     }
 
     /// Loops whose iteration limit (the test the lowering adds at an unconditional back edge,
@@ -880,6 +1112,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1331,7 +1564,8 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            // (a function a vodka port declared after `effects` was made: its own)
+            Op::Call(f, _) => effects.get(*f as usize).copied().unwrap_or_else(|| effect(&self.funcs[*f as usize])),
         }
     }
 
@@ -1473,6 +1707,17 @@ impl Module {
         );
         let (known, read, joins) = (&mut rounds.known, &mut rounds.read, &mut rounds.joins);
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        // vodka's IDIOMS: which values every lane computes alike, and whether every buffer
+        // read reads what the program cannot change.
+        let mut uniform = (passes & IDIOMS != 0).then(|| (vec![false; self.insts.len()], !self.stores_to_buffers()));
+        // vodka's DOM_LOADS: each block's memory region where it begins, the raw view reads of
+        // the blocks open on the tree's path by region and arguments, and what each block added.
+        let wave32 = wave32::enabled();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(tree, effects));
+        let mut dom_loads: FxMap<(usize, u32, Vec<V>), V> = FxMap::default();
+        let mut dom_added: Vec<(usize, u32, Vec<V>)> = Vec::new();
+        let mut dom_marks = vec![0usize; if regions.is_some() { self.blocks.len() } else { 0 }];
+        let mut region = 0usize;
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1542,6 +1787,11 @@ impl Module {
                 Step::Enter(b) => b,
                 Step::Leave(b, learned) => {
                     open[b] = false;
+                    if let Some(&mark) = dom_marks.get(b) {
+                        for k in dom_added.drain(mark..) {
+                            dom_loads.remove(&k);
+                        }
+                    }
                     for v in learned.bits {
                         facts.bits.remove(&v);
                     }
@@ -1552,6 +1802,10 @@ impl Module {
                 }
             };
             open[b] = true;
+            if let Some(regions) = &regions {
+                dom_marks[b] = dom_added.len();
+                region = regions[b];
+            }
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1628,6 +1882,27 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                if passes & INT_RANGE != 0
+                    && let Some(v) = self.simplify_integer(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if let Some((uniform, every_read)) = &mut uniform {
+                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                        repl[i as usize] = Some(v);
+                        changed = true;
+                        continue;
+                    }
+                    uniform[i as usize] = self.uniform_inst(i, uniform, *every_read);
+                }
+                // `LARP_WAVE32_INTRINSICS`: votes as the native operations, without IDIOMS.
+                if wave32 && let Some(v) = self.fold_wave32(i, &mut changed) {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
                 let class = self.class(effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
@@ -1642,6 +1917,20 @@ impl Module {
                 // the buffer read), so an earlier one in this block is in
                 // `known` with this open block and `read` could hold nothing
                 // more. (Each table looked up once.)
+                if regions.is_some()
+                    && !unchanging
+                    && class == Effect::Reads
+                    && let Some((f, args, _)) = self.raw_srv_load(i)
+                {
+                    let key = (region, f, args.to_vec());
+                    if let Some(&first) = dom_loads.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    dom_loads.insert(key.clone(), V::Inst(i));
+                    dom_added.push(key);
+                }
                 if (unchanging || loads)
                     && let Some(key) = self.key(i)
                 {
@@ -1672,6 +1961,7 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    region = self.blocks.len() + i as usize;
                 }
                 kept.push(i);
             }
@@ -1684,6 +1974,10 @@ impl Module {
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
+        }
+        // (the functions a vodka port declared: their effects for the passes after)
+        for f in &self.funcs[rounds.effects.len().min(self.funcs.len())..] {
+            rounds.effects.push(effect(f));
         }
         if !changed {
             return false;
@@ -2168,7 +2462,9 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            Op::Call(f, _) => {
+                effects.get(*f as usize).copied().unwrap_or_else(|| effect(&self.funcs[*f as usize])) == Effect::Writes
+            }
             _ => false,
         }
     }
@@ -6436,6 +6732,142 @@ mod tests {
         k.m.write().expect("a whole module");
     }
 
+
+    #[test]
+    fn bindless_wide_scans_a_176_byte_lookup_loop_by_the_lanes_together() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k5 = m.i32(5);
+        let k64 = m.i32(64);
+        let k176 = m.i32(176);
+        let k4096 = m.i32(4096);
+        let kneg1 = m.i32((-1i32) as u32);
+        let bfalse = m.bool(false);
+        let undef32 = m.undef(i32t);
+        let k3_i8 = m.k(i8t, 8, 3);
+        let res_ty = m.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32t, f32t, f32t, f32t, i32t],
+        );
+        let handle = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            i32t,
+            218,
+            &[k0, k0, bfalse, bfalse],
+        );
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let lid = m.emit_dx_op(entry, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+        let gbase = m.bin(entry, Bin::Shl, gid, k5);
+        let tid = m.bin(entry, Bin::Add, gbase, lid);
+        let base = k4;
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let cbuf = m.emit_dx_op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            cbuf_ty,
+            59,
+            &[handle, k0],
+        );
+        let count = m.extract(entry, cbuf, 0);
+        let pre = m.new_block();
+        let hdr = m.new_block();
+        let latch = m.new_block();
+        let found = m.new_block();
+        let miss = m.new_block();
+        let join = m.new_block();
+
+        m.terminate(entry, Term::Br(pre));
+        m.terminate(pre, Term::Br(hdr));
+
+        let k_phi = m.phi(hdr, i32t);
+        let i_phi = m.phi(hdr, i32t);
+        let idx = m.bin(hdr, Bin::Add, i_phi, base);
+        let off_mul = m.bin(hdr, Bin::Mul, idx, k176);
+        let byte_off = m.bin(hdr, Bin::Add, off_mul, k64);
+        let raw = m.emit_dx_op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ty,
+            139,
+            &[handle, byte_off, undef32, k3_i8, k4],
+        );
+        let fs = m.extract(hdr, raw, 0);
+        let start = m.cast(hdr, Cast::Bitcast, fs, i32t);
+        let fl = m.extract(hdr, raw, 1);
+        let len = m.cast(hdr, Cast::Bitcast, fl, i32t);
+        let end = m.bin(hdr, Bin::Add, start, len);
+        let c1 = m.cmp(hdr, pred::IULE, start, tid);
+        let c2 = m.cmp(hdr, pred::IUGT, end, tid);
+        let hit = m.bin(hdr, Bin::And, c1, c2);
+        m.terminate(hdr, Term::CondBr(hit, found, latch));
+
+        let next_i = m.bin(latch, Bin::Add, i_phi, k1);
+        let dc = m.cmp(latch, pred::IUGE, next_i, count);
+        let next_k = m.bin(latch, Bin::Add, k_phi, k1);
+        let dl = m.cmp(latch, pred::IUGE, next_k, k4096);
+        let exit = m.bin(latch, Bin::Or, dc, dl);
+        m.terminate(latch, Term::CondBr(exit, miss, hdr));
+
+        m.terminate(found, Term::Br(join));
+        m.terminate(miss, Term::Br(join));
+        let res = m.phi(join, i32t);
+        m.set_phi(k_phi, vec![(k0, pre), (next_k, latch)]);
+        m.set_phi(i_phi, vec![(k0, pre), (next_i, latch)]);
+        m.set_phi(res, vec![(idx, found), (kneg1, miss)]);
+        m.call(join, writes, vec![res, k0]);
+        m.terminate(join, Term::Ret);
+
+        assert!(m.rewrite_interval_scan_loops());
+        assert!(
+            m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
+            "expected cooperative interval scan rewrite to introduce waveActiveBallot"
+        );
+    }
+    /// `LARP_CLASS_CONE_MUL`: a noted exact legacy product takes the plain product unless a
+    /// float class check's input depends on it.
+    #[test]
+    fn class_cone_products_are_relaxed_outside_the_checks_cone() {
+        let build = |checked: bool| {
+            let mut k = kit();
+            let (b, i32t, flt) = (k.b, k.m.int(32), k.m.float());
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b, k.reads, vec![k0, k0]);
+            let y = k.m.call(b, k.reads, vec![k0, k1]);
+            let (x, y) = (k.m.cast(b, Cast::Bitcast, x, flt), k.m.cast(b, Cast::Bitcast, y, flt));
+            let zero = k.m.f32(0);
+            let product = k.m.bin(b, Bin::Mul, x, y);
+            let z = k.m.cmp(b, pred::OEQ, x, zero);
+            let exact = k.m.select(b, z, zero, product);
+            k.m.note_class_product(exact);
+            let bits = k.m.cast(b, Cast::Bitcast, exact, i32t);
+            if checked {
+                k.m.note_class_input(bits);
+            }
+            k.m.call(b, k.writes, vec![k0, bits]);
+            k.m.terminate(b, Term::Ret);
+            (k, exact)
+        };
+        let (mut k, exact) = build(false);
+        assert!(k.m.relax_class_products());
+        assert!(!k.m.blocks[k.b].body.iter().any(|&i| V::Inst(i) == exact), "the select goes");
+        let (mut k, exact) = build(true);
+        assert!(!k.m.relax_class_products());
+        assert!(k.m.blocks[k.b].body.iter().any(|&i| V::Inst(i) == exact), "a check reads it");
+    }
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
         for flag in [DEAD, FOLD, FIRST, 0] {

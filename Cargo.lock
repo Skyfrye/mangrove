@@ -408,6 +408,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
@@ -424,6 +425,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "flate2",
  "larp-formats",
  "larp-game",
  "larp-gpu",
@@ -457,6 +459,7 @@ dependencies = [
 name = "larp-money"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
  "tracing",
  "windows-sys",
 ]
@@ -495,6 +498,7 @@ dependencies = [
 name = "larp-protagonist-swap"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
  "windows-sys",
 ]
 

@@ -47,6 +47,8 @@ pub mod cpus;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod gpubusy;
+mod submitfeed;
 mod aliasfresh;
 mod allocators;
 mod askwhy;
@@ -55,10 +57,13 @@ mod heappasshelp;
 mod texheap;
 mod texwatch;
 mod barriers;
+pub mod bindsame;
 mod byteviews;
 pub mod nvprofile;
 pub mod swapprobe;
 mod perf_flags;
+mod smallcpu;
+mod recordcpu;
 mod pixguards;
 pub mod jobprio;
 pub mod pathstamps;
@@ -67,6 +72,7 @@ pub mod meshvs;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 mod spilltrim;
 pub mod cardmem;
@@ -76,12 +82,14 @@ mod placedrt;
 // Asynchronous residency of new read-only textures (LARP_ASYNC_RESIDENT=1, off).
 mod asyncres;
 mod ownedslab;
+mod copyslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
 pub mod pieces;
+mod commitpressure;
 mod keptagain;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
@@ -104,12 +112,14 @@ mod drivercache;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod fsrvec;
 pub mod bench;
 pub mod capture;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod constlog;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
@@ -120,10 +130,12 @@ pub mod descriptor;
 pub mod device;
 mod diet;
 mod keptfast;
+mod linkbytes;
 mod draindiet;
 mod draw;
 pub mod dxgi;
 pub mod fence;
+pub mod filled;
 pub mod frame;
 pub mod hdr;
 mod finals;
@@ -135,8 +147,13 @@ mod host;
 mod hudless;
 mod indirect;
 pub mod list;
+mod listslope;
 mod loading;
+mod drvtime;
 pub mod longframe;
+mod threadcpu;
+pub mod streamcap;
+mod paceadapt;
 pub mod pacesmooth;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -151,6 +168,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod removalages;
 mod residency;
 pub mod resource;
 pub mod root;
@@ -183,7 +201,10 @@ mod tdr;
 mod texture;
 mod titleviews;
 mod planes;
+mod ui_half;
+pub mod indoor_light;
 mod stall;
+mod titlereset;
 mod tally;
 pub mod streamed;
 pub mod tablefill;
@@ -195,7 +216,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use draw::crash_note;
-pub use list::on_recording_thread;
+pub use list::{on_recording_thread, pieces_out};
 pub use host::{alt_enter, close_game, closes_game_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_close, on_window_input, window_input};
 pub use memreport::on_report as on_memory_report;
 pub use memreport::allocator;
@@ -268,3 +289,13 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// For the crash report: what the layer knows of an address an access violation named: the
+/// title's reservation it lies in, and the streamed memory's or the write-combined heap's books.
+pub fn crash_address(at: usize) -> String {
+    [regions::crash_address(at), pager::crash_address(at), wcdemand::crash_address(at)]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

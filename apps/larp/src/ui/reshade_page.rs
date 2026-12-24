@@ -53,6 +53,10 @@ const LOOK_NOTES: [&str; 5] = [
 ];
 
 const S_RESHADE: Wid = 1;
+const UNTESTED: &str = "ReShade hasn't been tested with Mangrove's graphics. It stays off unless you add it yourself, and uninstalling it puts the game back as it was.";
+/// Why ReShade is not installed, turned on or given packages from here.
+const NO_INSTALL: &str = "Mangrove doesn't download ReShade, turn it on or download its effects.";
+
 const N_UNTESTED: Wid = 2;
 const N_STATE: Wid = 3;
 const B_INSTALL: Wid = 4;
@@ -191,7 +195,7 @@ impl ReShadeContent {
         let done = lf("The {0} look is set. The game uses it the next time it starts.", &[&tr(LOOK_NAMES[i])]);
         if rs::look_needs_sweetfx(id) && !rs::has_package(&d, rs::SWEETFX) {
             // its effects would be downloaded: Mangrove doesn't (`rs::NO_DLLS`)
-            self.say(&format!("{} {}", tr("This look needs SweetFX's effects, which ReShade doesn't have here."), tr(rs::NO_DLLS)), Tone::Bad);
+            self.say(&format!("{} {}", tr("This look needs SweetFX's effects, which ReShade doesn't have here."), tr(NO_INSTALL)), Tone::Bad);
         } else {
             match rs::set_look(&d, id) {
                 Ok(()) => self.say(&done, Tone::Good),
@@ -203,7 +207,7 @@ impl ReShadeContent {
     /// Ignition's INSTALL: Mangrove doesn't download or load DLLs, so it only says so.
     fn install(&mut self, ctx: &Ctx) {
         let _ = ctx;
-        self.say(&tr(rs::NO_DLLS), Tone::Bad);
+        self.say(&tr(NO_INSTALL), Tone::Bad);
     }
 
     fn toggle(&mut self) {
@@ -213,7 +217,7 @@ impl ReShadeContent {
         }
         let on = !rs::enabled(&d);
         if on {
-            self.say(&tr(rs::NO_DLLS), Tone::Bad);
+            self.say(&tr(NO_INSTALL), Tone::Bad);
             return;
         }
         match rs::set_enabled(&d, on) {
@@ -250,7 +254,7 @@ impl ReShadeContent {
             return;
         }
         if on {
-            self.say(&tr(rs::NO_DLLS), Tone::Bad);
+            self.say(&tr(NO_INSTALL), Tone::Bad);
         } else {
             match rs::remove_package(&d, &p.name) {
                 Ok(()) => {
@@ -351,14 +355,13 @@ impl Content for ReShadeContent {
         let busy = self.busy;
 
         f.section(S_RESHADE, "RESHADE");
-        f.paragraph(N_UNTESTED, &tr(rs::UNTESTED), t.body_bold(), t.picture_warn, 660.0, 1.0, 0.0, 4.0);
-        let folder = self.folder_name();
+        f.paragraph(N_UNTESTED, &tr(UNTESTED), t.body_bold(), t.picture_warn, 660.0, 1.0, 0.0, 4.0);
         let mut state = if dir.is_none() {
-            tr("Pick the game's folder first (Settings): ReShade goes next to the game's runtime.")
+            tr("Choose the game's folder in Settings first. ReShade is set up there.")
         } else if foreign {
-            lf("{0} already has a dxgi.dll from another tool. Mangrove leaves it alone, so ReShade can't go next to it.", &[&folder])
+            tr("Another tool's graphics add-on (dxgi.dll) is already in the game's folder. Mangrove leaves it alone, so ReShade can't go next to it.")
         } else if !have {
-            lf("ReShade isn't installed in {0}. It draws effects over the game's picture to make it sharper, more colorful or more like a film. Mangrove doesn't download or load DLLs, so it doesn't install ReShade; one you put there yourself is set up here.", &[&folder])
+            tr("ReShade isn't set up. It draws effects over the game's picture to make it sharper, more colorful or more like a film. Mangrove doesn't install it for you: add ReShade (from reshade.me) to the game's folder yourself and it shows up here.")
         } else if on {
             lf("ReShade {0} is installed and on. Press Home, or the key below, in the game to open its menu.", &[&mine.clone().unwrap_or_default()])
         } else if rs::paused() {
@@ -370,15 +373,14 @@ impl Content for ReShadeContent {
             state = format!("{state} {}", lf("ReShade {0} is out.", &[&latest_v]));
         }
         f.note(N_STATE, &state);
-        let install_text = if have { if newer { lf("UPDATE TO {0}", &[&latest_v]) } else { tr("REINSTALL") } } else { tr("INSTALL RESHADE") };
-        f.pills(&[
-            (B_INSTALL, install_text, false, true),
-            (B_TOGGLE, tr(if on { "TURN OFF" } else { "TURN ON" }), false, have),
-            (B_FOLDER, tr("OPEN ITS FOLDER"), false, have),
-            (B_REMOVE, tr("UNINSTALL"), false, have),
-        ]);
-        // nothing that downloads or loads a DLL (`rs::NO_DLLS`): no install, no turning on
-        f.scene.set_enabled(B_INSTALL, false);
+        // no install or update button: Mangrove doesn't install ReShade (`NO_INSTALL`), so there is nothing to press
+        if have {
+            f.pills(&[
+                (B_TOGGLE, tr(if on { "TURN OFF" } else { "TURN ON" }), false, true),
+                (B_FOLDER, tr("OPEN ITS FOLDER"), false, true),
+                (B_REMOVE, tr("UNINSTALL"), false, true),
+            ]);
+        }
         f.scene.set_enabled(B_TOGGLE, !busy && on);
         f.scene.set_enabled(B_REMOVE, !busy);
         // the status line
@@ -443,7 +445,7 @@ impl Content for ReShadeContent {
         }
 
         f.section(S_ABOUT, &tr("ABOUT RESHADE"));
-        f.note(N_ABOUT, &lf("ReShade is made by crosire and isn't part of Mangrove. Mangrove doesn't download or load DLLs, so it doesn't install ReShade or turn it on. A ReShade you put in {0} yourself (as dxgi.dll) is set up, turned off or uninstalled here. If the game doesn't start or its picture looks wrong with ReShade, turn it off here.", &[&folder]));
+        f.note(N_ABOUT, &tr("ReShade is made by crosire and isn't part of Mangrove. Mangrove doesn't download it or turn it on. A ReShade you added to the game's folder yourself is set up, turned off or uninstalled here. If the game doesn't start or its picture looks wrong with ReShade, turn it off here."));
         f.link(L_SITE, "reshade.me", LinkLook::Blue, false, 9.75, 1.0, 0.0, 8.0);
         f.end();
     }

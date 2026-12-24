@@ -211,7 +211,7 @@ impl PageView for FoldersPage {
             ("\u{E74E}", "SAVES", shown(Self::path_of(&pkg, Folder::Saves), ""), vec![("OPEN", Do::Open(Folder::Saves)), ("BACKUPS", Do::Backups)]),
             ("\u{E8A5}", "LOGS", shown(Self::path_of(&pkg, Folder::Logs), "Set when the game folder is chosen."), vec![("OPEN", Do::Open(Folder::Logs))]),
             ("\u{E80F}", "MANGROVE", shown(Self::path_of(&pkg, Folder::Mangrove), ""), vec![("OPEN", Do::Open(Folder::Mangrove))]),
-            ("\u{E898}", "BUILDS", shown(Self::path_of(&pkg, Folder::Library), ""), vec![("OPEN", Do::Open(Folder::Library)), ("VERSIONS", Do::Builds)]),
+            ("\u{E898}", "BUILDS", shown(Self::path_of(&pkg, Folder::Library), ""), vec![("OPEN", Do::Open(Folder::Library)), ("CHOOSE", Do::Builds)]),
         ];
         // the box (the original's `#0FFFFFFF` ground, a hairline, radius 14)
         let rh = s(58.0);
@@ -246,21 +246,30 @@ impl PageView for FoldersPage {
         }
         y = boxr.bottom() + s(26.0);
         // the option files
-        rafa::kicker(c, &lang::t("OPTION FILES").to_uppercase(), body.x, y, body.w);
+        rafa::kicker(c, &lang::t("ADVANCED FILES").to_uppercase(), body.x, y, body.w);
         y += s(24.0);
-        let note = lang::t("The files the launcher and the game read: options.ini (the launcher's), settings.ini (the graphics) and bindings.ini (the keys). Change them here only if you know what a line does.");
-        let nf = t.pick("Text Regular", 9.0);
-        let nh = c.measure(&note, &nf, body.w, WRAP_FREE).1;
-        c.text(&note, &nf, Rect::new(body.x, y, body.w, nh), super::gdip::Color::rgb(0x9A, 0x93, 0xAB), WRAP_FREE);
-        y += nh + s(12.0);
-        let mut x = body.x;
-        for (label, which) in [("OPTIONS.INI", "options"), ("SETTINGS.INI", "settings"), ("BINDINGS.INI", "bindings")] {
-            let w = c.measure(label, &t.pick("Text Black", 9.0), 0, super::mods_kit::LINE).0 + s(34.0);
+        let note = lang::t("For experts: these text files hold the launcher's options, the graphics and the keys. Settings changes all of them for you; edit a file by hand only if you know what a line does, because a wrong line can stop the game from starting.");
+        let nf = t.pick("Text Regular", 9.75);
+        let pad = s(16.0);
+        let nh = c.measure(&note, &nf, body.w - 2 * pad - s(8.0), WRAP_FREE).1;
+        // one card: the warning, then the three files
+        let cardr = Rect::new(body.x, y, body.w, pad + nh + s(14.0) + s(32.0) + pad);
+        let cp = super::theme::rounded_exact(cardr.f(), 14.0 * k);
+        g.fill_path(&cp, super::gdip::Color::argb(0x0C, 255, 255, 255));
+        g.draw_path(&cp, Pen::new(super::gdip::Color::argb(0x1C, 255, 255, 255), 1.0));
+        g.fill_rect(RectF::new((cardr.x + pad) as f32, (cardr.y + pad) as f32, 3.0 * k.max(1.0), nh as f32), rafa::WARN);
+        c.text(&note, &nf, Rect::new(cardr.x + pad + s(14.0), cardr.y + pad, cardr.w - 2 * pad - s(14.0), nh), super::gdip::Color::rgb(0xC9, 0xC1, 0xD6), WRAP_FREE);
+        y = cardr.y + pad + nh + s(14.0);
+        let mut x = body.x + pad;
+        for (label, which) in [("LAUNCHER OPTIONS", "options"), ("GRAPHICS FILE", "settings"), ("KEYS FILE", "bindings")] {
+            let label = lang::t(label).to_uppercase();
+            let w = c.measure(&label, &t.pick("Text Black", 9.0), 0, super::mods_kit::LINE).0 + s(34.0);
             let br = Rect::new(x, y, w, s(32.0));
-            ghost_button(c, br, label, self.hot == Some(Do::File(which)));
+            ghost_button(c, br, &label, self.hot == Some(Do::File(which)));
             self.hits.push((Rect::new(br.x + ox, br.y + oy, br.w, br.h), Do::File(which)));
             x = br.right() + s(10.0);
         }
+        y = cardr.bottom() + s(16.0) - s(48.0);
         y += s(48.0);
         if let Some((text, tone)) = &self.status {
             let ink = match tone {
@@ -323,8 +332,13 @@ pub struct ReportsPage {
 pub(crate) fn session_line(r: &crate::history::Record) -> (String, Tone) {
     use crate::history::End;
     let when = crate::sessions::parse_utc(&r.time).map_or_else(|| r.time.clone(), |secs| super::mods_kit::date_text(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)));
-    let build = if r.build.is_empty() { lang::t("an unnumbered build") } else { format!("build {}", r.build) };
-    let mut parts = vec![when, build];
+    let mut parts = vec![when];
+    // ("?": a log without its build line)
+    if r.build.is_empty() {
+        parts.push(lang::t("an unnumbered build"));
+    } else if r.build != "?" {
+        parts.push(format!("build {}", r.build));
+    }
     if r.world_s >= 1.0 {
         parts.push(super::logic::duration(r.world_s as u64));
     }
@@ -342,6 +356,21 @@ pub(crate) fn session_line(r: &crate::history::Record) -> (String, Tone) {
     (parts.join("  ·  "), tone)
 }
 
+/// The sessions newest first, each once (the same game read from two logs, one of them without its
+/// build line, ends within a minute: the one with the build is kept).
+fn sessions_list(mut records: Vec<crate::history::Record>) -> Vec<crate::history::Record> {
+    let at = |r: &crate::history::Record| crate::sessions::parse_utc(&r.time).unwrap_or(0);
+    let known = |r: &crate::history::Record| !r.build.is_empty() && r.build != "?";
+    records.sort_by(|a, b| at(b).cmp(&at(a)).then(known(b).cmp(&known(a))));
+    let mut out: Vec<crate::history::Record> = Vec::new();
+    for r in records {
+        if !out.iter().any(|o| at(o).abs_diff(at(&r)) <= 60) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 impl ReportsPage {
     pub fn new() -> ReportsPage {
         ReportsPage { view: DocView::new(), built: false, status: None }
@@ -353,9 +382,11 @@ impl ReportsPage {
         let v = &mut self.view;
         let scroll = v.doc.scroll;
         v.doc.clear();
-        v.note(&lang::t("Your own games on this PC, from Mangrove's play history (history.tsv). It stays on this PC: nothing is sent anywhere."), Tone::Normal, false);
+        v.note(&lang::t("Your games on this PC. This stays on this PC: nothing is sent anywhere."), Tone::Normal, false);
         v.section("SUMMARY");
-        let (secs, _) = crate::sessions::totals(&crate::sessions::ledger_path());
+        // the same numbers as the Play page (the launcher's ledger and the games started some other way)
+        let (secs, _, count) = crate::sessions::totals_all();
+        let records = sessions_list(records);
         let mut fps: Vec<f64> = records.iter().filter(|r| r.fps > 0.0).map(|r| r.fps).collect();
         fps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median = fps.get(fps.len() / 2).map_or_else(|| "–".to_owned(), |f| format!("{f:.0} fps"));
@@ -364,7 +395,7 @@ impl ReportsPage {
             "",
             Kind::Values(vec![
                 (lang::t("PLAY TIME"), if secs < 60 { lang::t("Not played yet") } else { super::logic::duration(secs) }, Tone::Normal),
-                (lang::t("SESSIONS"), records.len().to_string(), Tone::Normal),
+                (lang::t("SESSIONS"), count.to_string(), Tone::Normal),
                 (lang::t("MEDIAN FRAME RATE"), median, Tone::Normal),
                 (lang::t("CRASHES"), crashes.to_string(), if crashes > 0 { Tone::Bad } else { Tone::Good }),
             ]),
@@ -377,7 +408,7 @@ impl ReportsPage {
         if records.is_empty() {
             v.note(&lang::t("No sessions yet: each game you play from this launcher is added when it closes."), Tone::Normal, true);
         }
-        for r in records.iter().rev().take(60) {
+        for r in records.iter().take(60) {
             let (line, tone) = session_line(r);
             v.note(&line, tone, true);
         }

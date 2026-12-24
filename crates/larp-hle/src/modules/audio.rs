@@ -27,6 +27,9 @@ use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+mod check;
+pub(crate) use check::end as xma_check_end;
+
 /// With this module's trace log (diagnostics builds): logs once a second
 /// what a `Sleep(1)` takes in this process (the title's millisecond waits
 /// get the same).
@@ -366,9 +369,33 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// `LARP_XMA_FAST=1` (off by default): frames are decoded by the quick ways (`xma::Decoder::set_fast`:
+/// tables for the transform's angles, the codes and the bands' factors, a transform in single
+/// precision eight lanes wide), a frame's bits are gathered in whole words, and a block's samples
+/// go to the ring in one copy. The decoding thread took 5.6 ms of processor time a frame while
+/// driving (b69-car-cpu), a fifth of it in the C library's `sin` and `cos`.
+///
+/// The samples are the plain way's to within one step of 16 bits, where the transform's rounding
+/// falls the other way; what is decoded, when, and what the title reads back is the same. The
+/// decoder keeps the same state either way, so the bench's words `xf` (on) and `noxf` (off) may
+/// change it at any frame.
+fn quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_XMA_FAST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("audio: XMA frames decoded by the quick ways (LARP_XMA_FAST=1)");
+        }
+        on
+    });
+    if on { !larp_gpu::perfprobe::word("noxf") } else { larp_gpu::perfprobe::word("xf") }
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// The bits of the frame at hand, kept for its memory ([`quick`]).
+    bits: Vec<u8>,
     /// Room for one decoded frame, kept between frames ([`decode`]).
     frame: Vec<i16>,
     /// The number in its packet of the frame read next, so that the next
@@ -379,6 +406,9 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// `LARP_XMA_CHECK=1`: the voice's frames are decoded both ways here, and `decoder` is not
+    /// used.
+    check: Option<Box<check::Check>>,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -599,6 +629,7 @@ impl Xma {
         *voice = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            bits: Vec::new(),
             frame: Vec::new(),
             frame_cursor: xma::PacketCursor::default(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -612,6 +643,7 @@ impl Xma {
                 ended_ms: None,
                 stall_said: false,
             },
+            check: check::Check::new(index),
         });
         *lock(&slot.ring) = Taken::default();
         drop(voice);
@@ -715,6 +747,7 @@ impl Xma {
     /// Returns how many contexts are enabled.
     fn pump(&self, busy: &mut Vec<u32>) -> u32 {
         let start = Instant::now();
+        let quick = quick();
         busy.clear();
         busy.extend(0..self.slots.len() as u32);
         let mut active = 0;
@@ -731,7 +764,7 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(index, context, voice, &slot.ring)
+                step(index, context, voice, &slot.ring, quick)
             });
             first = false;
         }
@@ -751,7 +784,7 @@ impl Xma {
 /// Decodes and writes one output block of an enabled context whose ring
 /// has room; false when it wrote none (the ring full, the input used up,
 /// or nothing decoded this time).
-fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, quick: bool) -> bool {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return false;
@@ -789,7 +822,7 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     let mut empty_steps = 0u32;
     while voice.pcm.len() < SAMPLES_PER_BLOCK {
         let before = voice.pcm.len();
-        if !decode(context, voice) {
+        if !decode(context, voice, quick) {
             if voice.pcm.is_empty() {
                 return false;
             }
@@ -811,11 +844,15 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
     };
-    for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-        pair.copy_from_slice(&sample.to_le_bytes());
+    let other = voice.check.is_some().then(|| {
+        let (mut pcm, mut block) = (voice.pcm.clone(), [0u8; BLOCK_BYTES]);
+        (put_block(&mut pcm, &mut block, !quick), block, pcm)
+    });
+    let peak = put_block(&mut voice.pcm, out, quick);
+    if let (Some(check), Some((other_peak, block, pcm))) = (&voice.check, other) {
+        check.block(peak == other_peak && *out == block && voice.pcm == pcm);
     }
+    voice.trace.peak = voice.trace.peak.max(peak);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
     let mut ring = lock(ring);
@@ -832,9 +869,61 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     true
 }
 
+/// The first samples of `pcm` into the block `out`, by the quick way ([`take_block`]) or one by
+/// one; returns the loudest.
+fn put_block(pcm: &mut VecDeque<i16>, out: &mut [u8], quick: bool) -> i16 {
+    if quick {
+        return take_block(pcm, out);
+    }
+    let mut peak = 0i16;
+    for pair in out.as_chunks_mut::<2>().0 {
+        let sample = pcm.pop_front().unwrap_or(0);
+        peak = peak.max(sample.saturating_abs());
+        pair.copy_from_slice(&sample.to_le_bytes());
+    }
+    peak
+}
+
+/// Moves the first samples of `pcm` into the block `out`, silence past the last of them; returns
+/// the loudest.
+fn take_block(pcm: &mut VecDeque<i16>, out: &mut [u8]) -> i16 {
+    let out = out.as_chunks_mut::<2>().0;
+    let take = pcm.len().min(out.len());
+    let (now, silent) = out.split_at_mut(take);
+    let (front, back) = pcm.as_slices();
+    let split = front.len().min(take);
+    let mut peak = 0i16;
+    let (to_front, to_back) = now.split_at_mut(split);
+    for (to, from) in [(to_front, &front[..split]), (to_back, &back[..take - split])] {
+        for (to, sample) in to.iter_mut().zip(from) {
+            peak = peak.max(sample.saturating_abs());
+            *to = sample.to_le_bytes();
+        }
+    }
+    silent.fill([0; 2]);
+    pcm.drain(..take);
+    peak
+}
+
+/// Hz, by the context's sample rate field.
+const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+/// What the check says of the frame a voice reads next, from bit `at` (`LARP_XMA_CHECK`).
+fn check_facts(context: Context, voice: &Voice, at: usize) -> check::Facts {
+    check::Facts {
+        channels: context.channels(),
+        rate: RATES[context.field(1, 27, 2) as usize],
+        frame: voice.trace.frames + 1,
+        block: voice.trace.produced * context.channels() / SAMPLES_PER_BLOCK + 1,
+        at,
+        skip: voice.skip,
+        words: std::array::from_fn(|w| context.get(w)),
+    }
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
-fn decode(context: Context, voice: &mut Voice) -> bool {
+fn decode(context: Context, voice: &mut Voice, quick: bool) -> bool {
     if voice.ended {
         return false;
     }
@@ -844,11 +933,14 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
+            let facts = check_facts(context, voice, context.field(2, 0, 26) as usize);
+            let mut tail = Vec::new();
+            if let Some(check) = &mut voice.check {
+                check.flush(&facts, &mut tail, quick);
+            } else if let Some(decoder) = &mut voice.decoder {
                 decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
             }
+            voice.pcm.extend(tail);
             voice.ended = true;
             voice.frame_cursor = xma::PacketCursor::default();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -877,25 +969,41 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // (The cursor also checks the buffer and the start it expects: a read
     // anywhere else counts as before.)
-    let Some(frame) = xma::read_frame_with_cursor(data, at, &mut voice.frame_cursor) else {
+    let facts = voice.check.is_some().then(|| check_facts(context, voice, at));
+    let read = if let (Some(check), Some(facts)) = (&mut voice.check, &facts) {
+        check.read(facts, data, &mut voice.frame_cursor, &mut voice.bits, quick)
+    } else if quick {
+        xma::read_frame_into(data, at, &mut voice.frame_cursor, &mut voice.bits)
+    } else {
+        xma::read_frame_with_cursor(data, at, &mut voice.frame_cursor).map(|frame| {
+            voice.bits = frame.data;
+            xma::FrameAt { bits: frame.bits, start: frame.start, next: frame.next }
+        })
+    };
+    let Some(frame) = read else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
     let mut pcm = std::mem::take(&mut voice.frame);
     pcm.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    let decoded = if let (Some(check), Some(facts)) = (&mut voice.check, &facts) {
+        check.decode(facts, data, frame.bits, &mut pcm, quick)
+    } else {
+        let decoder = voice
+            .decoder
+            .get_or_insert_with(|| xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize]));
+        decoder.set_fast(quick);
+        decoder.decode(&voice.bits, frame.bits, &mut pcm)
+    };
+    if let Err(e) = decoded {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.bits[..voice.bits.len().min(8)],
                 %e,
                 "XMA frame: did not decode"
             );
@@ -975,9 +1083,11 @@ fn wake_decoder() {
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();
                     let (mut said, span) = (Instant::now(), late::span());
+                    let mut checked = Instant::now();
                     loop {
                         let _active = xma().pump(&mut busy);
                         late::tick(&mut said, span);
+                        check::tick(&mut checked);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1245,6 +1355,38 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::{BLOCK_BYTES, SAMPLES_PER_BLOCK, take_block};
+    use std::collections::VecDeque;
+
+    /// A block taken in one copy is the block taken sample by sample, also where the queue's ends
+    /// meet in its memory and where fewer samples than a block are left.
+    #[test]
+    fn a_block_is_taken_in_order() {
+        let mut one: VecDeque<i16> = VecDeque::with_capacity(400);
+        let mut next = -7000i16;
+        for round in 0..60usize {
+            for _ in 0..[128, 200, 60, 0, 130][round % 5] {
+                next = next.wrapping_mul(31).wrapping_add(977);
+                one.push_back(if next % 97 == 0 { i16::MIN } else { next });
+            }
+            let mut two = one.clone();
+            // (A clone lies in one piece; the original wraps round.)
+            let mut block = [0xaau8; BLOCK_BYTES];
+            let peak = take_block(&mut one, &mut block);
+            let mut want_peak = 0i16;
+            for i in 0..SAMPLES_PER_BLOCK {
+                let sample = two.pop_front().unwrap_or(0);
+                want_peak = want_peak.max(sample.saturating_abs());
+                assert_eq!(block[2 * i..2 * i + 2], sample.to_le_bytes());
+            }
+            assert_eq!(peak, want_peak);
+            assert_eq!(one, two);
+        }
     }
 }
 

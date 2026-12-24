@@ -152,6 +152,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::add_crash_lines(larp_gpu::crash_note);
+    larp_loader::add_address_lines(crash_address);
     // `LARP_CRASH_LOG=<file>` (the launcher's, beside the game's log), else beside the title's data.
     let crashes = std::env::var_os("LARP_CRASH_LOG").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
     larp_loader::log_crashes_to(crashes.unwrap_or_else(|| temp.with_file_name("crashes.log")));
@@ -160,6 +161,12 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    larp_loader::freeze_name_start(larp_loader::FreezeAsks {
+        frame: larp_gpu::frame::current,
+        draws: larp_gpu::frame::draws,
+        reset_ms: larp_gpu::cardmem::reset_ago_ms,
+        roles: larp_gpu::jobprio::roles,
+    });
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -168,8 +175,10 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::stream_for_output(&hash, image.base());
+    crate::hooks::hair_tile_shadows(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::audiodry::install(&hash, image.base());
+    crate::gi_lower::install(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     // More parallel-for batch contexts (the int3 at title+0x8F67E7 under CPU starvation; LARP_JOBPOOL_SCALE,
     // default 4, 1/0/off as the title has it).
@@ -179,12 +188,38 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // Task-graph join wake (`LARP_JOIN_WAKE=1`, off by default; tequila 0.5.1 port): byte-checked
+    // entry hooks on the title's join and its end.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
+    // SAFETY: as above.
+    unsafe { larp_hle::drawmask::install(&hash, image.base()) };
+    // `LARP_SPIN_YIELD=1` (off by default): the wait for the slot before in the title's event queue
+    // gives its processor away.
+    // SAFETY: as above.
+    unsafe { larp_hle::spinyield::install(&hash, image.base()) };
+    // `LARP_COMMIT_YIELD=1` (off by default): so does the wait for another thread's pool commit.
+    // SAFETY: as above.
+    unsafe { larp_hle::commityield::install(&hash, image.base()) };
     // `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands.
     larp_hle::modules::d3d12x::chunks_install(image.base(), &hash);
     // SAFETY: the mapped title image `hash` names, before the title runs.
     unsafe { crate::first_person_fov::install(&hash, image.base()) };
     // `LARP_GC_*=1` (each off by default): processor-time patches in the title's code.
     crate::gamecode::install(&hash, image.base());
+    // ,  (each off by default): byte-checked guards against two crashes.
+    crate::titleguards::install(&hash, image.base());
+    // `LARP_RECSET_GUARD=report|1` (off by default): the title's 16-bit record-set overflow.
+    // SAFETY: the mapped title image `hash` names, before the title runs.
+    unsafe { crate::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // `LARP_CONSTANT_HEAP_PROBE=1` (off by default): counts the title's constant heap running out; log only.
+    crate::constantheap::install(&hash, image.base());
+    // `LARP_FRAME_POOL_WAIT=1`, `LARP_LEAVING_GUARD=1` (each off by default): two byte-checked guards.
+    crate::palmguards::install(&hash, image.base(), image.info().size_of_image as usize);
+    // `LARP_EARLY_FLIP=count` (log only) or `=1` (both off by default): the next frame begins before this one's tail.
+    crate::earlyflip::install(&hash, image.base(), image.info().size_of_image as usize);
+    // `LARP_TITLE_CODE=1`, `LARP_HAIR_TILE_SHADOWS=1` (each off by default): byte-checked patches of the title's hot loops.
+    crate::title_code::install(&hash, image.base(), image.info());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -211,6 +246,7 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::updates_hooked());
     // `LARP_BENCH`: the bench's native table and its tick hook (on the title's PLAYER_PED_ID).
     // SAFETY: the mapped title image, before any title code runs; `install` checks the bytes it changes.
     // The money menu runs its queued action on that same tick (the game's script thread).
@@ -225,8 +261,9 @@ pub fn run(
     // Last of the hooks: it checks that no other hook stands at its places.
     crate::hooks::protagonist_swap(image.base());
     crate::hooks::money_menu(image.base());
+    crate::hooks::hitch_sample(image.base());
     // The Mangrove folder's mods\ (`crate::mods`): after Mangrove's own hooks, before title code.
-    crate::mods::load_folder_mods();
+    crate::mods::load_folder_mods(image.base(), u64::from(image.info().size_of_image));
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -629,6 +666,15 @@ fn load_host_dlls(base: usize, size: u64, exe: &Path) {
         let rc = unsafe { entry(&info) };
         tracing::info!("host dll {path}: victory_on_title_mapped returned {rc}");
     }
+}
+
+/// For the crash report: what the layers know of an address an access violation named.
+fn crash_address(at: usize) -> String {
+    [larp_gpu::crash_address(at), larp_hle::modules::xmem::crash_address(at)]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends

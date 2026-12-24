@@ -831,6 +831,34 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For the crash report: whether `at` lies in a reservation that takes physical pages, and
+/// whether pages are mapped there; empty elsewhere. Waits for no lock.
+pub fn crash_address(at: usize) -> String {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return "  physical pages: their table's lock is held, not read".to_owned();
+        }
+    };
+    physical.describe(at)
+}
+
+impl Physical {
+    fn describe(&self, at: usize) -> String {
+        let holding = |from: Option<(usize, usize)>| from.filter(|&(base, len)| at - base < len);
+        let reservation = holding(self.reservations.range(..=at).next_back().map(|(&b, &n)| (b, n)));
+        let view = holding(self.views.range(..=at).next_back().map(|(&b, v)| (b, v.0)));
+        match (reservation, view) {
+            (None, None) => String::new(),
+            (_, Some((base, len))) => format!("  physical pages: a view {base:#x}+{len:#x} is mapped there"),
+            (Some((base, len)), None) => {
+                format!("  physical pages: in the reservation {base:#x}+{len:#x} that takes them, none mapped there")
+            }
+        }
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1696,6 +1724,15 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod low_tests {
     use super::*;
+
+    #[test]
+    fn a_crash_report_names_a_reservation_with_no_pages_mapped() {
+        let mut physical = Physical::default();
+        physical.reservations.insert(0x10_0000, 0x4_0000);
+        assert_eq!(physical.describe(0x9_0000), "");
+        assert_eq!(physical.describe(0x14_0000), "");
+        assert!(physical.describe(0x13_ffff).ends_with("0x100000+0x40000 that takes them, none mapped there"));
+    }
 
     /// The title's block: 185 MiB, reserved as a placeholder with the 32-bit flag.
     const BLOCK: usize = 193_986_560;

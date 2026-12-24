@@ -25,7 +25,7 @@ use super::main_form::{App, Page};
 use super::mods_kit::{self, CENTER, Job, LINE, LINE_V};
 use super::page::{Cursor, PageEvent};
 use super::theme::{rounded_exact, th};
-use crate::ui_logic::{Package, hardware};
+use crate::ui_logic::{Package, hardware, modes};
 
 // ---------------------------------------------------------------------------------------------------------
 // The original's colours (MainWindow.axaml), over its window colour #0B0912
@@ -77,6 +77,10 @@ pub enum Hit {
     Collapse,
     Version,
     Language,
+    /// One of the language menu's languages (`lang::LANGUAGES`).
+    LangItem(usize),
+    /// The language menu between its rows (nothing).
+    LangMenu,
     Play,
     ModMenu,
     Configure,
@@ -88,7 +92,10 @@ pub enum Hit {
     /// The Benchmark row's RUN / STOP (`crate::bench`).
     Bench,
     Changelog,
+    /// WHAT EACH MODE SETS: the Best settings page.
     Best,
+    /// One of the graphics modes (`modes::ALL`).
+    Mode(usize),
     CloseCard,
 }
 
@@ -107,6 +114,25 @@ pub struct OnCard {
     pub runs: Option<(usize, Option<f64>, usize)>,
     /// The controllers connected (XInput, then SDL's gamepads).
     pub controllers: Vec<String>,
+    /// The PC scan the graphics modes are worked out from.
+    pub scan: crate::pcscan::Scan,
+    /// The card in a few words for the Graphics card ("RTX 5080 · 16 GB").
+    pub card_short: String,
+    /// The modes' plans for this PC, in `modes::ALL`'s order.
+    pub plans: Vec<modes::Plan>,
+    /// The mode the files hold now (`None`: Custom).
+    pub mode_now: Option<modes::Mode>,
+}
+
+/// A card's name without the vendor's words, and its memory: "RTX 5080 · 16 GB".
+pub fn short_card(scan: &crate::pcscan::Scan) -> String {
+    let Some(c) = scan.card.as_ref() else { return String::new() };
+    let mut n = c.name.clone();
+    for w in ["NVIDIA ", "GeForce ", "AMD ", "Radeon(TM) ", "Intel(R) ", "Laptop GPU", "(TM)", "(R)"] {
+        n = n.replace(w, "");
+    }
+    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+    if c.own_mb == 0 { n } else { format!("{n} · {} GB", (c.own_mb as f64 / 1024.0).round() as u64) }
 }
 
 impl OnCard {
@@ -144,7 +170,7 @@ impl OnCard {
             (records.len(), median, crashes)
         });
         let controllers = crate::play::controllers(bin);
-        OnCard { card: card.map_or_else(|| lang::t("not found"), hardware::Card::shown), class: crate::ui_logic::best::class_of(scan.card_mb()).map(|i| crate::ui_logic::best::CLASSES[i].label.to_owned()), pills, runs, controllers }
+        OnCard { card: card.map_or_else(|| lang::t("not found"), hardware::Card::shown), class: crate::ui_logic::best::class_of(scan.card_mb()).map(|i| crate::ui_logic::best::CLASSES[i].label.to_owned()), pills, runs, controllers, card_short: short_card(&scan), plans: modes::plans(&scan), mode_now: modes::current(&mods_kit::package(), &scan), scan }
     }
 }
 
@@ -153,6 +179,8 @@ impl OnCard {
 #[derive(Clone, Debug, Default)]
 pub struct News {
     pub title: String,
+    /// The notes are of the build in use (else the newest kept, of another build: "BUILD 54 NOTES").
+    pub mine: bool,
     pub date: String,
     pub points: Vec<String>,
 }
@@ -166,9 +194,10 @@ impl News {
             Some(r) => {
                 let name = if r.name.trim().is_empty() { r.tag.as_str() } else { r.name.trim() };
                 let title = name.strip_prefix("Mangrove ").unwrap_or(name).to_owned();
-                News { title, date: r.published.split('T').next().unwrap_or("").to_owned(), points: news_points(&r.body) }
+                let mine_ = !mine.is_empty() && r.tag.chars().filter(char::is_ascii_digit).collect::<String>() == mine;
+                News { title, mine: mine_, date: r.published.split('T').next().unwrap_or("").to_owned(), points: news_points(&r.body) }
             }
-            None => News { title: crate::summary::build_stamp(), date: String::new(), points: vec![lang::t("Open the changelog to read what changed in each build.")] },
+            None => News { title: crate::summary::build_stamp(), mine: true, date: String::new(), points: vec![lang::t("Open the changelog to read what changed in each build.")] },
         }
     }
 }
@@ -230,14 +259,18 @@ pub struct Rafa {
     compile_seen: u64,
     /// The benchmark's state as last painted (`crate::bench::changes`).
     bench_seen: u64,
-    /// BEST PERFORMANCE's result for the status line, said for a few seconds.
+    /// A graphics mode's result for the status line, said for a few seconds.
     best_said: Option<(std::time::Instant, Color, String)>,
+    /// When the mode the files hold was last read (CONFIGURE, Settings and F10 change the files).
+    mode_read: Option<std::time::Instant>,
+    /// The language pill's menu is open.
+    lang_open: bool,
     k: f32,
 }
 
 impl Rafa {
     pub fn new() -> Rafa {
-        Rafa { collapsed: false, hits: Vec::new(), hot: None, press: None, on_card: None, job: None, news: News::read(), menu: None, compile_seen: u64::MAX, bench_seen: u64::MAX, best_said: None, k: 1.0 }
+        Rafa { collapsed: false, hits: Vec::new(), hot: None, press: None, on_card: None, job: None, news: News::read(), menu: None, compile_seen: u64::MAX, bench_seen: u64::MAX, best_said: None, mode_read: None, lang_open: false, k: 1.0 }
     }
 
     /// The PC scan and the history now, on this thread (the screenshot command).
@@ -321,6 +354,9 @@ impl Rafa {
             self.paint_library(app, c, w, h);
         } else {
             self.paint_card(app, c, w, h);
+        }
+        if self.lang_open {
+            self.paint_lang_menu(app, c);
         }
         // the window's rim (`RootFrame`: #40FF6B9D)
         if !app.maximized {
@@ -432,6 +468,51 @@ impl Rafa {
         self.hits.push((pill, Hit::Language));
     }
 
+    /// The language pill's menu: the languages under the pill, the one in use marked; a pick starts
+    /// Mangrove again in it.
+    fn paint_lang_menu(&mut self, app: &App, c: &Canvas) {
+        let t = th();
+        let g = c.g;
+        let k = c.k;
+        let s = |v: f32| (v * k).round() as i32;
+        let close_left = app.ctl[app.ids.min].b.x;
+        let (_, pill) = Self::top_right(k, close_left);
+        let (rh, pad, note_h) = (s(34.0), s(6.0), s(40.0));
+        let w = s(230.0);
+        let n = lang::LANGUAGES.len() as i32;
+        let box_ = Rect::new(pill.right() - w, pill.bottom() + s(8.0), w, pad * 2 + rh * n + note_h);
+        // a soft shadow, the card, a hairline
+        for i in 1..=4 {
+            let o = (i * s(3.0)) as f32;
+            let r = RectF::new(box_.x as f32 - o / 2.0, box_.y as f32 - o / 4.0, box_.w as f32 + o, box_.h as f32 + o);
+            g.fill_path(&rounded_exact(r, 12.0 * k + o / 2.0), Color::argb(0x0E, 0, 0, 0));
+        }
+        // the menu's own area takes the clicks between its rows (pushed first: the rows are over it)
+        self.hits.push((box_, Hit::LangMenu));
+        let card = rounded_exact(box_.f(), 12.0 * k);
+        g.fill_path(&card, Color::rgb(0x14, 0x10, 0x1C));
+        g.draw_path(&card, Pen::new(Color::argb(0x30, 0xFF, 0x6B, 0x9D), 1.0));
+        let now = lang::code();
+        for (i, (code, name)) in lang::LANGUAGES.iter().enumerate() {
+            let r = Rect::new(box_.x + pad, box_.y + pad + i as i32 * rh, box_.w - 2 * pad, rh);
+            let hit = Hit::LangItem(i);
+            let on = *code == now;
+            if self.hot(hit) || on {
+                g.fill_path(&rounded_exact(r.f(), 8.0 * k), Color::argb(if self.hot(hit) { 0x26 } else { 0x14 }, 255, 255, 255));
+            }
+            if on {
+                let bar = RectF::new(r.x as f32 + 4.0 * k, r.y as f32 + 9.0 * k, 3.0 * k, r.h as f32 - 18.0 * k);
+                g.fill_path(&rounded_exact(bar, 1.5 * k), Fill::Linear(bar, PINK, ORANGE, 90.0));
+            }
+            let f = t.pick(if on { "Text Bold" } else { "Text Regular" }, 10.0);
+            c.text(name, &f, Rect::new(r.x + s(16.0), r.y, r.w - s(58.0), r.h), if on { Color::WHITE } else { Color::argb(0xD8, 255, 255, 255) }, LINE_V);
+            c.text(&code.to_uppercase(), &t.pick("Text Bold", 8.0), Rect::new(r.right() - s(42.0), r.y, s(32.0), r.h), MUTED, mods_kit::LINE_V);
+            self.hits.push((r, hit));
+        }
+        let nr = Rect::new(box_.x + s(16.0), box_.bottom() - note_h - pad / 2, box_.w - s(32.0), note_h);
+        c.text(&lang::t("Mangrove starts again in the language you pick."), &t.pick("Text Regular", 8.0), nr, MUTED, mods_kit::WRAP);
+    }
+
     /// Library: the hero card and the three cards under it (port.png of the original).
     fn paint_library(&mut self, app: &mut App, c: &Canvas, w: i32, h: i32) {
         let k = c.k;
@@ -446,8 +527,8 @@ impl Rafa {
         let cy = hero.bottom() + s(GAP);
         let ch = bottom - cy;
         let total = x1 - x0 - 2 * s(13.0);
-        let w1 = total * 33 / 100;
-        let w2 = total * 28 / 100;
+        let w1 = total * 28 / 100;
+        let w2 = total * 33 / 100;
         let w3 = total - w1 - w2;
         let r1 = Rect::new(x0, cy, w1, ch);
         let r2 = Rect::new(r1.right() + s(13.0), cy, w2, ch);
@@ -664,9 +745,15 @@ impl Rafa {
         let df = t.pick("Text Regular", 8.25);
         let dw = if date.is_empty() { 0 } else { c.measure(&date, &df, 0, LINE).0 };
         let hits_before = self.hits.len();
-        let kick = format!("{}  ·  {}", lang::t("WHAT'S NEW").to_uppercase(), self.news.title.to_uppercase());
-        let kw = kicker(c, &kick, ix, y, iw - dw - s(12.0));
-        let _ = kw;
+        // another build's notes (the build in use has none kept yet) say whose they are
+        let kick = if self.news.mine {
+            format!("{}  ·  {}", lang::t("WHAT'S NEW").to_uppercase(), self.news.title.to_uppercase())
+        } else {
+            lang::f("{0} NOTES", &[&self.news.title.to_uppercase()])
+        };
+        // short of room (the smallest window): the title whole, without the date
+        let dw = if dw > 0 && c.spaced_width(&kick, &t.pick("Text Bold", 8.25), 2.0 * k) > iw - dw - s(12.0) { 0 } else { dw };
+        kicker(c, &kick, ix, y, iw - dw - s(12.0));
         if dw > 0 {
             c.text(&date, &df, Rect::new(r.right() - pad - dw, y, dw, s(16.0)), MUTED, LINE_V);
         }
@@ -691,47 +778,96 @@ impl Rafa {
         self.hits.push((lr, Hit::Changelog));
     }
 
+    /// The Graphics card: the modes as one switch, what the chosen (or hovered) one gives on this PC,
+    /// and the way to the page that lists what each sets.
     fn paint_on_card(&mut self, c: &Canvas, r: Rect) {
         let t = th();
+        let g = c.g;
         let k = c.k;
         let s = |v: f32| (v * k).round() as i32;
         Self::card_ground(c, r);
         let pad = s(18.0);
         let (ix, iw) = (r.x + pad, r.w - pad * 2);
         let mut y = r.y + s(18.0);
-        kicker(c, &lang::t("ON YOUR CARD").to_uppercase(), ix, y, iw);
-        y += s(26.0);
-        let f = t.pick("Text Regular", 9.75);
-        let small = t.pick("Text Regular", 9.0);
-        match &self.on_card {
-            None => {
-                c.text(&lang::t("Looking at this PC…"), &f, Rect::new(ix, y, iw, s(20.0)), MUTED, LINE_V);
+        // CONFIGURE, Settings and F10 change the files: the mode they hold, read again now and then
+        if self.mode_read.is_none_or(|at| at.elapsed().as_millis() > 1500) {
+            self.mode_read = Some(std::time::Instant::now());
+            if let Some(o) = self.on_card.as_mut() {
+                o.mode_now = modes::current(&mods_kit::package(), &o.scan);
             }
-            Some(o) => {
-                let card = lang::f("Your card: {0}", &[&o.card]);
-                let hh = c.measure(&card, &f, iw, mods_kit::WRAP_FREE).1.min(s(40.0));
-                c.text(&card, &f, Rect::new(ix, y, iw, hh), MUTED, mods_kit::WRAP);
-                y += hh + s(6.0);
-                let runs = match o.runs {
-                    Some((n, fps, crashes)) => {
-                        let fps = fps.map_or(String::new(), |f| format!("  ·  ~{f:.0} fps"));
-                        format!("✓ {}{fps}  ·  {}", lang::f("{0} of your runs", &[&n]), lang::f("{0} crashed", &[&crashes]))
-                    }
-                    None => lang::t("No runs on this PC yet."),
-                };
-                let rh = c.measure(&runs, &small, iw, mods_kit::WRAP_FREE).1.min(s(36.0));
-                c.text(&runs, &small, Rect::new(ix, y, iw, rh), GOOD, mods_kit::WRAP);
-                y += rh + s(8.0);
-                if let Some(cl) = &o.class {
-                    let line = lang::f("Card class: {0}", &[cl]);
-                    c.text(&line, &f, Rect::new(ix, y, iw, s(20.0)), Color::rgb(0xE6, 0xE0, 0xEE), LINE_V);
+        }
+        let small = t.pick("Text Regular", 8.25);
+        let card = self.on_card.as_ref().map(|o| o.card_short.clone()).unwrap_or_default();
+        let cw = if card.is_empty() { 0 } else { c.measure(&card, &small, 0, LINE).0.min(iw / 2) };
+        kicker(c, &lang::t("GRAPHICS").to_uppercase(), ix, y, iw - cw - s(10.0));
+        if cw > 0 {
+            c.text(&card, &small, Rect::new(r.right() - pad - cw, y, cw, s(16.0)), MUTED, LINE_V);
+        }
+        y += s(28.0);
+        let Some((plans, now)) = self.on_card.as_ref().map(|o| (o.plans.clone(), o.mode_now)) else {
+            c.text(&lang::t("Looking at this PC…"), &t.pick("Text Regular", 9.75), Rect::new(ix, y, iw, s(20.0)), MUTED, LINE_V);
+            return;
+        };
+        // the modes, one switch
+        let gap = s(6.0);
+        let bh = s(34.0);
+        let bw = (iw - gap * 3) / 4;
+        // the names at one size that fits the narrowest window's buttons (BALANCED is the longest)
+        let names: Vec<String> = modes::ALL.iter().map(|m| lang::t(m.name()).to_uppercase()).collect();
+        let bf = [8.25f32, 7.5, 6.75, 6.0]
+            .iter()
+            .map(|&pt| t.pick("Text Bold", pt))
+            .find(|f| names.iter().all(|n| c.measure(n, f, 0, LINE).0 <= bw - s(10.0)))
+            .unwrap_or_else(|| t.pick("Text Bold", 6.0));
+        for (i, m) in modes::ALL.iter().enumerate() {
+            let br = Rect::new(ix + i as i32 * (bw + gap), y, bw, bh);
+            let on = now == Some(*m);
+            let hot = self.hot(Hit::Mode(i));
+            let path = rounded_exact(br.f(), 9.0 * k);
+            if on {
+                g.fill_path(&path, Fill::Linear(br.f(), PINK, ORANGE, 0.0));
+            } else {
+                g.fill_path(&path, if hot { Color::argb(0x30, 255, 255, 255) } else { Color::argb(0x12, 255, 255, 255) });
+                g.draw_path(&path, Pen::new(if hot { PINK_TEXT } else { Color::argb(0x2A, 255, 255, 255) }, 1.0));
+            }
+            c.text(&names[i], &bf, br, Color::WHITE, CENTER);
+            self.hits.push((br, Hit::Mode(i)));
+        }
+        y += bh + s(12.0);
+        // what the hovered mode, else the chosen one, gives on this PC
+        let shown = match self.hot {
+            Some(Hit::Mode(i)) => Some(i),
+            _ => now.and_then(|m| modes::ALL.iter().position(|x| *x == m)),
+        };
+        let af = t.pick("Text Bold", 9.75);
+        let lf = t.pick("Text Regular", 9.0);
+        let link_y = r.bottom() - s(16.0) - s(18.0);
+        match shown.and_then(|i| plans.get(i)) {
+            Some(p) => {
+                c.text(&lang::t(p.mode.aim()), &af, Rect::new(ix, y, iw, s(18.0)), Color::WHITE, LINE_V);
+                y += s(20.0);
+                let line = p.summary();
+                let lh = c.measure(&line, &lf, iw, mods_kit::WRAP_FREE).1.min(s(34.0));
+                c.text(&line, &lf, Rect::new(ix, y, iw, lh), MUTED, mods_kit::WRAP);
+                y += lh + s(3.0);
+                if let Some(w) = &p.warn {
+                    let w = lang::t(w);
+                    let wh = c.measure(&w, &lf, iw, mods_kit::WRAP_FREE).1.min((link_y - y - s(2.0)).max(0));
+                    c.text(&w, &lf, Rect::new(ix, y, iw, wh), WARN, mods_kit::WRAP);
                 }
+            }
+            None => {
+                c.text(&lang::t("Custom: your own settings"), &af, Rect::new(ix, y, iw, s(18.0)), Color::WHITE, LINE_V);
+                y += s(20.0);
+                let line = lang::t("Pick a mode to set the graphics for this PC in one press.");
+                let lh = c.measure(&line, &lf, iw, mods_kit::WRAP_FREE).1.min(s(34.0));
+                c.text(&line, &lf, Rect::new(ix, y, iw, lh), MUTED, mods_kit::WRAP);
             }
         }
         let lf = t.pick("Text Bold", 9.0);
-        let text = format!("{}  →", lang::t("BEST PERFORMANCE"));
+        let text = format!("{}  →", lang::t("WHAT EACH MODE SETS"));
         let lw = c.measure(&text, &lf, 0, LINE).0.min(iw);
-        let lr = Rect::new(ix, r.bottom() - s(16.0) - s(18.0), lw, s(18.0));
+        let lr = Rect::new(ix, link_y, lw, s(18.0));
         c.text(&text, &lf, lr, if self.hot(Hit::Best) { WARN } else { PINK_TEXT }, LINE_V);
         self.hits.push((lr, Hit::Best));
     }
@@ -759,9 +895,9 @@ impl Rafa {
         let (bench, bench_ink, bench_button) = bench_row(&crate::bench::state());
         let rows: [(&str, &str, String, Hit, &str, Color); 5] = [
             ("\u{E8B7}", "GAME FOLDER", folder, Hit::Change, "CHANGE", if app.model.game_ok { Color::WHITE } else { WARN }),
-            ("\u{E898}", "MANGROVE BUILD", app.model.build.clone(), Hit::Versions, "VERSIONS", Color::WHITE),
+            ("\u{E898}", "MANGROVE BUILD", app.model.build.clone(), Hit::Versions, "CHOOSE", Color::WHITE),
             ("\u{E945}", "SHADERS", shaders, Hit::Compile, compile_button, shaders_ink),
-            ("\u{E7FC}", "CONTROLS", controls, Hit::Keys, "KEYS", Color::WHITE),
+            ("\u{E7FC}", "CONTROLS", controls, Hit::Keys, "EDIT", Color::WHITE),
             ("\u{E9D9}", "BENCHMARK", bench, Hit::Bench, bench_button, bench_ink),
         ];
         let rh = inner.h / rows.len() as i32;
@@ -773,14 +909,20 @@ impl Rafa {
             c.text(glyph, &t.mdl2(12.0), Rect::new(inner.x, y, s(20.0), rh), KICKER, CENTER);
             let bw = s(120.0);
             let br = Rect::new(inner.right() - bw, y + (rh - s(30.0)) / 2, bw, s(30.0));
-            ghost_button(c, br, &lang::t(button).to_uppercase(), self.hot == Some(*hit));
-            self.hits.push((br, *hit));
+            // no button where a press would do nothing (the shaders all compiled, being checked or stopping)
+            if !button.is_empty() {
+                ghost_button(c, br, &lang::t(button).to_uppercase(), self.hot == Some(*hit));
+                self.hits.push((br, *hit));
+            }
             let tx = inner.x + s(32.0);
             let tw = br.x - tx - s(12.0);
             let cap = lang::t(caption).to_uppercase();
+            // spaced capitals, closer together where the row is short of room (the smallest window)
             let cf = t.pick("Text Bold", 7.5);
-            let cw = c.spaced_width(&cap, &cf, 1.8 * k).min(tw);
-            c.draw_spaced(&cap, &cf, Rect::new(tx, y + rh / 2 - s(18.0), cw, s(14.0)), MUTED, 1.8 * k);
+            let track = [1.8f32, 1.0, 0.3].iter().map(|&a| a * k).find(|&a| c.spaced_width(&cap, &cf, a) <= tw).unwrap_or(0.0);
+            let cf = if c.spaced_width(&cap, &cf, track) <= tw { cf } else { t.pick("Text Bold", 6.5) };
+            let cw = c.spaced_width(&cap, &cf, track).min(tw);
+            c.draw_spaced(&cap, &cf, Rect::new(tx, y + rh / 2 - s(18.0), cw, s(14.0)), MUTED, track);
             let vf = t.pick("Text Regular", 10.5);
             if *hit == Hit::Bench && c.measure(value, &vf, 0, LINE).0 > tw {
                 // the last row, at the card's edge: one line, smaller
@@ -809,6 +951,20 @@ impl Rafa {
         let s = |v: f32| (v * k).round() as i32;
         let r = self.card_rect(k, w, h);
         Self::card_ground(c, r);
+        // the Play page's picture behind the page's title, fading into the card (the GTA look on every page)
+        if let Some(img) = app.hero.picture.clone() {
+            let band = Rect::new(r.x, r.y, r.w, s(170.0).min(r.h));
+            let st = c.g.save();
+            c.g.clip_path(&rounded_exact(r.f(), 16.0 * k));
+            c.g.high_quality_images(true);
+            super::hero::draw_cover(c.g, &img, band, 0.62);
+            let bf = band.f();
+            c.g.fill_rect(bf, Fill::Linear(bf, Color::argb(0xC4, 0x10, 0x0C, 0x18), CARD, 90.0));
+            let left = RectF::new(bf.x, bf.y, bf.w * 0.55, bf.h);
+            c.g.fill_rect(left, Fill::Linear(left, Color::argb(0x90, 0x10, 0x0C, 0x18), Color::argb(0, 0x10, 0x0C, 0x18), 0.0));
+            c.g.restore(st);
+            c.g.draw_path(&rounded_exact(r.f(), 16.0 * k), Pen::new(CARD_LINE, 1.0));
+        }
         let title = lang::t(app.page.title()).to_uppercase();
         let f = t.pick("Text Black", 12.0);
         let tracking = 2.6 * k;
@@ -868,6 +1024,12 @@ impl Rafa {
                 false
             }
             PageEvent::Down(x, y) => {
+                // the language menu open: a click outside it only closes it
+                if self.lang_open && !matches!(self.hit_at(x, y), Some(Hit::LangItem(_) | Hit::LangMenu | Hit::Language)) {
+                    self.lang_open = false;
+                    self.press = None;
+                    return true;
+                }
                 if let Some(h) = self.hit_at(x, y) {
                     self.press = Some(h);
                     return true;
@@ -886,8 +1048,17 @@ impl Rafa {
                     _ => to_view(app, e),
                 }
             }
+            PageEvent::Key(0x1B, ..) if self.lang_open => {
+                self.lang_open = false;
+                true
+            }
             _ => to_view(app, e),
         }
+    }
+
+    /// The language menu open (`launcher-shot`'s `LARP_SHOT_LANG`).
+    pub fn open_language_menu(&mut self) {
+        self.lang_open = true;
     }
 
     pub fn cursor(&self, app: &App, x: i32, y: i32) -> Option<Cursor> {
@@ -912,10 +1083,13 @@ impl Rafa {
                 app.layout();
             }
             Hit::Version | Hit::Changelog => mods_kit::signal("changelog"),
-            Hit::Language => {
-                app.show_page(Page::Settings);
-                if let Some((_, v)) = app.page_views.iter_mut().find(|(p, _)| *p == Page::Settings) {
-                    v.script("scroll:Launcher");
+            Hit::Language => self.lang_open = !self.lang_open,
+            Hit::LangMenu => {}
+            Hit::LangItem(i) => {
+                self.lang_open = false;
+                let code = lang::LANGUAGES.get(i).map_or("en", |l| l.0);
+                if code != lang::code() && super::package::write_ini(&super::package::launcher_ini(), &[("language", code.to_owned())]).is_ok() {
+                    mods_kit::signal("restart");
                 }
             }
             Hit::Play => {
@@ -939,14 +1113,21 @@ impl Rafa {
                 _ => {}
             },
             Hit::Bench => crate::bench::press(app.series_s),
-            Hit::Best => {
-                let pkg = mods_kit::package();
-                let scan = crate::pcscan::scan();
-                let said = match crate::ui_logic::best::best_performance(&pkg, &scan) {
-                    Ok(0) => (GOOD, lang::t("Best performance: already set for this PC.")),
+            Hit::Best => app.show_page(Page::Best),
+            Hit::Mode(i) => {
+                let Some(o) = self.on_card.as_mut() else { return };
+                let m = modes::ALL[i];
+                let name = lang::t(m.name());
+                let said = match modes::apply(&pkg, m, &o.scan) {
                     Ok(n) => {
+                        o.mode_now = Some(m);
+                        self.mode_read = Some(std::time::Instant::now());
                         mods_kit::signal(if crate::ui_logic::larp_settings::read(&pkg, "o:console").as_deref() == Some("s") { "console-s" } else { "console-x" });
-                        (GOOD, lang::f("Best performance set for this PC ({0} settings). The game uses it the next time it starts.", &[&n]))
+                        if n == 0 {
+                            (GOOD, lang::f("Graphics: {0} is already set for this PC.", &[&name]))
+                        } else {
+                            (GOOD, lang::f("Graphics: {0} set for this PC ({1} settings). The game uses it the next time it starts.", &[&name, &n]))
+                        }
                     }
                     Err(e) => (BAD, e),
                 };
@@ -1067,14 +1248,14 @@ pub fn ghost_button(c: &Canvas, r: Rect, text: &str, hot: bool) {
 fn shaders_row(state: &crate::compile::State) -> (String, Color, &'static str) {
     use crate::compile::State;
     match state {
-        State::Looking => (lang::t("Checking..."), MUTED, "COMPILE"),
-        State::PlayFirst => (lang::t("Play once first: the game's first start lists its shaders"), WARN, "COMPILE"),
-        State::Done => (lang::t("All compiled"), GOOD, "COMPILE"),
+        State::Looking => (lang::t("Checking..."), MUTED, ""),
+        State::PlayFirst => (lang::t("Play once first: the game's first start lists its shaders"), WARN, ""),
+        State::Done => (lang::t("All compiled"), GOOD, ""),
         State::Left { left, changed: true } => (lang::f("{0} to compile (this build changed them)", &[left]), WARN, "COMPILE"),
         State::Left { left, changed: false } => (lang::f("{0} to compile", &[left]), WARN, "COMPILE"),
         State::Running { made, of } if *of > 0 => (lang::f("Compiling {0}%", &[&crate::compile::percent(*made, *of)]), Color::WHITE, "STOP"),
         State::Running { .. } => (lang::t("Compiling..."), Color::WHITE, "STOP"),
-        State::Stopping => (lang::t("Stopping, keeping what is made..."), MUTED, "STOP"),
+        State::Stopping => (lang::t("Stopping, keeping what is made..."), MUTED, ""),
         State::Off(why) => (why.clone(), MUTED, "COMPILE"),
     }
 }
@@ -1083,14 +1264,14 @@ fn shaders_row(state: &crate::compile::State) -> (String, Color, &'static str) {
 fn bench_row(state: &crate::bench::State) -> (String, Color, &'static str) {
     use crate::bench::State;
     match state {
-        State::Idle { installed: true } => (lang::t("VIrage flyover, about 10 minutes"), MUTED, "RUN"),
-        State::Idle { installed: false } => (lang::t("VIrage flyover (downloads at first run)"), MUTED, "RUN"),
-        State::Confirm => (lang::t("Third-party, 7.7 MB: RUN again"), WARN, "RUN"),
+        State::Idle { installed: true } => (lang::t("Flyover test, about 10 min"), MUTED, "RUN"),
+        State::Idle { installed: false } => (lang::t("Flyover test (7.7 MB download)"), MUTED, "RUN"),
+        State::Confirm => (lang::t("Third-party 7.7 MB: RUN again"), WARN, "RUN"),
         State::Downloading(pct) => (lang::f("Downloading VIrage {0}%", &[pct]), Color::WHITE, "STOP"),
         State::Running { of: 0, .. } => (lang::t("Starting the game..."), Color::WHITE, "STOP"),
         State::Running { pass, of } => (lang::f("Flying pass {0} of {1}", &[pass, of]), Color::WHITE, "STOP"),
         State::Stopping => (lang::t("Stopping..."), MUTED, "STOP"),
-        State::Done { fps, p99_ms, busy: false } => (lang::f("{0} fps average, 99% under {1} ms", &[&format!("{fps:.1}"), &format!("{p99_ms:.1}")]), GOOD, "RUN"),
+        State::Done { fps, p99_ms, busy: false } => (lang::f("{0} fps average (slowest: {1} ms)", &[&format!("{fps:.0}"), &format!("{p99_ms:.0}")]), GOOD, "RUN"),
         State::Done { fps, p99_ms, busy: true } => (
             lang::f("{0} fps (PC was busy)", &[&format!("{fps:.1}"), &format!("{p99_ms:.1}")]),
             WARN,

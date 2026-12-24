@@ -74,6 +74,11 @@ impl AliasCopyState {
         self.source != source || self.writes != writes
     }
 
+    /// Whether anything was copied into the view in the list.
+    pub(crate) fn copied(&self) -> bool {
+        self.source != 0
+    }
+
     pub(crate) fn refreshed(&mut self, source: usize, writes: u64) {
         self.source = source;
         self.writes = writes;

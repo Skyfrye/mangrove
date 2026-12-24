@@ -287,9 +287,52 @@ pub(crate) fn chosen(ini: &Path) -> Option<PathBuf> {
     ini_get(ini, "build").filter(|s| !s.is_empty()).map(PathBuf::from).filter(|p| p.is_file())
 }
 
-/// Stores the choice (`None`: the program that runs).
+/// Stores the choice (`None`: the program that runs), with the build number of the program that
+/// made it (`build_chosen_by`, [`chosen_for_start`]).
 pub(crate) fn set_chosen(ini: &Path, exe: Option<&Path>) -> std::io::Result<()> {
-    ini_set(ini, "build", &exe.map(|e| e.to_string_lossy().into_owned()).unwrap_or_default())
+    ini_set(ini, "build", &exe.map(|e| e.to_string_lossy().into_owned()).unwrap_or_default())?;
+    let by = exe.and_then(|_| own_number()).map(|n| n.to_string()).unwrap_or_default();
+    ini_set(ini, "build_chosen_by", &by)
+}
+
+/// The running program's build number, from its own stamp.
+fn own_number() -> Option<u32> {
+    own_stamp().0.trim().parse().ok()
+}
+
+/// Whether a choice of build `chosen` is left over from before this program (build `own`) was put
+/// in: the chosen build is older than this one, and the choice was stored by an older program
+/// (`chosen_by`) or by one that did not say (every choice before build 64). The owner 12-21 copied
+/// build 62 into the game's `mangrove` folder and played build 60: a choice once made on the
+/// Builds page kept handing every start to it. A choice of an older build made by this program
+/// or a newer one stands (going back on purpose). Unknown numbers: the choice stands.
+fn stale_choice(own: Option<u32>, chosen: Option<u32>, chosen_by: Option<u32>) -> bool {
+    match (own, chosen) {
+        (Some(own), Some(chosen)) if chosen < own => chosen_by.is_none_or(|by| by < own),
+        _ => false,
+    }
+}
+
+/// The build a start hands over to ([`chosen`]), but for a choice left over from before this
+/// program was put in ([`stale_choice`]): that one is cleared (this program plays from now on) and
+/// a line for the log says so.
+pub(crate) fn chosen_for_start(ini: &Path) -> (Option<PathBuf>, Option<String>) {
+    let Some(exe) = chosen(ini) else { return (None, None) };
+    let number = |e: &Path| read_stamp(e).and_then(|(b, _)| b.trim().parse::<u32>().ok());
+    let by = ini_get(ini, "build_chosen_by").and_then(|v| v.trim().parse::<u32>().ok());
+    let (own, theirs) = (own_number(), number(&exe));
+    if !stale_choice(own, theirs, by) {
+        return (Some(exe), None);
+    }
+    let cleared = set_chosen(ini, None).map_or_else(|e| format!(" (not cleared: {e})"), |()| String::new());
+    let line = format!(
+        "build: the chosen build {} ({}) is older than this build {} and was chosen before it was put in: this build \
+         plays, the choice is cleared{cleared} (choose an older build again on the Builds page)",
+        theirs.unwrap_or(0),
+        exe.display(),
+        own.unwrap_or(0)
+    );
+    (None, Some(line))
 }
 
 /// The folders the player added.
@@ -1061,6 +1104,15 @@ mod tests {
         std::fs::write(&ini, "; options\r\ngame_dir = C:\\Games\\A;B\r\nconsole = x\r\n").unwrap();
         let exe = fake_exe(&d.join("mangrove-build33"), "mangrove.exe", None);
         assert_eq!(chosen(&ini), None);
+        // A choice is stale only when the chosen build is older and the choice older than this one.
+        assert!(stale_choice(Some(63), Some(60), None));
+        assert!(stale_choice(Some(63), Some(60), Some(61)));
+        assert!(!stale_choice(Some(63), Some(60), Some(63)));
+        assert!(!stale_choice(Some(63), Some(60), Some(64)));
+        assert!(!stale_choice(Some(63), Some(64), None));
+        assert!(!stale_choice(Some(63), Some(63), None));
+        assert!(!stale_choice(None, Some(60), None));
+        assert!(!stale_choice(Some(63), None, None));
         set_chosen(&ini, Some(&exe)).unwrap();
         assert_eq!(chosen(&ini), Some(exe.clone()));
         set_chosen(&ini, None).unwrap();

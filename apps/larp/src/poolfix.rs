@@ -218,6 +218,12 @@ extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, p
         log_sub_pools(t);
     }
 
+    // `LARP_TEST_LAYOUT_LATE=<ms>` (tests only): the set-up comes that much later, so the loading screen asks its
+    // frame memory before it and the title stops at the start (what `LARP_FRAME_POOL_WAIT` is for).
+    if let Some(ms) = std::env::var("LARP_TEST_LAYOUT_LATE").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        tracing::warn!("poolfix: the frame memory's set-up held back {ms} ms (LARP_TEST_LAYOUT_LATE, tests only)");
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(8_000)));
+    }
     orig(cfg_ptr, r4_bytes, param_3);
 }
 

@@ -24,7 +24,8 @@
 //! `.asi` in it ("loose" mods) and every subfolder `mods\<name>\` (a mod installed from the
 //! catalogue goes to `mods\<id>\`, [`super::mod_install`]) is a mod the game loads at its start
 //! while it is on (`crate::mods`): in a subfolder all its `.asi`, or, when it has none, its `.dll`
-//! but the runtime and proxy libraries ([`is_runtime_dll`]). Which are off is options.ini's
+//! but the runtime and proxy libraries ([`is_runtime_dll`]); a VISE install (a subfolder with
+//! [`VISE_CORE`] at its top) is started instead, and loads its own `plugins\`. Which are off is options.ini's
 //! `mods_off`: the names in the mods folder, separated by `|` (a character no file name has).
 //! `MenyooDX12.dll` is never one of them (Menyoo is loaded from the run folder, `crate::menyoo`).
 //!
@@ -64,6 +65,28 @@ pub enum InstallKind {
     Files,
     /// The one zip is unpacked into `mods\<id>\`.
     Zip,
+    /// The one zip is unpacked into `mods\.<id>.installer\` and its own installer is run there
+    /// ([`Run`]): mods.json's entries only, never portwatch's (the launcher starts no program a
+    /// catalogue it does not write names).
+    Installer,
+}
+
+/// A mod's own installer (an `Installer` install): the program in its zip and its arguments, with
+/// `{game}` (the game's folder) and `{mods}` (the mods folder) put in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// The program, a plain name found in the unpacked zip.
+    pub exe: String,
+    pub install: Vec<String>,
+    pub remove: Vec<String>,
+    /// What it writes, in the mods folder, for the page's texts.
+    pub places: String,
+    /// The names it puts in the mods folder: the first is the one the page switches (its line in
+    /// `mods_off`), the others are not listed as mods of their own.
+    pub owns: Vec<String>,
+    /// The files of its release kept once it has run (UNINSTALL runs `exe` again); none named:
+    /// all are kept.
+    pub keep: Vec<String>,
 }
 
 /// A file a catalogue mod is installed from, pinned.
@@ -80,6 +103,11 @@ pub struct Install {
     pub kind: InstallKind,
     pub version: String,
     pub files: Vec<InstallFile>,
+    /// A VISE plugin (a zip): the folder in the zip whose contents go into the VISE install's
+    /// `plugins\` (VISE loads its own plugins; `super::mod_install`), not into `mods\<id>\`.
+    pub vise_plugins: Option<String>,
+    /// An `Installer`'s program.
+    pub run: Option<Run>,
 }
 
 /// One catalog entry (Ignition's `ModInfo`).
@@ -171,8 +199,8 @@ pub fn parse_catalog(text: &str) -> Result<Vec<ModInfo>, String> {
                 option: s("option"),
                 thumb: s("thumb"),
                 licence: s("licence"),
-                install: None,
-                catalogue: false,
+                install: m.get("install").and_then(|v| parse_install_ours(v, true)),
+                catalogue: m.get("install").and_then(|v| parse_install_ours(v, true)).is_some(),
             }
         })
         .collect())
@@ -181,9 +209,15 @@ pub fn parse_catalog(text: &str) -> Result<Vec<ModInfo>, String> {
 /// An install block that is whole: a known kind, files with plain names, https addresses, a size
 /// and a SHA-256 each (one file for a zip).
 fn parse_install(v: &Value) -> Option<Install> {
+    parse_install_ours(v, false)
+}
+
+/// [`parse_install`], with `Installer` allowed when the block is mods.json's (`ours`).
+fn parse_install_ours(v: &Value, ours: bool) -> Option<Install> {
     let kind = match v.get("kind").and_then(Value::as_str)? {
         "files" => InstallKind::Files,
         "zip" => InstallKind::Zip,
+        "installer" if ours => InstallKind::Installer,
         _ => return None,
     };
     let files: Vec<InstallFile> = v
@@ -198,10 +232,32 @@ fn parse_install(v: &Value) -> Option<Install> {
     let whole = |f: &InstallFile| {
         plain_name(&f.name) && f.url.starts_with("https://") && f.size > 0 && f.sha256.len() == 64 && f.sha256.bytes().all(|b| b.is_ascii_hexdigit())
     };
-    if files.is_empty() || !files.iter().all(whole) || (kind == InstallKind::Zip && files.len() != 1) {
+    let vise_plugins = v.get("vise_plugins").and_then(Value::as_str).map(str::to_owned);
+    if files.is_empty() || !files.iter().all(whole) || (kind != InstallKind::Files && files.len() != 1) {
         return None;
     }
-    Some(Install { kind, version: v.get("version").and_then(Value::as_str).unwrap_or("").to_owned(), files })
+    let run = match kind {
+        InstallKind::Installer => {
+            let r = v.get("run")?;
+            let list = |k: &str| -> Option<Vec<String>> { r.get(k)?.as_array()?.iter().map(|a| a.as_str().map(str::to_owned)).collect() };
+            let exe = r.get("exe").and_then(Value::as_str)?.to_owned();
+            if !plain_name(&exe) || !exe.to_ascii_lowercase().ends_with(".exe") {
+                return None;
+            }
+            let owns = list("owns")?;
+            if owns.is_empty() || !owns.iter().all(|n| plain_name(n) && !n.starts_with('.')) {
+                return None;
+            }
+            let keep = if r.get("keep").is_some() { list("keep")? } else { Vec::new() };
+            Some(Run { exe, install: list("install")?, remove: list("remove")?, places: r.get("places").and_then(Value::as_str).unwrap_or("").to_owned(), owns, keep })
+        }
+        _ => None,
+    };
+    // a VISE plugin's folder: a plain path inside its one zip
+    if vise_plugins.as_ref().is_some_and(|f| kind != InstallKind::Zip || f.is_empty() || !f.split('/').all(plain_name)) {
+        return None;
+    }
+    Some(Install { kind, version: v.get("version").and_then(Value::as_str).unwrap_or("").to_owned(), files, vise_plugins, run })
 }
 
 /// portwatch's catalogue: each mod installable when its install block is whole, else with the
@@ -309,7 +365,12 @@ that is on into the game when it starts, after its own hooks are in place.
 Turn them on or off in Menyoo DX12 (F7) > Plugins > Mods, or on the launcher's Mods page.
 A change counts at the next start of the game unless the row says live.
 
-Mods from the launcher's catalogue are installed in a folder of their own here (mods\\<id>\\).
+VISE and ViceHook mods: put a VISE folder here (mods\\VISE\\ with vise_core.dll, ViceHook.dll,
+profiles\\ and plugins\\) and those mods in its plugins\\ folder. Mangrove starts VISE, and VISE
+loads its plugins; its log is mods\\VISE\\vise.log.
+
+Mods from the launcher's catalogue are installed in a folder of their own here (mods\\<id>\\),
+or, when they are VISE plugins, in VISE's plugins folder (mods\\VISE\\plugins\\).
 They are other people's code: Mangrove has not reviewed or tested them, and they run inside the
 game with your rights. If the game no longer starts, use \"All mods off\" on the Mods page.
 ";
@@ -371,9 +432,26 @@ fn files_under(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// VISE's core library (github.com/letilav0/VISE): a subfolder with it at its top is a VISE
+/// install, which the game starts (`crate::mods`) and which loads its own `plugins\`.
+pub const VISE_CORE: &str = "vise_core.dll";
+
+/// The mods folder's VISE install (`mods\<name>\` with [`VISE_CORE`] at its top; `VISE` first when
+/// there are several), if any.
+pub fn vise_folder(root: &Path) -> Option<PathBuf> {
+    let mut all: Vec<FolderMod> = scan(&folder(root), &[]).into_iter().filter(|m| m.dir && m.plugins.first().is_some_and(|p| p.ends_with(VISE_CORE))).collect();
+    all.sort_by_key(|m| !m.name.eq_ignore_ascii_case("VISE"));
+    all.into_iter().next().map(|m| m.path)
+}
+
 /// What the game loads of a subfolder mod: all its `.asi` (in it or nested up to a few folders
-/// down); when it has none, its `.dll` but the runtime and proxy libraries.
+/// down); when it has none, its `.dll` but the runtime and proxy libraries. A VISE install (a
+/// [`VISE_CORE`] at its top): that library only, as VISE loads the folder's plugins itself.
 pub fn plugins_in(dir: &Path) -> Vec<PathBuf> {
+    let core = dir.join(VISE_CORE);
+    if core.is_file() {
+        return vec![core];
+    }
     let mut all = Vec::new();
     files_under(dir, DEPTH, &mut all);
     let asi: Vec<PathBuf> = all.iter().filter(|p| ext_is(p, "asi")).cloned().collect();
@@ -427,7 +505,15 @@ pub fn folder_mods(pkg: &Package) -> Vec<FolderMod> {
 
 /// The id a folder mod is listed under: a catalogue mod's id for its folder, else `file:`/`dir:`
 /// and the name.
+/// The run of a catalogue mod installed by its own installer.
+fn run_of(c: &ModInfo) -> Option<&Run> {
+    c.install.as_ref().and_then(|i| i.run.as_ref())
+}
+
 fn folder_id(m: &FolderMod, cat: &[ModInfo]) -> String {
+    if let Some(c) = cat.iter().find(|c| run_of(c).is_some_and(|r| r.owns[0].eq_ignore_ascii_case(&m.name))) {
+        return c.id.clone();
+    }
     if m.dir && cat.iter().any(|c| c.install.is_some() && c.id.eq_ignore_ascii_case(&m.name)) {
         m.name.clone()
     } else {
@@ -440,7 +526,7 @@ fn folder_name_of(id: &str, cat: &[ModInfo]) -> Option<String> {
     if let Some(n) = id.strip_prefix(FILE_ID).or_else(|| id.strip_prefix(DIR_ID)) {
         return Some(n.to_owned());
     }
-    cat.iter().find(|c| c.id == id && c.install.is_some()).map(|c| c.id.clone())
+    cat.iter().find(|c| c.id == id && c.install.is_some()).map(|c| run_of(c).map_or_else(|| c.id.clone(), |r| r.owns[0].clone()))
 }
 
 fn files(pkg: &Package) -> Files {
@@ -490,10 +576,18 @@ pub fn list(pkg: &Package) -> Vec<Entry> {
         })
         .collect();
     for fm in folder_mods(pkg) {
+        // the other names an installer's mod put there are part of it, not mods of their own
+        if cat.iter().filter_map(run_of).any(|r| r.owns[1..].iter().any(|n| n.eq_ignore_ascii_case(&fm.name))) {
+            continue;
+        }
         let id = folder_id(&fm, &cat);
         let known = cat.iter().find(|c| c.id == id);
         let summary = match known {
             Some(c) => format!("{} (by {}, from the catalogue: not reviewed or tested by Mangrove)", c.summary, c.author),
+            None if fm.dir && fm.plugins.first().is_some_and(|p| p.ends_with(VISE_CORE)) => {
+                let n = std::fs::read_dir(fm.path.join("plugins")).map_or(0, |rd| rd.flatten().filter(|e| ext_is(&e.path(), "asi")).count());
+                format!("The mods folder's {}\\: VISE, started at the start while on; it loads the {n} plugin{} of its plugins\\ folder", fm.name, if n == 1 { "" } else { "s" })
+            }
             None if fm.dir => format!("The mods folder's {}\\ ({} plugin{} loaded at the start while on)", fm.name, fm.plugins.len(), if fm.plugins.len() == 1 { "" } else { "s" }),
             None => format!("The mods folder's {}, loaded at the start while on", fm.name),
         };
@@ -579,11 +673,17 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), n, "ids are unique");
-        // in both lists: Menyoo stays ours (its tab), Kerosene is portwatch's installable entry
+        // in both lists: Menyoo stays ours (its tab); Kerosene comes with Mangrove (build 65), so portwatch's entry
+        // offers no download of another copy and says where it is
         let menyoo = c.iter().find(|m| m.id == "menyoo-dx12").unwrap();
         assert!(menyoo.download && !menyoo.catalogue);
         let k = c.iter().find(|m| m.id == "kerosene").unwrap();
-        assert!(k.catalogue && k.install.as_ref().is_some_and(|i| i.kind == InstallKind::Zip));
+        assert!(k.catalogue && k.install.is_none() && k.reason.contains("mods\\VISE\\plugins\\Kerosene.asi"), "{}", k.reason);
+        // build 65's other two: WheelFFB (in mods\WheelFFB) and Heavy Weight (beside Kerosene), with no download either
+        let f = c.iter().find(|m| m.id == "larp-ffb-mod").unwrap();
+        assert!(f.install.is_none() && f.reason.contains("mods\\WheelFFB") && f.licence == "GPL-3.0", "{}", f.reason);
+        let h = c.iter().find(|m| m.id == "heavy-weight-kerosene").unwrap();
+        assert!(!h.in_mangrove && !h.catalogue && h.reason.contains("mods\\VISE\\plugins") && h.reason.contains("GPL-3.0"));
     }
 
     #[test]
@@ -666,34 +766,68 @@ mod tests {
     }
 
     #[test]
+    fn a_vise_plugin_install_block_names_a_plain_folder_of_its_zip() {
+        let radio = catalog().into_iter().find(|m| m.id == "gta-6-custom-radio-station").unwrap();
+        assert_eq!(radio.install.as_ref().and_then(|i| i.vise_plugins.as_deref()), Some("GTA6-Custom-Radio/plugins"));
+        let block = |f: &str| format!(r#"{{"mods":[{{"id":"a","install":{{"kind":"zip","version":"1","vise_plugins":"{f}","files":[{{"name":"a.zip","url":"https://x.invalid/a.zip","size":3,"sha256":"{}"}}]}}}}]}}"#, "0".repeat(64));
+        assert_eq!(parse_portwatch(&block("Pkg/plugins")).unwrap()[0].install.as_ref().unwrap().vise_plugins.as_deref(), Some("Pkg/plugins"));
+        for bad in ["../x", "a/../b", "", "C:/x", "a\\\\b", "a//b"] {
+            assert!(parse_portwatch(&block(bad)).unwrap()[0].install.is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_vise_folder_is_its_core_only_and_says_how_many_plugins_it_loads() {
+        let d = temp("mods-vise");
+        let m = ensure_folder(&d).unwrap();
+        let v = m.join("VISE");
+        std::fs::create_dir_all(v.join("plugins").join("gta6-custom-radio")).unwrap();
+        for f in ["vise_core.dll", "ViceHook.dll", "plugins/VolumeTiers.asi", "plugins/FightClub.asi", "plugins/gta6-custom-radio/notes.txt"] {
+            std::fs::write(v.join(f), b"MZ").unwrap();
+        }
+        // VISE loads its plugins itself: the game only starts its core
+        assert_eq!(plugins_in(&v), [v.join(VISE_CORE)]);
+        // a folder whose core is nested is not a VISE install (its .asi are loaded as before)
+        let n = m.join("nested");
+        std::fs::create_dir_all(n.join("VISE")).unwrap();
+        std::fs::write(n.join("VISE").join("vise_core.dll"), b"MZ").unwrap();
+        std::fs::write(n.join("VISE").join("a.asi"), b"MZ").unwrap();
+        assert_eq!(plugins_in(&n), [n.join("VISE").join("a.asi")]);
+        let pkg = Package::with(&d, None, &d.join("data"));
+        let e = list(&pkg).into_iter().find(|e| e.id == "dir:VISE").unwrap();
+        assert!(e.on && e.summary.contains("VISE, started at the start while on; it loads the 2 plugins of its plugins\\ folder"), "{}", e.summary);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn folder_mods_switch_in_options_ini_beside_the_builtin_ones() {
         let d = temp("mods-folder");
         std::fs::write(d.join("options.ini"), "; mine\nodd_key = 7\nswitches = LARP_X_LOOK=0\n").unwrap();
         let m = ensure_folder(&d).unwrap();
         std::fs::write(m.join("Trainer.asi"), b"MZ").unwrap();
-        std::fs::create_dir_all(m.join("kerosene")).unwrap();
-        std::fs::write(m.join("kerosene").join("k.asi"), b"MZ").unwrap();
+        std::fs::create_dir_all(m.join("karma-control")).unwrap();
+        std::fs::write(m.join("karma-control").join("k.asi"), b"MZ").unwrap();
         std::fs::create_dir_all(m.join("mine")).unwrap();
         let pkg = Package::with(&d, None, &d.join("data"));
         let l = list(&pkg);
         let ids: Vec<&str> = l.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["money-menu", "first-person", "pc-icons", SWAP_ENGINE, "kerosene", "dir:mine", "file:Trainer.asi"]);
+        assert_eq!(ids, ["money-menu", "first-person", "pc-icons", SWAP_ENGINE, "karma-control", "dir:mine", "file:Trainer.asi"]);
         assert!(l.iter().all(|e| e.on));
-        assert!(l.iter().find(|e| e.id == "kerosene").unwrap().summary.contains("not reviewed or tested"));
+        assert!(l.iter().find(|e| e.id == "karma-control").unwrap().summary.contains("not reviewed or tested"));
         set_enabled(&pkg, "file:Trainer.asi", false).unwrap();
-        set_enabled(&pkg, "kerosene", false).unwrap();
+        set_enabled(&pkg, "karma-control", false).unwrap();
         set_enabled(&pkg, "first-person", false).unwrap();
         let text = std::fs::read_to_string(d.join("options.ini")).unwrap();
         assert!(text.contains("; mine") && text.contains("odd_key = 7") && text.contains("LARP_X_LOOK=0") && text.contains("LARP_FIRST_PERSON=0"), "{text}");
-        assert!(text.contains("mods_off = Trainer.asi | kerosene"), "{text}");
-        assert!(is_off(&pkg, "file:Trainer.asi") && is_off(&pkg, "kerosene") && !is_off(&pkg, "dir:mine"));
+        assert!(text.contains("mods_off = Trainer.asi | karma-control"), "{text}");
+        assert!(is_off(&pkg, "file:Trainer.asi") && is_off(&pkg, "karma-control") && !is_off(&pkg, "dir:mine"));
         assert!(folder_mods(&pkg).iter().filter(|f| !f.on).count() == 2);
         set_enabled(&pkg, "file:Trainer.asi", true).unwrap();
         assert!(!is_off(&pkg, "file:Trainer.asi"));
-        assert!(std::fs::read_to_string(d.join("options.ini")).unwrap().contains("mods_off = kerosene"));
+        assert!(std::fs::read_to_string(d.join("options.ini")).unwrap().contains("mods_off = karma-control"));
         assert!(set_enabled(&pkg, "file:gone.dll", false).unwrap_err().contains("no mod gone.dll"));
         set_enabled(&pkg, "file:gone.dll", true).unwrap();
-        assert!(summary_line(&pkg).contains("Trainer.asi on") && summary_line(&pkg).contains("Kerosene off"));
+        assert!(summary_line(&pkg).contains("Trainer.asi on") && summary_line(&pkg).contains("Karma Control off"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -711,5 +845,25 @@ mod tests {
             assert!(!plain_name(n), "{n}");
         }
         assert!(plain_name("Kerosene-0.11.0.zip"));
+    }
+
+    #[test]
+    fn only_mangroves_catalogue_may_run_an_installer() {
+        let block = r#"{"kind":"installer","version":"v1","files":[{"name":"a.zip","url":"https://e.example/a.zip","size":10,"sha256":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}],"run":{"exe":"setup.exe","install":["--to","{mods}"],"remove":["--undo"],"places":"a.dll","owns":["a.dll","a"]}}"#;
+        let text = format!(r#"{{"mods":[{{"id":"a","name":"A","author":"x","install":{block}}}]}}"#);
+        let theirs = parse_portwatch(&text).unwrap();
+        assert!(theirs[0].install.is_none() && !theirs[0].in_mangrove, "portwatch's entries never run a program");
+        let ours = parse_catalog(&text).unwrap();
+        let run = ours[0].install.as_ref().and_then(|i| i.run.clone()).unwrap();
+        assert!(ours[0].catalogue && ours[0].install.as_ref().unwrap().kind == InstallKind::Installer);
+        assert_eq!((run.exe.as_str(), run.owns[0].as_str(), run.remove.len()), ("setup.exe", "a.dll", 1));
+        for bad in [text.replace("setup.exe", "../setup.exe"), text.replace("setup.exe", "setup.bat"), text.replace("\"owns\":[\"a.dll\",\"a\"]", "\"owns\":[]"), text.replace(",\"remove\":[\"--undo\"]", "")] {
+            assert!(parse_catalog(&bad).unwrap()[0].install.is_none(), "{bad}");
+        }
+        // the shipped entry: its release pinned, its installer's flags with nothing asked
+        let logos = catalog().into_iter().find(|m| m.id == "real-car-logos").unwrap();
+        let inst = logos.install.unwrap();
+        assert_eq!((inst.kind, inst.files[0].size), (InstallKind::Installer, 245_355_563));
+        assert!(inst.run.unwrap().install.contains(&"--oui".to_owned()));
     }
 }

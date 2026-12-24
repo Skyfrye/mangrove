@@ -174,6 +174,10 @@ pub(crate) struct Psv<'a> {
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
     pub wave_size: Option<u32>,
+    /// Optional exact input-to-output scalar dependency bitmasks (`deps[in_scalar]` has bit
+    /// `out_scalar` set iff that output depends on that input; `LARP_EXACT_VIEW_ID`). When
+    /// `None`, every output depends on every input.
+    pub deps: Option<&'a [u128]>,
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6). Its rows, row counts
@@ -301,15 +305,15 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         let per = (out_vectors * 4).div_ceil(32);
         for i in 0..in_vectors * 4 {
             for k in 0..per {
-                let bits = if i < ni {
-                    no.saturating_sub(32 * k).min(32)
-                } else {
-                    0
-                };
-                let mask = if bits == 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
+                let mask = match p.deps {
+                    Some(deps) if (i as usize) < deps.len() => {
+                        ((deps[i as usize] >> (32 * k)) & u128::from(u32::MAX)) as u32
+                    }
+                    Some(_) => 0,
+                    None => {
+                        let bits = if i < ni { no.saturating_sub(32 * k).min(32) } else { 0 };
+                        if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 }
+                    }
                 };
                 u32s(&mut out, &[mask]);
             }

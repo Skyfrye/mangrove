@@ -26,11 +26,12 @@ pub struct PlayModel {
 }
 
 impl PlayModel {
-    /// STUB(ui_logic): read from launcher.ini, options.ini, the accounts and the game folder.
+    /// What the Play page shows, read from the game folder, the play ledger and history, and the accounts.
     pub fn read(game_dir: &Path, series_s: bool) -> PlayModel {
         // the play time: the ledger of sessions (`sessions.rs`), made once from the two logs the game's folder keeps
         crate::sessions::import_once(&game_dir.join("mangrove-logs"));
-        let (play_seconds, last) = crate::sessions::totals(&crate::sessions::ledger_path());
+        // (with the games the play history has from other starts, as the Reports page counts them)
+        let (play_seconds, last, _) = crate::sessions::totals_all();
         PlayModel {
             game_dir: game_dir.display().to_string(),
             game_ok: game_dir.join("game_scarlett_master.exe").is_file(),
@@ -42,6 +43,11 @@ impl PlayModel {
             account: crate::ui_logic::accounts::current().name,
         }
     }
+}
+
+/// The build this launcher belongs to, as the Rafa sidebar shows it: "build 58" (else "v0.1.0" without a build number).
+pub fn build_label() -> String {
+    option_env!("MANGROVE_BUILD").map_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")), |b| format!("build {b}"))
 }
 
 /// `Tools.Duration`: "1 h 05 min", "12 min", "40 s".
@@ -56,7 +62,7 @@ pub fn duration(secs: u64) -> String {
     }
 }
 
-/// STUB(ui_logic): `Package.IsGameDir`.
+/// `Package.IsGameDir`.
 pub fn is_game_dir(dir: &str) -> bool {
     !dir.trim().is_empty() && Path::new(dir.trim()).join("game_scarlett_master.exe").is_file()
 }

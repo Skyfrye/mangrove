@@ -40,6 +40,14 @@
 //! shader cache limit to 100 GB: the cache file, and so its mapped views,
 //! can grow past 16 GB.
 //!
+//! `LARP_DRIVER_CACHE_OPEN=1` ([`open_ahead`]): the driver opens that file only at the first
+//! pipeline it has to compile or look up itself, and reads it whole behind a lock every other
+//! compile waits for. In a session whose pipelines all came from our own blobs that is the
+//! first new one in the world: an RTX 5050 laptop (build 66, 12-22) mapped 4,096 MB there and
+//! read 3.3 GB of them, 13 pipelines waited over 4 s and two frames took 2 s each. With the
+//! switch a program of ours, new in every run, asks for it as soon as the device is made, on a
+//! thread of its own, and the file's pages then leave the working set at once.
+//!
 //! From DelusionFix 0c140ef (`drivercache.rs`, DelusionalWizard), with
 //! sampled working-set re-trimming for late-faulted views.
 
@@ -79,6 +87,79 @@ fn parse_retrim_min_bytes(value: Option<&str>) -> Option<u64> {
 /// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`).
 fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+}
+
+/// `LARP_DRIVER_CACHE_OPEN=1` (off by default): see the module's words.
+fn open_ahead_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// A program no run made before, so that no cache answers for it ahead of the driver's file.
+fn new_program(salt: u64) -> String {
+    format!(
+        "RWByteAddressBuffer o : register(u0);\n[numthreads(8, 1, 1)]\nvoid main(uint3 i : SV_DispatchThreadID) {{ \
+         o.Store(i.x * 4, i.x * {}u + {}u); }}\n",
+        salt as u32 | 1,
+        (salt >> 32) as u32 | 1,
+    )
+}
+
+/// Has the driver open and read its cache file now, on the calling thread: a compute pipeline of
+/// [`new_program`] is made and dropped.
+fn open_now(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+    };
+    let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let code = crate::host::compile(&new_program(salt), windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+    )?;
+    // SAFETY: the bytes and the signature outlive the call.
+    unsafe {
+        let _made: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })?;
+    }
+    Ok(())
+}
+
+/// Starts [`open_now`] once on a thread of its own, when asked for (`LARP_DRIVER_CACHE_OPEN=1`).
+pub(crate) fn open_ahead(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if !open_ahead_from(std::env::var("LARP_DRIVER_CACHE_OPEN").ok().as_deref()) {
+            return;
+        }
+        let device = device.clone();
+        let _ = std::thread::Builder::new().name("larp driver cache open".into()).spawn(move || {
+            let mb = |v: &[(usize, usize)]| v.iter().map(|v| v.1 as u64).sum::<u64>() >> 20;
+            let (views, before) = (find(), working_set());
+            let began = std::time::Instant::now();
+            let made = open_now(&device);
+            let ms = began.elapsed().as_millis() as u64;
+            let (opened, after) = (find(), working_set());
+            if every() != 0 && mb(&opened) > mb(&views) {
+                for &(base, len) in &opened {
+                    take_out(base, len, Duration::from_millis(2));
+                }
+            }
+            tracing::info!(
+                ms,
+                made = made.is_ok(),
+                "driver shader cache: opened ahead of the first pipeline the driver must make itself \
+                 (LARP_DRIVER_CACHE_OPEN=1): its files mapped {} -> {} MB, the working set {} -> {} MB, then {} MB",
+                mb(&views),
+                mb(&opened),
+                before >> 20,
+                after >> 20,
+                working_set() >> 20,
+            );
+        });
+    });
 }
 
 /// Starts the thread once (the frame line's second calls this).
@@ -330,6 +411,19 @@ mod tests {
         assert_eq!(parse_retrim_min_bytes(None), Some(256 << 20));
         assert_eq!(parse_retrim_min_bytes(Some("0")), None);
         assert_eq!(parse_retrim_min_bytes(Some("512")), Some(512 << 20));
+    }
+
+    #[test]
+    fn opens_ahead_only_when_asked_with_a_program_of_its_own_each_time() {
+        for (v, on) in [(None, false), (Some("0"), false), (Some(" 1 "), true), (Some("yes"), false)] {
+            assert_eq!(open_ahead_from(v), on, "{v:?}");
+        }
+        assert_ne!(new_program(5 << 32 | 8), new_program(5 << 32 | 10));
+        assert_ne!(new_program(5 << 33 | 8), new_program(7 << 33 | 8));
+        // It compiles.
+        for salt in [0, 1, u64::MAX] {
+            assert!(crate::host::compile(&new_program(salt), windows::core::s!("main"), windows::core::s!("cs_5_1")).is_ok());
+        }
     }
 
     #[test]

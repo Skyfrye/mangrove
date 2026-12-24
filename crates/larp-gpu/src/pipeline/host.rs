@@ -784,6 +784,121 @@ pub(crate) fn zero_gs_rect_enabled() -> bool {
     })
 }
 
+/// Vertex shader hashes whose replacement (`shaders/replace/<hash>.vertex.hlsl`)
+/// expands each console 3-vertex rectangle into 6 triangle-list vertices without
+/// a geometry shader, reading only system values (`SV_VertexID`/`SV_InstanceID`).
+/// Port of skuza-oss/vodka v0.8.1 (`da4549a`), GPL-3.0. Sorted for binary search.
+const ZERO_GS_RECT_VS: &[&str] = &[
+    "1d7b30217b395cd8", // tiled-lighting TOPO(19) VS
+    "23f70fe3863757dc", // tiled-lighting TOPO(19) VS
+    "25ebc92075b62822", // tiled-lighting TOPO(19) VS
+    "72c739b61097456d", // tiled-lighting TOPO(19) VS
+    "e732a8b4bea4c0dd", // VS_TileGridDefaultPass (DoF composite)
+];
+
+/// Parsed DXBC `ISG1`/`OSG1` signature element for zero-GS compatibility checks.
+/// Port of skuza-oss/vodka v0.8.1 (`da4549a`), GPL-3.0.
+struct DxbcSigElem<'a> {
+    name: &'a [u8],
+    index: u32,
+    sys_val: u32,
+    mask: u8,
+    rw_mask: u8,
+}
+
+/// Parses a DXBC `ISG1`/`OSG1` part into its signature elements.
+fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = part.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let count = u32_at(0)? as usize;
+    let base = u32_at(4)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = base.checked_add(32usize.checked_mul(i)?)?;
+        let name_at = u32_at(at + 4)? as usize;
+        let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+        out.push(DxbcSigElem {
+            name,
+            index: u32_at(at + 8)?,
+            sys_val: u32_at(at + 12)?,
+            mask: *part.get(at + 24)?,
+            rw_mask: *part.get(at + 25)?,
+        });
+    }
+    Some(out)
+}
+
+/// Whether a `RECTANGLES` (`TOPO(19)`) pipeline with a replaced vertex shader from
+/// [`ZERO_GS_RECT_VS`] can bypass `rect_list_gs` and run in `RectMode::ExpandTriangles`:
+/// - the vertex shader is in [`ZERO_GS_RECT_VS`] and its replacement is active;
+/// - the replacement VS reads zero vertex-buffer inputs (`ISG1` has only system values)
+///   and exports `SV_Position`;
+/// - the pixel shader (if present) does not require `SV_PrimitiveID`, `SV_Barycentrics`,
+///   or `AttributeAtVertex` (`SFI0` bit 17 = `0x2_0000`), and every non-system-value input
+///   it reads is exported by the VS.
+/// Port of skuza-oss/vodka v0.8.1 (`da4549a`), GPL-3.0.
+fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> bool {
+    if !vs_replaced || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
+        return false;
+    }
+    let Ok(vs) = larp_shader::Container::parse(vs_dxil) else {
+        return false;
+    };
+    if let Some(isg) = vs.part(larp_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        if inputs.iter().any(|e| e.sys_val == 0) {
+            return false;
+        }
+    }
+    let Some(osg) = vs.part(larp_shader::FourCC::OSG1).and_then(|p| parse_dxbc_sig(p.data)) else {
+        return false;
+    };
+    if !osg.iter().any(|e| e.sys_val == 1) {
+        return false;
+    }
+    let Some(ps_bytes) = ps_dxil else {
+        return true;
+    };
+    let Ok(ps) = larp_shader::Container::parse(ps_bytes) else {
+        return false;
+    };
+    const D3D_SHADER_REQUIRES_BARYCENTRICS: u32 = 0x2_0000;
+    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
+        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return false;
+        };
+        if flags & D3D_SHADER_REQUIRES_BARYCENTRICS != 0 {
+            return false;
+        }
+    }
+    if let Some(isg) = ps.part(larp_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        for inp in inputs {
+            if inp.sys_val == 7 || inp.sys_val == 23 {
+                return false;
+            }
+            if inp.sys_val == 0 && inp.rw_mask != 0 {
+                let matched = osg.iter().any(|o| {
+                    o.sys_val == 0
+                        && o.index == inp.index
+                        && o.name.eq_ignore_ascii_case(inp.name)
+                        && (o.mask & inp.mask) == inp.mask
+                });
+                if !matched {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether the pixel stage (if present) is compatible with splitting each 3-vertex rectangle
 /// into two triangles in the vertex shader: rejects `SV_PrimitiveID` (sys_val 7),
 /// `SV_Barycentrics` (sys_val 23), and `AttributeAtVertex` (`SFI0` bit `0x2_0000`).
@@ -822,6 +937,25 @@ fn ps_zero_gs_rect_compatible(ps_dxil: Option<&[u8]>) -> bool {
     true
 }
 
+/// A binding of a stage promoted out of the title's table at root parameter
+/// `slot` (`larp_shader::emit::Promoted`), and its descriptor table, root
+/// parameter `param`: a view or UAV, the slot the stage's lists hold for entry
+/// `first`; samplers, `count` of them where the host's sampler heap holds the
+/// table from its sampler `first` on. Port of skuza-oss/vodka v0.8.1 (da4549a)
+/// promoted table bindings (`pipeline/host.rs`), GPL-3.0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotedTable {
+    pub(crate) samplers: bool,
+    pub(crate) slot: u8,
+    pub(crate) first: u32,
+    pub(crate) count: u8,
+    pub(crate) param: u32,
+    /// A raw buffer (`larp_shader::emit::Promoted::raw_views`): its field of
+    /// the user-data dword `USER_PROMOTED_SRV_SHIFTS`, where the bind puts the
+    /// shift of the slot it binds.
+    pub(crate) shift: Option<u8>,
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -840,6 +974,21 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Its bindings promoted out of its tables (`HostShader::promoted`,
+    /// `LARP_PROMOTE_BINDINGS`), a table each: what `crate::draw` binds there.
+    pub(crate) promoted: Vec<PromotedTable>,
+    /// A bound form's root constant views of table entries (`LARP_REPLACE_BOUND`,
+    /// `crate::shader_replace::Bound::cbvs`): register (`b<reg> space1`), title root parameter of the
+    /// table, entry, ours.
+    pub(crate) bound_cbvs: Vec<(u8, u8, u32, u32)>,
+    /// True when the root signature exceeded 64 dwords (e.g. a multi-stage graphics pipeline) and
+    /// `bound_cbvs` were downgraded from 2-dword root CBVs to 1-dword one-view CBV tables.
+    pub(crate) bound_cbvs_tabled: bool,
+    /// Its root raw views of table entries (`Bound::srvs`): field of the shifts' dword, title root
+    /// parameter of the table, entry, the bytes its program reads at most, ours.
+    pub(crate) bound_srvs: Vec<(u8, u8, u32, u32, u32)>,
+    /// Its place among the bound forms (`crate::shader_replace::bound_index`), for the binds' line.
+    pub(crate) bound_index: Option<u8>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -860,8 +1009,14 @@ pub(crate) struct Stage {
     /// The stage runs its mesh program's vertex form (`Shader::vertex_translated`,
     /// `LARP_MESHVS=1`): the first stage of a vertex-form variant ([`HostPipeline::new_vertex`]).
     pub(crate) vertex: bool,
+    /// The title's rows of thread groups one group of its program holds: 2 for a form with higher groups
+    /// (`crate::shader_replace::group_rows`), else 1.
+    pub(crate) group_rows: u32,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// Where its translation lies once a bind asked for it (`LARP_PIPELINE_ONCE=1`,
+    /// [`Stage::translated`]); null before.
+    translated_at: std::sync::atomic::AtomicPtr<Translated>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -994,7 +1149,9 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // (and a stage with views or UAVs promoted out of its tables, whose descriptor
+            // tables are bound at the slots its lists hold)
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.promoted.views.is_empty() || !host.promoted.uavs.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -1012,6 +1169,23 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if !crate::smallcpu::pipeline_once() {
+            return self.translation();
+        }
+        // SAFETY: null, or where [`Stage::translation`] found it: in a cell of the program the
+        // stage holds, which is set once and never emptied.
+        match unsafe { self.translated_at.load(Acquire).as_ref() } {
+            Some(t) => t,
+            None => {
+                let t = self.translation();
+                self.translated_at.store(std::ptr::from_ref(t).cast_mut(), Release);
+                t
+            }
+        }
+    }
+
+    fn translation(&self) -> &Translated {
         if self.vertex {
             return &self.shader.vertex_translated().expect("vertex-form variants are made from vertex forms").translated;
         }
@@ -1051,6 +1225,9 @@ pub(crate) struct VertexDraw {
     pub(crate) class: char,
     /// The draw records of that vertex count (`crate::meshvs::Fixed::records`).
     pub(crate) records: ID3D12Resource,
+    /// `LARP_MESHVS_INDEXED=2`: where a call's index data comes from; `None` without, and for
+    /// a program whose look-up was not read.
+    pub(crate) reads: Option<crate::meshvs::feed::Reads>,
 }
 
 /// A stage's translation: its quad mask variant's with `quad`, else, with
@@ -1148,7 +1325,7 @@ pub(crate) struct HostPipeline {
     /// via `LARP_ZERO_GS_RECT=1`).
     pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1161,6 +1338,8 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Its first bind, on one thread at a time (`super::firstbind`).
+    pub(crate) first_bind: super::firstbind::FirstBind,
     /// A vertex-form variant of a mesh pipeline ([`HostPipeline::new_vertex`]): what its
     /// draws need. `None` for every other pipeline.
     pub(crate) vertex_form: Option<VertexDraw>,
@@ -1210,6 +1389,20 @@ impl Alive {
     }
 }
 
+impl Alive {
+    /// The bytes of the blob its pipeline was created with or gave, as
+    /// counted in [`ALIVE`] (the cap on live host pipelines,
+    /// `super::make::heapcap`).
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// The bytes of the blobs of the host pipelines alive ([`ALIVE`]).
+pub(crate) fn alive_bytes() -> u64 {
+    ALIVE[2].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Alive {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1254,6 +1447,52 @@ fn depth_sort_of(g: &GraphicsState, quad: bool, stages: &[Stage]) -> u8 {
 }
 
 impl HostPipeline {
+    /// The last three steps of `super::ask` (`step` 0 to 2): what a bind reads of its stages. A
+    /// hint only.
+    pub(super) fn ask(&self, step: usize) {
+        use crate::recordcpu::ask;
+        use windows::core::Interface;
+        fn first<T>(v: &[T]) {
+            if !v.is_empty() {
+                ask(v.as_ptr(), 1);
+            }
+        }
+        if step == 0 {
+            ask(self.stages.as_ptr(), self.stages.len());
+            // (The host's object: what lies there is the runtime's, asked for and not read.)
+            ask(self.pso.as_raw().cast::<[u64; 16]>(), 1);
+            return;
+        }
+        for stage in &self.stages {
+            // SAFETY: null, or the stage's own translation ([`Stage::translated`]).
+            let t = unsafe { stage.translated_at.load(std::sync::atomic::Ordering::Acquire).as_ref() };
+            let tables = &stage.plan.tables;
+            if step == 1 {
+                ask(tables.as_ptr(), tables.len().min(8));
+                ask(&stage.shader.stage, 1);
+                if let Some(t) = t {
+                    ask(&t.stores, 1);
+                    ask(&t.host.user_data, 1);
+                    ask(&t.host.half_views, 1);
+                }
+                first(&stage.root_cbvs);
+                first(&stage.root_srvs);
+                first(&stage.table_cbvs);
+                first(&stage.bound_cbvs);
+                first(&stage.bound_srvs);
+                first(&stage.promoted);
+            } else {
+                if let Some(t) = t {
+                    ask(t.host.user_data.as_ptr(), t.host.user_data.len().min(8));
+                }
+                for table in tables.iter().take(8) {
+                    first(&table.named_bits);
+                    first(&table.slot_bits);
+                }
+            }
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -1273,7 +1512,11 @@ impl HostPipeline {
         if !should_retry_without_replacement(healthy, any_replaced) {
             return None;
         }
-        tracing::warn!(?shaders, "host pipeline: refused with a shader replacement, made again from the translations");
+        // (or past 64 root-signature DWORDs with bindings promoted out of tables, said where
+        // it is found: made again from the translations without them)
+        if shaders.iter().any(|s| s.translated().is_some_and(|t| t.replaced)) {
+            tracing::warn!(?shaders, "host pipeline: refused with a shader replacement, made again from the translations");
+        }
         Self::new_once(shaders, g, quad, true, false)
     }
 
@@ -1296,10 +1539,7 @@ impl HostPipeline {
                 return Err("its pixel program reads the primitive's number".to_owned());
             }
         }
-        crate::meshvs::fixed()
-            .ok_or("the fixed buffers were refused")?
-            .records(form.vertices)
-            .map_err(|e| format!("its draw records were refused: {e}"))?;
+        crate::meshvs::records(form.vertices)?;
         Self::new_once(shaders, Some(g), quad, false, true).ok_or_else(|| "the host refused it".to_owned())
     }
 
@@ -1393,6 +1633,11 @@ impl HostPipeline {
                 table_cbvs_tabled: false,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted: Vec::new(),
+                bound_cbvs: Vec::new(),
+                bound_cbvs_tabled: false,
+                bound_srvs: Vec::new(),
+                bound_index: None,
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !(fallback && shader.translate_unreplaced().is_some())
@@ -1401,7 +1646,9 @@ impl HostPipeline {
                 fallback: fallback && !quad && shader.translate_unreplaced().is_some(),
                 depth: depth && shader.stage == "mesh",
                 vertex: vertex && shader.stage == "mesh",
+                group_rows: crate::shader_replace::group_rows(&t.dxil, translated.threads),
                 plan: Plan::of(translated),
+                translated_at: Default::default(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -1511,6 +1758,94 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            // The bindings promoted out of its tables: a descriptor table each, in their
+            // space, as volatile as the heap they stand for (`crate::draw` binds them).
+            let promoted = &t.promoted;
+            let tables = promoted
+                .views
+                .iter()
+                .map(|&(reg, slot, entry)| (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, slot, entry, 1))
+                .chain(promoted.uavs.iter().map(|&(reg, slot, entry)| (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, slot, entry, 1)))
+                .chain(promoted.samplers.iter().map(|&(reg, slot, first, count)| (D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, slot, first, count)));
+            for (kind, reg, slot, first, count) in tables {
+                let samplers = kind == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: kind,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(reg),
+                    RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: if samplers {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                    },
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                // (a bound form's raw buffer reads its shift in field `15 - register`, vodka's
+                // layout; the translator's promoted ones in field `register`)
+                let shift = (kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && reg < promoted.raw_views)
+                    .then(|| if translated.bound.is_some() { 15 - reg } else { reg });
+                stage.promoted.push(PromotedTable { samplers, slot, first, count, param: params.len() as u32, shift });
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            // A bound form's root views of table entries (`LARP_REPLACE_BOUND`): root constant
+            // views `b<register>` and raw views `t<register>` in the root views' space, bound at
+            // their entries' views (`crate::draw`), as volatile as the other root views.
+            if let Some(b) = translated.bound {
+                let views = b.cbvs.iter().map(|&(reg, slot, entry)| (D3D12_ROOT_PARAMETER_TYPE_CBV, reg, slot, entry, 0));
+                let raw = b.srvs.iter().map(|&(reg, slot, entry, need)| (D3D12_ROOT_PARAMETER_TYPE_SRV, reg, slot, entry, need));
+                for (kind, reg, slot, entry, need) in views.chain(raw) {
+                    let param = params.len() as u32;
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                        stage.bound_cbvs.push((reg, slot, entry, param));
+                    } else {
+                        stage.bound_srvs.push((reg - larp_shader::emit::PROMOTED_SRV_BASE, slot, entry, need, param));
+                    }
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: kind,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(reg),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
+                stage.bound_index = crate::shader_replace::bound_index(&shader.hash);
+                // Entries of its one-view tables its program's layout does not name: their lists
+                // hold no slot made for them, so those read the null slot (`crate::draw`).
+                let named = |slot: u8, entry: u32| {
+                    stage.plan.tables.iter().any(|t| t.slot == slot && t.named.get(entry as usize).is_some_and(Option::is_some))
+                };
+                let unnamed: Vec<String> = b
+                    .tsrvs
+                    .iter()
+                    .map(|t| ('t', t.0, t.1, t.2))
+                    .chain(b.tuavs.iter().map(|u| ('u', u.0, u.1, u.2)))
+                    .filter(|&(_, _, slot, entry)| !named(slot, entry))
+                    .map(|(class, reg, slot, entry)| format!("{class}{reg}={slot}/{entry}"))
+                    .collect();
+                static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                if !unnamed.is_empty() && !warned.contains(&shader.hash) {
+                    warned.push(shader.hash.clone());
+                    tracing::warn!(
+                        hash = %shader.hash,
+                        entries = %unnamed.join(" "),
+                        "bound form (LARP_REPLACE_BOUND): one-view tables of entries its program's layout does not name; \
+                         they may read the null slot"
+                    );
+                }
+            }
             // Anisotropy with a point mip filter as the device takes it (`sampler::host_filter`).
             let statics: Vec<_> = t
                 .static_samplers
@@ -1578,6 +1913,70 @@ impl HostPipeline {
                 }
             }
             dwords = size(&params);
+        }
+        // Still past 64 dwords with bound forms' root CBVs (e.g. a two-stage graphics pipeline
+        // where VS/MS + PS share the 64-dword budget): downgrade each bound root CBV to a one-view
+        // CBV table (`draw::State::table_cbv_table`), saving 1 dword per CBV.
+        if dwords > 64 {
+            for stage in &mut bound {
+                if stage.bound_cbvs.is_empty() {
+                    continue;
+                }
+                stage.bound_cbvs_tabled = true;
+                for &(reg, _, _, param) in &stage.bound_cbvs {
+                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(reg),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                    let p = &mut params[param as usize];
+                    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    p.Anonymous = D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    };
+                }
+            }
+            dwords = size(&params);
+        }
+        // Still past it with bindings promoted out of tables (`LARP_PROMOTE_BINDINGS`; each
+        // stage keeps to its share, but a pair need not): made again from the translations
+        // without them (`Shader::translate_unreplaced`, as for a refused replacement).
+        // (a bound form's root views of table entries with them, `LARP_REPLACE_BOUND`)
+        let promoted: usize = bound.iter().map(|s| s.promoted.len() + s.bound_cbvs.len() + s.bound_srvs.len()).sum();
+        if dwords > 64 && promoted > 0 && !fallback {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                tracing::info!(
+                    ?shaders,
+                    dwords,
+                    promoted,
+                    "host root signature: past 64 dwords with bindings promoted out of tables, made again without them"
+                );
+            }
+            REFUSED.with(|r| r.set(true));
+            return None;
+        }
+        for s in bound.iter().filter(|s| s.bound_index.is_some()) {
+            static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&s.shader.hash) {
+                said.push(s.shader.hash.clone());
+                tracing::info!(
+                    hash = %s.shader.hash,
+                    stage = s.shader.stage,
+                    dwords,
+                    root_cbvs = s.bound_cbvs.len(),
+                    cbvs_tabled = s.bound_cbvs_tabled,
+                    root_srvs = s.bound_srvs.len(),
+                    tables = s.promoted.len(),
+                    "bound form (LARP_REPLACE_BOUND): its first pipeline's root signature (64 dwords at most)"
+                );
+            }
         }
         let table_cbvs: usize = bound.iter().map(|s| s.table_cbvs.len()).sum();
         if bound.iter().any(|s| s.table_cbvs_tabled) {
@@ -1648,7 +2047,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: RectMode::None,
@@ -1656,6 +2055,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                first_bind: Default::default(),
                 vertex_form: None,
                 card_name: std::sync::OnceLock::new(),
                 bias: None,
@@ -1736,7 +2136,7 @@ impl HostPipeline {
                 root,
                 depth_sort: depth_sort_of(g, quad, &bound),
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: RectMode::None,
@@ -1744,6 +2144,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                first_bind: Default::default(),
                 vertex_form: None,
                 card_name: std::sync::OnceLock::new(),
                 bias: form.made(),
@@ -1754,9 +2155,16 @@ impl HostPipeline {
         // draws triangle lists (`crate::meshvs::Fixed`).
         let group_input = [crate::meshvs::group_input()];
         let vertex_form = if vertex {
-            let form = mesh?.vertex_translated().ok()?;
-            let records = crate::meshvs::fixed()?.records(form.vertices).ok()?;
-            Some(VertexDraw { vertices: form.vertices, class: form.class, records })
+            let mesh = mesh?;
+            let form = mesh.vertex_translated().ok()?;
+            let records = crate::meshvs::records(form.vertices).ok()?;
+            // (by the mesh form's user data: the vertex form leaves out what it does not read)
+            let reads = if crate::meshvs::feed::asked() {
+                mesh.translated().and_then(|t| crate::meshvs::feed::Reads::of(&mesh.hash, &t.host))
+            } else {
+                None
+            };
+            Some(VertexDraw { vertices: form.vertices, class: form.class, records, reads })
         } else {
             None
         };
@@ -1767,10 +2175,26 @@ impl HostPipeline {
         // (refused here or by the host) the draws fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         let mut zero_gs_vs: Option<&[u8]> = None;
+        let mut zero_gs_replaced = false;
         if g.topology.0 == RECTANGLES && !vertex {
             let ps = stages.get(1).and_then(|&(s, _, quad)| stage_translation(s, quad, fallback));
             let ps_dxil = ps.map(|t| &t.host.dxil[..]);
-            if zero_gs_rect_enabled()
+            if let Some(vs_t) = stage_translation(stages[0].0, false, fallback)
+                && vs_t.replaced
+                && ZERO_GS_RECT_VS.binary_search(&stages[0].0.hash.as_str()).is_ok()
+            {
+                if zero_gs_rect_eligible(&stages[0].0.hash, vs_t.replaced, &vs_t.host.dxil, ps_dxil) {
+                    zero_gs_vs = Some(&vs_t.host.dxil[..]);
+                    zero_gs_replaced = true;
+                } else {
+                    tracing::warn!(
+                        ?shaders,
+                        "host pipeline: zero-GS rect replacement VS incompatible with PS, retrying without replacement"
+                    );
+                    REFUSED.with(|r| r.set(true));
+                    return None;
+                }
+            } else if zero_gs_rect_enabled()
                 && g.inputs.is_empty()
                 && ps_zero_gs_rect_compatible(ps_dxil)
                 && let Ok(rvs) = stages[0].0.rect_vs_translated()
@@ -1809,6 +2233,8 @@ impl HostPipeline {
             DepthStencilState: g.depth,
             InputLayout: if vertex {
                 D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: group_input.as_ptr(), NumElements: 1 }
+            } else if zero_gs_replaced {
+                D3D12_INPUT_LAYOUT_DESC::default()
             } else {
                 D3D12_INPUT_LAYOUT_DESC {
                     pInputElementDescs: g.inputs.as_ptr(),
@@ -1875,7 +2301,7 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && zero_gs_vs.is_some() {
+        if made.is_err() && zero_gs_vs.is_some() && !zero_gs_replaced {
             // The host refused the zero-GS variant: fall back to normal VS + rect_list_gs (or none).
             tracing::warn!(?shaders, "host pipeline: refused with zero-GS rect VS, falling back to rect_list_gs");
             host.log_messages();
@@ -1949,9 +2375,9 @@ impl HostPipeline {
             root,
             depth_sort: depth_sort_of(g, quad, &bound),
             stages: bound,
-            name: format!("{shaders:?}"),
-            slots: if vertex { 0 } else { g.slots() },
-            inputs: if vertex { Vec::new() } else { g.elements() },
+            name: format!("{shaders:?}").into(),
+            slots: if vertex || zero_gs_replaced { 0 } else { g.slots() },
+            inputs: if vertex || zero_gs_replaced { Vec::new() } else { g.elements() },
             rects: if zero_gs_vs.is_some() {
                 RectMode::ExpandTriangles
             } else if rect_gs.is_some() {
@@ -1962,6 +2388,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            first_bind: Default::default(),
             vertex_form,
             card_name: std::sync::OnceLock::new(),
             bias: form.made(),
@@ -2329,6 +2756,7 @@ mod tests {
             half_accesses,
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted: Default::default(),
             lds_meetings: [0; 2],
         };
         let full = shader(&[1, 2, 3, 4], 0);
@@ -2797,5 +3225,13 @@ mod replacement_retry_tests {
         assert!(ps_zero_gs_rect_compatible(None));
         // Invalid DXBC bytes are rejected safely.
         assert!(!ps_zero_gs_rect_compatible(Some(b"not a dxbc")));
+    }
+
+    #[test]
+    fn zero_gs_rect_vs_table_is_sorted_and_gated_on_replacement() {
+        use super::{ZERO_GS_RECT_VS, zero_gs_rect_eligible};
+        assert!(ZERO_GS_RECT_VS.windows(2).all(|w| w[0] < w[1]));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", false, b"", None));
+        assert!(!zero_gs_rect_eligible("0000000000000000", true, b"", None));
     }
 }

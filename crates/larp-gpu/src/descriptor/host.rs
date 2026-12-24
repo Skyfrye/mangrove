@@ -451,9 +451,13 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
 /// For device-removed reports: where host GPU address `va` lies against
-/// the host descriptor heaps.
+/// the host descriptor heaps. Never waits (as [`crate::shadow::near`]): a held table is said.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = match GPU_RANGES.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return "; the host heaps' table was busy".to_owned(),
+    };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -792,9 +796,11 @@ impl HostHeap {
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead; not a sampler heap's past the title's, which hold the
+        // linear sampler written above (until 12-22 the null point sampler
+        // went over them; found by skuza-oss/vodka b3f0dd0, @hajrs #1272).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_slots(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -863,6 +869,13 @@ impl HostHeap {
 /// da861bfd (#4133), GPL-3.0; its sampler-fallback half has nothing to keep
 /// here (no linear fallbacks are written past the title's slots).
 #[inline]
+/// How many of a heap's slots start null: a sampler heap's `count` of the title's, every slot
+/// of a view heap. `LARP_SAMPLER_REST=point`: all of a sampler heap's too, as before 12-22.
+fn null_slots(sampler: bool, count: u32, size: u32) -> u32 {
+    let point = std::env::var("LARP_SAMPLER_REST").is_ok_and(|v| v.trim() == "point");
+    if sampler && !point { count } else { size }
+}
+
 fn null_fill_block_size(total: u32) -> u32 {
     total.min(1 << 16)
 }
@@ -873,6 +886,9 @@ fn null_fill_block_is_capped_by_the_fill() {
     assert_eq!(null_fill_block_size(128), 128);
     assert_eq!(null_fill_block_size(2048), 2048);
     assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    // a sampler heap keeps its linear samplers past the title's 128
+    assert_eq!(null_slots(true, 128, 2048), 128);
+    assert_eq!(null_slots(false, 128, 2048), 2048);
 }
 
 /// A plain point sampler at `at`.
@@ -1415,6 +1431,13 @@ impl HostHeap {
         self.count
     }
 
+    /// Every slot a list's word may name: past the title's ([`Self::count`])
+    /// and the null slot, a view heap's single slots and staged views
+    /// (`super::stage`), where most entries' views are.
+    pub(crate) fn slots(&self) -> u32 {
+        self.kept.len() as u32
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -1438,6 +1461,14 @@ impl HostHeap {
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+    }
+
+    /// The bytes host slot `index`'s view begins before the console's view it
+    /// was made from, as its entry in the heap's table of shifts holds them
+    /// ([`Self::set_shift`]; 0 with no table, or past it). For the shifts of
+    /// raw buffers promoted out of tables (`larp_shader::emit::USER_PROMOTED_SRV_SHIFTS`).
+    pub(crate) fn shift(&self, index: u32) -> u32 {
+        read_shift(self.shifts.as_ref().map(|s| &*s.1), index)
     }
 
     /// The table's buffer, for a list to hold.
@@ -2789,7 +2820,7 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
 /// ([`make`]): a constant view's own range, another buffer view's whole
 /// buffer ([`buffer_extent`]). For the copies made ahead
 /// (`crate::shadow::make_ahead`).
-fn ahead_range(view: &View) -> Option<(u64, u64)> {
+pub(crate) fn ahead_range(view: &View) -> Option<(u64, u64)> {
     match *view {
         View::Constant(address, size) => Some((address, u64::from(size))),
         _ => buffer_extent(view),
@@ -2840,12 +2871,218 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+        && let Some(shadow) = find_in_list(base, width)
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
-    let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    let found = find_in_list(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
+}
+
+// `LARP_COPY_MEMO=1`: per-list weak copy memo, ported from tequila 0.5.1, which
+// took it from larp-more-better v0.6.3 (GPL-3.0-or-later). Off unless set here.
+
+/// Whether a thread's finds of buffer copies for the views of a list it
+/// binds are kept for that list (`LARP_COPY_MEMO=1`, off unless set).
+pub(crate) fn copy_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::vodka_opt_in(&ON, "LARP_COPY_MEMO", "per-list memo of buffer copies found for views (tequila port)")
+}
+
+/// Slots in a thread's per-list shadow lookup memo ([`CopyMemo`]): 8,192
+/// (2^13) so a dense heap pass or gunfight bind with 5,000+ buffer ranges
+/// keeps high hit rates without thrashing while fitting in L2 (~256 KiB).
+const LIST_MEMO_BITS: u32 = 13;
+const LIST_MEMO_SLOTS: usize = 1 << LIST_MEMO_BITS;
+
+/// Direct-mapped per-list shadow lookup cache invalidated whenever the active
+/// list, shadow stage sequence (`crate::descriptor::stage::seq`), or frame
+/// counter (`crate::frame::current`) advances.
+///
+/// Stores `Weak<T>` rather than `Arc<T>` so thread-local slots never elevate
+/// `Arc::strong_count` above 1 or pin idle streaming windows across threads
+/// when a command list is closed or reset on another thread.
+struct CopyMemo<T> {
+    list: usize,
+    seq: u64,
+    frame: u64,
+    slots: Vec<Option<(u64, u64, std::sync::Weak<T>)>>,
+    /// Indices inserted since the last `clear`, keeping invalidation O(filled)
+    /// for small draws instead of sweeping all 8,192 slots. Falls back to a
+    /// full sweep if repeated evictions push `occupied.len()` to half capacity.
+    occupied: Vec<u16>,
+    filled: usize,
+}
+
+impl<T> Default for CopyMemo<T> {
+    fn default() -> Self {
+        Self { list: 0, seq: 0, frame: 0, slots: Vec::new(), occupied: Vec::new(), filled: 0 }
+    }
+}
+
+impl<T> CopyMemo<T> {
+    fn clear(&mut self) {
+        if self.filled > 0 {
+            if self.occupied.len() >= LIST_MEMO_SLOTS / 2 {
+                self.slots.iter_mut().for_each(|s| *s = None);
+            } else {
+                for idx in self.occupied.drain(..) {
+                    self.slots[idx as usize] = None;
+                }
+            }
+            self.occupied.clear();
+            self.filled = 0;
+        } else {
+            self.occupied.clear();
+        }
+        self.list = 0;
+    }
+
+    fn clear_for(&mut self, list: usize) {
+        if list == 0 || self.list == list {
+            self.clear();
+        }
+    }
+
+    fn slot_index(address: u64, len: u64) -> usize {
+        let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> (64 - LIST_MEMO_BITS)) as usize
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_insert_with(
+        &mut self,
+        list: usize,
+        seq_before: u64,
+        frame_before: u64,
+        address: u64,
+        len: u64,
+        mut read_seq: impl FnMut() -> u64,
+        mut read_frame: impl FnMut() -> u64,
+        on_hit: impl FnOnce(&T),
+        lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
+    ) -> Option<std::sync::Arc<T>> {
+        if self.list != list || self.seq != seq_before || self.frame != frame_before {
+            self.clear();
+            self.list = list;
+            self.seq = seq_before;
+            self.frame = frame_before;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(LIST_MEMO_SLOTS, || None);
+        }
+        let i = Self::slot_index(address, len);
+        if let Some((a, l, weak)) = &self.slots[i]
+            && *a == address
+            && *l == len
+        {
+            if let Some(arc) = weak.upgrade() {
+                // Re-validate stage sequence and frame after upgrading the weak
+                // handle: a concurrent stage::changed() between the initial
+                // sequence read and the hit can leave the old Arc alive via
+                // another list, so Weak::upgrade() alone cannot prove freshness.
+                if read_seq() == seq_before && read_frame() == frame_before {
+                    on_hit(&arc);
+                    return Some(arc);
+                }
+                self.clear_for(list);
+                drop(arc);
+                return lookup(address, len);
+            }
+            // The cached target was evicted: clear the dead weak entry and fall
+            // through to a fresh lookup.
+            self.slots[i] = None;
+            self.filled -= 1;
+        }
+        let found = lookup(address, len)?;
+        // Only populate the cache if neither the stage sequence nor the frame
+        // advanced while `lookup` ran; otherwise discard stale entries for this
+        // list without caching a potentially superseded mapping.
+        if read_seq() == seq_before && read_frame() == frame_before {
+            if self.slots[i].is_none() {
+                self.filled += 1;
+                if self.occupied.len() < LIST_MEMO_SLOTS / 2 {
+                    self.occupied.push(i as u16);
+                }
+            }
+            self.slots[i] = Some((address, len, std::sync::Arc::downgrade(&found)));
+        } else {
+            self.clear_for(list);
+        }
+        Some(found)
+    }
+}
+
+thread_local! {
+    /// The list whose draw this thread binds (`draw::State::bind`) or
+    /// whose heap pass it looks at, or 0.
+    static MEMO_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The thread's memo of `crate::shadow::find` for that list.
+    static COPY_MEMO: std::cell::RefCell<CopyMemo<crate::shadow::Shadow>> =
+        std::cell::RefCell::new(CopyMemo::default());
+}
+
+/// Gives the list back to what it was when dropped (`None` with the memo off,
+/// which touches nothing).
+pub(crate) struct MemoScope(Option<usize>);
+
+impl Drop for MemoScope {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            MEMO_LIST.set(prev);
+        }
+    }
+}
+
+#[inline]
+fn memo_scope_with(list: usize, enabled: bool) -> MemoScope {
+    if !enabled {
+        return MemoScope(None);
+    }
+    let prev = MEMO_LIST.get();
+    MEMO_LIST.set(list);
+    MemoScope(Some(prev))
+}
+
+/// This thread's finds of buffer copies kept for `list` until dropped
+/// (`LARP_COPY_MEMO=1`; nothing with it off).
+#[inline]
+pub(crate) fn memo_scope(list: usize) -> MemoScope {
+    memo_scope_with(list, copy_memo())
+}
+
+/// The list this thread's finds are kept for now (0: none), for the heap
+/// pass's kept threads.
+pub(crate) fn memo_list() -> usize {
+    MEMO_LIST.get()
+}
+
+/// [`crate::shadow::found`], kept for the list this thread binds
+/// (`LARP_COPY_MEMO=1`); a piece's address always asks.
+#[track_caller]
+fn find_in_list(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    if !copy_memo() || MEMO_LIST.get() == 0 || crate::pieces::holds(address, len) {
+        return crate::shadow::found(address, len);
+    }
+    COPY_MEMO.with(|m| {
+        let Ok(mut memo) = m.try_borrow_mut() else {
+            return crate::shadow::found(address, len);
+        };
+        memo.get_or_insert_with(
+            MEMO_LIST.get(),
+            // (An answer of `find` taken at a count is what it gives while
+            // the count stands: `stage::seq`.)
+            super::stage::seq(),
+            crate::frame::current(),
+            address,
+            len,
+            super::stage::seq,
+            crate::frame::current,
+            |shadow| shadow.used_again(),
+            crate::shadow::find,
+        )
+        .map(crate::shadow::Found::Shared)
+    })
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -2964,6 +3201,14 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+}
+
+/// The shift [`write_shift`] last stored for host slot `index` of the heap
+/// whose table is `shifts` (0: none, no table, or a slot past it).
+pub(super) fn read_shift<B>(shifts: Option<&Shifts<B>>, index: u32) -> u32 {
+    shifts
+        .and_then(|s| s.held.get(index as usize))
+        .map_or(0, |held| u32::from(held.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// The report's line (diagnostics builds).
@@ -3172,7 +3417,7 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = find_in_list(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -3301,11 +3546,19 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
+                // Counted: logged at the 1st, 2nd, 4th, ... such view.
+                static OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        views = n,
+                        offset,
+                        element,
+                        grids = shadow.has_grids(),
+                        lines_below = crate::shadow::lines_below(),
+                        "buffer view: not on an element of its host copy, left null"
+                    );
+                }
                 let why = match () {
                     () if element == 0 => w::REFUSED,
                     () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
@@ -3393,7 +3646,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = find_in_list(address, len) else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -3842,6 +4095,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
+                crate::ui_half::viewed(texture, false);
                 Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -3879,6 +4133,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
                 .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .inspect(|_| crate::resource::twin_viewed(resource))
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
@@ -3911,6 +4166,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            crate::ui_half::viewed(texture, true);
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
@@ -5419,6 +5675,11 @@ mod tests {
         write_shift(Some(&*stage_side), 7, 12);
         // SAFETY: `stage_side` still owns the memory behind `ptr`.
         assert_eq!(unsafe { ptr.add(7).read_volatile() }, 12);
+        // What a promoted raw buffer's field is made from (`HostHeap::shift`).
+        assert_eq!(read_shift(Some(&*stage_side), 7), 12);
+        assert_eq!(read_shift(Some(&*stage_side), 8), 0);
+        assert_eq!(read_shift(Some(&*stage_side), larp_shader::emit::SLOT_STRIDES_COUNT), 0);
+        assert_eq!(read_shift::<Backing>(None, 7), 0);
         // An unchanged shift is not stored again.
         // SAFETY: as above; only this test touches it.
         unsafe { ptr.add(7).write_volatile(0xDEAD_BEEF) };
@@ -5922,5 +6183,154 @@ mod made_ready_tests {
         stop.store(true, Ordering::Relaxed);
         looker.join().unwrap();
         assert_eq!(ready.load(Ordering::Relaxed), *made.lock().unwrap());
+    }
+}
+
+/// `LARP_COPY_MEMO` (tests from tequila 0.5.1).
+#[cfg(test)]
+mod copy_memo_tests {
+    use super::*;
+
+    #[test]
+    fn copy_memo_weak_does_not_pin_strong_count_and_falls_back_after_eviction() {
+        use std::sync::Arc;
+
+        let mut memo: CopyMemo<u64> = CopyMemo::default();
+        let owner = Arc::new(42u64);
+        assert_eq!(Arc::strong_count(&owner), 1);
+
+        let mut misses = 0u32;
+        let mut hits = 0u32;
+
+        // First lookup caches Weak<u64>; once the caller drops its Arc, strong_count stays 1.
+        {
+            let v1 = memo
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                    misses += 1;
+                    Some(owner.clone())
+                })
+                .expect("cached entry");
+            assert_eq!(*v1, 42);
+            assert_eq!(Arc::strong_count(&owner), 2);
+        }
+        assert_eq!(Arc::strong_count(&owner), 1, "CopyMemo must not pin Arc strong_count above 1");
+        assert_eq!((misses, hits), (1, 0));
+
+        // Hit upgrades Weak<u64>, runs on_hit, and again leaves strong_count == 1 after drop.
+        {
+            let v2 = memo
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                    misses += 1;
+                    Some(Arc::new(999))
+                })
+                .expect("cache hit");
+            assert_eq!(*v2, 42);
+            assert!(Arc::ptr_eq(&v2, &owner));
+        }
+        assert_eq!(Arc::strong_count(&owner), 1, "CopyMemo hit must leave Arc strong_count at 1");
+        assert_eq!((misses, hits), (1, 1));
+
+        // Evict the backing Arc (simulating shadow.rs reclaiming an idle window on another thread).
+        drop(owner);
+
+        // Lookup sees dead Weak, clears the stale slot, and falls back to fresh lookup.
+        let replacement = Arc::new(99u64);
+        {
+            let v3 = memo
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                    misses += 1;
+                    Some(replacement.clone())
+                })
+                .expect("fallback after eviction");
+            assert_eq!(*v3, 99);
+            assert!(Arc::ptr_eq(&v3, &replacement));
+        }
+        assert_eq!(Arc::strong_count(&replacement), 1);
+        assert_eq!((misses, hits), (2, 1));
+        assert_eq!(memo.filled, 1);
+
+        // If replacement is evicted and lookup returns None, the dead slot stays cleared.
+        drop(replacement);
+        let gone = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+            misses += 1;
+            None
+        });
+        assert!(gone.is_none());
+        assert_eq!(memo.filled, 0);
+        assert_eq!((misses, hits), (3, 1));
+    }
+
+    #[test]
+    fn copy_memo_invalidates_on_list_seq_frame_clear_and_nested_scope() {
+        use std::sync::Arc;
+
+        let mut memo: CopyMemo<u64> = CopyMemo::default();
+        let a = Arc::new(10u64);
+        let b = Arc::new(20u64);
+        let c = Arc::new(30u64);
+        let d = Arc::new(40u64);
+        let mut misses = 0u32;
+        let mut hits = 0u32;
+
+        let v1 = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(a.clone())
+        });
+        assert_eq!(v1.as_deref(), Some(&10));
+
+        // None is never cached.
+        let none = memo.get_or_insert_with(0x1000, 1, 10, 0xB000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+            misses += 1;
+            None
+        });
+        assert!(none.is_none());
+
+        // Stage seq change invalidates cache.
+        let v2 = memo.get_or_insert_with(0x1000, 2, 10, 0xA000, 64, || 2, || 10, |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(b.clone())
+        });
+        assert_eq!(v2.as_deref(), Some(&20));
+
+        // Frame change invalidates cache.
+        let v3 = memo.get_or_insert_with(0x1000, 2, 11, 0xA000, 64, || 2, || 11, |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(c.clone())
+        });
+        assert_eq!(v3.as_deref(), Some(&30));
+
+        // Switching list invalidates cache.
+        let v4 = memo.get_or_insert_with(0x2000, 2, 11, 0xA000, 64, || 2, || 11, |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(d.clone())
+        });
+        assert_eq!(v4.as_deref(), Some(&40));
+        assert_eq!((misses, hits), (5, 0));
+
+        // Targeted clear_for ignores other lists and clears the matching list.
+        memo.clear_for(0x1000);
+        assert_eq!(memo.filled, 1);
+        memo.clear_for(0x2000);
+        assert_eq!(memo.filled, 0);
+
+        // Disabled memo_scope_with must not touch MEMO_LIST TLS.
+        assert_eq!(MEMO_LIST.get(), 0);
+        {
+            let _off = memo_scope_with(0x9999, false);
+            assert_eq!(MEMO_LIST.get(), 0);
+        }
+        assert_eq!(MEMO_LIST.get(), 0);
+
+        // Nested enabled MemoScope restores previous list id on drop.
+        {
+            let _outer = memo_scope_with(0x1111, true);
+            assert_eq!(MEMO_LIST.get(), 0x1111);
+            {
+                let _inner = memo_scope_with(0x2222, true);
+                assert_eq!(MEMO_LIST.get(), 0x2222);
+            }
+            assert_eq!(MEMO_LIST.get(), 0x1111);
+        }
+        assert_eq!(MEMO_LIST.get(), 0);
     }
 }

@@ -221,7 +221,8 @@ pub fn pace_tick() {
     }
     crate::framewaits::slept(wait.as_micros() as u64);
     // Smoothing (`LARP_PACE_SMOOTH`): a tick begins no sooner than the target after the one before.
-    let extra = crate::pacesmooth::extra_wait(wait, clock_interval());
+    // The adaptive one (`LARP_PACE_ADAPT`) holds it to the mean interval instead.
+    let extra = crate::pacesmooth::extra_wait(wait, clock_interval()).max(crate::paceadapt::extra_wait(wait, clock_interval()));
     let total = wait + extra;
     crate::longframe::add(crate::longframe::Item::PaceWait, total.as_micros() as u64);
     if !total.is_zero() {
@@ -233,6 +234,7 @@ pub fn pace_tick() {
         tick = tick.max(now_tick.saturating_sub(1));
     }
     crate::pacesmooth::began();
+    crate::paceadapt::began();
     TICK_PACED.fetch_max(tick, Ordering::Relaxed);
     PACED_AT_US.store(now_us(), Ordering::Relaxed);
 }
@@ -320,6 +322,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::threadcpu::start_once();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();

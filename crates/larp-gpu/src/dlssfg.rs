@@ -397,6 +397,14 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// The frames asked to be generated to each of the title's (0: off), as
+/// the settings gave them: steady from startup, unlike [`generated_each`],
+/// which stays 0 until the first present that generates (menus, loading)
+/// and so changes mid-run (port of skuza-oss/vodka PR 4580, GPL-3.0).
+pub fn asked_each() -> u32 {
+    asked()
+}
+
 /// Whether frames are asked to be generated (the settings' count, before
 /// any present): for what the card's memory keeps free (`crate::cardmem`).
 pub(crate) fn generation_asked() -> bool {
@@ -422,6 +430,13 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// Whether frames are generated now or asked for (the settings' count, so
+/// from a frame before the first is generated): `crate::draw` builds table
+/// lists whole then under `LARP_TABLE_LAZY_WHILE_NOFG=1`.
+pub(crate) fn generating_or_asked() -> bool {
+    generated_each() > 0 || asked() > 0
 }
 
 /// The generator that generates now.
@@ -971,6 +986,12 @@ impl View {
     /// frame generated across a cut shows half of one shot and half of the
     /// other, so it is taken as a reset (`LARP_FG_CUTS=0`: only the title's).
     fn cut_from(&self, before: &View) -> bool {
+        self.cut_kind(before).is_some()
+    }
+
+    /// [`Self::cut_from`], with what made the cut: 0 the turn, 1 the move, 2 the field of view.
+    /// The first few cuts are logged with their numbers (what the reset counts' kinds hold).
+    fn cut_kind(&self, before: &View) -> Option<usize> {
         const CUT_DEGREES: f32 = 40.0;
         const CUT_METRES: f32 = 6.0;
         static ON: OnceLock<bool> = OnceLock::new();
@@ -984,14 +1005,36 @@ impl View {
             on
         });
         if !on {
-            return false;
+            return None;
         }
         let [_, _, forward, position] = self.axes();
         let [_, _, forward_before, position_before] = before.axes();
         let facing: f32 = (0..3).map(|i| forward[i] * forward_before[i]).sum();
         let moved = (0..3).map(|i| (position[i] - position_before[i]).powi(2)).sum::<f32>().sqrt();
         let zoomed = (self.fov - before.fov).abs() > 0.25 * before.fov.abs().max(1e-3);
-        facing < CUT_DEGREES.to_radians().cos() || moved > CUT_METRES || zoomed
+        let kind = if facing < CUT_DEGREES.to_radians().cos() {
+            0
+        } else if moved > CUT_METRES {
+            1
+        } else if zoomed {
+            2
+        } else {
+            return None;
+        };
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 12 {
+            tracing::info!(
+                kind = ["turn", "move", "field of view"][kind],
+                degrees = facing.clamp(-1.0, 1.0).acos().to_degrees(),
+                metres = moved,
+                fov_before = before.fov.to_degrees(),
+                fov_now = self.fov.to_degrees(),
+                position = ?position,
+                position_before = ?position_before,
+                "frame generation: a camera cut of ours (the first twelve said)"
+            );
+        }
+        Some(kind)
     }
 }
 
@@ -1047,6 +1090,15 @@ pub(crate) fn camera_now(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Op
         forward,
         tan_half: [tan_y * view.aspect, tan_y],
     })
+}
+
+/// The title's camera now as frame generation sees it ([`camera_now`]): its forward axis, its
+/// position in the world and its vertical field of view (radians); None as for [`camera_now`].
+pub(crate) fn camera_pose(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<([f32; 3], [f32; 3], f32)> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of(&camera, planes, fov, depth_inverted)?;
+    let [_, _, forward, position] = view.axes();
+    Some((forward, position, view.fov))
 }
 
 /// A list of ours and its allocator, and our fence's value behind its
@@ -1617,6 +1669,8 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    // What `crate::fsrvec` names on the list, if it ran.
+    let mut still_vectors: Option<Box<dyn std::any::Any + Send>> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1664,10 +1718,24 @@ pub(crate) fn present(
                     )]);
                 }
                 let [right, up, forward, position] = view.axes();
+                // `LARP_FSR_FG_STILL_VECTORS=1`: no motion given to FSR where a colour stands still on
+                // the screen while the surface under it moves (a vehicle's shadow on the road).
+                let still = crate::fsrvec::record(
+                    &host.device,
+                    list,
+                    &pictures.kept,
+                    &inputs.copies.vectors,
+                    inputs.vectors_size,
+                    inputs.vectors_scale,
+                    reset,
+                    TITLE_FRAMES.load(Relaxed),
+                    host.graphics_timestamp_frequency(),
+                );
+                let vectors = still.as_ref().and_then(|s| s.vectors.as_ref()).unwrap_or(&inputs.copies.vectors);
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -1686,6 +1754,7 @@ pub(crate) fn present(
                     hudless: captured.as_ref(),
                 };
                 failure = feature.context.generate(list, &frame).err();
+                still_vectors = still.map(|s| s.keep);
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1723,6 +1792,9 @@ pub(crate) fn present(
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), captured.clone())));
+    if let Some(still_vectors) = still_vectors {
+        p.retire(still_vectors);
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1808,6 +1880,10 @@ static SL_TAGGED: AtomicBool = AtomicBool::new(false);
 /// one place: the count does not change from frame to frame), those with a
 /// reset, and the frames it was not given (shown as they were).
 static SL_STRETCH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// What made the resets of [`SL_STRETCH_RESET`], since the last running line: the title's
+/// reset, sizes changed, our cut by the turn, by the move, by the field of view, the camera back
+/// after a frame without one. A reset may count under more than one.
+static SL_RESET_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const SL_STRETCH_GIVEN: usize = 6;
 const SL_STRETCH_RESET: usize = 7;
 const SL_STRETCH_NOT_GIVEN: usize = 8;
@@ -2175,11 +2251,12 @@ fn streamline_frame(
     // the camera has come back after none.
     let sizes = [inputs.render, inputs.vectors_size, size];
     let changed = held(&SL_SIZES).as_ref().is_none_or(|last| *last != sizes);
-    let cut = match (&camera, earlier.as_ref()) {
-        (Some(view), Some(before)) => view.cut_from(before),
-        (Some(_), None) => true,
-        (None, _) => false,
+    let cut_kind = match (&camera, earlier.as_ref()) {
+        (Some(view), Some(before)) => view.cut_kind(before).map(|kind| 2 + kind),
+        (Some(_), None) => Some(5),
+        (None, _) => None,
     };
+    let cut = cut_kind.is_some();
     let reset = inputs.reset || changed || cut;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
@@ -2359,6 +2436,12 @@ fn streamline_frame(
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
     SL_STRETCH[SL_STRETCH_GIVEN].fetch_add(1, Relaxed);
     SL_STRETCH[SL_STRETCH_RESET].fetch_add(u64::from(reset), Relaxed);
+    for (why, held) in [(0, inputs.reset), (1, changed)] {
+        SL_RESET_WHY[why].fetch_add(u64::from(held), Relaxed);
+    }
+    if let Some(kind) = cut_kind {
+        SL_RESET_WHY[kind].fetch_add(1, Relaxed);
+    }
     // What Streamline was told of a frame, for one play's log: said at the
     // first frame given and whenever a part that stays from frame to frame
     // changes (sizes, flags, the vectors' scale, how the camera is given,
@@ -2511,8 +2594,10 @@ fn streamline_frame(
             *last = Some(Instant::now());
             let stretch: [u64; 9] = std::array::from_fn(|at| SL_STRETCH[at].swap(0, Relaxed));
             let markers = crate::reflex::markers_sent();
+            let why: [u64; 6] = std::array::from_fn(|at| SL_RESET_WHY[at].swap(0, Relaxed));
             tracing::info!(
                 status = format_args!("{status:#x}"),
+                resets_title_sizes_turn_move_fov_back = ?why,
                 presented_each = presented,
                 most_generated = most,
                 hudless = hudless.is_some(),

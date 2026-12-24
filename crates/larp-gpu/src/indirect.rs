@@ -148,13 +148,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
+        // In parts: one dimension (two with bit 7, for a program that adds
+        // its group base to x alone), and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        bool split_2d = (has_count & 128u) != 0;
+        if (split && g.z <= 1u && (split_2d || g.y <= 1u) && given.x <= SPLIT * 65535u) {
             g.x = given.x;
         }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        // At most GROUPS groups, x * y * z tested without overflowing 32 bits.
+        if (g.z != 0 && g.y != 0 && g.x > (GROUPS / g.z) / g.y) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -470,14 +472,17 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+/// `two_d`: the program's groups have y above 1, kept in every part
+/// ([`SPLIT_2D`]).
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), two_d: bool) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     crate::cardzones::title_op(list, || "layer: indirect records clamped in parts".to_owned());
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let how = if two_d { IN_PARTS | SPLIT_2D } else { IN_PARTS };
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
 }
 
 /// Scales a console rectangle-list vertex count (3 vertices per rectangle) to a host
@@ -505,6 +510,18 @@ pub(crate) fn bound_rect_expand(
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// With [`IN_PARTS`]: x is split while y may be above 1 (the clamp's bit 7),
+/// for a two-dimensional program that adds its group base to x alone
+/// ([`split_2d`]).
+const SPLIT_2D: u32 = 128;
+
+/// Whether program `hash` is executed in parts as a two-dimensional one
+/// ([`SPLIT_2D`]): `ptfx_CS_lightAtlas_Sprite`, whose sprite is
+/// `(group.y * width + group.x) * 64 + lane` (its replacement adds the group
+/// base to x, `shaders/replace/2561af9577c47289.compute.hlsl`).
+pub(crate) fn split_2d(hash: &str) -> bool {
+    hash == "2561af9577c47289"
+}
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -805,10 +822,37 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
+/// More programs executed in parts with `LARP_SPLIT_MORE=1` ([`split_more`]):
+/// passes whose records pass [`PART`] groups in x, which, executed as made,
+/// reach the host over its limit (port of skuza-oss/vodka 9eaebdc, #4224,
+/// and of its PR 4626 for the light atlas, GPL-3.0). By hash, in order.
+const OVER_MORE: &[&str] = &[
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 1440p render, ~78,000 at 3440x1440, ~130,000 at 2160p
+    "2561af9577c47289", // ptfx_CS_lightAtlas_Sprite: 65,536 x 1..3 groups (vodka #2652, PR 4626), in parts in x ([`split_2d`])
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
+];
+
+/// `LARP_SPLIT_MORE=1`: the programs of [`OVER_MORE`] are executed in parts
+/// as those of [`OVER`] (their translations take a group base, the trail
+/// map at user dword 5 and the scattering passes at 6, `larp-shader`
+/// tests/group_base.rs); unset or `0`, as the title made them.
+fn split_more() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SPLIT_MORE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("LARP_SPLIT_MORE: the trail map and diffusion in-scattering dispatches are executed in parts");
+        }
+        on
+    })
+}
+
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and of
+/// [`OVER_MORE`] with `LARP_SPLIT_MORE=1`).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    if OVER.binary_search(&hash).is_ok() || (OVER_MORE.binary_search(&hash).is_ok() && split_more()) {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -996,7 +1040,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, SPLIT, SPLIT_2D, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1152,6 +1196,20 @@ mod clamp_shader_tests {
             *split_src_p.add(2) = 1;
         }
 
+        // 2b. Two-dimensional split (IN_PARTS | SPLIT_2D) of 65,536 x 3 groups (the light atlas),
+        // and the same record without SPLIT_2D (clamped in x, as before).
+        let (s2_src, s2_src_p) = make_shared(256);
+        let (s2_dst, s2_dst_p) = make_shared(256);
+        let (s2_budget, _s2_budget_p) = make_shared(256);
+        let (s1_dst, s1_dst_p) = make_shared(256);
+        let (s1_budget, _s1_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into a 256-byte buffer.
+        unsafe {
+            *s2_src_p.add(0) = 65_536;
+            *s2_src_p.add(1) = 3;
+            *s2_src_p.add(2) = 1;
+        }
+
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
         let (mesh_src, mesh_src_p) = make_shared(256);
         let (mesh_dst, mesh_dst_p) = make_shared(256);
@@ -1235,6 +1293,26 @@ mod clamp_shader_tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                (&s2_dst, 0),
+                s2_budget.GetGPUVirtualAddress(),
+                (&s2_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS | SPLIT_2D,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&s1_dst, 0),
+                s1_budget.GetGPUVirtualAddress(),
+                (&s2_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
                 (&mesh_dst, 0),
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
@@ -1288,6 +1366,14 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
+            // Verify Case 2b (2D split: 65,535 + 1 in x, y = 3 in every part; without SPLIT_2D x is clamped).
+            let part = |p: *mut u32, k: usize| (*p.add(k * 3), *p.add(k * 3 + 1), *p.add(k * 3 + 2));
+            assert_eq!(part(s2_dst_p, 0), (65_535, 3, 1));
+            assert_eq!(part(s2_dst_p, 1), (1, 3, 1));
+            assert_eq!(part(s2_dst_p, 2), (0, 3, 1));
+            assert_eq!(part(s1_dst_p, 0), (65_535, 3, 1));
+            assert_eq!(part(s1_dst_p, 1), (0, 3, 1));
+
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
             assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
@@ -1319,6 +1405,8 @@ mod list_tests {
     #[test]
     fn the_lists_are_sorted_and_hold_every_screen_probe_ray_pass() {
         assert!(super::OVER.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::OVER_MORE.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::OVER_MORE.iter().all(|h| super::OVER.binary_search(h).is_err()));
         assert!(super::BOUNDED.windows(2).all(|w| w[0].0 < w[1].0));
         for h in [
             "4a1a6cda9de2974b",

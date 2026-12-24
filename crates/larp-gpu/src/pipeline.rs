@@ -179,6 +179,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// The replacement is a bound form (`LARP_REPLACE_BOUND`, `crate::shader_replace::Bound`): the
+    /// root views of table entries its layout adds, which `pipeline::host` declares and `crate::draw`
+    /// binds.
+    pub(crate) bound: Option<&'static crate::shader_replace::Bound>,
 }
 
 impl Shader {
@@ -221,7 +225,14 @@ impl Shader {
             || {
                 let _timed = TranslationTime::new(&self.translation_ms[0]);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                // A program with a replacement is translated with nothing promoted out of its
+                // tables (`LARP_PROMOTE_BINDINGS`): the replacement's interface is the
+                // translation's, and the file binds what the plain translation does.
+                let mut done = if crate::shader_replace::has(&self.hash, self.stage) {
+                    larp_shader::emit::with_promotion_disabled(|| translate(&self.container, false))
+                } else {
+                    translate(&self.container, false)
+                };
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -281,6 +292,7 @@ impl Shader {
                             crate::shader_replace::apply(&self.hash, self.stage, &mut t.host)
                         };
                         t.replaced = applied.is_some();
+                        t.bound = applied.and_then(|_| crate::shader_replace::bound(&self.hash, self.stage));
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -357,17 +369,21 @@ impl Shader {
     }
 
     /// The program's translation without its replacement
-    /// (`crate::shader_replace`), for a pipeline the host refused with the
-    /// replacement ([`super::host`]): made once per program, shared by every
-    /// pipeline that falls back. None for a program that is not replaced, or
-    /// whose translation fails. Port of larpcity larp d490b4bc (#6005), GPL-3.0.
+    /// (`crate::shader_replace`) and with nothing promoted out of its tables
+    /// (`larp_shader::emit::with_promotion_disabled`), for a pipeline the host
+    /// refused with the replacement or past 64 root-signature DWORDs with the
+    /// promoted bindings ([`super::host`]): made once per program, shared by
+    /// every pipeline that falls back. None for a program that is neither
+    /// replaced nor promoted, or whose translation fails. Port of larpcity larp
+    /// d490b4bc (#6005), GPL-3.0.
     pub(crate) fn translate_unreplaced(&self) -> Option<&Translated> {
-        if !self.translated()?.replaced {
+        let t = self.translated()?;
+        if !t.replaced && !t.host.has_promotions() {
             return None;
         }
         timed(&self.unreplaced, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false);
+            let done = larp_shader::emit::with_promotion_disabled(|| translate(&self.container, false));
             drop(zone);
             match done {
                 Ok(t) => Some(t),
@@ -393,11 +409,14 @@ impl Shader {
                 return None;
             }
             let full = self.translated()?;
-            if full.replaced {
+            // (nor for one with bindings promoted out of its tables, `LARP_PROMOTE_BINDINGS`:
+            // the variant, made without them so that it binds as the plain translation,
+            // would not bind alike)
+            if full.replaced || full.host.has_promotions() {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (mesh depth variant)", "{}", self.hash);
-            let done = translate_mesh_depth(&self.container);
+            let done = larp_shader::emit::with_promotion_disabled(|| translate_mesh_depth(&self.container));
             drop(zone);
             match done {
                 Ok(t) if t.host.dxil == full.host.dxil => None,
@@ -445,7 +464,10 @@ impl Shader {
                 }
                 let _timed = TranslationTime::new(&self.translation_ms[1]);
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                // Nothing promoted out of its tables (`LARP_PROMOTE_BINDINGS`): a quad
+                // pipeline is not made again without them when its root signature passes
+                // 64 DWORDs (`super::host`).
+                let done = larp_shader::emit::with_promotion_disabled(|| translate(&self.container, true));
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -502,7 +524,10 @@ impl Shader {
                     Some(_) => {}
                 }
                 let _zone = larp_tracy::zone!("shader translation (vertex form)", "{}", self.hash);
-                translate_vertex(&self.container, crate::meshvs::options())
+                // (nothing promoted out of its tables, `LARP_PROMOTE_BINDINGS`: a vertex-form
+                // pipeline is not made again without them past 64 root DWORDs; its cache entry
+                // is the same with the switches on and off)
+                larp_shader::emit::with_promotion_disabled(|| translate_vertex(&self.container, crate::meshvs::options()))
             })
             .as_ref()
             .map_err(String::as_str)
@@ -521,7 +546,8 @@ impl Shader {
                     Some(_) => {}
                 }
                 let _zone = larp_tracy::zone!("shader translation (zero-gs rect)", "{}", self.hash);
-                translate_rect_vs_cached(&self.container)
+                // (nothing promoted out of its tables, as for the vertex form)
+                larp_shader::emit::with_promotion_disabled(|| translate_rect_vs_cached(&self.container))
             })
             .as_ref()
             .map_err(String::as_str)
@@ -665,6 +691,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_images: false,
         threads: None,
         replaced: false,
+        bound: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -773,7 +800,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, bound: None }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -805,6 +832,21 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// title's pipeline `this` (`crate::rr::role`): 0 nothing.
 pub(crate) fn rr_role(this: This) -> u8 {
     if this.is_null() { 0 } else { pipeline(this).rr }
+}
+
+/// The part the compute program of the title's pipeline `this` plays in the
+/// stand-in for traced indoor light (`crate::indoor_light`): 0 none.
+pub(crate) fn light_role(this: This) -> u8 {
+    if this.is_null() {
+        return crate::indoor_light::NONE;
+    }
+    let p = pipeline(this);
+    *p.light.get_or_init(|| {
+        p.shaders
+            .iter()
+            .find(|s| s.stage == "compute")
+            .map_or(crate::indoor_light::NONE, |s| crate::indoor_light::role_of(&s.container))
+    })
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -893,9 +935,13 @@ struct Pipeline {
     /// What DLSS Ray Reconstruction notes of its draws or dispatches
     /// (`crate::rr::role`): 0 nothing.
     rr: u8,
+    /// Its part in the stand-in for traced indoor light (`crate::indoor_light::role_of`),
+    /// worked out at its first dispatch with the option on.
+    light: OnceLock<u8>,
     /// Whether its draws are left out, worked out once from its shaders:
     /// [`SKIP_LISTED`] (`LARP_SKIP_PIPELINES`), [`SKIP_DOF`] (the depth of
-    /// field blend, left out while the option is off). [`is_skipped`] ran
+    /// field blend, left out while the option is off), [`SKIP_DOF_PREPARE`]
+    /// and [`DOF_OTHER`]. [`is_skipped`] ran
     /// on every draw and compared the shaders' hash strings each time
     /// (12-10 profile: 0.9-1.6% of the recording threads' time).
     skip: u8,
@@ -960,6 +1006,10 @@ pub(crate) fn meshvs_counts<'a>(this: This) -> Option<&'a Arc<crate::meshvs::Cou
 const SKIP_LISTED: u8 = 1;
 /// [`Pipeline::skip`]: it holds the depth-of-field blend ([`DEPTH_OF_FIELD`]).
 const SKIP_DOF: u8 = 2;
+/// [`Pipeline::skip`]: it only prepares what the depth-of-field blend reads ([`DOF_PREPARE`]).
+const SKIP_DOF_PREPARE: u8 = 4;
+/// [`Pipeline::skip`]: another blend that would read it ([`DOF_OTHER_BLENDS`]); never left out.
+const DOF_OTHER: u8 = 8;
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -1005,6 +1055,49 @@ pub(crate) fn host_pipeline_made<'a>(this: This) -> Option<&'a host::HostPipelin
         return None;
     }
     make::made(&pipeline(this).host)
+}
+
+/// The steps of [`ask`].
+pub(crate) const ASK_STEPS: usize = 6;
+
+/// `LARP_PIPELINES_AHEAD=1`, `pa` (`crate::list::defer`): step `step` of asking into the cache what
+/// the bind of title pipeline `this` reads, a few calls before that bind; the steps in order, each
+/// some time after the one before, as it reads what that one asked for. A bind reads the title's
+/// pipeline, what its host pipeline is made from, the host pipeline (of a mesh pipeline its
+/// vertex-form variant's too), its stages, and of each stage the translation and the plan of its
+/// tables: each found by a pointer in the one before.
+///
+/// `this` is of a call kept in the piece being recorded, which the same thread binds a few calls
+/// later: the title keeps a pipeline while a list that names it is not run. Nothing is queued,
+/// made or waited for. (With `LARP_PIPELINE_HEAP_CAP` a made pipeline is stamped with the frame
+/// before it is read, as at a draw, so none is let go of under this look.)
+pub(crate) fn ask(this: This, step: usize) {
+    if this.is_null() {
+        return;
+    }
+    if step == 0 {
+        crate::recordcpu::ask(this.cast::<Pipeline>(), 1);
+        return;
+    }
+    let p = pipeline(this);
+    let vertex = p.vertex[0].get();
+    if step == 1 {
+        crate::recordcpu::ask(Arc::as_ptr(&p.host), 1);
+        if let Some(v) = vertex {
+            crate::recordcpu::ask(Arc::as_ptr(v), 1);
+        }
+        return;
+    }
+    let own = make::made(&p.host);
+    let variant = vertex.and_then(|v| v.made());
+    match step {
+        2 => own.into_iter().chain(variant).for_each(|h| crate::recordcpu::ask(h, 1)),
+        _ => {
+            if let Some(h) = variant.or(own) {
+                h.ask(step - 3);
+            }
+        }
+    }
 }
 
 /// The hashes of title pipeline `this`'s shaders ([`Shader`]'s), in
@@ -1124,8 +1217,17 @@ pub(crate) fn is_skipped(this: This) -> bool {
         return true;
     }
     use std::sync::atomic::Ordering::Relaxed;
+    if skip & DOF_OTHER != 0 {
+        if !DOF_PREPARE_KEPT.swap(true, Relaxed) {
+            tracing::info!("depth of field: another blend of the title runs, so what it reads is made again");
+        }
+        return false;
+    }
     if DEPTH_OF_FIELD_ON.load(Relaxed) {
         return false;
+    }
+    if skip & SKIP_DOF_PREPARE != 0 {
+        return !DOF_PREPARE_KEPT.load(Relaxed) && !dof_prepare_asked();
     }
     DEPTH_OF_FIELD_LEFT.fetch_add(1, Relaxed);
     true
@@ -1140,6 +1242,39 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// ([`set_depth_of_field`]); the pipeline is still made, so turning it on
 /// takes effect at once.
 const DEPTH_OF_FIELD: &str = "456f02b52910aabc";
+
+/// The programs that only prepare what the blend reads: in the recorded frames (12-23) nothing
+/// else reads their results, so they are left out with it. The passes that sort the screen's
+/// tiles for it are not here: the heat haze reads their list.
+const DOF_PREPARE: [&str; 3] = ["f987c56098b9faff", "44fdeb707f882b7d", "03c01507703d7449"];
+
+/// The title's other blends of the same results. No log had one; once one runs, [`DOF_PREPARE`]
+/// runs too.
+const DOF_OTHER_BLENDS: [&str; 2] = ["8bdf68156179f2a0", "0e0a8a266fe79a4a"];
+
+/// Whether [`DOF_PREPARE`] runs though the blend is left out ([`DOF_OTHER_BLENDS`]).
+static DOF_PREPARE_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_DOF_PREPARE=1`: [`DOF_PREPARE`] runs though the blend is left out (to compare).
+fn dof_prepare_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DOF_PREPARE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The depth-of-field bits of [`Pipeline::skip`] for a pipeline of programs `hashes`.
+fn dof_bits<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
+    hashes.fold(0, |bits, h| {
+        bits | if h == DEPTH_OF_FIELD {
+            SKIP_DOF
+        } else if DOF_PREPARE.contains(&h) {
+            SKIP_DOF_PREPARE
+        } else if DOF_OTHER_BLENDS.contains(&h) {
+            DOF_OTHER
+        } else {
+            0
+        }
+    })
+}
 
 /// Whether the title's depth of field is drawn ([`set_depth_of_field`]).
 static DEPTH_OF_FIELD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1309,7 +1444,7 @@ fn hand_out(
     let quad = OnceLock::new();
     let rr = crate::rr::role(shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container.as_slice())));
     let skip = if skipped_shader(&shaders).is_some() { SKIP_LISTED } else { 0 }
-        | if shaders.iter().any(|s| s.hash == DEPTH_OF_FIELD) { SKIP_DOF } else { 0 };
+        | dof_bits(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1317,6 +1452,7 @@ fn hand_out(
         quad,
         builder,
         rr,
+        light: OnceLock::new(),
         skip,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1520,7 +1656,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    object::release_boxed_held::<Pipeline, _>(this, || crate::list::freed(1))
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
@@ -1564,9 +1700,11 @@ pub(crate) mod blobs;
 /// `LARP_CHUNKS=1` (off by default): pipelines made ahead by where the player stands.
 mod chunks;
 pub(crate) mod compiler_guard;
+pub(crate) mod warm;
 pub(crate) mod dedup;
 mod created;
 mod drawn;
+pub(crate) mod firstbind;
 pub(crate) mod host;
 mod make;
 mod names;
@@ -1788,6 +1926,22 @@ mod stream_tests {
 
 #[cfg(test)]
 mod shadow_name_tests {
+    #[test]
+    fn what_prepares_the_depth_of_field_goes_with_the_blend_and_the_tile_passes_stay() {
+        let bits = |h: &[&str]| super::dof_bits(h.iter().copied());
+        assert_eq!(bits(&["0123456789abcdef", super::DEPTH_OF_FIELD]), super::SKIP_DOF);
+        for h in super::DOF_PREPARE {
+            assert_eq!(bits(&[h]), super::SKIP_DOF_PREPARE, "{h}");
+        }
+        for h in super::DOF_OTHER_BLENDS {
+            assert_eq!(bits(&[h]), super::DOF_OTHER, "{h}");
+        }
+        // The tile passes, whose list the heat haze reads, and any other program.
+        for h in ["291822a2", "6aa0d2e1", "2b17036b", "f8a6133b", "0123456789abcdef"] {
+            assert_eq!(bits(&[h]), 0, "{h}");
+        }
+    }
+
     #[test]
     fn shadow_programs_are_known_by_the_title_s_name() {
         assert!(super::names_shadows(b"\0\x07MS_VS_CascadeShadows_draw_0123456789abcdef_Wrapped\0rest"));

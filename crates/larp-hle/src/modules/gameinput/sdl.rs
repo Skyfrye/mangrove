@@ -43,6 +43,30 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// `LARP_SDL_PAD_RETRY=1` (off by default): the thread's period is [`SCAN_TICK`], and a pad SDL did not open is
+/// tried again after [`RETRY_FIRST`], the wait doubling to [`RETRY_MOST`], where it stays refused until it is
+/// replugged otherwise (larpcity/larp eb7e8458ba, 90f44c13c0; GPL-3.0).
+const SCAN_TICK: Duration = Duration::from_millis(8);
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MOST: Duration = Duration::from_secs(8);
+
+/// `LARP_SDL_PAD_RETRY=1`.
+fn pad_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SDL_PAD_RETRY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A pad SDL did not open: when it may be tried again (`None`: not until replugged) and the wait after that.
+struct Refused {
+    id: u32,
+    retry_at: Option<Instant>,
+    wait: Duration,
+}
+
+/// The wait after one that was `wait`: doubled, at most [`RETRY_MOST`].
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).min(RETRY_MOST)
+}
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -402,7 +426,7 @@ struct Thread<'a> {
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
-    refused: Vec<u32>,
+    refused: Vec<Refused>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -432,7 +456,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         return;
     }
     loop {
-        std::thread::sleep(TICK);
+        std::thread::sleep(if pad_retry() { SCAN_TICK } else { TICK });
         thread.tick();
     }
 }
@@ -466,9 +490,12 @@ impl Thread<'_> {
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
-        self.refused.retain(|id| listed.contains(id));
+        self.refused.retain(|r| listed.contains(&r.id));
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            let held = self.refused.iter().find(|r| r.id == id);
+            if held.is_some_and(|r| r.retry_at.is_none_or(|at| Instant::now() < at))
+                || self.pads.iter().flatten().any(|p| p.id == id)
+            {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -482,7 +509,10 @@ impl Thread<'_> {
                     "host pads: SDL did not open a pad, it is left out: {}",
                     self.api.error()
                 );
-                self.refused.push(id);
+                let wait = self.refused.iter().find(|r| r.id == id).map_or(RETRY_FIRST, |r| next_wait(r.wait));
+                self.refused.retain(|r| r.id != id);
+                let retry_at = pad_retry().then(|| Instant::now() + wait);
+                self.refused.push(Refused { id, retry_at, wait });
                 continue;
             }
             // SAFETY: an open gamepad; its name or null.
@@ -606,5 +636,30 @@ mod touchpad_tests {
         assert_eq!(buttons_from(true, |b| b == 0 || b == 6 || b == TOUCHPAD), A | MENU | VIEW);
         // Guide, misc and paddles stay unmapped.
         assert_eq!(buttons_from(true, |b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// The wait before another try doubles from half a second to eight, and stays there.
+    #[test]
+    fn a_refused_pad_waits_longer_each_time_up_to_eight_seconds() {
+        let mut wait = RETRY_FIRST;
+        let mut seen = vec![wait];
+        for _ in 0..6 {
+            wait = next_wait(wait);
+            seen.push(wait);
+        }
+        let ms: Vec<u128> = seen.iter().map(Duration::as_millis).collect();
+        assert_eq!(ms, [500, 1000, 2000, 4000, 8000, 8000, 8000]);
+    }
+
+    #[test]
+    fn the_retry_is_off_unless_set() {
+        if std::env::var_os("LARP_SDL_PAD_RETRY").is_none() {
+            assert!(!pad_retry());
+        }
     }
 }

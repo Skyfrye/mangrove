@@ -108,6 +108,8 @@ pub fn set(text: &str) {
     *RULES.write().unwrap_or_else(|e| e.into_inner()) = rules;
     NODLSS.store(nodlss, Relaxed);
     FEEDSERIAL.store(feedserial, Relaxed);
+    crate::draw::TABLE_LAZY_WORD.store(words.iter().any(|w| w == "tablelazy"), Relaxed);
+    crate::draw::TABLE_WHOLE_WORD.store(words.iter().any(|w| w == "tablewhole"), Relaxed);
     *WORDS.write().unwrap_or_else(|e| e.into_inner()) = words;
     let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
     tracing::warn!("perf probe {epoch}: `{text}` ({count} terms; a measurement, the picture is wrong while one is set)");
@@ -120,9 +122,15 @@ pub(crate) fn feedserial() -> bool {
     FEEDSERIAL.load(Relaxed)
 }
 
+/// Which probe is set, counted from 1 (0: none was ever set): for a caller
+/// that reads the words once a probe.
+pub(crate) fn epoch() -> u32 {
+    EPOCH.load(Relaxed)
+}
+
 /// Whether the current probe has the `flag` word `name` (a study switch turned on inside one
 /// start, base and lever in turn). False, with one load, while no probe was ever set.
-pub(crate) fn word(name: &str) -> bool {
+pub fn word(name: &str) -> bool {
     if EPOCH.load(Relaxed) == 0 {
         return false;
     }

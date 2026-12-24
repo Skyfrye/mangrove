@@ -134,7 +134,7 @@ impl MenyooContent {
 
     fn install(&mut self, ctx: &Ctx) {
         let Some(run) = self.run_dir() else {
-            self.say(&tr("Pick the game's folder first (Settings): Menyoo DX12 goes into its mangrove-run folder."), Tone::Bad);
+            self.say(&tr("Choose the game's folder in Settings first. Menyoo DX12 is installed there."), Tone::Bad);
             return;
         };
         if self.busy || self.game_waits() {
@@ -142,8 +142,8 @@ impl MenyooContent {
         }
         let update = my::installed(&run);
         let body = lf(
-            "Mangrove downloads the latest release of Menyoo DX12 (about 21 MB) from github.com/{0} on this PC and puts it in {1}, in trainer mode. It is made by joeplenty and open source (MIT). It loads the next time the game starts; F7 opens it.",
-            &[&my::REPO, &crate::play::RUN_FOLDER],
+            "Mangrove downloads the latest release of Menyoo DX12 (about 21 MB) from github.com/{0} and sets it up for the game, in single-player mode. It is made by joeplenty and open source (MIT). It loads the next time the game starts; F7 opens it.",
+            &[&my::REPO],
         );
         let title = tr(if update { "Update Menyoo DX12?" } else { "Install Menyoo DX12?" });
         if Dialog::show(Some(ctx.hwnd), &title, &body, &[&tr("Cancel"), &tr(if update { "Update" } else { "Install" })], None, 0, 0) != 1 {
@@ -277,15 +277,14 @@ impl Content for MenyooContent {
         let mine = run.as_ref().and_then(|r| my::version(r)).unwrap_or_default();
         let newer = self.latest.as_ref().filter(|l| have && !mine.is_empty() && my::newer(&l.tag, &mine)).map(|l| l.tag.clone());
         let busy = self.busy;
-        let folder = crate::play::RUN_FOLDER;
 
         f.section(S_MENYOO, "MENYOO DX12");
         let mut state = if run.is_none() {
-            tr("Pick the game's folder first (Settings): Menyoo DX12 goes into its mangrove-run folder.")
+            tr("Choose the game's folder in Settings first. Menyoo DX12 is installed there.")
         } else if !have {
-            lf("Menyoo DX12 isn't installed. It's a mod menu for the game (spawning, world and weather, outfits and more), and Mangrove's Story characters plugin in it lets Lucia or Jason play as any story character. INSTALL downloads it into {0}.", &[&folder])
+            lf("Menyoo DX12 isn't installed. It's a mod menu for the game (spawning, world and weather, outfits and more), and Mangrove's Story characters plugin in it lets Lucia or Jason play as any story character. INSTALL downloads it and sets it up for you.", &[])
         } else if !ours {
-            lf("A Menyoo DX12 that Mangrove didn't install is in {0}. Mangrove leaves it alone: it loads when the game starts, but the Story characters plugin isn't copied in.", &[&folder])
+            tr("A Menyoo DX12 that Mangrove didn't install is already there. Mangrove leaves it alone: it loads when the game starts, but the Story characters plugin isn't added to it.")
         } else if on {
             lf("Menyoo DX12 {0} is installed and on. Press F7 in the game (RB + D-pad Down on a controller) to open it.", &[&mine])
         } else {
@@ -322,13 +321,13 @@ impl Content for MenyooContent {
         f.section(S_STORY, &tr("STORY CHARACTERS"));
         f.note(
             N_STORY,
-            &tr("Mangrove's plugin in Menyoo, in place of the Protagonist Swap mod's F5 menu: Plugins, Story characters, then Lucia plays as... or Jason plays as.... Every story character of the Protagonist Swap mod (by Sweet-Victory) is there, in the same groups, and Back to themselves puts both back. A choice changes the character everywhere in the game and is kept for the next start."),
+            &tr("Mangrove adds a Story characters plugin to Menyoo, so Lucia or Jason can play as any story character. In the game: F7, Plugins, Story characters. It has every character of the Protagonist Swap mod (by Sweet-Victory). Back to themselves puts both back. Your choice applies everywhere in the game and is kept for next time."),
         );
 
         f.section(S_GAME, &tr("IN THE GAME"));
         f.note(
             N_GAME,
-            &tr("F7 opens Menyoo DX12, or RB + D-pad Down on a controller. Its other keys and settings are in menyooStuff\\keybinds.ini and menyooConfig.ini in the run folder; an update keeps them."),
+            &tr("F7 opens Menyoo DX12, or RB + D-pad Down on a controller. Its other keys and settings are in its own folder (OPEN ITS FOLDER); an update keeps them."),
         );
         if on {
             let items: Vec<String> = PERF_KEYS.iter().map(|(_, label)| tr(label)).collect();
@@ -344,7 +343,7 @@ impl Content for MenyooContent {
         f.section(S_ABOUT, &tr("ABOUT MENYOO DX12"));
         f.note(
             N_ABOUT,
-            &lf("Menyoo DX12 is a mod menu by joeplenty and isn't part of Mangrove. It is open source (MIT): INSTALL downloads the official release from its GitHub page on this PC, and Mangrove never ships it. It goes into {0} in trainer mode (no co-op, no firewall rule), loaded by the game at its start. REMOVE deletes exactly the files the install put there. Its plugin SDK, which the Story characters plugin is built with, is MIT.", &[&folder]),
+            &tr("Menyoo DX12 is a mod menu by joeplenty and isn't part of Mangrove. It is open source (MIT). INSTALL downloads the official release from its GitHub page, and Mangrove never ships it. It runs in the game's single-player mode only (no co-op). REMOVE deletes exactly the files the install added."),
         );
         f.link(L_SITE, "github.com/joeplenty/menyoo-dx12", LinkLook::Blue, false, 9.75, 1.0, 0.0, 8.0);
         f.end();

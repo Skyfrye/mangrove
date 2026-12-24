@@ -110,9 +110,15 @@ pub fn write(pkg: &Package, id_or_key: &str, value: &str) -> Result<(), String> 
 /// folder, builds), the other switches and bindings.ini stay, and so do comments and unknown keys.
 /// The number of options that were not at their default.
 pub fn reset_graphics(pkg: &Package) -> Result<usize, String> {
+    reset_where(pkg, |i| matches!(i.tab, Tab::Picture | Tab::Quality))
+}
+
+/// [`reset_graphics`] for the options `which` picks (settings.ini keys and switches; options.ini's own
+/// keys are left to the caller). The number of options that were not at their default.
+pub fn reset_where(pkg: &Package, which: impl Fn(&Item) -> bool) -> Result<usize, String> {
     let mut f = load(pkg);
     let (mut settings, mut switches) = (0, 0);
-    for item in items::all().into_iter().filter(|i| matches!(i.tab, Tab::Picture | Tab::Quality)) {
+    for item in items::all().into_iter().filter(|i| which(i)) {
         match &item.store {
             Store::Settings { key, section } if item.current(&f) != "default" => {
                 f.settings.set(Some(section), key, "default");
@@ -134,6 +140,49 @@ pub fn reset_graphics(pkg: &Package) -> Result<usize, String> {
         f.options.save()?;
     }
     Ok(settings + switches)
+}
+
+/// The options.ini keys a graphics mode puts back with the rest ([`reset_for_preset`]): the start
+/// and memory rows (console, Light mode at start, cap, output size, ultrawide, streaming budget,
+/// texture detail). The add-ons owned, the keys, downloads, checks, builds and mods stay.
+const PRESET_OPTIONS: &[&str] = &["console", "light", "frame_rate", "resolution", "ultrawide", "stream_budget", "texture_detail"];
+
+/// Where the title keeps its own system settings (graphics, advanced graphics, video): the values
+/// its Graphics tab writes and its next start reads.
+pub fn title_settings_xml(pkg: &Package) -> std::path::PathBuf {
+    pkg.title_data().join("storage").join("settings").join("settings.xml")
+}
+
+/// What every graphics mode and BEST PERFORMANCE does first (owner 12-18: "first reset all setting
+/// both ours and in game then set them based on the preset"): every settings.ini option back to
+/// `default`, every switch of the Picture and Quality tabs out, the start and memory rows of
+/// options.ini back to their defaults ([`PRESET_OPTIONS`]), and the title's own settings file moved
+/// aside (to `settings.xml.before-preset`, the one before it replaced), so the title starts from
+/// its console values and none of its own choices (an ultra level set in its Graphics tab) stays
+/// under the mode. Keys, mods, the game folder, builds and the player's profile save stay. The
+/// number of options (and files) put back.
+pub fn reset_for_preset(pkg: &Package) -> Result<usize, String> {
+    let mut n = reset_where(pkg, |i| matches!(i.store, Store::Settings { .. }) || (matches!(i.store, Store::Switch(_)) && i.tab != Tab::Pc))?;
+    let mut f = load(pkg);
+    let mut options = 0;
+    for item in items::all() {
+        if let Store::Option(key) = item.store {
+            let default = items::option_default(key);
+            if PRESET_OPTIONS.contains(&key) && item.current(&f) != default {
+                item.set(&mut f, &default)?;
+                options += 1;
+            }
+        }
+    }
+    n += options;
+    let xml = title_settings_xml(pkg);
+    if xml.is_file() {
+        let aside = xml.with_extension("xml.before-preset");
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(&xml, &aside).map_err(|e| format!("{}: {e}", xml.display()))?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// The text shown for a stored value of an option.
@@ -175,23 +224,34 @@ pub struct Named {
 
 /// The options asked for by name, with Ignition-style one-line descriptions.
 pub const NAMED: &[Named] = &[
-    Named { name: "Light mode", id: "s:light_mode", description: "Fewer people and cars and a shorter detail distance, for low-end PCs." },
-    Named { name: "Frame generation", id: "s:frame_generation", description: "Generated pictures between the game's frames: off, 2x or 3x (4x on RTX 50 cards)." },
-    Named { name: "Frame generation gate", id: "w:LARP_FG_GATE", description: "Steps frame generation down while the game's own frame rate is low, so shadows do not smear." },
-    Named { name: "Upscaler", id: "s:upscaler", description: "What upscales the picture: the title's own, DLSS, FSR or DLSS Ray Reconstruction." },
-    Named { name: "Upscaler mode", id: "s:upscaler_mode", description: "The render size under DLSS or FSR: console, native, quality, balanced, performance." },
-    Named { name: "Render scale", id: "s:render_scale_floor", description: "The least part of the output each side renders at while the mode is console." },
-    Named { name: "DLSS Ray Reconstruction", id: "s:upscaler", description: "Choose DLSS RR as the upscaler: DLSS also denoises the traced light and reflections (RTX cards)." },
-    Named { name: "Series X look", id: "w:LARP_X_LOOK", description: "Fog lighting, fog ray-march and water reflections at the console's levels." },
-    Named { name: "Water reflection size", id: "s:water_reflection_res_x", description: "The size of the water reflections (the Series X look uses 2048x1024)." },
-    Named { name: "Volumetrics quality", id: "s:volumetrics_quality", description: "The quality of fog and light shafts; the Series X look keeps them near the console's." },
-    Named { name: "NVIDIA profile", id: "o:nvprofile", description: "NVIDIA's shader heap setting for the game's program, asked once with Windows' prompt." },
-    Named { name: "PC key icons", id: "o:pc_icons", description: "Keyboard and mouse pictures in place of the Xbox buttons." },
-    Named { name: "First person", id: "w:LARP_FIRST_PERSON", description: "V switches between third and first person." },
-    Named { name: "Frame-rate cap", id: "s:frame_rate", description: "Frames a second the game aims for: 30, 40, 60, 90 or 120." },
-    Named { name: "Money menu", id: "w:LARP_MONEY_MENU", description: "F6 opens a menu for the story mode's cash." },
-    Named { name: "Questionnaire after a run", id: "o:survey", description: "A short questionnaire after each run: how it played and any picture problems." },
-    Named { name: "Build library folder", id: "o:build_library", description: "The folder builds are kept in, outside the game's folder." },
+    Named { name: "Light mode", id: "s:light_mode", description: "Fewer people and cars, and less detail far away. Helps weaker PCs run smoother." },
+    Named { name: "Frame generation", id: "s:frame_generation", description: "Adds extra, computer-made frames between the real ones so motion looks smoother: off, 2x or 3x (4x on RTX 50 cards)." },
+    Named { name: "Frame generation gate", id: "w:LARP_FG_GATE", description: "Turns frame generation down when the game runs slowly, so shadows do not smear." },
+    Named { name: "Upscaler", id: "s:upscaler", description: "How the game scales its picture up to your screen: the game's own, DLSS or FSR (both give more fps), or DLSS Ray Reconstruction for cleaner lighting." },
+    Named { name: "Upscaler mode", id: "s:upscaler_mode", description: "How sharp or how fast the upscaler is. Quality looks best; Performance gives the most fps." },
+    Named { name: "Render scale", id: "s:render_scale_floor", description: "The lowest picture size the game may draw at before scaling it up, as a share of your screen. Only used with the Console mode." },
+    Named { name: "DLSS Ray Reconstruction", id: "s:upscaler", description: "Uses NVIDIA's DLSS and also cleans up the ray-traced light and reflections. For GeForce RTX cards." },
+    Named { name: "Series X look", id: "w:LARP_X_LOOK", description: "Makes fog, light beams and water reflections look like they do on the Xbox Series X." },
+    Named { name: "Water reflection size", id: "s:water_reflection_res_x", description: "How detailed the reflections in water are. Bigger looks better and costs more fps." },
+    Named { name: "Volumetrics quality", id: "s:volumetrics_quality", description: "How good fog and light beams look. Higher looks better and costs more fps." },
+    Named { name: "NVIDIA profile", id: "o:nvprofile", description: "A one-time NVIDIA driver setting for this game that can help it run better. Windows asks you to allow it once." },
+    Named { name: "PC key icons", id: "o:pc_icons", description: "Shows keyboard and mouse keys on screen instead of Xbox controller buttons." },
+    Named { name: "First person", id: "w:LARP_FIRST_PERSON", description: "Press V to switch between third person and first person." },
+    Named { name: "Frame-rate cap", id: "o:frame_rate", description: "The most frames per second the game tries to reach: 30, 40, 60, 90 or 120." },
+    Named { name: "NVIDIA Reflex", id: "s:reflex", description: "Makes the game answer your mouse and pad sooner. Boost also keeps the card at full speed. NVIDIA cards." },
+    Named { name: "NVIDIA Reflex 2 Frame Warp", id: "s:frame_warp", description: "Turns the picture to your newest mouse or stick move just before it shows, so aiming feels quicker. Needs an RTX card and NVIDIA's Frame Warp file in the game's folder." },
+    Named { name: "Low settings, more fps", id: "w:LARP_LOW_LOOK", description: "For slower PCs such as 8 GB laptops: a smaller picture and cheaper effects for more frames. Normal keeps the usual look." },
+    Named { name: "Motion blur", id: "s:motion_blur", description: "Blur on fast camera and car movement." },
+    Named { name: "Depth of field", id: "s:depth_of_field", description: "Blurs what is out of focus, as in cut-scenes and when aiming." },
+    Named { name: "Heat haze", id: "s:heat_haze", description: "The shimmer over hot roads and engines." },
+    Named { name: "Indoor light", id: "s:indoor_light", description: "For GTX cards, or with ray tracing off: rooms are lit instead of black. Costs a little speed." },
+    Named { name: "Gamma", id: "s:gamma", description: "How bright the picture is. Default is the game's own." },
+    Named { name: "First-person field of view", id: "s:first_person_fov", description: "How wide you see in first person. A bigger number shows more around you." },
+    Named { name: "Console", id: "o:console", description: "Which Xbox's picture the game uses: Series X is fuller, Series S is lighter and faster. Suggested picks the one for this PC." },
+    Named { name: "Tester fixes", id: "s:test_fixes", description: "Newer fixes that wait for testers' reports. Off plays like the last public build." },
+    Named { name: "Money menu", id: "w:LARP_MONEY_MENU", description: "Press F6 to open a menu for your money in story mode." },
+    Named { name: "Questionnaire after a run", id: "o:survey", description: "After you play, asks a few quick questions about how the game ran and looked." },
+    Named { name: "Build library folder", id: "o:build_library", description: "Where your Mangrove builds are stored, outside the game's folder." },
 ];
 
 /// The named options that exist in the table (the others would be a bug: the tests check it).

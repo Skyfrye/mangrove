@@ -37,6 +37,7 @@ mod compile;
 mod copyback;
 mod corpus;
 mod cpu_guard;
+mod earlyflip;
 mod first_person_fov;
 mod drawbuild_count;
 mod gamecode;
@@ -54,7 +55,7 @@ mod pc_icons;
 mod pcscan;
 mod pcsetup;
 mod pieces;
-#[cfg(feature = "pgo-dump")]
+#[cfg(larp_pgo_dump)]
 mod pgo;
 mod play;
 mod poolfix;
@@ -64,6 +65,14 @@ mod sessions;
 mod shader;
 mod shader_diff;
 mod subrender;
+mod table_locks;
+mod title_code;
+mod constantheap;
+mod gi_lower;
+mod palmguards;
+mod rain;
+mod recguard;
+mod titleguards;
 mod summary;
 mod translate;
 mod ultrawide;
@@ -298,6 +307,11 @@ enum Command {
         /// in none), as every start did before 2026-12-10.
         #[arg(long)]
         write: bool,
+        /// Also raise the driver's global profile's shader disk cache size
+        /// (as `LARP_NV_GLOBAL_CACHE=1`; the administrator prompt's process
+        /// does not get the launcher's environment).
+        #[arg(long)]
+        global_cache: bool,
     },
     /// Print what swap chains' making takes of the card's memory on this PC
     /// (`larp-gpu` `swapprobe.rs`).
@@ -532,7 +546,7 @@ fn main() -> Result<()> {
             title_args,
         } => {
             larp_loader::dump_stacks_on_schedule();
-            #[cfg(feature = "pgo-dump")]
+            #[cfg(larp_pgo_dump)]
             pgo::dump_on_schedule();
             // `LARP_MODS_DIR` is not read (one line says so; the
             // Mangrove folder's mods\ load in `run.rs` after Mangrove's
@@ -552,7 +566,13 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile { write } => std::process::exit(larp_hle::nvprofile::command(write)),
+        Command::Nvprofile { write, global_cache } => {
+            if global_cache {
+                // SAFETY: before any thread of ours reads the environment.
+                unsafe { std::env::set_var("LARP_NV_GLOBAL_CACHE", "1") };
+            }
+            std::process::exit(larp_hle::nvprofile::command(write))
+        }
         Command::Swapprobe => std::process::exit(larp_hle::swapprobe::command()),
         Command::DrainReplay { path } => {
             print!("{}", larp_gpu::bench::drain_replay(&path)?);

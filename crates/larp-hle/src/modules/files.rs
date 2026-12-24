@@ -16,10 +16,15 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_APPEND_DATA, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
+    FILE_WRITE_DATA, GetLogicalDrives,
+};
 
 use crate::{HleExport, HleModule, hle_export};
 
@@ -255,6 +260,48 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// The flags the host gets for an open by the title. The title asks for its archives past the
+/// system's file cache (`FILE_FLAG_NO_BUFFERING`, as the console's drive is read) and reads them in
+/// many small synchronous reads, each of which then waits for the PC's drive. With
+/// `LARP_FILE_BUFFERED=1` (`buffered`) an open for reading only, not overlapped, loses that flag and
+/// the random-access hint, so the cache and its read-ahead serve it. The bytes read are the same,
+/// and a buffered handle takes every offset and length an unbuffered one takes. Port of the idea in
+/// 2archiver/Shiraz `title_io` (`LARP_FILE_BUFFERED` there), GPL-3.0.
+fn host_flags(access: u32, flags: u32, buffered: bool) -> u32 {
+    let writes = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA;
+    if buffered && access & writes == 0 && flags & FILE_FLAG_OVERLAPPED == 0 {
+        flags & !(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+    } else {
+        flags
+    }
+}
+
+/// [`host_flags`] under the switch (off by default, read once). The first opens that ask to pass the
+/// cache are named in the log, switch on or off: without such a line the switch changes nothing.
+fn opening_flags(path: *const u16, access: u32, flags: u32) -> u32 {
+    static BUFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NAMED: AtomicU32 = AtomicU32::new(0);
+    let buffered = *BUFFERED.get_or_init(|| {
+        std::env::var_os("LARP_FILE_BUFFERED").is_some_and(|v| v == "1")
+    });
+    let host = host_flags(access, flags, buffered);
+    if flags & FILE_FLAG_NO_BUFFERING != 0 && !path.is_null() && NAMED.fetch_add(1, Ordering::Relaxed) < 24 {
+        // SAFETY: a NUL-terminated path, the title's or our translation of it.
+        let text = unsafe {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        };
+        tracing::info!(
+            path = text,
+            access = format_args!("{access:#x}"),
+            flags = format_args!("{flags:#x}"),
+            opened_with = format_args!("{host:#x}"),
+            "files: an open asks to pass the system's file cache (LARP_FILE_BUFFERED)"
+        );
+    }
+    host
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -265,6 +312,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = opening_flags(p.ptr(), access, flags);
     let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -304,6 +352,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = opening_flags(p.as_ptr(), access, flags);
             let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -321,6 +370,8 @@ pub extern "system" fn CreateFileA(
             handle
         }
         None => {
+            // Not a path of ours: the flags alone are changed, and there is no wide path to name.
+            let flags = opening_flags(std::ptr::null(), access, flags);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -850,5 +901,22 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    const READ: u32 = 0x8000_0000;
+    const ASKED: u32 = FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS | 0x80;
+
+    #[test]
+    fn only_a_synchronous_open_for_reading_goes_through_the_cache() {
+        assert_eq!(host_flags(READ, ASKED, true), 0x80);
+        assert_eq!(host_flags(READ, ASKED, false), ASKED);
+        assert_eq!(host_flags(READ | GENERIC_WRITE, ASKED, true), ASKED);
+        assert_eq!(host_flags(FILE_APPEND_DATA, ASKED, true), ASKED);
+        assert_eq!(host_flags(READ, ASKED | FILE_FLAG_OVERLAPPED, true), ASKED | FILE_FLAG_OVERLAPPED);
     }
 }

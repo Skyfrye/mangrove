@@ -604,6 +604,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                crate::linkbytes::add(crate::linkbytes::Kind::ReadbackObjects, (to - from) as u64);
             }
         }
     }

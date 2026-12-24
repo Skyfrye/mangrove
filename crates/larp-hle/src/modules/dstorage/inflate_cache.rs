@@ -147,6 +147,33 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
 }
 
+/// `LARP_INFLATE_UNZEROED=1` (off by default): a block's memory is not zeroed before it is
+/// inflated into.
+fn unzeroed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_INFLATE_UNZEROED")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(on, "perf: decoded zlib blocks inflated into memory that was not zeroed (LARP_INFLATE_UNZEROED=1; off unless set)");
+        on
+    })
+}
+
+/// What the zlib stream `compressed` holds, `size` bytes at most, in a block of `size`.
+fn decoded(compressed: &[u8], size: usize, unzeroed: bool) -> Result<Vec<u8>, HRESULT> {
+    if !unzeroed {
+        let mut data = vec![0; size];
+        let n = super::inflate(compressed, &mut data)?;
+        data.truncate(n);
+        return Ok(data);
+    }
+    let mut data = Vec::with_capacity(size);
+    let n = super::inflate_new(compressed, &mut data.spare_capacity_mut()[..size])?;
+    // SAFETY: the first `n` bytes, at most `size`, are written.
+    unsafe { data.set_len(n) };
+    Ok(data)
+}
+
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
@@ -193,10 +220,8 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
-        let n = super::inflate(&compressed, &mut data)
+        let data = decoded(&compressed, size as usize, unzeroed())
             .map_err(|hr| super::fail(request, hr, "zlib"))?;
-        data.truncate(n);
 
         let decoded = Arc::new(data);
         bucket
@@ -284,6 +309,54 @@ mod tests {
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
         req.options |= super::super::BCPACK;
         assert!(serve_with_limit(&req, MIB).is_none());
+    }
+
+    /// A block inflated into memory that was not zeroed is the one inflated into zeroed memory: the
+    /// bytes, the length, the room, and the refusals (a stream cut short, damaged, or longer than
+    /// the block).
+    #[test]
+    fn an_unzeroed_block_is_the_zeroed_one() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut refused = 0;
+        for round in 0..200usize {
+            let len = (next() % 70_000) as usize;
+            let plain: Vec<u8> = (0..len).map(|i| if i / 997 % 2 == 0 { (i / 31) as u8 } else { next() as u8 }).collect();
+            // (Stored whole, with the fixed codes, with codes of its own.)
+            let level = flate2::Compression::new([0, 1, 6, 9][round / 4 % 4]);
+            let mut packed = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::ZlibEncoder::new(&plain[..], level), &mut packed).unwrap();
+            let size = match round % 4 {
+                0 => len,
+                1 => len + (next() % 5000) as usize,
+                2 => (next() as usize % (len + 1)).max(1),
+                _ => len + 1,
+            };
+            match round % 10 {
+                7 => packed.truncate(packed.len() / 2),
+                8 => {
+                    let at = next() as usize % packed.len();
+                    packed[at] ^= 0x55;
+                }
+                _ => {}
+            }
+            let zeroed = decoded(&packed, size, false);
+            let unzeroed = decoded(&packed, size, true);
+            assert_eq!(zeroed, unzeroed, "round {round}");
+            match zeroed {
+                Ok(data) => {
+                    assert_eq!(data.capacity(), unzeroed.unwrap().capacity(), "round {round}");
+                    assert!(round % 10 == 8 || data == plain, "round {round}");
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        assert!((40..160).contains(&refused), "{refused} refused");
     }
 
     #[test]

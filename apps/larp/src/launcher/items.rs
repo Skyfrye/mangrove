@@ -149,7 +149,7 @@ pub fn mods(root: &std::path::Path) -> Vec<ModEntry> {
 }
 
 /// The defaults of options.ini's keys.
-fn option_default(key: &str) -> String {
+pub(crate) fn option_default(key: &str) -> String {
     crate::play::OPTIONS.iter().find(|(k, _, _)| *k == key).map_or(String::new(), |(_, d, _)| (*d).to_owned())
 }
 
@@ -321,7 +321,7 @@ fn own_items() -> Vec<Item> {
     let mut v = vec![
         opt("console", "Console", "Start", &[("ask", "Suggested for this PC"), ("x", "Xbox Series X"), ("s", "Xbox Series S")]),
         opt("light", "Light mode at start", "Start", &[("off", "Off"), ("on", "On")]),
-        opt("frame_rate", "Frame-rate cap at start", "Start", &[("30", "30"), ("40", "40"), ("60", "60"), ("90", "90"), ("120", "120")]),
+        opt("frame_rate", "Frame-rate cap", "Start", &[("30", "30"), ("40", "40"), ("60", "60"), ("90", "90"), ("120", "120")]),
         opt("resolution", "Output size at start", "Start", &sizes),
         opt("ultrawide", "Ultrawide at start", "Start", &[("default", "Default (settings.ini's)"), ("auto", "Auto"), ("on", "On"), ("off", "Off")]),
         opt("stream_budget", "Texture streaming budget", "Memory", &[("default", "Default"), ("2000", "2000 MB"), ("2500", "2500 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("6000", "6000 MB")]),
@@ -443,8 +443,9 @@ mod tests {
     fn every_option_of_options_ini_but_two_is_an_item() {
         let items = all();
         for (k, _, _) in crate::play::OPTIONS.iter() {
-            // mods_off is the Mods page's and Menyoo's switches of the mods folder, not a row
-            if matches!(*k, "game_dir" | "switches" | "build" | "build_folders" | "mods_off") {
+            // mods_off is the Mods page's and Menyoo's switches of the mods folder, not a row; nvprofile_removal and
+            // build_chosen_by are the launcher's own records
+            if matches!(*k, "game_dir" | "switches" | "build" | "build_folders" | "mods_off" | "nvprofile_removal" | "build_chosen_by") {
                 continue;
             }
             assert!(items.iter().any(|i| i.store == Store::Option(k)), "options.ini's {k} has no row");

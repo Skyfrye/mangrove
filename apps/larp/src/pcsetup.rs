@@ -359,7 +359,9 @@ pub const LINK: &str = "link";
 /// textures that stream in and what the card keeps in the PC's memory all cross that link. One
 /// tester's 12 GB card ran on 1 lane of 16 through two sessions (12-13) and needed about twice
 /// the card time a frame of another tester's card of the same class; that the link is the cause
-/// there is not yet shown by a run on 16 lanes. A warning at 4 lanes or fewer of 16 or more: a
+/// there is not yet shown by a run on 16 lanes. Their card sits in the right slot (the owner, 12-17)
+/// and the driver's widest says 16 too, so the text does not send anyone to another slot; its
+/// width changed between sessions (1 lane, later 2). A warning at 4 lanes or fewer of 16 or more: a
 /// laptop's card on all 4 or 8 lanes of its own is as built. Put right in the PC, not from here.
 fn check_link(facts: &Facts) -> Option<Check> {
     let (now, most) = facts.link?;
@@ -370,11 +372,12 @@ fn check_link(facts: &Facts) -> Option<Check> {
             title,
             Status::Warn,
             format!(
-                "The card's PCIe link runs on {now} of its {most} lanes, so everything the game sends to the card each \
-                 frame crosses a narrow link, which can cost a large part of the frame rate. Put the card in the \
-                 motherboard's main x16 slot (usually the top one), press it fully into the slot, take out a riser cable \
-                 if there is one, or free the lanes an M.2 drive shares with that slot (the motherboard's manual says \
-                 which), then start the game again."
+                "The card's PCIe link runs on {now} of {most} lanes, so everything the game sends to the card each \
+                 frame crosses a narrow link, which can cost a large part of the frame rate. The slot itself offers \
+                 {most}, so it is the right one, but the other lanes do not come up. First switch the PC off at the power \
+                 supply for 30 seconds. Then, in the BIOS, set that slot to x16 or Auto and its speed to Gen 3, or install \
+                 the newest BIOS. If nothing helps, it is the contact: a riser cable, dust on the card's contacts, or a \
+                 bent pin in the processor's socket."
             ),
         )
     } else {

@@ -19,6 +19,26 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).map(str::trim).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// A switch of a mechanism ported from VODKA 0.8.1 or tequila 0.5.1 (vport-1221), read once and
+/// said: on there by default, OFF here until its value is `1`, `on`, `true` or `yes` (trimmed, any
+/// case), so that with nothing set the program does as before the port.
+#[inline]
+pub(crate) fn vodka_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = opt_in(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var}=1; vport-1221 port, off unless set)");
+        on
+    })
+}
+
+/// Whether an opt-in switch's value turns it on ([`vodka_opt_in`]).
+pub(crate) fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
 #[inline]
 pub(crate) fn opt_state_dedup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -60,12 +80,13 @@ pub(crate) fn coalesce_sends() -> bool {
 /// `LARP_RECORD_PRIORITY`: 1 (the default: unset or anything but `0`/`off`/`ab`) raises the
 /// title's recording threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s
 /// `recording_priority`); 2 (`ab`) switches that at every frame-rate line, for a measurement in
-/// one run; 0 (`0` or `off`) leaves them as the title made them. Read at the first reset of a
+/// one run; 3 (`top`) raises them to `THREAD_PRIORITY_TIME_CRITICAL`, ahead of the title's job
+/// threads; 0 (`0` or `off`) leaves them as the title made them. Read at the first reset of a
 /// title list. Port of larpcity larp 79a3a467 (#6004), GPL-3.0, on by default here.
 pub(crate) fn record_priority() -> u8 {
     *RECORD_PRIORITY.get_or_init(|| {
         let mode = record_priority_mode(std::env::var_os("LARP_RECORD_PRIORITY").as_deref());
-        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_RECORD_PRIORITY, 0 off, 2 ab)");
+        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_RECORD_PRIORITY, 0 off, 2 ab, 3 time critical)");
         mode
     })
 }
@@ -83,6 +104,7 @@ pub(crate) fn record_priority_if_read() -> u8 {
 fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     match value.and_then(|v| v.to_str()).map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        Some(v) if v.eq_ignore_ascii_case("top") => 3,
         _ if !flag_on(value) => 0,
         _ => 1,
     }
@@ -103,6 +125,19 @@ mod tests {
     }
 
     #[test]
+    fn vodka_ports_stay_off_unless_asked() {
+        use super::opt_in;
+        assert!(!opt_in(None));
+        assert!(!opt_in(Some(OsStr::new(""))));
+        assert!(!opt_in(Some(OsStr::new("0"))));
+        assert!(!opt_in(Some(OsStr::new("off"))));
+        assert!(!opt_in(Some(OsStr::new("2"))));
+        for v in ["1", "on", "ON", "true", "Yes", " 1 ", "1\r\n"] {
+            assert!(opt_in(Some(OsStr::new(v))), "{v:?} should turn the port on");
+        }
+    }
+
+    #[test]
     fn record_priority_defaults_on_turns_off_with_zero_and_ab_alternates() {
         use super::record_priority_mode as mode;
         assert_eq!(mode(None), 1);
@@ -111,6 +146,7 @@ mod tests {
         assert_eq!(mode(Some(OsStr::new("off "))), 0);
         assert_eq!(mode(Some(OsStr::new("ab"))), 2);
         assert_eq!(mode(Some(OsStr::new(" AB"))), 2);
+        assert_eq!(mode(Some(OsStr::new("top"))), 3);
     }
 }
 

@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The general registers as the thunk saved them, lowest address first;
@@ -141,6 +143,68 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
     }
 }
 
+/// The `len` bytes of code at `at`, or an error if any of them is not mapped
+/// and readable: a wrong address is refused, not read (cpu-1221: an address
+/// outside the image crashed the start in the byte check itself).
+///
+/// # Safety
+/// What is mapped there stays mapped and unwritten while the slice is used.
+unsafe fn code_at<'a>(at: usize, len: usize) -> Result<&'a [u8]> {
+    let mut next = at;
+    while next < at + len {
+        // SAFETY: a plain struct; the call fills it.
+        let mut about: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space, any address.
+        let got = unsafe { VirtualQuery(next as _, &mut about, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || about.State != MEM_COMMIT || about.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || about.Protect == 0 {
+            bail!("no readable memory at {next:#x}: not an address of the title's code");
+        }
+        next = about.BaseAddress as usize + about.RegionSize;
+    }
+    // SAFETY: committed and readable, all of it.
+    Ok(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
+}
+
+/// Whether the bytes at `at` are `expected`; an error that names what is
+/// there if not, or that nothing is.
+///
+/// # Safety
+/// The code there is not written meanwhile.
+pub unsafe fn expect(at: usize, expected: &[u8]) -> Result<()> {
+    // SAFETY: the caller's.
+    let found = unsafe { code_at(at, expected.len()) }?;
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    Ok(())
+}
+
+/// Turns the block of code at `at`, whose bytes must be `expected` (whole
+/// instructions, at least 5 bytes), into a jump to `stub`, position
+/// independent code of ours that does the block's work and jumps on itself.
+/// Refuses (and changes nothing) if the bytes differ or are not there.
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet, no code outside the
+/// block jumps into it past its first byte, and `stub` leaves the registers
+/// as the block does.
+pub unsafe fn replace_block(at: usize, expected: &[u8], stub: &[u8]) -> Result<()> {
+    if expected.len() < 5 {
+        bail!("a block of {} bytes has no room for a jump", expected.len());
+    }
+    // SAFETY: the caller's code, not written meanwhile.
+    let found = unsafe { code_at(at, expected.len()) }?;
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    let placed = place(at, stub)?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(at + 5, placed)?);
+    jump.resize(expected.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(at, &jump) }
+}
+
 /// Redirects the `call target` at `site` to a thunk that runs `before`,
 /// then `target`. Refuses (and changes nothing) unless the 5 bytes there
 /// are that call.
@@ -149,7 +213,7 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
 /// `site` is mapped title code that no thread runs yet.
 pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    let found = unsafe { code_at(site, 5) }?;
     if !is_call_to(found, site, target) {
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
@@ -170,7 +234,7 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// the arguments `target` takes, in the same calling convention.
 pub unsafe fn replace_call(site: usize, target: usize, ours: usize) -> Result<()> {
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    let found = unsafe { code_at(site, 5) }?;
     if !is_call_to(found, site, target) {
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
@@ -197,7 +261,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    let found = unsafe { code_at(entry, prologue.len()) }?;
     if found != prologue {
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
@@ -216,7 +280,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 /// `at` is mapped title code that no thread runs yet.
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
     // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    let found = unsafe { code_at(at, expected.len()) }?;
     if found != expected {
         bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
     }

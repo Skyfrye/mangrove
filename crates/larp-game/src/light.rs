@@ -58,12 +58,21 @@ pub fn lod_switch(text: Option<&str>) -> Option<f32> {
     fraction(text, 0.1)
 }
 
+/// What Menyoo DX12's `menyooConfig.ini` sets of the population.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MenyooPopulation {
+    /// It sets people, and cars, to anything but the title's own: there Menyoo wins and ours step
+    /// aside.
+    pub peds: bool,
+    pub cars: bool,
+    /// The lines that do, for the log: "ped_density 0.40, disable_all_traffic true".
+    pub said: String,
+}
+
 /// Menyoo DX12's own population settings in its `menyooConfig.ini` (`ped_density`,
-/// `veh_density`, `disable_all_traffic`, in any of the sections its reader takes): whether it
-/// sets people, and whether it sets cars, to anything but the title's own. Where it does, Menyoo
-/// wins and ours step aside for that part.
-pub fn menyoo_population(ini: &str) -> (bool, bool) {
-    let (mut peds, mut cars) = (false, false);
+/// `veh_density`, `disable_all_traffic`, in any of the sections its reader takes).
+pub fn menyoo_population(ini: &str) -> MenyooPopulation {
+    let mut out = MenyooPopulation::default();
     let mut section = String::new();
     for line in ini.lines() {
         let line = line.trim();
@@ -77,14 +86,19 @@ pub fn menyoo_population(ini: &str) -> (bool, bool) {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
         let set = |v: &str| v.parse::<f32>().is_ok_and(|x| x.is_finite() && (x - 1.0).abs() > 1e-4);
-        match k.as_str() {
-            "ped_density" => peds |= set(v),
-            "veh_density" => cars |= set(v),
-            "disable_all_traffic" => cars |= matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"),
-            _ => {}
+        let sets = match k.as_str() {
+            "ped_density" if set(v) => &mut out.peds,
+            "veh_density" if set(v) => &mut out.cars,
+            "disable_all_traffic" if matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes") => &mut out.cars,
+            _ => continue,
+        };
+        *sets = true;
+        if !out.said.is_empty() {
+            out.said.push_str(", ");
         }
+        out.said.push_str(&format!("{k} {v}"));
     }
-    (peds, cars)
+    out
 }
 
 /// The values Light mode runs with.
@@ -191,10 +205,15 @@ mod tests {
         assert_eq!(density_switch(None), None);
         assert_eq!(lod_switch(Some("0.01")), Some(0.1));
         assert_eq!(lod_switch(Some("nan")), None);
-        assert_eq!(menyoo_population("[settings]\r\nped_density = 1.00\r\nveh_density = 1.00\r\n"), (false, false));
-        assert_eq!(menyoo_population("[world]\nped_density = 0.40\n"), (true, false));
-        assert_eq!(menyoo_population("[population]\ndisable_all_traffic = true\n"), (false, true));
-        assert_eq!(menyoo_population("[keys]\nped_density = 0.2\n"), (false, false));
+        let read = |ini: &str| {
+            let m = menyoo_population(ini);
+            (m.peds, m.cars, m.said)
+        };
+        let is = |peds, cars, said: &str| (peds, cars, said.to_owned());
+        assert_eq!(read("[settings]\r\nped_density = 1.00\r\nveh_density = 1.00\r\n"), is(false, false, ""));
+        assert_eq!(read("[world]\nped_density = 0.40\n"), is(true, false, "ped_density 0.40"));
+        assert_eq!(read("[population]\nveh_density = 2\ndisable_all_traffic = true\n"), is(false, true, "veh_density 2, disable_all_traffic true"));
+        assert_eq!(read("[keys]\nped_density = 0.2\n"), is(false, false, ""));
     }
 
     #[test]

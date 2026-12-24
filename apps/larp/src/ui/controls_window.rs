@@ -475,7 +475,7 @@ impl ControlsWindow {
         g.fill_path(&path, p.surface);
         g.draw_path(&path, Pen::new(p.surface_line, 1.2 * k));
         // header
-        c.text(&lang::t("Controls"), &t.display(21.0), Rect::new(r.x + s(36.0), r.y + s(30.0), r.w, s(40.0)), p.heading, Tf::NO_PADDING);
+        c.text(&t.case(&lang::t("Controls")), &t.pick("Display Bold", 13.0), Rect::new(r.x + s(36.0), r.y + s(38.0), r.w, s(30.0)), p.accent, Tf::NO_PADDING);
         for (i, tr) in self.tab_rects(k).iter().enumerate() {
             let on = (i == 0) == (self.tab == Tab::Keyboard);
             let hot = self.hot == Some(i);
@@ -492,6 +492,9 @@ impl ControlsWindow {
         }
         let b = self.body(k);
         self.doc.paint(c, b);
+        // a row cut by the strip under the list fades out instead of ending in a hard edge
+        let fade = s(26.0);
+        g.fill_rect(RectF::new(b.x as f32, (b.y + b.h - fade) as f32, b.w as f32 + s(14.0) as f32, fade as f32), super::gdip::Fill::Linear(RectF::new(b.x as f32, (b.y + b.h - fade) as f32, b.w as f32, fade as f32), p.surface.with_alpha(0), p.surface, 90.0));
         if self.tab == Tab::Keyboard {
             self.paint_banner(c);
         }
@@ -524,8 +527,9 @@ impl ControlsWindow {
         let right = buttons.first().map_or(r.x + r.w - s(14.0), |(b, _, _)| b.x - s(12.0));
         let width = right - r.x - s(32.0);
         let words = Tf(Tf::WORD_BREAK.0 | Tf::NO_PADDING.0);
-        let th_ = c.measure(&text, &t.small(), width, words).1;
-        c.text(&text, &t.small(), Rect::new(r.x + s(16.0), r.y + (r.h - th_) / 2, width, th_ + s(4.0)), if active { p.heading } else { p.label }, words);
+        let font = t.pick("Text Regular", 9.5);
+        let th_ = c.measure(&text, &font, width, words).1;
+        c.text(&text, &font, Rect::new(r.x + s(16.0), r.y + (r.h - th_) / 2, width, th_ + s(4.0)), if active { p.heading } else { p.text }, words);
         for (i, (br, label, yes)) in buttons.iter().enumerate() {
             let hot = self.hot == Some(20 + i);
             let rect = RectF::new(br.x as f32 + 1.0, br.y as f32 + 1.0, br.w as f32 - 3.0, br.h as f32 - 3.0);

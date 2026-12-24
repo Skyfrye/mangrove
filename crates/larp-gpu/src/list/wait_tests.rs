@@ -286,6 +286,66 @@ fn wait32_mask_on_guest_queues() {
     );
 }
 
+/// `LARP_DEFER_LATE`: a list closed with pieces still out runs whole and in
+/// order once submitted, and one never submitted ends at its reset.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_late_close_is_whole_at_the_submission() {
+    use super::defer;
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    static WORDS: GuestWords = GuestWords::new(0);
+    static VALUES: [u64; 5] = [1, 2, 3, 4, 5];
+    let direct = queue(DIRECT);
+    let made = list(DIRECT, false);
+    let reset: extern "system" fn(This, This, This) -> i32 = unsafe { transmute(made.slot(10)) };
+    let mut allocator = null();
+    assert_eq!(create_allocator(null(), DIRECT, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+    let allocator = GuestObject(allocator);
+    defer::LATE_FOR_TEST.set(true);
+    for round in 0..3 {
+        if !defer::keep_for_test(made.0) {
+            println!("deferred recording is off in this process: not tested");
+            return;
+        }
+        // Five pieces, each its value then the count: the last value stands.
+        for (i, value) in VALUES.iter().enumerate() {
+            defer_write(made.0, WORDS.address(), Written::Own(*value), 8);
+            WORDS.increment_after(&made);
+            if i + 1 < VALUES.len() {
+                defer::piece_for_test(made.0);
+            }
+        }
+        assert_eq!(close(made.0), S_OK);
+        assert!(defer::left_for_test(made.0));
+        if round == 1 {
+            // Never submitted: the reset ends it, and nothing of it runs.
+            assert_eq!(reset(made.0, allocator.0, null()), S_OK);
+            assert!(!defer::left_for_test(made.0));
+            continue;
+        }
+        let before = WORDS.count();
+        let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(direct.slot(10)) };
+        execute(direct.0, 1, &made.0);
+        assert!(!defer::left_for_test(made.0));
+        let deadline = Instant::now() + TIMEOUT;
+        while WORDS.count() < before + 5 && Instant::now() < deadline {
+            pump();
+            sleep(Duration::from_millis(1));
+        }
+        assert_eq!(WORDS.count(), before + 5, "round {round}");
+        assert_eq!(WORDS.word.load(Ordering::Acquire), 5, "round {round}");
+        WORDS.word.store(0, Ordering::Release);
+        assert_eq!(reset(made.0, allocator.0, null()), S_OK);
+    }
+    // Freed with pieces out.
+    assert!(defer::keep_for_test(made.0));
+    WORDS.increment_after(&made);
+    assert_eq!(close(made.0), S_OK);
+    drop(made);
+    defer::LATE_FOR_TEST.set(false);
+}
+
 #[test]
 fn masks_the_observed_word_only() {
     let word = 0x0000_0002_ABCD_0001_u64;

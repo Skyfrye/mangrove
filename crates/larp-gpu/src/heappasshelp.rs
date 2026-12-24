@@ -18,16 +18,22 @@
 //!   before the pass has recorded them: its close and its clearing wait
 //!   ([`wait_list`]).
 //! - No submission of the title's begins before a pass handed over has
-//!   recorded its refreshes ([`wait_all`]).
+//!   recorded its refreshes ([`wait_for`]), unless `LARP_HEAP_PASS_LISTS`
+//!   lets it by.
 //! - A pass never waits behind another here: with the helper busy (a camera
 //!   cut's long pass) the recording thread runs its pass itself, as with the
 //!   switch off, and so takes the busy path it took before.
+//!
+//! - Who waits for a pass the helper has not begun runs it itself
+//!   (`LARP_HEAP_PASS_STEAL=1`, [`steals`]).
+//! - A submission none of whose lists picks buffers by an index goes on
+//!   beside the pass (`LARP_HEAP_PASS_LISTS=1`, [`by_lists`]).
 //!
 //! What changes with the switch on: the pass's refreshes stand in the list
 //! where the helper pushed them, later than the draw that asked for the
 //! pass; every step of a list runs before the list's commands do.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// A pass handed over: what the helper runs.
@@ -51,6 +57,53 @@ pub(crate) fn on() -> bool {
 /// Whether the variable's value turns the switch on: `1` alone.
 fn asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `LARP_HEAP_PASS_STEAL=1` (off; the study word `st`): a list's close or a
+/// submission that waits for a pass the helper has not begun takes it and
+/// runs it there and then.
+///
+/// Why: on a PC whose processors are all busy the helper is woken late, and
+/// the list that handed the pass over is often at its close by then (12-23,
+/// 8 threads: closes waited 4.1 ms for passes of 3.4). Nothing is run twice
+/// or out of its order: the pass is taken under the lock the helper takes
+/// it under. It can hold up nobody who did not wait already: what the pass
+/// locks, its waiter cannot be holding, or the wait itself would never end.
+/// A thread below the helper's priority leaves the pass to it
+/// ([`Helper::may_take`]).
+fn steals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(std::env::var("LARP_HEAP_PASS_STEAL").ok().as_deref());
+        if on {
+            tracing::info!("LARP_HEAP_PASS_STEAL=1: who waits for a heap pass its helper has not begun runs it itself");
+        }
+        on
+    }) || crate::perfprobe::word("st")
+}
+
+/// `LARP_HEAP_PASS_LISTS=1` (off; the study word `sb`): a submission waits
+/// for the pass only if one of its lists picks buffers from the view heap by
+/// an index (`HostList::picks`).
+///
+/// Why: the pass is handed over while the title's submit thread sends lists
+/// recorded earlier, and that submission waited for nearly all of it (12-23:
+/// 3.4 to 4.0 ms in two of three frames of a drive, 12.7 ms a frame on a PC
+/// with a GTX 1660 Ti). What the pass makes ready, the views of slots written
+/// since the last one and its list's refreshes, only lists read that pick by
+/// an index: the pass's own list, which waits at its close as well, and the
+/// frame's others that found the pass claimed; both are marked before the
+/// pass can be seen claimed. For every other submission this is how it was
+/// while the pass ran on the thread that records its list.
+fn by_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(std::env::var("LARP_HEAP_PASS_LISTS").ok().as_deref());
+        if on {
+            tracing::info!("LARP_HEAP_PASS_LISTS=1: a submission waits for the heap pass only if a list of it picks buffers by an index");
+        }
+        on
+    }) || crate::perfprobe::word("sb")
 }
 
 #[derive(Default)]
@@ -81,6 +134,9 @@ const LIST_WAIT_US: usize = 3;
 const ALL_WAITS: usize = 4;
 const ALL_WAIT_US: usize = 5;
 const RUN_US: usize = 6;
+const TAKEN: usize = 7;
+const LET_BY: usize = 8;
+const TAKEN_US: usize = 9;
 
 /// One thread that runs one pass at a time.
 pub(crate) struct Helper {
@@ -93,8 +149,12 @@ pub(crate) struct Helper {
     pending: AtomicUsize,
     /// Passes handed over, passes their own thread ran because the helper
     /// was busy, list waits and their microseconds, submission waits and
-    /// theirs, the helper's microseconds in passes.
-    counts: [AtomicU64; 7],
+    /// theirs, the microseconds in passes, passes their waiters took,
+    /// submissions that went on beside a pass, the microseconds in passes
+    /// their waiters took. A wait counts the time asleep alone.
+    counts: [AtomicU64; 10],
+    /// The priority of the helper's thread, once it runs.
+    priority: AtomicI32,
 }
 
 thread_local! {
@@ -108,13 +168,22 @@ pub(crate) fn on_helper() -> bool {
     HELPER_THREAD.with(|h| h.get())
 }
 
+/// The calling thread's priority.
+fn priority_here() -> i32 {
+    // SAFETY: the calling thread's own handle.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread())
+    }
+}
+
 impl Helper {
     pub(crate) fn new() -> Arc<Helper> {
         Arc::new(Helper {
             slots: Mutex::new(Slots::default()),
             changed: Condvar::new(),
             pending: AtomicUsize::new(0),
-            counts: [const { AtomicU64::new(0) }; 7],
+            counts: [const { AtomicU64::new(0) }; 10],
+            priority: AtomicI32::new(i32::MIN),
         })
     }
 
@@ -139,9 +208,12 @@ impl Helper {
             // (the recorders' stack: a view's making may make a host copy)
             let spawned = crate::pipeline::worker_builder().name("larp heap pass helper".into()).spawn(move || {
                 HELPER_THREAD.with(|h| h.set(true));
-                // `LARP_HELPER_PRIORITY=<n>` (-2 to 2; unset: unchanged).
-                crate::host::thread_priority_from("LARP_HELPER_PRIORITY", "heap pass helper");
                 start();
+                // `LARP_HELPER_PRIORITY=<n>` (-2 to 2; unset: `start`'s above normal). After
+                // `start`: before 12-20 it ran first and `start` set above normal over it, so the
+                // tester profile's `=2` did nothing.
+                crate::host::thread_priority_from("LARP_HELPER_PRIORITY", "heap pass helper");
+                helper.priority.store(priority_here(), Ordering::Relaxed);
                 helper.work();
             });
             if let Err(e) = spawned {
@@ -175,55 +247,102 @@ impl Helper {
                     slots = self.changed.wait(slots).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let began = std::time::Instant::now();
-            // (a pass that panics still lets its waiters go, and the next
-            // pass finds a helper)
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-            self.counts[RUN_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            {
-                let mut slots = self.slots();
-                debug_assert_eq!(slots.running, Some(list));
-                slots.running = None;
-                self.pending.fetch_sub(1, Ordering::Release);
-            }
-            self.changed.notify_all();
-            if ended.is_err() {
-                tracing::error!("heap pass helper: a pass panicked; its list goes on without its refreshes");
-            }
+            self.run(list, job);
             self.report();
+        }
+    }
+
+    /// Runs the pass of `list` taken from the slots, whose `running` it is.
+    fn run(&self, list: usize, job: Job) {
+        let began = std::time::Instant::now();
+        // (a pass that panics still lets its waiters go, and the next
+        // pass finds a helper)
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        self.counts[RUN_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        {
+            let mut slots = self.slots();
+            debug_assert_eq!(slots.running, Some(list));
+            slots.running = None;
+            self.pending.fetch_sub(1, Ordering::Release);
+        }
+        self.changed.notify_all();
+        if ended.is_err() {
+            tracing::error!("heap pass helper: a pass panicked; its list goes on without its refreshes");
         }
     }
 
     /// Returns once no pass handed over for `list` is waiting or running.
     /// With none handed over at all: one atomic load.
     pub(crate) fn wait_list(&self, list: usize) {
-        self.wait([LIST_WAITS, LIST_WAIT_US], |slots| slots.has(list));
+        self.wait([LIST_WAITS, LIST_WAIT_US], |slots| slots.has(list), steals);
     }
 
     /// Returns once no pass handed over is waiting or running. With none:
     /// one atomic load.
     pub(crate) fn wait_all(&self) {
-        self.wait([ALL_WAITS, ALL_WAIT_US], Slots::busy);
+        self.wait([ALL_WAITS, ALL_WAIT_US], Slots::busy, steals);
     }
 
-    fn wait(&self, [count, micros]: [usize; 2], held: impl Fn(&Slots) -> bool) {
+    /// [`Self::wait_all`], unless `by_lists` and `reads` says that nothing
+    /// the caller sends reads what a pass makes ready. `reads` is asked only
+    /// while a pass is out.
+    fn wait_for(&self, by_lists: impl Fn() -> bool, reads: impl FnOnce() -> bool) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if by_lists() && !reads() {
+            self.counts[LET_BY].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.wait_all();
+    }
+
+    fn wait(&self, [count, micros]: [usize; 2], held: impl Fn(&Slots) -> bool, steals: impl Fn() -> bool) {
         if self.pending.load(Ordering::Acquire) == 0 || on_helper() {
             return;
         }
+        let mut asleep = std::time::Duration::ZERO;
         let mut slots = self.slots();
-        if !held(&slots) {
-            return;
-        }
-        let waited = std::time::Instant::now();
         while held(&slots) {
+            // (One at a time: what is held and not begun is the one waited for.)
+            if slots.queued.is_some()
+                && steals()
+                && self.may_take()
+                && let Some((list, job)) = slots.queued.take()
+            {
+                slots.running = Some(list);
+                drop(slots);
+                let began = std::time::Instant::now();
+                // As on the helper: the pass never waits for itself.
+                HELPER_THREAD.with(|h| h.set(true));
+                self.run(list, job);
+                HELPER_THREAD.with(|h| h.set(false));
+                self.counts[TAKEN].fetch_add(1, Ordering::Relaxed);
+                self.counts[TAKEN_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                self.report();
+                slots = self.slots();
+                continue;
+            }
+            let from = std::time::Instant::now();
             slots = self.changed.wait(slots).unwrap_or_else(|e| e.into_inner());
+            asleep += from.elapsed();
         }
         drop(slots);
-        self.counts[count].fetch_add(1, Ordering::Relaxed);
-        self.counts[micros].fetch_add(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if !asleep.is_zero() {
+            self.counts[count].fetch_add(1, Ordering::Relaxed);
+            self.counts[micros].fetch_add(asleep.as_micros() as u64, Ordering::Relaxed);
+        }
     }
 
-    /// Every 5 s, from the helper's thread: the counts since the last line.
+    /// Whether the calling thread may run a pass in the helper's place: not
+    /// below the helper's priority, where the title's job threads could put
+    /// it aside in the middle of the pass, with others waiting for it.
+    fn may_take(&self) -> bool {
+        let helper = self.priority.load(Ordering::Relaxed);
+        helper == i32::MIN || priority_here() >= helper
+    }
+
+    /// Every 5 s, from whoever ran a pass: the counts since the last line.
     fn report(&self) {
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -237,16 +356,18 @@ impl Helper {
         }
         *last = Some(now);
         drop(last);
-        let [handed, inline, list_waits, list_us, all_waits, all_us, run_us] =
+        let [handed, inline, list_waits, list_us, all_waits, all_us, run_us, taken, let_by, taken_us] =
             std::array::from_fn(|i| self.counts[i].swap(0, Ordering::Relaxed) as f64);
         let per = |us: f64, n: f64| if n > 0.0 { us / n / 1e3 } else { 0.0 };
         tracing::info!(
-            "heap pass helper: {handed:.0} passes handed over ({:.2} ms each on the helper), {inline:.0} run by their own \
+            "heap pass helper: {handed:.0} passes handed over ({:.2} ms each), {inline:.0} run by their own \
              thread (helper busy); the list waited at its close {list_waits:.0} times ({:.2} ms each); a submission \
-             waited {all_waits:.0} times ({:.2} ms each)",
+             waited {all_waits:.0} times ({:.2} ms each); {taken:.0} run by who waited \
+             for them; {let_by:.0} submissions went on beside one; those run by who waited took {:.2} ms each",
             per(run_us, handed),
             per(list_us, list_waits),
             per(all_us, all_waits),
+            per(taken_us, taken),
         );
     }
 
@@ -290,12 +411,15 @@ pub(crate) fn wait_list(list: usize) {
     }
 }
 
-/// [`Helper::wait_all`]: where a submission of the title's begins, before
-/// it takes any lock. With the switch off: one load, nothing else.
+/// Where a submission of the title's begins, before it takes any lock:
+/// returns once no pass is out, or with `LARP_HEAP_PASS_LISTS` at once if
+/// `reads` (asked only while one is) finds no list among the submission's
+/// that reads what a pass makes ready. With the helper off: one load,
+/// nothing else.
 #[inline]
-pub(crate) fn wait_all() {
+pub(crate) fn wait_for(reads: impl FnOnce() -> bool) {
     if let Some(helper) = HELPER.get() {
-        helper.wait_all();
+        helper.wait_for(by_lists, reads);
     }
 }
 
@@ -328,7 +452,7 @@ mod tests {
         }
         assert!(!helper.started());
         assert_eq!(helper.pending.load(Ordering::Acquire), 0);
-        for place in 0..7 {
+        for place in 0..10 {
             assert_eq!(helper.count(place), 0);
         }
         assert!(!on_helper());
@@ -420,6 +544,116 @@ mod tests {
         assert!(helper.hand(3, || {}, nothing).is_ok());
         helper.wait_list(3);
         assert_eq!(helper.count(HANDED), 2);
+    }
+
+    /// `LARP_HEAP_PASS_LISTS`: a submission that reads nothing of a pass goes
+    /// on beside it and is counted; one that does waits; with no pass out
+    /// nobody is asked; with the switch off every one waits.
+    #[test]
+    fn a_submission_that_reads_nothing_of_the_pass_goes_on() {
+        let helper = Helper::new();
+        helper.wait_for(|| panic!("asked with no pass out"), || panic!("asked with no pass out"));
+        let release = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (r, d) = (release.clone(), done.clone());
+        assert!(
+            helper
+                .hand(
+                    1,
+                    move || {
+                        while !r.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        d.store(true, Ordering::Release);
+                    },
+                    nothing
+                )
+                .is_ok()
+        );
+        helper.wait_for(|| true, || false);
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!((helper.count(LET_BY), helper.count(ALL_WAITS)), (1, 0));
+        release.store(true, Ordering::Release);
+        helper.wait_for(|| true, || true);
+        assert!(done.load(Ordering::Acquire));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let mut job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            d.store(true, Ordering::Release);
+        });
+        while let Err(back) = helper.hand(2, job, nothing) {
+            job = back;
+        }
+        helper.wait_for(|| false, || panic!("the lists are looked at with the switch off"));
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(helper.count(LET_BY), 1);
+    }
+
+    /// `LARP_HEAP_PASS_STEAL`: a pass the helper has not begun is run by who
+    /// waits for it, on that thread, once; one for another list is left to
+    /// the helper; a pass that waits inside does not wait for itself.
+    #[test]
+    fn who_waits_runs_a_pass_not_begun() {
+        let helper = Helper::new();
+        // (a helper whose thread never comes)
+        helper.slots().started = true;
+        let ran = Arc::new(AtomicU64::new(0));
+        let me = std::thread::current().id();
+        for panics in [false, true] {
+            let (r, inner) = (ran.clone(), helper.clone());
+            let handed = helper.hand(
+                5,
+                move || {
+                    assert_eq!(std::thread::current().id(), me);
+                    inner.wait_all();
+                    r.fetch_add(1, Ordering::AcqRel);
+                    assert!(!panics, "a pass that fails (expected in this test)");
+                },
+                nothing,
+            );
+            assert!(handed.is_ok());
+            // Another list's close neither waits nor runs it.
+            let before = ran.load(Ordering::Acquire);
+            helper.wait([LIST_WAITS, LIST_WAIT_US], |s| s.has(6), || true);
+            assert_eq!(ran.load(Ordering::Acquire), before);
+            if panics {
+                helper.wait([ALL_WAITS, ALL_WAIT_US], Slots::busy, || true);
+            } else {
+                helper.wait([LIST_WAITS, LIST_WAIT_US], |s| s.has(5), || true);
+            }
+            assert_eq!(ran.load(Ordering::Acquire), before + 1);
+            assert!(!on_helper(), "the waiter counts as a helper afterwards");
+            assert_eq!(helper.pending.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(helper.count(TAKEN), 2);
+        // Nobody slept: the runs are not counted as waits.
+        assert_eq!((helper.count(LIST_WAITS), helper.count(ALL_WAITS)), (0, 0));
+        helper.wait_all();
+    }
+
+    /// A thread below the helper's priority leaves the pass to it.
+    #[test]
+    fn a_thread_below_the_helper_does_not_take_its_pass() {
+        let helper = Helper::new();
+        assert!(helper.may_take(), "no helper's thread yet: nobody to leave it to");
+        let here = priority_here();
+        helper.priority.store(here, Ordering::Relaxed);
+        assert!(helper.may_take());
+        helper.priority.store(here + 1, Ordering::Relaxed);
+        assert!(!helper.may_take());
+        let there = Arc::new(Mutex::new(None));
+        let t = there.clone();
+        assert!(
+            helper
+                .hand(3, move || *t.lock().unwrap() = Some(std::thread::current().id()), || ())
+                .is_ok()
+        );
+        // (the helper's thread stores its own priority as it starts)
+        helper.wait([LIST_WAITS, LIST_WAIT_US], |s| s.has(3), || true);
+        assert!(there.lock().unwrap().is_some());
+        assert_eq!(helper.pending.load(Ordering::Acquire), 0);
     }
 
     /// A pass that panics lets its waiters go and leaves a helper behind.

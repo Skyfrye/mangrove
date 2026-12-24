@@ -51,6 +51,8 @@ pub mod settings_page;
 pub mod shells;
 pub mod shot;
 pub mod sidebar;
+pub mod splash;
+pub mod splash_scene;
 pub mod survey_dialog;
 pub mod theme;
 pub mod tile;

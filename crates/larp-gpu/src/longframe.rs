@@ -109,6 +109,37 @@ static SPENT: [AtomicU64; ITEMS] = [const { AtomicU64::new(0) }; ITEMS];
 /// copies, and microseconds.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The title's threads' work in a frame, for the diagnostic lines only (`LARP_LONG_FRAME_MS`):
+/// which thread's time grew in a long frame. Summed since the last present, so a stage that
+/// straddles two presents counts in the one it ends in.
+#[derive(Clone, Copy)]
+pub enum Stage {
+    /// The update thread's game tick (`frame_game_state_ingame_tick_q`), the Reflex sleep before
+    /// it left out: the game's update, its job graph, and its wait for the render thread.
+    Tick,
+    /// The render phases, summed over the threads that run them: the title's draw building with
+    /// our recording of each draw inside.
+    Phases,
+    /// The submit thread's preparing of submissions (ours: the meter's "ms preparing").
+    Preparing,
+}
+const STAGES: usize = 3;
+static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+
+/// Whether the stages are counted (`LARP_LONG_FRAME_MS` set).
+#[inline]
+pub fn stages_on() -> bool {
+    diag_long().is_some()
+}
+
+/// Adds `us` to `stage` (only while [`stages_on`]).
+#[inline]
+pub fn stage(stage: Stage, us: u64) {
+    if stages_on() {
+        STAGE_US[stage as usize].fetch_add(us, Relaxed);
+    }
+}
+
 /// Adds `us` to `item`.
 pub fn add(item: Item, us: u64) {
     SPENT[item as usize].fetch_add(us, Relaxed);
@@ -188,15 +219,34 @@ fn epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+/// `LARP_LONG_FRAME_MS=<n>` (diagnostic, unset by default, read once): frames over n ms (10 to
+/// 50) and over 1.3 times the median get a line, and `LARP_LONG_FRAME_LINES=<n>` (default 40)
+/// lines come before the one a minute: for the frames of 25 to 50 ms behind a zone's p99 (the
+/// fast drive under frame generation, 12-19). Unset: 50 ms and twice the median, 40 lines.
+fn diag_long() -> Option<(u32, u32)> {
+    static ON: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let ms: u32 = std::env::var("LARP_LONG_FRAME_MS").ok()?.trim().parse().ok()?;
+        let lines = std::env::var("LARP_LONG_FRAME_LINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FIRST);
+        let ms = ms.clamp(10, 50);
+        tracing::info!(ms, lines, "LARP_LONG_FRAME_MS: long-frame lines from {ms} ms and 1.3 times the median (diagnostic)");
+        Some((ms * 1000, lines))
+    })
+}
+
 /// Whether a frame of `us` is long against the median `median_us` (0:
 /// not known yet).
 fn is_long(us: u32, median_us: u32) -> bool {
-    us > LONG_US && u64::from(us) > 2 * u64::from(median_us)
+    match diag_long() {
+        Some((long_us, _)) => us > long_us && u64::from(us) * 10 > 13 * u64::from(median_us),
+        None => us > LONG_US && u64::from(us) > 2 * u64::from(median_us),
+    }
 }
 
-/// Whether a line is due: the first [`FIRST`], then one a minute.
+/// Whether a line is due: the first [`FIRST`] (or `LARP_LONG_FRAME_LINES`), then one a minute.
 fn line_due(lines: u32, last_ms: u64, now_ms: u64) -> bool {
-    lines < FIRST || last_ms == 0 || now_ms.saturating_sub(last_ms - 1) >= EVERY_MS
+    let first = diag_long().map_or(FIRST, |(_, n)| n);
+    lines < first || last_ms == 0 || now_ms.saturating_sub(last_ms - 1) >= EVERY_MS
 }
 
 /// Presents so far: the index of the frame being recorded (the card's time of a list is counted
@@ -206,6 +256,39 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// The frame being recorded now.
 pub(crate) fn presents() -> u64 {
     PRESENTS.load(Relaxed)
+}
+
+/// The ids of the threads that reset or submit the title's lists (`LARP_HITCH_SAMPLE=2` samples them).
+static WATCHED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes the calling thread as one of them; once a thread.
+pub(crate) fn watch_thread() {
+    thread_local!(static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if !NOTED.with(|n| n.replace(true)) {
+        // SAFETY: a plain query.
+        let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    }
+}
+
+/// The card's budget and use and the shared memory's budget and use for this process, in bytes
+/// (`LARP_FRAME_LOAD`).
+pub fn video_memory() -> Option<[u64; 4]> {
+    crate::host::host().and_then(|h| h.video_memory())
+}
+
+/// The threads noted so far.
+pub fn watched_threads() -> Vec<u32> {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The microseconds of the frame the last present ended.
+static LAST_US: AtomicU32 = AtomicU32::new(0);
+
+/// Presents so far and the microseconds of the frame the last one ended
+/// (`LARP_HITCH_SAMPLE`'s sampler).
+pub fn last_present() -> (u64, u32) {
+    (PRESENTS.load(Relaxed), LAST_US.load(Relaxed))
 }
 
 /// Frames the card's times are kept for: a ring.
@@ -253,6 +336,11 @@ pub(crate) struct FlightMark {
 impl FlightMark {
     pub(crate) fn now() -> FlightMark {
         FlightMark { frame: presents(), at: Instant::now() }
+    }
+
+    /// Microseconds since it was sent, and the presents since (`crate::removalages`).
+    pub(crate) fn ago(&self) -> (u64, u64) {
+        (self.at.elapsed().as_micros() as u64, presents().saturating_sub(self.frame))
     }
 }
 
@@ -442,6 +530,8 @@ struct Rec {
     long: bool,
     spent: [u64; ITEMS],
     let_go: [u64; 2],
+    /// [`Stage`]s' microseconds (zero unless [`stages_on`]).
+    stages: [u64; STAGES],
 }
 
 /// The frames of the last [`LAG`] presents, and the figures of the window since the last
@@ -473,7 +563,10 @@ fn book() -> std::sync::MutexGuard<'static, Option<Book>> {
 /// taken, and a long frame gets its line (a few frames later, when the card's
 /// time for it has landed) if one is due.
 pub(crate) fn frame(us: u32, median_us: u32) {
+    LAST_US.store(us, Relaxed);
     let idx = PRESENTS.fetch_add(1, Relaxed);
+    crate::drvtime::frame(us, idx);
+    crate::streamcap::frame(us);
     let mut spent: [u64; ITEMS] = std::array::from_fn(|i| SPENT[i].swap(0, Relaxed));
     if flight_wait_sum() {
         PRESENTER.store(crate::host::thread_id(), Relaxed);
@@ -482,6 +575,7 @@ pub(crate) fn frame(us: u32, median_us: u32) {
         *f = (*f).max(own);
     }
     let let_go: [u64; 2] = std::array::from_fn(|i| LET_GO[i].swap(0, Relaxed));
+    let stages: [u64; STAGES] = std::array::from_fn(|i| STAGE_US[i].swap(0, Relaxed));
     let extra_us = crate::pacesmooth::take_extra_us().min(u64::from(u32::MAX)) as u32;
     if us == 0 {
         return;
@@ -501,6 +595,7 @@ pub(crate) fn frame(us: u32, median_us: u32) {
         long: is_long(us, median_us),
         spent,
         let_go,
+        stages,
     };
     let mut guard = book();
     let book = guard.get_or_insert_with(Book::default);
@@ -616,12 +711,23 @@ fn line(rec: &Rec, gpu: Option<u32>, class: Class, nth: u32) -> String {
         .collect();
     let longest = order.first().filter(|f| f.1 >= 100).map_or("none of them", |f| f.0.name());
     let gpu_text = gpu.map_or("not read".to_owned(), |g| format!("{:.1} ms", ms(u64::from(g))));
+    let stages = if stages_on() {
+        let [tick, phases, preparing] = rec.stages;
+        format!(
+            "; the title's threads (diagnostic): game tick {:.1} ms, render phases {:.1} ms (summed over threads), our preparing {:.1} ms",
+            ms(tick),
+            ms(phases),
+            ms(preparing)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "long frame {:.0} ms (median {:.1}; line {nth}{}): class {}: card GPU time {gpu_text}, title CPU time {:.1} ms, our waits {:.1} ms, \
-         present interval {:.1} ms, budget {:.1} ms; the longest item in it {longest}; the items, ms (on several threads, they overlap): [{}]",
+         present interval {:.1} ms, budget {:.1} ms; the longest item in it {longest}; the items, ms (on several threads, they overlap): [{}]{stages}",
         ms(u64::from(us)),
         ms(u64::from(median_us)),
-        if nth >= FIRST { ", now one a minute" } else { "" },
+        if nth >= diag_long().map_or(FIRST, |(_, n)| n) { ", now one a minute" } else { "" },
         class.label(),
         ms(u64::from(rec.cpu_us)),
         ms(ours_us(spent)),
@@ -656,6 +762,7 @@ pub(crate) fn ends_over(times: &[u32], over_us: u32) -> String {
 /// resolution in effect (`NtQueryTimerResolution`; whether
 /// `timeBeginPeriod(1)` took). STUTTER.md log line 5.
 pub(crate) fn pc_line_soon() {
+    crate::gpubusy::start();
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, Relaxed) {
         return;
@@ -770,6 +877,7 @@ mod tests {
             long: true,
             spent,
             let_go,
+            stages: [0; STAGES],
         }
     }
 

@@ -163,6 +163,34 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
     Some((std::array::from_fn(|i| COUNTS[i].load(Relaxed)), per_frame))
 }
 
+/// For the crash report: what the heap's books say of `at`; empty outside the heap. Waits for no
+/// lock.
+pub(crate) fn crash_address(at: usize) -> String {
+    if !in_range(at) {
+        return String::new();
+    }
+    let live = match LIVE.try_lock() {
+        Ok(live) => Some(live),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    let held = match live {
+        Some(live) => match live.range(..=at).next_back() {
+            Some((&a, &n)) if at - a < n => format!("inside a live allocation {a:#x}+{n:#x}"),
+            below => format!(
+                "outside every live allocation (the one below: {})",
+                below.map_or_else(|| "none".to_owned(), |(&a, &n)| format!("{a:#x}+{n:#x}"))
+            ),
+        },
+        None => "the books' lock is held, not read".to_owned(),
+    };
+    format!(
+        "  write-combined heap (from {:#x}, committed as used): {held}; {} commits refused",
+        RANGE[0].load(Relaxed),
+        COUNTS[3].load(Relaxed)
+    )
+}
+
 /// Installs the handler for an access of the heap outside a live
 /// allocation, once.
 fn install() {

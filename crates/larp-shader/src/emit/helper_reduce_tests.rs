@@ -94,17 +94,20 @@ fn waterfall_min() -> Vec<u32> {
 /// copied to `v1..v4`, a raw buffer from a table in `s[8:11]`, `v0` stored to it), as a
 /// program of `stage` with a console wave of 64: its DXIL.
 fn waterfall_dxil(stage: HwStage) -> Vec<u8> {
-    body_dxil(stage, waterfall_min())
+    body_dxil(stage, waterfall_min(), &WATERFALL)
 }
 
-/// `body` (which leaves what it stores in `v0`) in the fixture of [`waterfall_dxil`].
-fn body_dxil(stage: HwStage, body: Vec<u32>) -> Vec<u8> {
+/// What a console waterfall loop's body is told by ([`body_dxil`]'s `holds`).
+const WATERFALL: [&str; 4] = ["s_or_saveexec_b64", "v_permlanex16_b32", "v_readlane_b32", "s_branch"];
+
+/// `body` (which leaves what it stores in `v0`) in the fixture of [`waterfall_dxil`]; the
+/// program must hold the instructions of `holds`.
+fn body_dxil(stage: HwStage, body: Vec<u32>, holds: &[&str]) -> Vec<u8> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     for i in 0..4u8 {
         words.push(vop1(0x001, i + 1, u16::from(i)));
     }
-    let waterfall = body.len() > 40;
     words.extend(body);
     words.extend_from_slice(&buffer_store_dword(0, 8, 0));
     words.push(S_ENDPGM);
@@ -134,9 +137,8 @@ fn body_dxil(stage: HwStage, body: Vec<u32>) -> Vec<u8> {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    for name in ["s_or_saveexec_b64", "v_permlanex16_b32", "v_readlane_b32", "s_branch"].iter().take(if waterfall { 4 } else { 3 }) {
-        let name = *name;
-        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == name), "{name}");
+    for name in holds {
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == *name), "{name}");
     }
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -192,7 +194,7 @@ fn a_pixel_helper_lane_leaves_a_waterfall_with_the_waterfall_switch_alone() {
     // larpcity/larp 196630ef (#221): `LARP_HELPER_WATERFALL` gives a helper lane its own operand
     // in the "next distinct value" loop, as `LARP_HELPER_REDUCE` does for every reduction.
     let of = |stage, body: fn() -> Vec<u32>, on| {
-        lower::with_helper_reduce(false, || lower::with_helper_waterfall(on, || body_dxil(stage, body())))
+        lower::with_helper_reduce(false, || lower::with_helper_waterfall(on, || body_dxil(stage, body(), &WATERFALL[..3])))
     };
     let (off, on) = (of(HwStage::Ps, waterfall_min, false), of(HwStage::Ps, waterfall_min, true));
     assert_ne!(off, on, "a helper lane's waterfall minimum is its own operand");
@@ -211,8 +213,26 @@ fn a_waterfall_minimum_read_as_data_keeps_its_wave_result() {
     // see the wave's result, so nothing changes.
     let of = |on| {
         lower::with_helper_reduce(false, || {
-            lower::with_helper_waterfall(on, || body_dxil(HwStage::Ps, waterfall_min_read_as_data()))
+            lower::with_helper_waterfall(on, || body_dxil(HwStage::Ps, waterfall_min_read_as_data(), &WATERFALL))
         })
     };
     assert_eq!(of(false), of(true));
+}
+
+/// The title's noise (`v5 = fract(52.982918 * v1)`), then `rest`, which leaves its result in `v0`.
+fn noise_then(rest: &[u32]) -> Vec<u32> {
+    let mut words = vec![vop2(0x07, 5, 1, 0xFF), lower::NOISE_FACTOR, vop1(0x20, 5, 256 + 5)];
+    words.extend(rest);
+    words
+}
+
+#[test]
+fn the_noise_a_pixel_is_dropped_by_is_narrowed_and_no_other() {
+    let of = |stage, rest: &[u32], on| lower::with_noise_narrow(on, || body_dxil(stage, noise_then(rest), &["v_fract_f32"]));
+    let compare = 0x7C00_0000 | 0x04 << 17 | 2 << 9 | (256 + 5); // v_cmp_gt_f32 vcc, v5, v2
+    let only_compared = [compare, vop2(0x01, 0, 3, 128)]; // v_cndmask_b32 v0, 0, v3, vcc
+    let also_a_number = [compare, vop2(0x01, 0, 3, 256 + 5)]; // v_cndmask_b32 v0, v5, v3, vcc
+    assert_ne!(of(HwStage::Ps, &only_compared, false), of(HwStage::Ps, &only_compared, true));
+    assert_eq!(of(HwStage::Ps, &also_a_number, false), of(HwStage::Ps, &also_a_number, true));
+    assert_eq!(of(HwStage::Cs, &only_compared, false), of(HwStage::Cs, &only_compared, true));
 }

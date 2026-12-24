@@ -33,6 +33,18 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `LARP_RQ_COMMITTED_GUARD=1` (off by default): a ray query's committed-hit values (the distance, the front
+/// face, the barycentrics, the geometry and the instance fields) are read only in lanes whose query status says
+/// a committed triangle hit ([`Lower::ray_committed`]); a lane that missed takes the defaults the program's
+/// selects ignore. Under DXR those reads are undefined on a miss; the fault is shown on AMD RDNA 4 (the fork's
+/// 14 of 100 world loads lost), none on NVIDIA. Part of the translation ([`crate::SWITCHES`]); it adds a branch
+/// and phis to each committed-hit site. Port of skuza-oss/vodka 6a180282b7 (the 13 replacement shaders'
+/// own query reads are not changed), GPL-3.0.
+fn committed_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RQ_COMMITTED_GUARD").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -457,6 +469,13 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
+        // `LARP_RQ_COMMITTED_GUARD=1`: the committed hit's values are read only where the status says a committed
+        // triangle hit, under DXR they are undefined on a miss; a lane that missed gets the defaults the selects
+        // below ignore. Off, the code is as it was.
+        let guard_reads = committed_guard();
+        let early = guard_reads.then(|| (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0)));
+        let on_hit = if guard_reads { self.begin_guarded(Some(hit)) } else { None };
+        let d = if guard_reads { self.cur } else { d };
         let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
         let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
@@ -464,10 +483,16 @@ impl<'a> Lower<'a> {
         let fields = self.query_fields(d, rq, true);
         // (for the samples: the geometry index itself)
         let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
-        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let (fls, zero, no_t) = early.unwrap_or_else(|| (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0)));
+        let mut values = vec![(t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
+        if guard_reads {
+            let got = self.end_guarded(on_hit, &values);
+            values = got.into_iter().zip(values.iter()).map(|(v, &(_, default))| (v, default)).collect();
+        }
+        values.insert(0, (hit, fls));
+        // (values: hit, t, front, geometry, then the barycentrics and the fields, as read below)
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);

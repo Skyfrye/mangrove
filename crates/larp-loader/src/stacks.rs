@@ -13,9 +13,13 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, THREAD_SET_INFORMATION, GetThreadDescription, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_sampled};
+
+/// `GetThreadPriority`'s answer when it fails (winbase).
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
 
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now). Also starts the
@@ -86,7 +90,62 @@ unsafe extern "system" {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    if std::env::var("LARP_STALL_LIGHT").is_ok_and(|v| v.trim() == "1") {
+        return dump_stacks_light();
+    }
     stacks_lines(|l| eprintln!("{l}"));
+}
+
+/// `LARP_STALL_LIGHT=1`: every thread's stack is read first and written after, instead of a thread at
+/// a time. The plain way writes a line for each frame between two threads, at an ordinary priority:
+/// with the processors full it can lose its own while a thread of the title's is still stopped, and
+/// a report took 0.25 to 2 s beside the frame it was about (owner's log, 12-23). Here the reader is
+/// time-critical and so is each thread for the moment of its read (`lift`), so none stays stopped
+/// longer than its own read; nothing is looked up or written before the last thread runs again.
+fn dump_stacks_light() {
+    let begun = std::time::Instant::now();
+    let threads = threads_of_process_with(
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
+    );
+    let mut taken = Vec::with_capacity(threads.len());
+    // SAFETY: this thread's own priority, read, raised and put back.
+    let (me, was) = unsafe { (GetCurrentThread(), GetThreadPriority(GetCurrentThread())) };
+    if was != THREAD_PRIORITY_ERROR_RETURN {
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(me, THREAD_PRIORITY_TIME_CRITICAL) };
+    }
+    let mut longest = std::time::Duration::ZERO;
+    for &(_, thread) in &threads {
+        let one = std::time::Instant::now();
+        taken.push(frames_and_registers(thread, &mut [0; 15], true));
+        longest = longest.max(one.elapsed());
+    }
+    if was != THREAD_PRIORITY_ERROR_RETURN {
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(me, was) };
+    }
+    let took = begun.elapsed();
+    eprintln!("larp: stacks of this process's threads follow");
+    eprintln!(
+        "larp: stacks of {} threads, read in {:.1} ms (the longest {:.2} ms)",
+        threads.len(),
+        took.as_secs_f64() * 1000.0,
+        longest.as_secs_f64() * 1000.0
+    );
+    for ((id, thread), (frames, (priority, base))) in threads.into_iter().zip(taken) {
+        let mut text = format!(
+            "  thread {id} \"{}\" start {} priority {priority} (base {base})\n",
+            name_of(thread),
+            locate(start_of(thread))
+        );
+        for (i, pc) in frames.into_iter().enumerate() {
+            text.push_str(&format!("    #{i:<2} {}\n", locate(pc as usize)));
+        }
+        // One write a thread, not one a line.
+        eprint!("{text}");
+        // SAFETY: opened by `threads_of_process_with`, kept until here.
+        unsafe { CloseHandle(thread) };
+    }
 }
 
 /// [`dump_stacks`]'s lines, one at a time to `line` (so a fault part way
@@ -143,7 +202,19 @@ pub(crate) fn stacks_lines(mut line: impl FnMut(String)) {
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+    frames_and_registers(thread, &mut [0; 15], false)
+}
+
+/// [`frames_of`], and the general registers but the stack pointer at the
+/// top frame (left as they are if the thread cannot be read).
+///
+/// `lift`: for a thread that is ready but gets no processor. A context is
+/// read by the thread itself on its way out of the kernel, so the read waits
+/// until it runs (985 ms once). Once it is told to stop, its priority is set
+/// to time-critical for the read and then back: it runs only as far as that
+/// stop, none of its own code. `thread` needs `THREAD_SET_INFORMATION`.
+pub(crate) fn frames_and_registers(thread: HANDLE, registers: &mut [u64; 15], lift: bool) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -172,6 +243,12 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // One reader lifts at a time: a second one would take the first one's
+    // lift for the thread's own priority and leave it time-critical for good.
+    // (Held only while the thread read is stopped, by a reader that takes it
+    // before it stops one, so no thread is stopped holding it by another.)
+    static LIFTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = lift.then(|| LIFTING.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: suspends, reads and resumes a thread that is not this one;
     // nothing between suspend and resume allocates or takes a lock the
     // thread could hold besides the unwinder's own.
@@ -179,8 +256,17 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
         if SuspendThread(thread) == u32::MAX {
             return (frames, (info.priority, info.base_priority));
         }
+        let was = if lift { GetThreadPriority(thread) } else { THREAD_PRIORITY_ERROR_RETURN };
+        if was != THREAD_PRIORITY_ERROR_RETURN {
+            SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+        }
         if GetThreadContext(thread, &mut context.0) != 0 {
+            let c = &context.0;
+            *registers = [c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15];
             unwind_sampled(context.0, low, high, &mut frames);
+        }
+        if was != THREAD_PRIORITY_ERROR_RETURN {
+            SetThreadPriority(thread, was);
         }
         ResumeThread(thread);
     }
@@ -423,6 +509,39 @@ pub fn pin_me(mask: usize) -> bool {
 
 #[cfg(test)]
 mod pin_tests {
+    /// Several readers that lift the same thread's priority leave it as it was.
+    #[test]
+    fn readers_at_once_leave_a_thread_its_priority() {
+        use super::{GetCurrentThread, GetThreadPriority, HANDLE, SetThreadPriority, frames_and_registers};
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let read = std::thread::spawn(|| {
+            // SAFETY: the calling thread's own handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            while !STOP.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let handle = read.as_raw_handle() as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        frames_and_registers(handle as HANDLE, &mut [0; 15], true);
+                    }
+                });
+            }
+        });
+        // SAFETY: a live thread's handle.
+        let priority = unsafe { GetThreadPriority(handle as HANDLE) };
+        STOP.store(true, Relaxed);
+        read.join().unwrap();
+        assert_eq!(priority, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
     #[test]
     fn core_masks_read_from_records() {
         // Two core records (relationship 0) and a cache record (2) between.
@@ -456,6 +575,16 @@ fn profile_window() -> Option<(f64, f64)> {
     })
 }
 
+/// `LARP_PROFILE_ALL`: a thread stays sampled while it is new (under 10 s) or once a sample
+/// of it showed a frame of the title's image.
+fn want_kept(
+    id: u32,
+    with_game: &std::collections::HashSet<u32>,
+    added: &std::collections::HashMap<u32, std::time::Instant>,
+) -> bool {
+    with_game.contains(&id) || added.get(&id).is_none_or(|t| t.elapsed() < std::time::Duration::from_secs(10))
+}
+
 /// Called on the title's render-phase threads at each phase: registers the
 /// calling thread once for `LARP_PROFILE`'s sampler. Free when it is off.
 pub fn profile_thread() {
@@ -466,6 +595,54 @@ pub fn profile_thread() {
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
     PROFILED.lock().unwrap_or_else(|e| e.into_inner()).push(me);
+}
+
+/// The update thread's game tick for `LARP_PROFILE`: the thread (0 before its first tick) and
+/// when its current tick began, microseconds after [`tick_epoch`] plus one (0: not in a tick).
+static TICK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TICK_START_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tick_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// `LARP_PROFILE_TICK_LATE_MS` (default 25): a sample of the update thread taken this long or
+/// more into its game tick is tagged `tick:late` (a long tick's time past where an ordinary one
+/// ends), before it `tick:early`, outside a tick `tick:outside` (the Reflex sleep, the frame
+/// pacer): the outermost frame of the stack.
+fn tick_late_us() -> u64 {
+    static LATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LATE.get_or_init(|| {
+        std::env::var("LARP_PROFILE_TICK_LATE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(25) * 1000
+    })
+}
+
+const TAG_OUTSIDE: u64 = u64::MAX - 2;
+const TAG_EARLY: u64 = u64::MAX - 1;
+const TAG_LATE: u64 = u64::MAX;
+/// The same three for every other thread's sample: where the update thread's tick stood when it
+/// was taken (`at:late` is a job worker's or render thread's time during a long tick).
+const AT_OUTSIDE: u64 = u64::MAX - 5;
+const AT_EARLY: u64 = u64::MAX - 4;
+const AT_LATE: u64 = u64::MAX - 3;
+
+/// Called by the update thread as its game tick begins (`begin`) and ends: puts that thread in
+/// `LARP_PROFILE`'s sampler and tags its samples by how far into the tick they fall. Free when
+/// the profile is off.
+pub fn profile_tick(begin: bool) {
+    if profile_window().is_none() {
+        return;
+    }
+    if begin {
+        profile_thread();
+        // SAFETY: plain query.
+        TICK_THREAD.store(unsafe { GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
+        let now = tick_epoch().elapsed().as_micros() as u64 + 1;
+        TICK_START_US.store(now, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        TICK_START_US.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// `LARP_PROFILE=<start s>,<seconds>`: from `start` seconds after the
@@ -483,16 +660,63 @@ fn profile_on_schedule() {
         std::thread::sleep(std::time::Duration::from_secs_f64(start_s.max(0.0)));
         let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.1));
         let mut counts: std::collections::HashMap<(u32, Vec<u64>), u32> = std::collections::HashMap::new();
+        let out = std::env::var("LARP_PROFILE_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("larp-profile.txt"));
+        let mut names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        // The file is written again every 15 s as well as at the end: a process that ends inside the
+        // window (a benchmark closing the title) still leaves what was sampled (12-19).
+        let write = |counts: &std::collections::HashMap<(u32, Vec<u64>), u32>, names: &mut std::collections::HashMap<u64, String>| {
+            let mut text = String::new();
+            for ((id, frames), n) in counts {
+                let line: Vec<String> = frames
+                    .iter()
+                    .map(|&pc| {
+                        names
+                            .entry(pc)
+                            .or_insert_with(|| match pc {
+                                TAG_OUTSIDE => "tick:outside".to_owned(),
+                                TAG_EARLY => "tick:early".to_owned(),
+                                TAG_LATE => "tick:late".to_owned(),
+                                AT_OUTSIDE => "at:outside".to_owned(),
+                                AT_EARLY => "at:early".to_owned(),
+                                AT_LATE => "at:late".to_owned(),
+                                _ => locate(pc as usize),
+                            })
+                            .clone()
+                    })
+                    .collect();
+                text.push_str(&format!("{n} {id} {}\n", line.join(";")));
+            }
+            let tmp = out.with_extension("tmp");
+            std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &out).is_ok()
+        };
+        let mut written = std::time::Instant::now();
         let mut handles: Vec<(u32, HANDLE)> = Vec::new();
         let mut refreshed = std::time::Instant::now() - std::time::Duration::from_secs(10);
         let (mut rounds, mut samples) = (0u64, 0u64);
         let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+        // `LARP_PROFILE_ALL=1`: every thread of the process but the sampler's own, the title's job
+        // workers among them (a game tick that waits for its job graph shows only the wait).
+        let all = std::env::var("LARP_PROFILE_ALL").is_ok_and(|v| v.trim() == "1");
+        // SAFETY: plain query.
+        let sampler = unsafe { GetCurrentThreadId() };
+        // With ALL, a thread whose first 10 s of samples never show a frame of the title's image
+        // is dropped (the driver's, the host's and our own pools): 177 threads sampled about twice
+        // a second each (12-19 fd5); the title's ~25 alone, several times as often.
+        let mut game_pc: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
+        let mut with_game: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut added: std::collections::HashMap<u32, std::time::Instant> = std::collections::HashMap::new();
+        let mut dropped: std::collections::HashSet<u32> = std::collections::HashSet::new();
         while std::time::Instant::now() < until {
             if refreshed.elapsed() > std::time::Duration::from_secs(1) {
                 let want = PROFILED.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for (id, h) in threads_of_process_with(access) {
-                    if want.contains(&id) && !handles.iter().any(|&(i, _)| i == id) {
+                    if (want.contains(&id) || (all && id != sampler && !dropped.contains(&id)))
+                        && !handles.iter().any(|&(i, _)| i == id)
+                    {
                         handles.push((id, h));
+                        added.insert(id, std::time::Instant::now());
                     } else {
                         // SAFETY: a handle just opened and not kept.
                         unsafe { CloseHandle(h) };
@@ -500,31 +724,54 @@ fn profile_on_schedule() {
                 }
                 refreshed = std::time::Instant::now();
             }
+            let tick_thread = TICK_THREAD.load(std::sync::atomic::Ordering::Relaxed);
+            let tick_at = {
+                let start = TICK_START_US.load(std::sync::atomic::Ordering::Relaxed);
+                let now = tick_epoch().elapsed().as_micros() as u64 + 1;
+                match start {
+                    0 => 0,
+                    s if now.saturating_sub(s) >= tick_late_us() => 2,
+                    _ => 1,
+                }
+            };
             for &(id, h) in &handles {
                 let (mut frames, _) = frames_of(h);
                 if frames.is_empty() {
                     continue;
                 }
                 frames.truncate(28);
+                if all
+                    && !with_game.contains(&id)
+                    && frames.iter().any(|&pc| *game_pc.entry(pc).or_insert_with(|| locate(pc as usize).starts_with("larp-image-")))
+                {
+                    with_game.insert(id);
+                }
+                if tick_thread != 0 {
+                    let base = if id == tick_thread { TAG_OUTSIDE } else { AT_OUTSIDE };
+                    frames.push(base + tick_at);
+                }
                 *counts.entry((id, frames)).or_insert(0) += 1;
                 samples += 1;
             }
             rounds += 1;
+            if all {
+                handles.retain(|&(id, h)| {
+                    let keep = want_kept(id, &with_game, &added) || id == tick_thread;
+                    if !keep {
+                        dropped.insert(id);
+                        // SAFETY: a handle opened above, dropped from the list here.
+                        unsafe { CloseHandle(h) };
+                    }
+                    keep
+                });
+            }
+            if written.elapsed() > std::time::Duration::from_secs(15) {
+                write(&counts, &mut names);
+                written = std::time::Instant::now();
+            }
             std::thread::sleep(std::time::Duration::from_micros(500));
         }
-        let out = std::env::var("LARP_PROFILE_OUT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join("larp-profile.txt"));
-        let mut text = String::new();
-        let mut names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
-        for ((id, frames), n) in &counts {
-            let line: Vec<String> = frames
-                .iter()
-                .map(|&pc| names.entry(pc).or_insert_with(|| locate(pc as usize)).clone())
-                .collect();
-            text.push_str(&format!("{n} {id} {}\n", line.join(";")));
-        }
-        let wrote = std::fs::write(&out, text).is_ok();
+        let wrote = write(&counts, &mut names);
         let took = started.elapsed().as_secs_f64() - start_s;
         eprintln!(
             "larp: LARP_PROFILE: {samples} samples of {} threads in {rounds} rounds over {took:.1} s, {} distinct stacks, written to {} ({})",

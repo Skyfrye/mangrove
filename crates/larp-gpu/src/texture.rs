@@ -340,6 +340,9 @@ fn alias_copy(list: &HostList, placed: This, source: This, from: &ID3D12Resource
         crate::aliasfresh::by_count();
     }
     crate::list::uses(list, placed, COPY_DEST);
+    if let Some(view) = crate::resource::host_copy(placed) {
+        list.own_copy(&view);
+    }
     if let Some((_, writes, view, copy)) = &counted {
         list.alias_refreshed(view, copy, *writes);
     }

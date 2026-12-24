@@ -16,7 +16,9 @@
 //!   from scratch here. Never a compute pipeline (all kept already), one a draw has
 //!   asked for, one queued or being made.
 //! - A pipeline made here cannot be given back: this tree's `Pending` holds its host
-//!   pipeline for the run once made. So the source's release out of range and its
+//!   pipeline for the run once made (only the cap on live host pipelines,
+//!   `LARP_PIPELINE_HEAP_CAP`, off by default, takes one back: `super::heapcap`, which
+//!   leaves these counts high). So the source's release out of range and its
 //!   dropping for room are not ported; in their place stand hard caps on the count
 //!   (`LARP_CHUNKS_MAX`, 8,000) and on the blobs' bytes (`LARP_CHUNKS_MB`, 1,024), and
 //!   a pause while the PC's memory is short ([`room`]).

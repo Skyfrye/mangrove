@@ -31,6 +31,7 @@ pub mod github;
 pub mod hardware;
 pub mod larp_settings;
 pub mod menyoo;
+pub mod modes;
 pub mod mod_install;
 pub mod mods;
 pub mod mouse_lock;

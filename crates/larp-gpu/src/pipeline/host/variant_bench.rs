@@ -353,6 +353,7 @@ fn root_of(
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut samplers = Vec::new();
+    let mut table_cbv_params: Vec<usize> = Vec::new();
     for (t, visibility, _, _) in stages {
         let visibility = *visibility;
         let dwords = t.user_data_dwords();
@@ -411,7 +412,54 @@ fn root_of(
                 });
             }
         }
+        // The tables' constant views as root constant buffers, and the bindings promoted
+        // out of tables, as `HostPipeline::new` makes them.
+        for (n, _) in t.table_cbvs.iter().enumerate() {
+            table_cbv_params.push(params.len());
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: n as u32,
+                        RegisterSpace: larp_shader::emit::TABLE_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        let promoted = &t.promoted;
+        let tables = promoted
+            .views
+            .iter()
+            .map(|&(reg, _, _)| (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, 1u8))
+            .chain(promoted.uavs.iter().map(|&(reg, _, _)| (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, 1u8)))
+            .chain(promoted.samplers.iter().map(|&(reg, _, _, count)| (D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, count)));
+        for (kind, reg, count) in tables {
+            let is_sampler = kind == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: kind,
+                NumDescriptors: u32::from(count),
+                BaseShaderRegister: u32::from(reg),
+                RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+                Flags: if is_sampler {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                },
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
         for (n, s) in t.static_samplers.iter().enumerate() {
+            let s = larp_shader::emit::StaticSampler { filter: crate::sampler::host_filter(s.filter), ..*s };
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(s.filter as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -427,6 +475,37 @@ fn root_of(
                 RegisterSpace: SAMPLER_SPACE,
                 ShaderVisibility: visibility,
             });
+        }
+    }
+    // Past 64 dwords the tables' constant views go through one-view tables (as the game).
+    let size = |params: &[D3D12_ROOT_PARAMETER1]| -> u32 {
+        params
+            .iter()
+            .map(|p| match p.ParameterType {
+                // SAFETY: the union's member for its type.
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            })
+            .sum()
+    };
+    if size(&params) > 64 {
+        for &at in &table_cbv_params {
+            // SAFETY: a root descriptor parameter pushed above.
+            let register = unsafe { params[at].Anonymous.Descriptor.ShaderRegister };
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                NumDescriptors: 1,
+                BaseShaderRegister: register,
+                RegisterSpace: larp_shader::emit::TABLE_CBV_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
+            params[at].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[at].Anonymous = D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+            };
         }
     }
     root_signature(device, &params, &samplers, compute)

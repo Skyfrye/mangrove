@@ -764,7 +764,7 @@ mod tests {
             super::super::super::validator::Validator::default_path().as_deref(),
         )
         .expect("load dxil.dll");
-        let opts = VertexOptions { classes: Classes::Ab, first: FirstLane::Console };
+        let opts = VertexOptions { classes: Classes::Ab, first: FirstLane::Console, ..VertexOptions::default() };
         // Far trees: promoted from Class C (LaneGuarded) to Class B (Companion) vertex forms.
         for hash in ["c89489afd89ee7f0", "45f081396c2c59ba"] {
             let path = std::path::Path::new(&dir).join(format!("{hash}.mesh.cdxil"));

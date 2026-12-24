@@ -1,8 +1,9 @@
 // Ported from Ignition's Vise.cs, (c) 2026 zro, MIT License
 //! Vise.cs: VISE is the script and mod loader Ignition installs (a proxy `xinput1_4.dll` that
-//! loads plugins and scripts). Mangrove does not download or inject DLLs or scripts, so VISE is
-//! not part of it: [`STATUS`] says so for the pages, [`installed`] is always false, and nothing is
-//! downloaded or written. What the Vise.cs master switch did for the mods as a whole (turning
+//! loads plugins and scripts). Mangrove does not download VISE or install a proxy: a VISE folder
+//! the player puts in the mods folder (`mods\VISE\`, with `vise_core.dll`, its `ViceHook.dll` and
+//! `plugins\`) is started by the game like VISE's proxy would (`crate::mods`), and VISE loads its
+//! own plugins; [`installed`] says whether there is one. What the Vise.cs master switch did for the mods as a whole (turning
 //! VISE off paused every mod and turning it on brought them back) is kept for the built-in mods:
 //! [`set_enabled`] pauses them all, remembering which were on, and puts exactly those back
 //! (Menyoo DX12 too, once the Mods page installed it: it is a switch like the built-in ones).
@@ -11,12 +12,12 @@ use super::{Package, mods};
 
 /// Ignition's loader (for the page's text only).
 pub const REPO: &str = "letilav0/VISE";
-pub const STATUS: &str = "not in Mangrove";
-pub const WHY: &str = "Mangrove has no script or plugin loader: its mods are built in, plus Menyoo DX12 installed from the Mods page, each with its own switch.";
+pub const STATUS: &str = "from the mods folder";
+pub const WHY: &str = "Mangrove does not download VISE. A VISE folder put in the mods folder (mods\\VISE\\ with vise_core.dll, ViceHook.dll and plugins\\) is started by the game and loads its own plugins; it has its switch on the Mods page like the other mods-folder mods.";
 
-/// VISE is never installed by Mangrove.
-pub fn installed(_pkg: &Package) -> bool {
-    false
+/// Whether the mods folder has a VISE install (a subfolder with `vise_core.dll` at its top).
+pub fn installed(pkg: &Package) -> bool {
+    mods::vise_folder(&pkg.root).is_some()
 }
 
 /// The master switch is on while no built-in mod is paused by it.
@@ -90,6 +91,19 @@ mod tests {
         assert_eq!(set_enabled_in(&pkg, true, &hold).unwrap(), 4);
         let on: Vec<String> = mods::list(&pkg).into_iter().filter(|e| e.on).map(|e| e.id).collect();
         assert_eq!(on, ["money-menu", "pc-icons", mods::SWAP_ENGINE, "file:Trainer.asi"], "first person stays off");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_vise_folder_in_the_mods_folder_counts_as_installed() {
+        let d = temp("vise-installed");
+        let pkg = Package::with(&d, None, &d.join("data"));
+        assert!(!installed(&pkg));
+        std::fs::create_dir_all(d.join("mods").join("VISE").join("plugins")).unwrap();
+        std::fs::write(d.join("mods").join("VISE").join("plugins").join("x.asi"), b"MZ").unwrap();
+        assert!(!installed(&pkg), "plugins without VISE's core");
+        std::fs::write(d.join("mods").join("VISE").join("vise_core.dll"), b"MZ").unwrap();
+        assert!(installed(&pkg));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

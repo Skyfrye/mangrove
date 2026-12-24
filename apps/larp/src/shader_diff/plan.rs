@@ -85,6 +85,12 @@ pub fn sampler_slots(container: &[u8], h: &HostShader) -> Vec<u8> {
 pub fn plan(h: &HostShader, samplers: &[u8], rng: &mut Rng) -> UserPlan {
     let n = h.user_data_dwords() as usize;
     let mut p = UserPlan { values: vec![0; n.max(4)], list_base: BTreeMap::new(), sampler_base: BTreeMap::new(), kinds: Vec::new(), guesses: Vec::new() };
+    // A table of samplers can hold views too (8bbcbda6008eaa37 reads raw buffers from its table 0, whose
+    // samplers the translation made static): the first one, at 0, is also the first list, so that the
+    // other tables' lists begin after it rather than on the same words.
+    if let Some(u) = h.user_data.iter().find(|u| u.root == RootType::Table && samplers.contains(&u.slot)) {
+        p.list_base.insert(u.slot, 0);
+    }
     for u in &h.user_data {
         let i = u.index as usize;
         if i >= p.values.len() {

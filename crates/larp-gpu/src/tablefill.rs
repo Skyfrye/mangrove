@@ -110,6 +110,12 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// The size in slots of a table that `layout` (not 0) lays out, as [`entries`] reads it.
+pub(crate) fn size(layout: u64) -> usize {
+    // SAFETY: a layout the title's fill named, title data that lives as long as the program.
+    usize::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or

@@ -104,7 +104,7 @@ impl Sidebar {
             if self.show_version {
                 let mb = Sidebar::mark_bounds(k);
                 let font = t.small();
-                let text = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let text = super::logic::build_label();
                 let sz = c.measure(&text, &font, 0, Tf::NO_PADDING);
                 c.text(&text, &font, Rect::new((mb.x + (mb.w - sz.0 as f32) / 2.0).round() as i32, (mb.bottom() + s(7.0)).round() as i32, sz.0 + 4, sz.1 + 2), p.muted, Tf::NO_PADDING);
             }

@@ -381,6 +381,8 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// With a stencil plane: which of its copies `colour` needs.
+    pub(crate) stencil: StencilWays,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -388,6 +390,62 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+/// `LARP_TWIN_STENCIL_SKIP=1` (off by default): the stencil plane of a depth texture is not copied
+/// into its twin and back while no unordered access view of that plane was ever made. Once there is
+/// one it is copied both ways every time, as without the switch: the title's material masks are
+/// written so, and what reads them is the depth texture ([`StencilWays`]).
+fn stencil_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TWIN_STENCIL_SKIP").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl Twin {
+    /// Whether the copy of the stencil plane into the twin (`into`) or back can be left out: asked
+    /// once a copy, where it would be recorded.
+    pub(crate) fn stencil_idle(&self, into: bool) -> bool {
+        self.plane.is_some() && stencil_skip() && self.stencil.idle(into)
+    }
+}
+
+/// What the copies of a stencil plane into its twin and back go by.
+#[derive(Default)]
+pub(crate) struct StencilWays {
+    /// An unordered access view of the plane was made (of [`Twin::colour`]: nothing else lets a
+    /// shader read or write it).
+    viewed: std::sync::atomic::AtomicBool,
+    /// The twin stands for the plane: it was given it, or the texture came into unordered access
+    /// from the undefined layout, where there is nothing to give and what shaders write is all
+    /// there is. A twin that does not (a way in was left out, and a view made after it) must not
+    /// write the plane. A way out leaves the mark as it is: lists are recorded by several
+    /// threads at once, and the next way out may be another list's.
+    given: std::sync::atomic::AtomicBool,
+}
+
+impl StencilWays {
+    /// A view was made.
+    fn seen(&self) {
+        self.viewed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The texture enters unordered access from the undefined layout: no copy, and the way back
+    /// is owed.
+    pub(crate) fn from_undefined(&self) {
+        self.given.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the way in (`into`) or back can be left out.
+    fn idle(&self, into: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let viewed = self.viewed.load(Relaxed);
+        if into {
+            self.given.store(viewed, Relaxed);
+            !viewed
+        } else {
+            !(viewed && self.given.load(Relaxed))
+        }
+    }
 }
 
 impl Drop for Twin {
@@ -423,6 +481,13 @@ pub(crate) fn twin_resource<'a>(
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+}
+
+/// A view of [`twin_resource`] was made ([`StencilWays`]).
+pub(crate) fn twin_viewed(this: This) {
+    if let Some((_, Some(twin))) = hosted(this, true) {
+        twin.stencil.seen();
+    }
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -584,6 +649,7 @@ fn twin_texture(
         through,
         through_rows,
         plane,
+        stencil: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -1736,7 +1802,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
                 .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
             // `at = 0` allocates a committed texture outside any alias pool heap.
             let Some((new_tex, casts)) =
-                host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0)
+                host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0, false)
             else {
                 continue;
             };
@@ -1978,7 +2044,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, true) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2465,6 +2531,7 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::ui_half::gone(&self.texture);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -2651,12 +2718,15 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// `may_halve`: a title object's first host copy, which may be made half
+/// size (`crate::ui_half`); not one its contents are copied into.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    may_halve: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2664,7 +2734,16 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let mut d = host_desc(desc);
+    // The title's 4K interface targets, half size on a card short of memory
+    // with a 1080p output (`crate::ui_half`).
+    let half = may_halve
+        && crate::ui_half::wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels, at)
+        && crate::ui_half::room();
+    if half {
+        (d.width, d.height) = crate::ui_half::HALF;
+    }
+    let d = d;
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -2891,6 +2970,9 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
+            if half {
+                crate::ui_half::halved(&t);
+            }
             Some((t, casts.into_boxed_slice()))
         }
         made => {
@@ -3641,7 +3723,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, false).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3934,7 +4016,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 }
 extern "system" fn resource_release(this: This) -> u32 {
     let _slow = crate::submitzones::slow("resource_release");
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, _>(this, || crate::list::freed(0))
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -4216,5 +4298,52 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+}
+
+#[cfg(test)]
+mod twin_barriers_tests {
+    use super::StencilWays;
+
+    const IN: bool = true;
+    const OUT: bool = false;
+
+    #[test]
+    fn a_stencil_twin_nobody_views_is_not_copied_and_goes_back_only_if_it_was_given() {
+        let twin = StencilWays::default();
+        // No view: neither way, nor out of the undefined layout.
+        assert!(twin.idle(IN) && twin.idle(OUT));
+        twin.from_undefined();
+        assert!(twin.idle(OUT));
+        // A view made between the two: the twin has not the plane and stays out of it.
+        assert!(twin.idle(IN));
+        twin.seen();
+        assert!(twin.idle(OUT));
+        // From then on both ways, every time.
+        for _ in 0..3 {
+            assert!(!twin.idle(IN) && !twin.idle(OUT));
+        }
+        // Two lists recorded at once: in, in, out, out.
+        assert!(!twin.idle(IN) && !twin.idle(IN) && !twin.idle(OUT) && !twin.idle(OUT));
+    }
+
+    #[test]
+    fn what_shaders_write_from_the_undefined_layout_goes_back() {
+        // The title's material masks, a frame: undefined, written, out, read, in, written, out.
+        let twin = StencilWays::default();
+        twin.seen();
+        for _ in 0..3 {
+            twin.from_undefined();
+            assert!(!twin.idle(OUT) && !twin.idle(IN) && !twin.idle(OUT));
+        }
+        // The first frame, its view made after the barrier.
+        let twin = StencilWays::default();
+        twin.from_undefined();
+        twin.seen();
+        assert!(!twin.idle(OUT));
+        // A twin that nothing was given to.
+        let twin = StencilWays::default();
+        twin.seen();
+        assert!(twin.idle(OUT));
     }
 }

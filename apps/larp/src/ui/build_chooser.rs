@@ -68,28 +68,33 @@ fn release_number(r: &github::Release) -> String {
     r.tag.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
+/// A name and a second name after it, unless the second says nothing new ("Mangrove build35" and "build35").
+fn both_names(name: &str, other: &str) -> String {
+    let flat = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let (n, o) = (flat(name), flat(other));
+    if o.is_empty() || n.contains(&o) { name.to_owned() } else { format!("{name}   {other}") }
+}
+
 fn describe(a: &Agg) -> String {
     if a.sessions == 0 {
         return tr("No runs recorded yet.");
     }
-    let mut parts = vec![lf("{0} sessions, {1} h", &[&a.sessions, &format!("{:.1}", a.hours)])];
-    if let (Some(fps), Some(ms)) = (a.median_fps, a.median_ms) {
-        parts.push(lf("median {0} fps ({1} ms)", &[&format!("{fps:.1}"), &format!("{ms:.1}")]));
+    // short and plain: how much it was played, how fast, how often it crashed, what players think
+    let hours = format!("{:.1}", a.hours);
+    let mut parts = vec![if a.sessions == 1 { lf("{0} session, {1} h", &[&a.sessions, &hours]) } else { lf("{0} sessions, {1} h", &[&a.sessions, &hours]) }];
+    if let Some(fps) = a.median_fps {
+        parts.push(lf("about {0} fps", &[&format!("{fps:.0}")]));
     }
-    if let Some(l) = a.long_pm {
-        parts.push(lf("{0} long frames a minute", &[&format!("{l:.1}")]));
-    }
-    if a.crashes > 0 {
+    if a.crashes == 1 {
+        parts.push(tr("1 crash"));
+    } else if a.crashes > 1 {
         parts.push(lf("{0} crashes", &[&a.crashes]));
     }
     if let Some(r) = a.rating {
-        parts.push(lf("rated {0} of 5 by {1}", &[&format!("{r:.1}"), &a.rated]));
-    }
-    if !a.problems.is_empty() {
-        parts.push(crate::history::problems_text(&a.problems));
+        parts.push(lf("rated {0} of 5", &[&format!("{r:.1}")]));
     }
     if a.small() {
-        parts.push(tr("a small sample"));
+        parts.push(tr("few runs so far"));
     }
     parts.join(", ")
 }
@@ -316,9 +321,9 @@ impl Modal for Chooser {
                     if self.in_library(b) {
                         tag.push(tr("library"));
                     }
-                    (format!("{}   {}", b.label(), b.folder()), sub, tag.join(", "))
+                    (both_names(&b.label(), &b.folder()), sub, tag.join(", "))
                 }
-                Entry::Release(rl) => (format!("{}   {}", rl.name, rl.tag), format!("{}  {}", tr("On GitHub, not downloaded."), rl.published.split('T').next().unwrap_or("")), tr("download")),
+                Entry::Release(rl) => (both_names(&rl.name, &rl.tag), format!("{}  {}", tr("On GitHub, not downloaded."), rl.published.split('T').next().unwrap_or("")), tr("download")),
             };
             c.text(&title, &name_f, Rect::new(r.x + pad, r.y + sc(k, 8.0), r.w - 2 * pad - sc(k, 150.0), sc(k, 22.0)), p.heading, ONE);
             c.text(&sub, &sub_f, Rect::new(r.x + pad, r.y + sc(k, 32.0), r.w - 2 * pad, sc(k, 20.0)), p.muted, ONE);

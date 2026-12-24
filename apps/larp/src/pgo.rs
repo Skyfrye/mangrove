@@ -1,5 +1,7 @@
-//! Profile writes for a profile-guided build (`--features pgo-dump`, only in
-//! the instrumented build made with `-Cprofile-generate`).
+//! Profile writes for a profile-guided build (`--cfg larp_pgo_dump` in RUSTFLAGS, only in
+//! the instrumented build made with `-Cprofile-generate`). Not a cargo feature: a feature is
+//! part of the names cargo gives a crate's functions, so the build that uses the profile
+//! found none for this crate's own (until build 65).
 //!
 //! The title may end the process in a way that skips the profiler runtime's
 //! write at exit, so `LARP_PGO_DUMP_SECS=<s>` writes the counters every `s`

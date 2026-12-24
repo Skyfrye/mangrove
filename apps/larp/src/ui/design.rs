@@ -112,6 +112,12 @@ pub fn force(design: &str, colors: Option<&str>) {
 /// Reads launcher.ini once (`ini`: the package folder's file).
 pub fn current() -> &'static Design {
     CURRENT.get_or_init(|| {
+        // LARP_DESIGN=<code>: for test runs only, nothing is written to launcher.ini
+        if let Ok(d) = std::env::var("LARP_DESIGN") {
+            if STYLES.iter().any(|s| s.code == d.trim().to_ascii_lowercase()) {
+                return resolve(&d, None);
+            }
+        }
         let ini = super::package::read_ini(&super::package::launcher_ini());
         resolve(ini.get("design").map_or("", String::as_str), ini.get("colors").map(String::as_str))
     })

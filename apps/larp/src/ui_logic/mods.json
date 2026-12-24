@@ -86,12 +86,12 @@
    "name": "Kerosene",
    "author": "ACDevkit",
    "category": "Trainer",
-   "summary": "A story-mode mod menu: vehicles, weapons, teleports, world and weather, noclip. (Its money menu and first person are built into Mangrove.)",
+   "summary": "A story-mode mod menu (F4): vehicles, weapons, teleports, world and weather, noclip, wardrobe, spooner. (Mangrove's own money menu and first person came from it.)",
    "page": "https://github.com/ACDevkit/Kerosene",
    "github": "ACDevkit/Kerosene",
    "builtin": false,
    "in_mangrove": false,
-   "reason": "Installing a mod means downloading a DLL or script and loading it into the game: Mangrove does not do that.",
+   "reason": "Comes with Mangrove from build 65, in mods\\VISE\\plugins (Kerosene.asi and its Kerosene folder), built from its 0.14.1 source; VISE starts it. Menu F4 (Mangrove keeps F6, F7, F9 and F10).",
    "key": "",
    "switch": "",
    "option": ""
@@ -140,6 +140,120 @@
    "key": "",
    "switch": "",
    "option": ""
+  },
+  {
+   "id": "volume-tiers",
+   "name": "VolumeTiers",
+   "author": "realdegrees",
+   "category": "Gameplay",
+   "summary": "Low, medium and high volume for car radios and headphones: a Volume button on the radio menu's Radio tab.",
+   "page": "https://github.com/realdegrees/VolumeTiers",
+   "github": "realdegrees/VolumeTiers",
+   "builtin": false,
+   "in_mangrove": false,
+   "reason": "Comes with Mangrove from build 64, in mods\\VISE\\plugins, built from its 1.0.0 source; VISE starts it.",
+   "key": "",
+   "switch": "",
+   "option": ""
+  },
+  {
+   "id": "grooveanywhere",
+   "name": "GrooveAnywhere",
+   "author": "realdegrees",
+   "category": "Gameplay",
+   "summary": "The game's dance action also with your headphones on, near standing cars with their radio on, and near shop and street speakers.",
+   "page": "https://github.com/realdegrees/GrooveAnywhere",
+   "github": "realdegrees/GrooveAnywhere",
+   "builtin": false,
+   "in_mangrove": false,
+   "reason": "Comes with Mangrove from build 64, in mods\\VISE\\plugins, built from its 1.3.0 source; VISE starts it.",
+   "key": "",
+   "switch": "",
+   "option": ""
+  },
+  {
+   "id": "fight-club",
+   "name": "Fight Club",
+   "author": "KingofKFCJamal",
+   "category": "Gameplay",
+   "summary": "Fist fights for cash at the Boxer Arena (on the map): walk up to the booker and press F; tiers, a career record and survival waves.",
+   "page": "https://github.com/KingofKFCJamal/Fight-Club-GTA6",
+   "github": "KingofKFCJamal/Fight-Club-GTA6",
+   "builtin": false,
+   "in_mangrove": false,
+   "reason": "Comes with Mangrove from build 64, in mods\\VISE\\plugins, built from its v2 source (GPL-3.0: the source is in mods\\VISE\\licenses); VISE starts it.",
+   "key": "",
+   "switch": "",
+   "option": ""
+  },
+  {
+   "id": "heavy-weight-kerosene",
+   "name": "Heavy Weight",
+   "author": "sweetbellly",
+   "category": "Gameplay",
+   "summary": "A Kerosene addon: ten body fat stages past the game's four for Jason and Lucia (eat too much and sleep, they gain; train and eat less, they lose one a night) and muscle levels past its top one, kept per save slot, with clothes fitted to the body. Kerosene's menu (F4) > Addons > Heavy Weight.",
+   "page": "https://github.com/sweetbellly/heavy-weight-kerosene",
+   "github": "sweetbellly/heavy-weight-kerosene",
+   "builtin": false,
+   "in_mangrove": false,
+   "reason": "Comes with Mangrove from build 65, in mods\\VISE\\plugins beside Kerosene, built from its source (GPL-3.0: the source is in mods\\VISE\\licenses); Kerosene starts it.",
+   "key": "",
+   "switch": "",
+   "option": ""
+  },
+  {
+   "id": "real-car-logos",
+   "name": "Real car logos",
+   "author": "robin00795",
+   "category": "Graphics",
+   "summary": "The real brands' badges on the cars and steering wheels, traffic included, and the real vehicle names. INSTALL downloads the author's v1.4 release from GitHub and runs its own installer, which builds the mod from your game's files (a few minutes, about 3 GB free needed).",
+   "page": "https://github.com/robin00795/gta6-real-car-logos",
+   "github": "robin00795/gta6-real-car-logos",
+   "builtin": false,
+   "download": false,
+   "key": "",
+   "switch": "",
+   "thumb": "",
+   "in_mangrove": true,
+   "reason": "",
+   "option": "",
+   "licence": "",
+   "install": {
+    "kind": "installer",
+    "version": "v1.4",
+    "files": [
+     {
+      "name": "Vrais-Logos-Voitures-1.4.zip",
+      "url": "https://github.com/robin00795/gta6-real-car-logos/releases/download/v1.4/Vrais-Logos-Voitures-1.4.zip",
+      "size": 245355563,
+      "sha256": "332150607e9d29edde25b9436845bc2ad54e64daf8336be57217e76af3cf04ec"
+     }
+    ],
+    "run": {
+     "exe": "logos-installeur.exe",
+     "install": [
+      "--jeu",
+      "{game}",
+      "--mods",
+      "{mods}",
+      "--oui"
+     ],
+     "remove": [
+      "--retour",
+      "--mods",
+      "{mods}"
+     ],
+     "places": "carswap.dll and carswap\\",
+     "owns": [
+      "carswap.dll",
+      "carswap"
+     ],
+     "keep": [
+      "CREDITS.txt",
+      "LISEZMOI.txt"
+     ]
+    }
+   }
   },
   {
    "id": "x3vice",

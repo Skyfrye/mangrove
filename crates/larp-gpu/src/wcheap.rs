@@ -652,6 +652,9 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    if lock.mode != 1 {
+        crate::shadow::uploads_settled(lock.ptr as u64, (lock.ptr as u64).saturating_add(lock.size as u64));
+    }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
@@ -772,8 +775,11 @@ pub fn unlocking(lock: Lock) {
     // so `Object::lock_open()` does not stay true for good (larpcity bbebd794).
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
+            object.settling(true);
             crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_written(&object);
+            let part = lock.resource.as_ref().and_then(crate::filled::part);
+            let how = crate::shadow::object_written(&object, part);
+            object.settling(false);
             crate::bufobj::closed(&object, how);
             return;
         }
@@ -805,7 +811,7 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        let now = crate::shadow::taken_written(resource.memory as u64, crate::filled::part(&resource));
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {

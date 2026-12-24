@@ -88,6 +88,15 @@ pub enum Op {
         /// The wave of the companion pass: `console` or `host` (`LARP_MESHVS_FIRST`).
         #[arg(long, default_value = "console")]
         first: String,
+        /// Vertices past the group's primitive count leave first (`LARP_MESHVS_EARLY`).
+        #[arg(long)]
+        early: bool,
+        /// Loops left with nothing but their counting go (`LARP_MESHVS_TRIM`).
+        #[arg(long)]
+        trim: bool,
+        /// The forms of indexed draws (`LARP_MESHVS_INDEXED`).
+        #[arg(long)]
+        indexed: bool,
     },
     /// The mesh calls of census files by the classes of a `classes` file.
     Join {
@@ -106,7 +115,7 @@ pub fn command(op: Op) -> Result<()> {
         Op::Classes { containers, out, jobs, host, stack_mb, only } => {
             classes(&containers, &out, jobs.max(1), host, stack_mb.max(1) << 20, only.as_deref())
         }
-        Op::Build { containers, out, jobs, host, stack_mb, only, validate, pipeline, every, classes, first } => build(&Build {
+        Op::Build { containers, out, jobs, host, stack_mb, only, validate, pipeline, every, classes, first, early, trim, indexed } => build(&Build {
             options: emit::VertexOptions {
                 classes: match classes.as_str() {
                     "a" => emit::Classes::A,
@@ -119,6 +128,9 @@ pub fn command(op: Op) -> Result<()> {
                     "host" => emit::FirstLane::Host,
                     other => anyhow::bail!("--first {other}: console or host"),
                 },
+                early,
+                trim,
+                indexed,
             },
             containers: &containers,
             out: &out,

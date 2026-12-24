@@ -13,6 +13,7 @@ pub(crate) mod fast;
 pub mod lane_loop;
 pub mod lanes;
 pub mod opt;
+pub(crate) use opt::ping_pong::{ExchangeSite, ping_pong_exchange_enabled};
 mod pairs;
 pub(crate) mod probe;
 mod rect_vs;
@@ -81,6 +82,9 @@ enum TypeDef {
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Func(Ty, Vec<Ty>),
+    /// Element count and type: only in the HLSL classes that declare promoted
+    /// views (`shader::Shader::typed_view_type`).
+    Vector(u32, Ty),
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -286,6 +290,16 @@ pub(crate) struct Module {
     /// flags ([`Module::mark_fast`]; empty: none, as without
     /// `LARP_SHADER_FAST_FLAGS`).
     fast: Vec<bool>,
+    /// Blocks the lanes of a quad run together (`LARP_LOWER_IDIOMS`, [`Module::mark_whole_quad`]).
+    whole_quad: std::collections::HashSet<usize>,
+    /// A pixel program ([`Module::set_pixel_stage`]): what the ports of `LARP_GFX_REG_OPT` are for.
+    pixel_stage: bool,
+    /// Legacy products made in their exact form (`0 x anything = 0`) only because the program
+    /// holds a float class check: the select of each (`LARP_CLASS_CONE_MUL`,
+    /// [`Self::note_class_product`], `opt/vodka.rs` `relax_class_products`).
+    class_products: Vec<u32>,
+    /// The values the program's float class checks test ([`Self::note_class_input`]).
+    class_inputs: Vec<V>,
 }
 
 impl Module {
@@ -322,6 +336,9 @@ impl Module {
     }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
+    }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
     }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
@@ -410,6 +427,31 @@ impl Module {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    /// `select` is the select of an exact legacy product whose factors pass the host-multiply
+    /// test, made exact only for a float class check elsewhere in the program
+    /// (`LARP_CLASS_CONE_MUL`): [`Module::optimise`] takes the plain product for it where no
+    /// class check reads it.
+    pub fn note_class_product(&mut self, select: V) {
+        if let V::Inst(i) = select {
+            self.class_products.push(i);
+        }
+    }
+
+    /// `v` is tested by a float class check of the program (`LARP_CLASS_CONE_MUL`).
+    pub fn note_class_input(&mut self, v: V) {
+        self.class_inputs.push(v);
+    }
+
+    /// Block `block` is run by the lanes of a quad together (`LARP_LOWER_IDIOMS`).
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
+    }
+
+    /// Says the module is a pixel program's.
+    pub fn set_pixel_stage(&mut self, pixel: bool) {
+        self.pixel_stage = pixel;
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -600,6 +642,11 @@ impl Module {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
     }
+    /// [`Self::store`] that gives the store's instruction (to find it again: `LARP_PINGPONG_EXCHANGE`).
+    pub fn store_id(&mut self, block: usize, ptr: V, value: V) -> V {
+        let void = self.void();
+        self.push(block, void, Op::Store(ptr, value))
+    }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
@@ -672,6 +719,98 @@ impl Module {
             });
         }
         live
+    }
+
+    /// `LARP_JOIN_EDGES=1` (off by default): empty join edges are bypassed before the latches
+    /// are repaired ([`Self::skip_empty_edges`]); vodka runs it on native AMD hosts, for
+    /// dxil-spirv's structurizer. Part of the translation ([`crate::SWITCHES`]).
+    pub(crate) fn join_edges_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_JOIN_EDGES").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Blocks reachable from the entry in reverse postorder, and each block's predecessors
+    /// among them.
+    fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        (rpo, preds)
+    }
+
+    /// Bypasses empty join edges before latches are repaired (`LARP_JOIN_EDGES`): a block with
+    /// no phi and no instruction that only branches on, and has one predecessor, is skipped by
+    /// that predecessor, and the phis of its target name the predecessor instead. A second edge
+    /// from the same block could carry a different phi value, so that triangle is left intact.
+    /// Port of skuza-oss/vodka v0.8.1 (da4549a) `skip_empty_edges` (VGLALALA, vodka-rdna #164,
+    /// from cool_fox), GPL-3.0.
+    pub fn skip_empty_edges(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let (rpo, mut preds) = self.reachable_graph();
+        for edge in rpo.into_iter().skip(1) {
+            let block = &self.blocks[edge];
+            if !block.phis.is_empty() || !block.body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = block.term else { continue };
+            let [from] = preds[edge][..] else { continue };
+            if target == edge || from == edge || target == from || preds[target].contains(&from) {
+                continue;
+            }
+            let term = match self.blocks[from].term {
+                Some(Term::Br(t)) => {
+                    debug_assert_eq!(t, edge);
+                    Term::Br(target)
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    debug_assert_ne!(t == edge, f == edge);
+                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
+                }
+                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
+            };
+            self.blocks[from].term = Some(term);
+            for &id in &self.blocks[target].phis {
+                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
+                for (_, source) in incoming {
+                    if *source == edge {
+                        *source = from;
+                    }
+                }
+            }
+            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
+            *source = from;
+            preds[edge].clear();
+            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
+            self.blocks[edge].term = Some(Term::Ret);
+        }
     }
 
     /// Gives every loop one latch ([`Self::split_shared_latches`],
@@ -882,6 +1021,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     let mut r = vec![0];
                     r.extend(fields.iter().map(|f| u64::from(f.0)));

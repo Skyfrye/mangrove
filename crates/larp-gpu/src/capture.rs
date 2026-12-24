@@ -253,8 +253,100 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// The first presented frame of a VIrage flight's saved frames (`u64::MAX`: none yet), and its pass.
+static FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static FLIGHT_PASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `LARP_CAPTURE_FLIGHT=<frames>`: how many presented frames are saved from a VIrage flight's start
+/// (0: none).
+fn flight_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_CAPTURE_FLIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// A VIrage flight begins (`larp_hle::bench::frameclock`, with the frame clock): with a capture folder
+/// and `LARP_CAPTURE_FLIGHT=<frames>`, that many presented frames from the next one are saved whole
+/// (`LARP_CAPTURE_FULL=1` for full size), as `p<pass>-<k>.png` (k from 0), read back without waiting
+/// ([`later`]) so the frame rate holds.
+pub fn flight_start(pass: u32) {
+    if folder().is_none() || flight_frames() == 0 {
+        return;
+    }
+    let from = crate::queue::presented() + 1;
+    FLIGHT_PASS.store(pass, std::sync::atomic::Ordering::Relaxed);
+    FLIGHT.store(from, std::sync::atomic::Ordering::Release);
+    tracing::info!("capture: VIrage flight of pass {pass}: {} frames saved from presented frame {from} (LARP_CAPTURE_FLIGHT)", flight_frames());
+}
+
+/// The index in the flight's saved frames of presented frame `n`, if it is one.
+pub(crate) fn flight_index(n: u64) -> Option<u64> {
+    in_window(FLIGHT.load(std::sync::atomic::Ordering::Acquire), flight_frames(), n)
+}
+
+/// The index of `n` in the `count` frames from `from` (`u64::MAX`: no window).
+fn in_window(from: u64, count: u64, n: u64) -> Option<u64> {
+    (from != u64::MAX && n >= from && n - from < count).then(|| n - from)
+}
+
+/// Whether frame `n` is one of a flight's streamed frames ([`flight_start`]): saved, read back
+/// without waiting.
+pub(crate) fn streamed(n: u64) -> bool {
+    flight_index(n).is_some()
+}
+
+/// Streamed frames read back, by the submission that copies them (waiting for it to land).
+#[allow(clippy::type_complexity)]
+static PENDING: std::sync::Mutex<Vec<(u64, u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>> =
+    std::sync::Mutex::new(Vec::new());
+/// Streamed frames being written.
+static WRITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A streamed frame `frame` whose copy into `buffer` the submission `flown` holds: saved once it has
+/// landed ([`landed`]).
+pub(crate) fn later(flown: u64, frame: u64, buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((flown, frame, buffer, footprint));
+}
+
+/// Submissions up to `finished` have landed: their streamed frames are mapped, made into PNG and
+/// written, each by a thread of its own.
+pub(crate) fn landed(finished: u64) {
+    let ready: Vec<_> = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending).into_iter().partition(|p| p.0 <= finished);
+        *pending = wait;
+        ready
+    };
+    for (_, frame, buffer, footprint) in ready {
+        let name = name_of(frame);
+        WRITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let write = move || {
+            save_mapped(&name, &buffer, &footprint, 1);
+            WRITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        };
+        if std::thread::Builder::new().name("capture".into()).spawn(write).is_err() {
+            WRITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            tracing::warn!("capture: streamed picture not saved; no thread for it");
+        }
+    }
+}
+
+/// Before a streamed frame is read back: waits (up to 2 s) while 32 or more are being written, so
+/// their memory stays bounded when the disk falls behind.
+pub(crate) fn throttle() {
+    let start = std::time::Instant::now();
+    while WRITING.load(std::sync::atomic::Ordering::Acquire) >= 32 && start.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if streamed(n) {
+        return folder().is_some();
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -277,10 +369,17 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
+/// The file name (without `.png`) frame `n` is saved as.
+fn name_of(n: u64) -> String {
+    if let Some(k) = flight_index(n) {
+        return format!("p{}-{k:05}", FLIGHT_PASS.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    crate::bench::burst_name(n).unwrap_or_else(|| format!("frame-{n}"))
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let name = crate::bench::burst_name(n).unwrap_or_else(|| format!("frame-{n}"));
-    save_as(&name, width, height, pitch, bgra, rows);
+    save_as(&name_of(n), width, height, pitch, bgra, rows);
 }
 
 /// Whether pictures are saved at full size (`LARP_CAPTURE_FULL=1`; half size
@@ -297,9 +396,24 @@ fn full_size() -> bool {
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
     let step = if full_size() { 1 } else { 2 };
+    let (w, h, raw) = rgb_rows(width, height, pitch, bgra, rows, step);
+    let path = folder.join(format!("{name}.png"));
+    let write = move || {
+        let png = png_of(w, h, &raw, 3);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// PNG rows (filter byte 0, then RGB) of 8-bit RGBA or BGRA rows `pitch` bytes apart: every pixel
+/// (`step` 1) or every other pixel of every other row (2); with the picture's size.
+fn rgb_rows(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], step: u32) -> (u32, u32, Vec<u8>) {
     let (w, h) = ((width / step).max(1), (height / step).max(1));
-    // Filter byte 0 per row, then RGB of every pixel (full size) or of every
-    // other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
@@ -313,26 +427,52 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+    (w, h, raw)
+}
+
+/// A PNG file of `w` x `h` 8-bit RGB rows ([`rgb_rows`]), deflated at `level`.
+fn png_of(w: u32, h: u32, raw: &[u8], level: i32) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(level));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Saves a read-back buffer that has landed as `<name>.png` (8-bit colour only), on this thread.
+fn save_mapped(name: &str, buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, level: i32) {
+    let Some(folder) = folder() else { return };
+    let f = footprint.Footprint;
+    let bgra = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        other => {
+            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            return;
         }
     };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
-        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    let step = if full_size() { 1 } else { 2 };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy has landed (the caller's promise); the mapping spans the footprint's rows.
+    let (w, h, raw) = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
+        let out = rgb_rows(f.Width, f.Height, f.RowPitch as usize, bgra, rows, step);
+        buffer.Unmap(0, None);
+        out
+    };
+    let path = folder.join(format!("{name}.png"));
+    if let Err(e) = std::fs::write(&path, png_of(w, h, &raw, level)) {
+        tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved");
     }
 }
 
@@ -1683,4 +1823,42 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    #[test]
+    fn a_flight_window_counts_from_its_first_frame() {
+        assert_eq!(in_window(u64::MAX, 100, 5), None);
+        assert_eq!(in_window(10, 3, 9), None);
+        assert_eq!(in_window(10, 3, 10), Some(0));
+        assert_eq!(in_window(10, 3, 12), Some(2));
+        assert_eq!(in_window(10, 3, 13), None);
+        assert_eq!(in_window(10, 0, 10), None);
+    }
+
+    #[test]
+    fn rgb_rows_take_every_pixel_or_every_other() {
+        // 4 x 2 BGRA, pitch 20 (4 bytes of row padding).
+        let mut rows = vec![0u8; 40];
+        for y in 0..2 {
+            for x in 0..4 {
+                let at = y * 20 + x * 4;
+                rows[at..at + 4].copy_from_slice(&[x as u8, y as u8, 9, 255]);
+            }
+        }
+        let (w, h, raw) = rgb_rows(4, 2, 20, true, &rows, 1);
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(raw.len(), 2 * (1 + 4 * 3));
+        assert_eq!(&raw[..7], &[0, 9, 0, 0, 9, 0, 1]);
+        assert_eq!(&raw[13..17], &[0, 9, 1, 0]);
+        let (w, h, raw) = rgb_rows(4, 2, 20, false, &rows, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(raw, vec![0, 0, 0, 9, 2, 0, 9]);
+        let png = png_of(w, h, &raw, 1);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+    }
 }

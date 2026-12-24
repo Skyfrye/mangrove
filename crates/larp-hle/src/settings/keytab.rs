@@ -125,8 +125,84 @@ pub(super) fn stepped(s: &SettingInfo, up: bool) -> Option<String> {
     // Whole steps from the least value, so repeated steps do not drift.
     let steps = ((now - least) / step).round() + if up { 1.0 } else { -1.0 };
     let to = (least + steps * step).clamp(least, most);
-    let decimals = (0..=8).find(|&d| ((step * 10f64.powi(d)).round() - step * 10f64.powi(d)).abs() < 1e-9).unwrap_or(8) as usize;
+    let decimals = decimals(step);
     Some(format!("{to:.decimals$}"))
+}
+
+/// Decimals a range's step needs to be written exactly.
+fn decimals(step: f64) -> usize {
+    (0..=8).find(|&d| ((step * 10f64.powi(d)).round() - step * 10f64.powi(d)).abs() < 1e-9).unwrap_or(8) as usize
+}
+
+/// How many values a setting takes: its choices, or its range's steps.
+pub(super) fn count(s: &SettingInfo) -> usize {
+    if !s.choices.is_empty() {
+        return s.choices.len();
+    }
+    match s.range {
+        Some((least, most, step)) if step > 0.0 && most >= least => ((most - least) / step).round() as usize + 1,
+        _ => 0,
+    }
+}
+
+/// Where a setting's value stands among its values ([`count`]): its choice
+/// (else its default's), or its whole steps from the range's least value.
+pub(super) fn index_of(s: &SettingInfo) -> usize {
+    if !s.choices.is_empty() {
+        let at = |v: &str| s.choices.iter().position(|(c, _)| c.eq_ignore_ascii_case(v.trim()));
+        return at(&s.value).or_else(|| at(&s.default)).unwrap_or(0);
+    }
+    let Some((least, _, step)) = s.range.filter(|r| r.2 > 0.0) else { return 0 };
+    let now = s.value.trim().parse::<f64>().or_else(|_| s.default.trim().parse::<f64>()).unwrap_or(least);
+    (((now - least) / step).round().max(0.0) as usize).min(count(s).saturating_sub(1))
+}
+
+/// A setting's value at `index` among its values ([`count`]), as the file
+/// takes it.
+pub(super) fn value_at(s: &SettingInfo, index: usize) -> Option<String> {
+    if !s.choices.is_empty() {
+        return s.choices.get(index).map(|(v, _)| (*v).to_owned());
+    }
+    let (least, most, step) = s.range.filter(|r| r.2 > 0.0)?;
+    let to = (least + index as f64 * step).clamp(least, most);
+    let decimals = decimals(step);
+    Some(format!("{to:.decimals$}"))
+}
+
+/// A setting's line under the list: what it does and its default.
+pub(super) fn about_text(s: &SettingInfo) -> String {
+    let chosen = s.choices.iter().find(|(v, _)| v.eq_ignore_ascii_case(s.value.trim())).map(|(_, what)| *what);
+    match chosen {
+        Some(what) if what.len() > 12 => format!("{} Now: {what}. Default: {}.", s.about, s.default),
+        _ => format!("{} Default: {}.", s.about, s.default),
+    }
+}
+
+/// When the settings' changes take effect.
+pub(super) fn when_text() -> String {
+    let later = mnk::restart_needed();
+    if later.is_empty() {
+        "Changes take effect at once.".to_owned()
+    } else {
+        format!("Waiting for the next start: {}.", later.join(", "))
+    }
+}
+
+/// Setting `s` set to `to` through the bindings' own change, written and
+/// applied; the page's (`from` empty) and the pause menu's native tabs'.
+pub(super) fn set(s: &SettingInfo, to: &str, from: &str) -> Result<(), String> {
+    let by = if from.is_empty() { String::new() } else { format!(" ({from})") };
+    match mnk::set_setting(s.name, to) {
+        Ok(()) => {
+            println!("keys           {} -> {to} (was {}){by}", s.name, s.value);
+            super::nativetabs::changed();
+            Ok(())
+        }
+        Err(e) => {
+            println!("keys           {} not changed: {e}{by}", s.name);
+            Err(e)
+        }
+    }
 }
 
 /// Keys as the page shows them.
@@ -184,15 +260,9 @@ impl Page {
         let Some(s) = self.settings.get(i).cloned() else { return };
         let Some(to) = stepped(&s, up) else { return };
         self.note = None;
-        match mnk::set_setting(s.name, &to) {
-            Ok(()) => {
-                println!("keys           {} -> {to} (was {})", s.name, s.value);
-                self.refresh();
-            }
-            Err(e) => {
-                println!("keys           {} not changed: {e}", s.name);
-                self.note = Some(format!("Not changed: {e}"));
-            }
+        match set(&s, &to, "") {
+            Ok(()) => self.refresh(),
+            Err(e) => self.note = Some(format!("Not changed: {e}")),
         }
     }
 
@@ -378,14 +448,7 @@ impl Page {
                 }
                 s
             }
-            Some(&Entry::Setting(i)) => {
-                let s = &self.settings[i];
-                let chosen = s.choices.iter().find(|(v, _)| v.eq_ignore_ascii_case(s.value.trim())).map(|(_, what)| *what);
-                match chosen {
-                    Some(what) if what.len() > 12 => format!("{} Now: {what}. Default: {}.", s.about, s.default),
-                    _ => format!("{} Default: {}.", s.about, s.default),
-                }
-            }
+            Some(&Entry::Setting(i)) => about_text(&self.settings[i]),
             Some(Entry::Reset) => "Puts every binding back to larp's defaults. The settings above are kept.".to_owned(),
             _ => String::new(),
         };
@@ -396,12 +459,8 @@ impl Page {
             (_, Some(_)) => ("Press the key or mouse button to bind. Delete clears, Esc leaves it.".to_owned(), Tone::Now),
             (Some(n), None) => (n.clone(), Tone::Later),
             (None, None) => {
-                let later = mnk::restart_needed();
-                if later.is_empty() {
-                    ("Changes take effect at once.".to_owned(), Tone::Now)
-                } else {
-                    (format!("Waiting for the next start: {}.", later.join(", ")), Tone::Later)
-                }
+                let tone = if mnk::restart_needed().is_empty() { Tone::Now } else { Tone::Later };
+                (when_text(), tone)
             }
         };
         rows.push(row(Band::Plain, vec![span(1, state.0, state.1)]));

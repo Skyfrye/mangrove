@@ -68,6 +68,7 @@ pub struct SavesPage {
     empty: String,
     scroll: Scroll,
     hot: Option<usize>,
+    tip: Option<usize>,
     inbox: Inbox<Msg>,
     lay: Lay,
     k: f32,
@@ -115,11 +116,12 @@ impl SavesPage {
             places_job: None,
             places: Vec::new(),
             bring: None,
-            buttons: vec![mk("Refresh", false), mk("Open folder", false), mk("Transfer saves…", false), mk("Add…", false), mk("Import…", false), mk("Restore…", false), mk("Back up now", true)],
+            buttons: vec![mk("Refresh", false), mk("Open folder", false), mk("Other launcher…", false), mk("Get saves…", false), mk("Import a save…", false), mk("Restore backup…", false), mk("Back up now", true)],
             summary: String::new(),
             empty: lang::t("Looking for saves…"),
             scroll: Scroll::default(),
             hot: None,
+            tip: None,
             inbox: inbox(),
             lay: Lay::default(),
             k: 1.0,
@@ -132,6 +134,28 @@ impl SavesPage {
 
     pub fn opened(&mut self) {
         self.reload(None);
+    }
+
+    /// What a toolbar button does, shown in the summary's place while the pointer is on it (the buttons
+    /// that bring saves in differ by where the saves come from).
+    fn button_tip(i: usize) -> String {
+        lang::t(match i {
+            BACKUP => "Saves all your saves into one zip in the backups folder.",
+            RESTORE => "Puts back every save from a backup zip that Back up now made.",
+            IMPORT => "Adds a save you were sent as a zip file.",
+            ADD => "Download ready-made saves from the catalogue.",
+            TRANSFER => "Copies your saves from another launcher on this PC. The originals stay where they are.",
+            OPEN => "Shows the saves folder in Explorer.",
+            _ => "Looks for saves again.",
+        })
+    }
+
+    /// The summary line, or the tip of the button under the pointer.
+    fn shown(&self) -> String {
+        match self.tip {
+            Some(i) => Self::button_tip(i),
+            None => self.summary.clone(),
+        }
     }
 
     fn say(&mut self, text: &str) {
@@ -167,7 +191,7 @@ impl SavesPage {
         let top = list.first().filter(|s| s.percent >= 0).map(|s| format!("  ·  {} ({}%)", s.title(), s.percent)).unwrap_or_default();
         let total: u64 = list.iter().map(|s| s.save.size).sum();
         self.summary = self.load_note.take().unwrap_or_else(|| if n == 0 { String::new() } else { format!("{count}  ·  {}{top}", extras::size(total)) });
-        self.empty = if n > 0 { String::new() } else { lang::t("No saves yet. They show here once the game has saved.") };
+        self.empty = if n > 0 { String::new() } else { lang::t("No saves yet. They show here once the game has saved. Have saves from another launcher? Use Other launcher.") };
         // the pictures the saves keep, read off the thread, decoded one by one in `step`
         let todo: Vec<SaveInfo> = list.iter().filter(|s| !self.pics.contains_key(&key(s))).cloned().collect();
         self.list = list;
@@ -434,15 +458,16 @@ impl SavesPage {
         }
         let buttons_bottom = if two { 2 * bh + gap } else { bh };
         let bf = t.body_bold();
-        let (sw, sh) = measure(c, &self.summary, &bf);
+        let shown = self.shown();
+        let (sw, sh) = measure(c, &shown, &bf);
         let top;
         if sw <= x - gap {
             self.lay.summary = Rect::new(0, (bh - sh) / 2, sw + 4, sh + 2);
             top = buttons_bottom + sv(16.0);
         } else {
-            let hh = measure_wrap(c, &self.summary, &bf, w);
+            let hh = measure_wrap(c, &shown, &bf, w);
             self.lay.summary = Rect::new(0, buttons_bottom + sv(12.0), w, hh + 2);
-            top = if self.summary.is_empty() { buttons_bottom + sv(16.0) } else { self.lay.summary.bottom() + sv(14.0) };
+            top = if shown.is_empty() { buttons_bottom + sv(16.0) } else { self.lay.summary.bottom() + sv(14.0) };
         }
         let host = Rect::new(0, top, w, (h - top).max(sv(60.0)));
         let needed = cards_height(k, host.w, self.list.len());
@@ -458,7 +483,7 @@ impl SavesPage {
         let t = th();
         let p = t.p();
         let l = self.lay;
-        c.text(&self.summary, &t.body_bold(), l.summary, p.body, if l.summary.w >= w { WRAP_FREE } else { NOPAD | Tf::SINGLE_LINE });
+        c.text(&self.shown(), &t.body_bold(), l.summary, p.body, if l.summary.w >= w { WRAP_FREE } else { NOPAD | Tf::SINGLE_LINE });
         for b in &self.buttons {
             b.paint(c);
         }
@@ -699,9 +724,13 @@ impl SavesPage {
     }
 
     fn hover(&mut self, lx: i32, ly: i32) {
-        for b in &mut self.buttons {
+        self.tip = None;
+        for (i, b) in self.buttons.iter_mut().enumerate() {
             let on = b.contains(lx, ly) && b.enabled;
             b.set_hover(on);
+            if on {
+                self.tip = Some(i);
+            }
         }
         let l = self.lay;
         self.hot = None;
@@ -746,6 +775,11 @@ impl SavesPage {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+            }
+            // the page as it is with no saves at all
+            "empty" => {
+                self.script("wait");
+                self.loaded(Vec::new());
             }
             "window" => self.manage(0),
             "browser" => open(Box::new(super::save_browser::SaveBrowser::new())),

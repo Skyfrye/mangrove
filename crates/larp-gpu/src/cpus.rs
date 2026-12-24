@@ -37,6 +37,23 @@ fn first_n(allowed: u64, n: usize) -> u64 {
     mask
 }
 
+/// The logical processors from which changes that only pay on a wide processor are on (`auto`).
+pub const WIDE: usize = 12;
+
+/// Whether a switch's `value` puts it on: `1` on any PC, `auto` with [`WIDE`] logical processors or
+/// more; anything else, or none, leaves it off.
+pub fn on_or_wide(value: Option<&str>) -> bool {
+    on_with(value, logical())
+}
+
+fn on_with(value: Option<&str>, logical: usize) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("auto") => logical >= WIDE,
+        _ => false,
+    }
+}
+
 /// `LARP_CPU_EMULATE`'s value as a processor count: a number of 1 or more.
 fn parse_emulate(value: Option<&str>) -> Option<usize> {
     value.map(str::trim).filter(|v| !v.is_empty()).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0)
@@ -119,7 +136,16 @@ pub fn emulate_at_start() -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_n, parse_emulate};
+    use super::{first_n, on_with, parse_emulate};
+
+    #[test]
+    fn auto_asks_for_a_wide_processor_and_one_does_not() {
+        assert!(on_with(Some(" auto "), 12) && !on_with(Some("auto"), 11));
+        assert!(on_with(Some("1"), 4));
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!on_with(off, 16));
+        }
+    }
 
     /// The lowest `n` processors of the mask, gaps skipped; all of a mask
     /// with fewer; none for 0.

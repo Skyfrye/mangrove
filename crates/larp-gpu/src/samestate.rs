@@ -43,10 +43,10 @@
 //!   are counted;
 //! - `1`: those are left out.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+use crate::recordcpu::Apart;
 
 /// What the switch asks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,7 +188,7 @@ impl Fixed {
     /// kind is passed. Counted when something was known.
     pub(crate) fn forget(&mut self) {
         if self.known != 0 {
-            FORGOTTEN.fetch_add(1, Relaxed);
+            SETS.add(FORGOTTEN, 1);
         }
         self.known = 0;
     }
@@ -215,8 +215,8 @@ impl Fixed {
         }
         let asked = self.ask_in(mode, list, set);
         let kind = set.kind();
-        SENT[kind].fetch_add(u64::from(!asked.left_out), Relaxed);
-        EQUAL[kind].fetch_add(u64::from(asked.equal), Relaxed);
+        SETS.add(kind, u64::from(!asked.left_out));
+        SETS.add(KINDS + kind, u64::from(asked.equal));
         asked.left_out
     }
 
@@ -285,11 +285,12 @@ impl Fixed {
 }
 
 /// Under the switch, since the last [`line`]: sets passed and sets equal
-/// to what the host list had (left out with `1`), by kind; and how often
-/// what a host list had was forgotten with something known.
-static SENT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
-static EQUAL: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
-static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+/// to what the host list had (left out with `1`), by kind, one after the
+/// other; and how often what a host list had was forgotten with something
+/// known ([`FORGOTTEN`]). (Counted at every set of every recording thread:
+/// `LARP_COUNT_APART`.)
+static SETS: Apart<{ 2 * KINDS + 1 }> = Apart::new();
+const FORGOTTEN: usize = 2 * KINDS;
 
 /// For the frame line, under `LARP_GPU_SAME_STATE_ONCE` (nothing with it
 /// unset): per frame and kind, the sets passed and those equal to what the
@@ -299,16 +300,16 @@ pub(crate) fn line(frames: f64) {
     if mode == Mode::Passed {
         return;
     }
-    let take = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
+    let take = |i: usize| SETS.take(i) as f64 / frames;
     let mut kinds = String::new();
     let (mut sent_all, mut equal_all) = (0.0, 0.0);
     for k in 0..KINDS {
-        let (sent, equal) = (take(&SENT[k]), take(&EQUAL[k]));
+        let (sent, equal) = (take(k), take(KINDS + k));
         sent_all += sent;
         equal_all += equal;
         kinds.push_str(&format!("; {} {sent:.1} passed, {equal:.1} equal", NAMES[k]));
     }
-    let forgotten = take(&FORGOTTEN);
+    let forgotten = take(FORGOTTEN);
     tracing::info!(
         "fixed-function state per frame (LARP_GPU_SAME_STATE_ONCE={}): {sent_all:.1} sets passed, {equal_all:.1} equal \
          to what the host list had, {}{kinds}; what a host list had forgotten {forgotten:.1} times",

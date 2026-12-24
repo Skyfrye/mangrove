@@ -54,10 +54,19 @@ macro_rules! eprint {
 }
 
 pub mod callhook;
+mod clocks;
+pub use iced_x86;
 mod console_insn;
+mod cpusample;
 mod cpuwall;
 mod crash;
+mod entity_test;
+mod script_vm;
 mod detour;
+mod frameload;
+mod frameothers;
+mod freeze;
+mod hitchsample;
 mod hooks;
 pub mod prepare;
 mod after;
@@ -73,7 +82,7 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    add_crash_lines, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    add_address_lines, add_crash_lines, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_code, near_data, patch, replace};
@@ -82,8 +91,12 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use cpusample::{cpu_sample_on, cpu_sample_start, cpu_sample_window};
 pub use cpuwall::{cpuwall_begin, cpuwall_end};
-pub use stacks::{core_masks, dump_stacks, dump_stacks_on_schedule, pin_me, pin_others, profile_thread};
+pub use frameload::{frame_load_on, frame_load_start, frame_load_window_begin, frame_load_window_end};
+pub use freeze::{Asks as FreezeAsks, freeze_name_start};
+pub use hitchsample::{hitch_ring_slept, hitch_sample_on, hitch_sample_start};
+pub use stacks::{core_masks, dump_stacks, dump_stacks_on_schedule, pin_me, pin_others, profile_thread, profile_tick};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;

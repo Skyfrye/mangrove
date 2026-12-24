@@ -108,11 +108,59 @@ pub fn add_crash_lines(note: fn() -> String) {
     let _ = NOTE.set(note);
 }
 
+/// What each layer knows of an address an access violation named ([`add_address_lines`]).
+static ADDRESS_NOTE: std::sync::OnceLock<fn(usize) -> String> = std::sync::OnceLock::new();
+
+/// Has each access violation's report add `note(address)`'s lines: who handed the address out
+/// and what has become of it. Made on the faulting thread, so it takes no lock it would wait for.
+pub fn add_address_lines(note: fn(usize) -> String) {
+    let _ = ADDRESS_NOTE.set(note);
+}
+
+/// The address space's own record of `address` (its region and the allocation that region is
+/// part of) and how much memory Windows has left, for an access violation there.
+fn region_line(address: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    let region = if n == 0 {
+        "outside the address space".to_owned()
+    } else {
+        format!(
+            "region {:#x}+{:#x}, allocation from {:#x}, state {:#x}, type {:#x}, protect {:#x} (made with {:#x})",
+            info.BaseAddress as usize,
+            info.RegionSize,
+            info.AllocationBase as usize,
+            info.State,
+            info.Type,
+            info.Protect,
+            info.AllocationProtect
+        )
+    };
+    // SAFETY: zeroed is valid for the figures.
+    let mut p: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    p.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: a structure of that size, ours.
+    let memory = if unsafe { K32GetPerformanceInfo(&mut p, p.cb) } != 0 {
+        let mb = |pages: usize| (pages as u64 * p.PageSize as u64) >> 20;
+        format!("{} MB free, {} MB left to commit", mb(p.PhysicalAvailable), mb(p.CommitLimit.saturating_sub(p.CommitTotal)))
+    } else {
+        "not read".to_owned()
+    };
+    format!("  the address: {region}; Windows' memory: {memory}")
+}
+
 pub fn report_crashes() {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
+    }
+    if std::env::var_os("LARP_FAULT_REPEATS").is_some_and(|v| v == "1") {
+        REPEATS.all.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
@@ -372,12 +420,91 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         crate::console_insn::count_fallback();
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // `LARP_SCRIPT_GUARD=1`: a script's fault through a null object in a call the game made: that call ends, the run goes on
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { crate::script_vm::past_null_object(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // `LARP_ENTITY_GUARD=1`: the entity test's read of a model the title does not know: that entity is no match, the run goes on
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+    if unsafe { crate::entity_test::past_unknown_model(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+    if FATAL.contains(&code) {
+        match REPEATS.note(at) {
+            // SAFETY: as above.
+            Said::Full => unsafe { report("first-chance exception", info, false) },
+            Said::Count(n) => eprintln!(
+                "larp: first-chance exception {:#010x} at {}: {n} times so far, each taken by a handler (the first {IN_FULL} are written in full above)",
+                code as u32,
+                locate(at)
+            ),
+            Said::Nothing => {}
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Reports written in full for one faulting instruction before they are only counted.
+const IN_FULL: u32 = 3;
+/// Faulting instructions counted; any past them is written in full each time, as before.
+const COUNTED: usize = 64;
+
+/// How a first-chance exception is said ([`Repeats::note`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Full,
+    Count(u32),
+    Nothing,
+}
+
+/// First-chance exceptions by faulting instruction. A mod that reads memory it is not sure of
+/// under a handler of its own faults at the same instruction all day (GrooveAnywhere, 12-21 to
+/// 12-22: 500 a minute on a tester's PC), and each report walks the stack and makes about sixty
+/// unbuffered writes on the title's thread: 0.2 ms, 2 ms at worst, and 0.9 MB of log a minute.
+/// What nobody handles is written in full whatever was counted ([`report_unhandled`]).
+/// `LARP_FAULT_REPEATS=1`: every one in full, as before.
+struct Repeats {
+    at: [std::sync::atomic::AtomicUsize; COUNTED],
+    count: [std::sync::atomic::AtomicU32; COUNTED],
+    all: std::sync::atomic::AtomicBool,
+}
+
+static REPEATS: Repeats = Repeats::new();
+
+impl Repeats {
+    const fn new() -> Self {
+        Self {
+            at: [const { std::sync::atomic::AtomicUsize::new(0) }; COUNTED],
+            count: [const { std::sync::atomic::AtomicU32::new(0) }; COUNTED],
+            all: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Counts a fault at `at` (atomics only: this runs in the exception handler of any thread).
+    fn note(&self, at: usize) -> Said {
+        use std::sync::atomic::Ordering::Relaxed;
+        if at == 0 || self.all.load(Relaxed) {
+            return Said::Full;
+        }
+        for (slot, count) in self.at.iter().zip(&self.count) {
+            let held = match slot.compare_exchange(0, at, Relaxed, Relaxed) {
+                Ok(_) => at,
+                Err(held) => held,
+            };
+            if held == at {
+                let n = count.fetch_add(1, Relaxed).saturating_add(1);
+                return match n {
+                    0..=IN_FULL => Said::Full,
+                    n if n.is_power_of_two() => Said::Count(n),
+                    _ => Said::Nothing,
+                };
+            }
+        }
+        Said::Full
+    }
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -656,6 +783,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             }
         }
     }
+    // What the address is (after everything above: a fault in a note loses none of it).
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        line(region_line(p[1]));
+        if let Some(note) = ADDRESS_NOTE.get() {
+            let note = note(p[1]);
+            if !note.is_empty() {
+                line(note);
+            }
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -690,7 +827,7 @@ const WORDS_NEAR: usize = 16;
 
 /// Whether `len` bytes at `address` are committed memory that reads do not fault on (no guard
 /// page, some access), by the address space's bookkeeping: nothing at `address` is read.
-fn readable(address: usize, len: usize) -> bool {
+pub(crate) fn readable(address: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -828,10 +965,39 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// follow a call; the stack pointer must rise inside the stack. It stops at
 /// the first step that fails.
 pub(crate) fn unwind_sampled(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    unwind_sampled_to(context, low, high, frames, MAX_FRAMES);
+}
+
+/// Where the function holding `address` begins, if an unwind entry covers it
+/// (a split function's later part is followed back to its first).
+pub(crate) fn function_start(address: usize) -> Option<usize> {
+    let mut base = 0usize;
+    // SAFETY: a lookup; `base` is a local.
+    let mut entry = unsafe { RtlLookupFunctionEntry(address as u64, (&raw mut base).cast(), null_mut()) };
+    if entry.is_null() || base == 0 {
+        return None;
+    }
+    // SAFETY: the entry and its unwind data lie in the image at `base`
+    // (the system found them there); a chained entry follows the codes.
+    unsafe {
+        for _ in 0..8 {
+            let info = (base + (*entry).Anonymous.UnwindInfoAddress as usize) as *const u8;
+            if (info.read() >> 3) & 4 == 0 {
+                break;
+            }
+            let codes = usize::from(info.add(2).read());
+            entry = info.add(4 + 2 * ((codes + 1) & !1)).cast_mut().cast();
+        }
+        Some(base + (*entry).BeginAddress as usize)
+    }
+}
+
+/// [`unwind_sampled`], stopping at `max` frames.
+pub(crate) fn unwind_sampled_to(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, max: usize) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
-    while frames.len() < MAX_FRAMES {
+    while frames.len() < max {
         let rsp = context.Rsp as usize;
         if rsp < low || rsp + 8 > high {
             break;
@@ -864,6 +1030,14 @@ pub(crate) fn unwind_sampled(context: CONTEXT, low: usize, high: usize, frames: 
             if image as usize != base || !(begin as usize <= rva && rva < end as usize) || data as usize + 4 > size {
                 break;
             }
+            // A function that addresses its frame by a register (rbp mostly): the unwinder takes
+            // the stack pointer from that register, which may not point into this stack (12-19
+            // fd6, fd7: faults in RtlVirtualUnwind2 reading reserved memory below the stack, both
+            // dense LARP_PROFILE runs crashed within three minutes). Each unwind record of the
+            // chain is checked.
+            if !frame_register_inside(image as usize, size, data as usize, context, low, high) {
+                break;
+            }
             let (mut handler_data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`, checked above; the context
             // is our copy.
@@ -879,6 +1053,54 @@ pub(crate) fn unwind_sampled(context: CONTEXT, low: usize, high: usize, frames: 
         }
         frames.push(context.Rip);
     }
+}
+
+/// For [`unwind_sampled`]: the unwind record at `image + data` (and the records it chains to)
+/// names no frame register, or the register less its offset points inside `[low, high)`.
+fn frame_register_inside(image: usize, size: usize, mut data: usize, context: &CONTEXT, low: usize, high: usize) -> bool {
+    for _ in 0..8 {
+        if data + 4 > size {
+            return false;
+        }
+        // SAFETY: four bytes of the image's unwind record, inside the image (checked).
+        let [flags, _prolog, codes, frame] = unsafe { ((image + data) as *const [u8; 4]).read() };
+        let register = frame & 0x0F;
+        if register != 0 {
+            let value = match register {
+                1 => context.Rcx,
+                2 => context.Rdx,
+                3 => context.Rbx,
+                4 => context.Rsp,
+                5 => context.Rbp,
+                6 => context.Rsi,
+                7 => context.Rdi,
+                8 => context.R8,
+                9 => context.R9,
+                10 => context.R10,
+                11 => context.R11,
+                12 => context.R12,
+                13 => context.R13,
+                14 => context.R14,
+                _ => context.R15,
+            } as usize;
+            let offset = usize::from(frame >> 4) * 16;
+            match value.checked_sub(offset) {
+                Some(sp) if sp >= low && value + 8 <= high => {}
+                _ => return false,
+            }
+        }
+        // UNW_FLAG_CHAININFO: a RUNTIME_FUNCTION follows the codes (their count rounded up to even).
+        if flags >> 3 & 0x4 == 0 {
+            return true;
+        }
+        let at = data + 4 + (usize::from(codes) + 1) / 2 * 2 * 2;
+        if at + 12 > size {
+            return false;
+        }
+        // SAFETY: the chained entry's third word, inside the image (checked).
+        data = unsafe { ((image + at + 8) as *const u32).read_unaligned() } as usize;
+    }
+    false
 }
 
 /// The image's size by its headers (0 if they do not read as an image's).
@@ -929,7 +1151,7 @@ fn module_of(address: usize) -> Option<String> {
 }
 
 /// The file name of the module `address` is in, and the address's offset in it.
-fn module_and_offset(address: usize) -> Option<(String, usize)> {
+pub(crate) fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -951,7 +1173,7 @@ fn module_and_offset(address: usize) -> Option<(String, usize)> {
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
-/// reserved but never committed, a guard page, or the protection the access
+/// reserved and not committed (never, or given back since), a guard page, or the protection the access
 /// broke (with the module, for an image's pages). Each points at a different
 /// cause: a wild pointer, an allocation whose commit failed, a stack
 /// overrun, a write to code or constants.
@@ -972,7 +1194,7 @@ fn memory_at(address: usize) -> String {
     }
     let protect = match info.State {
         MEM_FREE => return "nothing mapped there".into(),
-        MEM_RESERVE => return "reserved, never committed".into(),
+        MEM_RESERVE => return "reserved, not committed".into(),
         _ if info.Protect & PAGE_GUARD != 0 => return "a guard page".into(),
         _ => match info.Protect & 0xff {
             PAGE_NOACCESS => "no access".into(),
@@ -997,6 +1219,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_repeated_fault_is_written_in_full_three_times_and_then_counted() {
+        let r = Repeats::new();
+        let said: Vec<Said> = (0..9).map(|_| r.note(0x1311)).collect();
+        assert_eq!(said[..3], [Said::Full, Said::Full, Said::Full]);
+        assert_eq!(said[3], Said::Count(4));
+        assert_eq!(said[4..7], [Said::Nothing, Said::Nothing, Said::Nothing]);
+        assert_eq!(said[7], Said::Count(8));
+        assert_eq!(said[8], Said::Nothing);
+        // Another instruction has a count of its own; past the table every one is in full.
+        for at in 1..COUNTED {
+            assert_eq!(r.note(0x10_0000 + at), Said::Full);
+        }
+        assert!((0..20).all(|_| r.note(0x99_0000) == Said::Full));
+        r.all.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r.note(0x1311), Said::Full);
+    }
+
+    #[test]
     fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
         let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
         let at = words.as_ptr() as usize + 8 * 8;
@@ -1010,6 +1250,26 @@ mod tests {
             assert_eq!(words_near(number), None, "{number:#x}");
         }
         assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn memory_given_back_is_not_called_never_committed() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a reservation of the test's own, a page committed, given back and released.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 0x10000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!at.is_null());
+            VirtualAlloc(at, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(memory_at(at as usize), "read-write");
+            VirtualFree(at, 0x1000, MEM_DECOMMIT);
+            assert_eq!(memory_at(at as usize), "reserved, not committed");
+            let line = region_line(at as usize + 0x123);
+            assert!(line.contains(&format!("allocation from {:#x}", at as usize)), "{line}");
+            assert!(line.contains("MB left to commit"), "{line}");
+            VirtualFree(at, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

@@ -849,6 +849,7 @@ pub fn run() {
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
     // The height the window's round corners were last cut for.
     let mut cut_for = 0;
+    let mut poll = larp_core::menupoll::MenuPoll::from_env();
     loop {
         frame += 1;
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -874,14 +875,10 @@ pub fn run() {
             more_before[i] = down;
         }
         // The first Xbox pad that answers.
-        let mut pad: u16 = 0;
-        for user in 0..4 {
+        let pad = poll.buttons(std::time::Instant::now(), |user| {
             let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
-            if crate::iat::real_pad(user, &mut st) == 0 {
-                pad = st.Gamepad.wButtons;
-                break;
-            }
-        }
+            (crate::iat::real_pad(user, &mut st) == 0).then_some(st.Gamepad.wButtons)
+        });
         let pad_new = pad & !pad_before;
         pad_before = pad;
         let pad_on = |b: u16| front && pad_new & b != 0;
@@ -1091,6 +1088,7 @@ pub fn run() {
         shown = want;
         // Sixteen milliseconds, or less when a message is waiting (the wheel's come as messages
         // to this thread, and the mouse is held up until each is answered).
-        unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 16, QS_ALLINPUT) };
+        let wait = poll.wait_ms(OPEN.load(Relaxed) || capturing());
+        unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait, QS_ALLINPUT) };
     }
 }

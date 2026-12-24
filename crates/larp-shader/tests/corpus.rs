@@ -213,6 +213,7 @@ fn encoding_is_the_shader_caches() {
         lds_meetings: [30, 31],
         constant_reads: vec![(32, 33, 34, 35)],
         slot_views: vec![(36, emit::EVERY_ENTRY)],
+        promoted: Default::default(),
     };
     let encoded = encode(&s);
     let words = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();

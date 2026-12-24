@@ -555,6 +555,29 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?));
     }
+    let mut promoted = larp_shader::emit::Promoted::default();
+    if !r.0.is_empty() {
+        let byte = |v: u32| u8::try_from(v).ok();
+        for list in [&mut promoted.views, &mut promoted.uavs] {
+            let n = r.word()? as usize;
+            if n > 64 {
+                return None;
+            }
+            for _ in 0..n {
+                list.push((byte(r.word()?)?, byte(r.word()?)?, r.word()?));
+            }
+        }
+        let n = r.word()? as usize;
+        if n > 64 {
+            return None;
+        }
+        for _ in 0..n {
+            promoted.samplers.push((byte(r.word()?)?, byte(r.word()?)?, r.word()?, byte(r.word()?)?));
+        }
+        if promoted.is_empty() {
+            return None;
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -571,6 +594,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted,
     })
 }
 
@@ -2103,14 +2127,33 @@ pub(crate) fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    // (left out when there are none: the layout of every program without
-    // them is the one before them)
-    if !s.table_cbvs.is_empty() {
+    // (left out when there are none, and there are no promoted bindings: the
+    // layout of every program without them is the one before them)
+    if !s.table_cbvs.is_empty() || s.has_promotions() {
         word(&mut out, s.table_cbvs.len() as u32);
     }
     for &(slot, dword, end) in &s.table_cbvs {
         for value in [u32::from(slot), dword, end] {
             word(&mut out, value);
+        }
+    }
+    // The bindings promoted out of tables (`LARP_PROMOTE_BINDINGS`), as the
+    // shader cache writes them; left out likewise when there are none.
+    if s.has_promotions() {
+        let p = &s.promoted;
+        for list in [&p.views, &p.uavs] {
+            word(&mut out, list.len() as u32);
+            for &(reg, slot, entry) in list {
+                for value in [u32::from(reg), u32::from(slot), entry] {
+                    word(&mut out, value);
+                }
+            }
+        }
+        word(&mut out, p.samplers.len() as u32);
+        for &(reg, slot, first, count) in &p.samplers {
+            for value in [u32::from(reg), u32::from(slot), first, u32::from(count)] {
+                word(&mut out, value);
+            }
         }
     }
     out

@@ -96,6 +96,7 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
@@ -103,6 +104,7 @@ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -1067,7 +1069,10 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if from == LAYOUT_UNDEFINED && to == LAYOUT_UNORDERED_ACCESS {
+                // (Nothing to give the twin; what is written to it goes back all the same.)
+                twin.stencil.from_undefined();
+            } else if to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
@@ -1339,6 +1344,35 @@ impl Wait {
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// The global barrier of a wait of the index data step (`crate::meshvs::feed`).
+fn feed(at: crate::meshvs::feed::Wait) -> Global {
+    use crate::meshvs::feed::Wait as At;
+    match at {
+        // (what the counters are set by has no sync of its own that is stated for it)
+        At::Before | At::Set => Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] },
+        // (the title's passes and copies that made what the step reads, the counters' copy, the steps
+        // before; the draws before read nothing this one writes)
+        At::Turn => Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+        },
+        At::Gathered => Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_INDIRECT_ARGUMENT],
+        },
+        At::Found => Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] },
+        At::Filled => Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE],
+        },
+    }
+}
+
+/// Records a wait of the index data step into a list of the layer's own.
+pub(crate) fn feed_wait(list7: &ID3D12GraphicsCommandList7, at: crate::meshvs::feed::Wait) {
+    record_on(list7, &[feed(at)], &[]);
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2110,6 +2144,57 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     record_on(list7, globals, textures);
 }
 
+/// The title's compute program that sums the auto-exposure histograms, with atomics into two
+/// 1024-byte buffers of 256 bins each.
+const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+
+/// The wait ahead of [`EXPOSURE_SUMS`]: what compute shaders wrote is there before compute shaders
+/// read or write it.
+const EXPOSURE_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// Whether a dispatch of the compute program `hash` waits for the compute work before it: the
+/// histograms' sums, unless `LARP_EXPOSURE_WAIT` is `0` (`asked`).
+fn exposure_waits(asked: Option<&str>, hash: &str) -> bool {
+    asked.map(str::trim) != Some("0") && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list` (`LARP_EXPOSURE_WAIT`, on; `=0` off).
+///
+/// The title clears its two exposure histograms in one dispatch and adds into them in the next, with
+/// no barrier between them, so a card may run the two side by side: sums land in bins still being
+/// cleared, and the exposure taken from them runs away (a white picture). Found by emil-011 on an
+/// Intel Arc B580 (VODKA #1156: 429 of 969 frames white before, none of 768 after; funk-larp
+/// deb34860f); on every card in 2archiver/Shiraz 2.2, from which this comes (GPL-3.0). Not seen here
+/// on an NVIDIA card.
+pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    static ASKED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("LARP_EXPOSURE_WAIT").ok());
+    if !exposure_waits(ASKED.as_deref(), hash) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!("exposure: the histograms' sums wait for their clear (LARP_EXPOSURE_WAIT=0: no wait)"));
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
+    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_histograms_sums_wait() {
+        assert!(exposure_waits(None, EXPOSURE_SUMS));
+        assert!(exposure_waits(Some("1"), "214CAE4F6E1EF745"));
+        assert!(!exposure_waits(Some(" 0 "), EXPOSURE_SUMS));
+        assert!(!exposure_waits(None, "d511f57ab09c0a90"));
+        assert!(!exposure_waits(None, ""));
+    }
+}
+
 /// D3D12_BARRIER_SYNC bits of the graphics stages: draw, index input,
 /// vertex and pixel shading, depth, render target, resolve.
 const SYNC_GRAPHICS: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
@@ -2145,6 +2230,7 @@ pub(crate) fn compute_layout(layout: u32) -> bool {
 }
 
 fn record_on(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    crate::bindsame::runs::mark(crate::bindsame::runs::BARRIER);
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2317,6 +2403,39 @@ pub(crate) fn same_line(frames: f64) {
     );
 }
 
+/// The title memory a barrier call `(count, groups)` makes readable for shaders or as arguments of
+/// indirect work, of what shaders or copies wrote before, given to `made` range by range; `None`:
+/// any (a global barrier, or a call or an entry that cannot be read).
+fn made_readable(count: u32, groups: *const u8, mut made: impl FnMut(Option<(u64, u64)>)) {
+    let makes = |sync: [u32; 2], access: [u32; 2]| {
+        sync[0] != SYNC_NONE
+            && sync[1] != SYNC_NONE
+            && (access[0] == ACCESS_COMMON || access[0] & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST) != 0)
+            && (access[1] == ACCESS_COMMON || access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT) != 0)
+    };
+    if groups.is_null() || count > MOST_GROUPS {
+        return made(None);
+    }
+    // SAFETY: the title passes `count` groups.
+    for g in unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) } {
+        match g.kind {
+            GROUP_TEXTURE => {}
+            GROUP_BUFFER if !g.records.is_null() && g.count <= MOST_RECORDS => {
+                // SAFETY: the group holds `count` records.
+                for r in unsafe { std::slice::from_raw_parts(g.records.cast::<BufferRecord>(), g.count as usize) } {
+                    if makes(r.sync, r.access) {
+                        made(crate::resource::buffer_bytes(r.resource as crate::object::This).map(|(at, len)| {
+                            let from = at as u64 + r.offset.min(len);
+                            (from, from + r.size.min(len - r.offset.min(len)))
+                        }));
+                    }
+                }
+            }
+            _ => made(None),
+        }
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -2328,6 +2447,9 @@ pub(crate) fn same_line(frames: f64) {
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
+    }
+    if crate::meshvs::feed::asked() {
+        made_readable(count, groups, |range| list.feed.made(range));
     }
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.

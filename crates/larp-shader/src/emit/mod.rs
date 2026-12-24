@@ -96,6 +96,10 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+// (vodka's kinds and bundle modes that the lowering here never asks for stay, as the planner's
+// tests check them)
+#[cfg_attr(not(test), allow(dead_code))]
+mod abi;
 mod alike;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
@@ -119,8 +123,10 @@ mod counted;
 pub mod host;
 mod lower;
 pub use lower::fma_split::fma_split;
+pub use lower::intersect::soft_rt_miss;
 pub use bitcode::lane_loop::{Stages as LaneLoopStages, lane_loop, lane_loop_counts, lane_loop_key, lane_loop_rounds, with_lane_loop};
 mod made;
+mod nonuniform;
 mod own_bits;
 mod phase4;
 mod postfx;
@@ -180,13 +186,18 @@ fn a_comparison_sampler_takes_the_comparison_reduction_in_place_of_its_own() {
 }
 pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use lower::{mesh_own_counts, mesh_own_counts_report};
-pub use lower::{gather_border, helper_reduce, helper_waterfall, quad_branches};
+pub use lower::{gather_border, helper_reduce, helper_waterfall, noise_narrow, quad_branches};
 pub use lower::{heap_first_lane_enabled, host_is_amd, host_is_rdna2, no_live_quads_enabled, set_host_amd, set_host_rdna2};
 pub use rect::{rect_list_gs, translate_rect_vs};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_CBV_BIAS, TABLE_CBV_SPACE, TABLE_CBV_END,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_CBV_BIAS, USER_PROMOTED_SRV_SHIFTS, TABLE_CBV_SPACE, TABLE_CBV_END,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+};
+pub use shader::{PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE};
+pub use abi::{
+    promote_bindings, promote_cbvs, promote_samplers, promote_srvs, promote_table_uavs, promotion_held_back, unified,
+    with_promotion_disabled,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use shader::OutputKeep;
@@ -199,7 +210,7 @@ pub fn exact_heavy_programs() -> usize {
     phase4::exact_heavy_programs()
 }
 pub use bitcode::lanes::{LaneClass, LaneLevel, MeshCounts};
-pub use vertex_form::{Classes, FirstLane, GROUP_SEMANTIC, VertexForm, VertexOptions, translate_vertex_form};
+pub use vertex_form::{Classes, FirstLane, GROUP_SEMANTIC, LANE_BITS, VertexForm, VertexOptions, translate_vertex_form};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -327,6 +338,8 @@ thread_local! {
     pub(crate) static FAST_FLAGS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`plain_mul`] for the tests on this thread, in place of the environment's.
     pub(crate) static PLAIN_MUL_FOR_TEST: std::cell::Cell<Option<PlainMul>> = const { std::cell::Cell::new(None) };
+    /// [`cube_arrays`] for the tests on this thread, in place of the environment's.
+    pub(crate) static CUBE_ARRAYS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_RAW_OPT=0` disables raw buffer load optimizations (on by
@@ -354,7 +367,9 @@ pub fn handle_hoist() -> bool {
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("LARP_HANDLE_HOIST").ok().as_deref() == Some("1"))
+        // (not in a program whose clean-up profile keeps them where they are read,
+        // `LARP_SHADER_PROFILES`)
+        *ON.get_or_init(|| std::env::var("LARP_HANDLE_HOIST").ok().as_deref() == Some("1")) && by_hash::profile_hoists_handles()
     }
 }
 
@@ -383,6 +398,22 @@ pub fn rounded_point() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_SHADER_ROUNDED_POINT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_CUBE_ARRAYS=1` (off by default): the far lamp profile read of the six point and
+/// capsule light pixel programs (`by_hash::CUBE_ARRAYS`) samples a cube array. Their console
+/// code reads it with the 2D array dimension, by the face coordinates and the face plus 8 times
+/// the slice, while the title binds a cube array view; as a 2D array of the host the read does
+/// not reach the right face (far streetlamps lose their light). Not one of [`crate::SWITCHES`]:
+/// on, those six programs get keys of their own (`by_hash` tag 24); off, every key stays.
+/// Ported from skuza-oss/vodka 599d6c4 (PandaChanMan, larp #1221).
+pub fn cube_arrays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CUBE_ARRAYS_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_MAKEUP_MIRROR_FIX=1` (off by default; on in the tester profile): the two parts of
@@ -512,12 +543,96 @@ pub fn page_split() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   Higher bits name ports of skuza-oss/vodka's passes ([`shader_opt_ports`]),
+///   each off unless named.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// The ports of skuza-oss/vodka's clean-up passes (v0.8.1, GPL-3.0) that `LARP_SHADER_OPT`
+/// names by vodka's own bits (`bitcode::opt::PORTS`). Off by default: unset, unreadable, or a
+/// number without these bits names none, and the translation is as without the ports. The
+/// clean-up's ports run only with passes 1 and 2 (dead code, constants); 256 and 512 change
+/// the lowering and run without them. The bits, as vodka numbers them:
+/// - 128 integer bounds: address clamps and masks that change nothing, cast chains
+///   (`INT_RANGE`);
+/// - 256 the console's legacy multiplies (`0 * x = 0`) as the host's multiply where neither
+///   factor can be an infinity or a NaN by what made it, in programs without a float class
+///   check (`HOST_MUL`, `lower.rs` `legacy_mul`; not bit-exact: zeros' sign, a read infinity
+///   or NaN times zero);
+/// - 512 the host's own minimum, maximum, f16 narrowing, median of three and sine/cosine of
+///   turns, and fast-math flags on every program (`FAST_FP`, `lower::port_fast_fp`; not
+///   bit-exact);
+/// - 1024 native bitfield, bit count, lane and quad read idioms, float joins (`IDIOMS`);
+/// - 2048 selects whose condition every use of the result knows (`GUARDS`);
+/// - 4096 adjacent raw view reads as one wider read (`WIDE`);
+/// - 8192 raw view reads reused across blocks while nothing is stored (`DOM_LOADS`);
+/// - 32768 (not vodka's number: there it runs under 2048) private work behind a branch on
+///   a select's condition (`LIGHT_GATES`).
+///
+/// `LARP_SHADER_OPT=16383` runs every pass of ours and the ports vodka runs by default on
+/// NVIDIA but the gates; `49151` adds them. Part of the translation as [`shader_opt`] is
+/// (`LARP_SHADER_OPT` is one of [`crate::SWITCHES`]).
+pub fn shader_opt_ports() -> u32 {
+    #[cfg(test)]
+    if let Some(ports) = PORTS_FOR_TEST.with(std::cell::Cell::get) {
+        return ports;
+    }
+    static PORTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PORTS.get_or_init(|| parse_shader_opt_ports(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shader_opt_ports`] for the tests on this thread, in place of the environment's.
+    pub(crate) static PORTS_FOR_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The vodka ports `LARP_SHADER_OPT`'s value names ([`shader_opt_ports`]); none when it is
+/// unset or unreadable.
+fn parse_shader_opt_ports(value: Option<&str>) -> u32 {
+    use bitcode::opt::{DOM_LOADS, FAST_FP, GUARDS, HOST_MUL, IDIOMS, INT_RANGE, LIGHT_GATES, WIDE};
+    let Some(n) = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    }) else {
+        return 0;
+    };
+    [
+        (128, INT_RANGE),
+        (256, HOST_MUL),
+        (512, FAST_FP),
+        (1024, IDIOMS),
+        (2048, GUARDS),
+        (4096, WIDE),
+        (8192, DOM_LOADS),
+        (32768, LIGHT_GATES),
+    ]
+    .into_iter()
+    .filter(|&(bit, _)| n & bit != 0)
+    .fold(0, |ports, (_, port)| ports | port)
+}
+
+#[cfg(test)]
+#[test]
+fn vodka_ports_are_off_unless_named() {
+    use bitcode::opt::{ALL, DOM_LOADS, GUARDS, HOST_MUL, INT_RANGE, LIGHT_GATES, PORTS};
+    assert_eq!(parse_shader_opt_ports(None), 0);
+    assert_eq!(parse_shader_opt_ports(Some("junk")), 0);
+    assert_eq!(parse_shader_opt_ports(Some("127")), 0);
+    assert_eq!(parse_shader_opt_ports(Some("255")), INT_RANGE);
+    assert_eq!(parse_shader_opt_ports(Some("0x2100")), DOM_LOADS | HOST_MUL);
+    assert_eq!(parse_shader_opt_ports(Some("16383")), PORTS & !LIGHT_GATES);
+    assert_eq!(parse_shader_opt_ports(Some("49151")), PORTS);
+    assert_eq!(parse_shader_opt_ports(Some("2048")), GUARDS);
+    // Ours stay as they were: the ports' bits are not among them.
+    assert_eq!(parse_shader_opt(None), ALL);
+    assert_eq!(parse_shader_opt(Some("16383")), ALL);
+    assert_eq!(parse_shader_opt(Some("255")), ALL);
 }
 
 /// Whether a loop's iteration limit leaves a program that is no pixel
@@ -839,11 +954,56 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The bindings moved out of the program's tables into root descriptor
+    /// tables of their own (`LARP_PROMOTE_BINDINGS`; empty unless it is on).
+    pub promoted: Promoted,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// What a program reads of its tables through root descriptor tables of their
+/// own instead of the heaps (`LARP_PROMOTE_BINDINGS`, [`abi`]): each list in
+/// register order, every register in [`PROMOTED_TABLE_SRV_SPACE`]. The host
+/// gives each view or UAV a table of one descriptor, at the heap slot the
+/// table's entry has in the stage's lists (the slot the program would read
+/// from them: the entry is one of [`HostShader::slot_views`]), and each
+/// sampler table a table of `count` samplers where the host's sampler heap
+/// holds the title's table from its sampler `first` on. Port of
+/// skuza-oss/vodka v0.8.1 (da4549a) `HostShader::promoted_table_srvs`,
+/// `promoted_table_uavs` and `promoted_samplers`, GPL-3.0 (without its root
+/// CBVs and root SRVs, which are table constant views read as root constant
+/// buffers here, [`HostShader::table_cbvs`], and without bundles).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Promoted {
+    /// Views (textures, typed buffers): `t<register>`, root parameter of
+    /// the table, entry (descriptor of 8 dwords) in it.
+    pub views: Vec<(u8, u8, u32)>,
+    /// UAVs (textures, typed buffers): `u<register>`, root parameter,
+    /// entry.
+    pub uavs: Vec<(u8, u8, u32)>,
+    /// Sampler tables: first register `s<register>`, root parameter of the
+    /// table, its first sampler read (of 4 dwords), and the samplers from it
+    /// on that the range holds.
+    pub samplers: Vec<(u8, u8, u32, u8)>,
+    /// The raw buffers among `views` (`LARP_PROMOTE_TABLE_SRVS`): those of
+    /// registers below it, each read at the shift the host puts in its field
+    /// of the user-data dword [`USER_PROMOTED_SRV_SHIFTS`].
+    pub raw_views: u8,
+}
+
+impl Promoted {
+    /// Nothing promoted.
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty() && self.uavs.is_empty() && self.samplers.is_empty()
+    }
+
+    /// The root-signature DWORDs the promoted bindings take: a table each.
+    pub fn dwords(&self) -> u32 {
+        (self.views.len() + self.uavs.len() + self.samplers.len()) as u32
+    }
+}
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -856,6 +1016,12 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Whether any binding is promoted out of the program's tables
+    /// ([`HostShader::promoted`]).
+    pub fn has_promotions(&self) -> bool {
+        !self.promoted.is_empty()
     }
 }
 
@@ -1161,6 +1327,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted: Default::default(),
         lds_meetings: [0; 2],
     })
 }
@@ -2188,6 +2355,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted: l.promoted,
     };
     Ok((shader, wave_size))
 }

@@ -21,7 +21,11 @@
 //! `K` a stack (number, frames innermost first as `module+rva`),
 //! `S` samples (thread, stack, step since the present, 1 if the thread
 //! had run since its last sample, count, cycles since its last sample).
-//! Threads of priority under 5 (background work) are counted, not sampled.
+//! Threads of priority under 5 (background work) are counted, not sampled
+//! (`LARP_CPUWALL_LOW=1` samples them too); a thread whose read took over
+//! `LARP_CPUWALL_SLOW_MS` (default 5) is left alone from then on.
+//! `LARP_CPUWALL_RUNNING=<ms>` reads only the threads the system lists as
+//! running at each round ([`running_now`]), every `<ms>`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -51,6 +55,110 @@ fn parts() -> Option<&'static [String]> {
             Some(v.split(',').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect())
         })
         .as_deref()
+}
+
+/// A number from the environment, or `default` (study knobs of the sampler, 12-18 cputot).
+fn knob(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// `LARP_CPUWALL_SLOW_MS` (default 5): a thread whose read takes longer is
+/// left alone from then on. On the 8-thread PC most title threads crossed
+/// 5 ms (run b2-c2-p1-2: 121 dropped), so their stacks were missing.
+fn slow_read() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| knob("LARP_CPUWALL_SLOW_MS", 5).max(1)))
+}
+
+/// `LARP_CPUWALL_LOW=1`: threads of priority under 5 are sampled too.
+fn sample_low() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| knob("LARP_CPUWALL_LOW", 0) != 0)
+}
+
+/// `LARP_CPUWALL_RUNNING=<ms>` (0 or unset: off): each round, every `<ms>`,
+/// asks the system which of the process's threads stand on a processor at
+/// that moment ([`running_now`], about 1.5 ms a call) and reads only those.
+/// On a full 8-thread PC a read of a thread that waits for a processor waits
+/// with it (run ct-prof-2, 12-18: one read took 985 ms, 501 rounds in 10 s),
+/// and a thread that just blocked shows its wait, not where its cycles went.
+/// A running thread is read at once, where it runs. The cycles a thread ran
+/// since its last read go to the stack of its next read while running.
+fn running_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| knob("LARP_CPUWALL_RUNNING", 0))
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// `(class, buffer, its length, the length written or needed)`: an NTSTATUS.
+    fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+}
+
+/// The ids of process `pid`'s threads in the running state (2), from a
+/// `SystemProcessInformation` answer (x64 layout: a process entry of 0x100
+/// bytes with its id at 0x50, then its threads, 0x50 bytes each, the
+/// thread's id at 0x30 and its state at 0x44), sorted, into `out`.
+fn running_in(bytes: &[u8], pid: u64, out: &mut Vec<u32>) {
+    const PROCESS: usize = 0x100;
+    const THREAD: usize = 0x50;
+    const RUNNING: u32 = 2;
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+    out.clear();
+    let mut at = 0usize;
+    loop {
+        let (Some(next), Some(count), Some(id)) = (u32_at(at), u32_at(at + 4), u64_at(at + 0x50)) else { return };
+        if id == pid {
+            for i in 0..count as usize {
+                let t = at + PROCESS + i * THREAD;
+                if let (Some(tid), Some(state)) = (u64_at(t + 0x30), u32_at(t + 0x44))
+                    && state == RUNNING
+                {
+                    out.push(tid as u32);
+                }
+            }
+            out.sort_unstable();
+            return;
+        }
+        if next == 0 {
+            return;
+        }
+        at += next as usize;
+    }
+}
+
+/// [`running_in`] of this process, by one system query into `buffer` (grown
+/// as the system asks, and kept). False if the query failed.
+fn running_now(buffer: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+    if buffer.is_empty() {
+        buffer.resize((1 << 20) / 8, 0);
+    }
+    // SAFETY: a plain query.
+    let pid = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() });
+    for _ in 0..4 {
+        let length = (buffer.len() * 8).min(u32::MAX as usize) as u32;
+        let mut returned = 0u32;
+        // SAFETY: the buffer is ours and `length` bytes long.
+        let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, buffer.as_mut_ptr().cast(), length, &mut returned) };
+        if status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL {
+            let want = (returned as usize).max(length as usize) + (256 << 10);
+            buffer.resize(want.div_ceil(8), 0);
+            continue;
+        }
+        if status < 0 {
+            return false;
+        }
+        let written = (returned as usize).min(length as usize);
+        // SAFETY: the buffer's own bytes, `written` of them filled.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), written) };
+        running_in(bytes, pid, out);
+        return true;
+    }
+    false
 }
 
 fn wanted(label: &str) -> bool {
@@ -101,6 +209,8 @@ struct Thread {
     /// seconds for a processor, and the read of its context waits with it
     /// (run w1, 12-15: one round in 16.7 s).
     low: bool,
+    /// Left alone after a read over the slow limit (it may be of any priority).
+    dropped: bool,
 }
 
 fn filetime(t: FILETIME) -> u64 {
@@ -136,8 +246,11 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
     // Above the title's threads, so a round is not held up behind them.
     // SAFETY: the calling thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let every = running_ms();
+    let (mut system, mut running): (Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new());
     while !STOP.load(Relaxed) && started.elapsed() < Duration::from_secs(120) {
         let round = Instant::now();
+        let only_running = every > 0 && running_now(&mut system, &mut running);
         if refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             for (id, handle) in threads_of_process_with(access) {
                 if threads.iter().any(|t| t.id == id) {
@@ -157,7 +270,7 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
                     unsafe { CloseHandle(handle) };
                     continue;
                 }
-                threads.push(Thread { id, handle, teb: info.teb, cycles, cycles_first: cycles, times_first: times(handle), stack: None, low: info.priority < 5 });
+                threads.push(Thread { id, handle, teb: info.teb, cycles, cycles_first: cycles, times_first: times(handle), stack: None, low: info.priority < 5 && !sample_low() && every == 0, dropped: false });
             }
             refreshed = Some(Instant::now());
         }
@@ -171,6 +284,11 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
                 continue;
             }
             let ran = cycles != t.cycles || t.stack.is_none();
+            // Not on a processor now: not read, and its cycles wait for its
+            // next read while running.
+            if only_running && running.binary_search(&t.id).is_err() {
+                continue;
+            }
             if ran {
                 frames.clear();
                 context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -194,8 +312,9 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
                     longest = (took, t.id);
                 }
                 // A thread whose read holds the round up is left alone from here on.
-                if took > Duration::from_millis(5) {
+                if took > slow_read() {
                     t.low = true;
+                    t.dropped = true;
                     dropped += 1;
                 }
                 if frames.is_empty() {
@@ -212,15 +331,17 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
             t.cycles = cycles;
         }
         rounds += 1;
-        std::thread::sleep(Duration::from_micros(1000).saturating_sub(round.elapsed()).max(Duration::from_micros(200)));
+        let period = Duration::from_millis(every.max(1));
+        std::thread::sleep(period.saturating_sub(round.elapsed()).max(Duration::from_micros(200)));
     }
     let secs = started.elapsed().as_secs_f64();
     // SAFETY: reads the time stamp counter.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(tsc0);
     let mut text = format!(
-        "H {secs:.3} s, {rounds} rounds, {tsc} tsc, step {STEP_US} us, longest read {} us (thread {}), {dropped} threads left alone after a read over 5 ms\n",
+        "H {secs:.3} s, {rounds} rounds, {tsc} tsc, step {STEP_US} us, longest read {} us (thread {}), {dropped} threads left alone after a read over {} ms, running only every {every} ms (0: off)\n",
         longest.0.as_micros(),
-        longest.1
+        longest.1,
+        slow_read().as_millis()
     );
     for t in &threads {
         let (k, u) = times(t.handle);
@@ -234,7 +355,13 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
             k.saturating_sub(t.times_first.0) as f64 / 1e4,
             u.saturating_sub(t.times_first.1) as f64 / 1e4,
             name_of(t.handle),
-            if t.low { " (low priority, not sampled)" } else { "" },
+            if t.dropped {
+                " (slow read, not sampled after)"
+            } else if t.low {
+                " (low priority, not sampled)"
+            } else {
+                ""
+            },
             locate(start_of(t.handle))
         ));
         // SAFETY: opened above and kept until here.
@@ -258,4 +385,52 @@ fn sample(out: &std::path::Path, since_present: fn() -> u64) {
         out.display(),
         if wrote { "written" } else { "NOT written" }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::running_in;
+
+    /// One process entry (0x100 bytes) with its threads (0x50 bytes each).
+    fn entry(next: u32, pid: u64, threads: &[(u64, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x100 + threads.len() * 0x50];
+        b[0..4].copy_from_slice(&next.to_le_bytes());
+        b[4..8].copy_from_slice(&(threads.len() as u32).to_le_bytes());
+        b[0x50..0x58].copy_from_slice(&pid.to_le_bytes());
+        for (i, &(tid, state)) in threads.iter().enumerate() {
+            let t = 0x100 + i * 0x50;
+            b[t + 0x28..t + 0x30].copy_from_slice(&pid.to_le_bytes());
+            b[t + 0x30..t + 0x38].copy_from_slice(&tid.to_le_bytes());
+            b[t + 0x44..t + 0x48].copy_from_slice(&state.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn running_threads_of_the_process_only() {
+        let first = entry(0, 7, &[(70, 2), (71, 2)]);
+        let mut first = first;
+        let len = first.len() as u32;
+        first[0..4].copy_from_slice(&len.to_le_bytes());
+        let mut bytes = first;
+        bytes.extend(entry(0, 42, &[(9, 2), (5, 5), (3, 2), (8, 1)]));
+        let mut out = vec![99];
+        running_in(&bytes, 42, &mut out);
+        assert_eq!(out, vec![3, 9]);
+        running_in(&bytes, 7, &mut out);
+        assert_eq!(out, vec![70, 71]);
+        running_in(&bytes, 1, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_cut_answer_reads_nothing_past_its_end() {
+        let mut bytes = entry(0, 42, &[(9, 2), (3, 2)]);
+        bytes.truncate(0x100 + 0x50 + 0x40);
+        let mut out = Vec::new();
+        running_in(&bytes, 42, &mut out);
+        assert_eq!(out, vec![9]);
+        running_in(&bytes[..0x20], 42, &mut out);
+        assert!(out.is_empty());
+    }
 }

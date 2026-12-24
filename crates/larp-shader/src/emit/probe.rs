@@ -278,7 +278,9 @@ pub fn translate_probe(container: &[u8], probe: Probe, options: VertexOptions) -
         Probe::Mesh | Probe::MeshOwn | Probe::MeshFirsts | Probe::MeshBroadcast { .. } => run(ask, &|| translate_as(container, reuse::Variant::Vertex, false)),
         Probe::Vertex { .. } => {
             let companion = companion.map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
-            run(ask, &|| super::vertex_form::with_companion(companion, || lower::with_vertex_form(|| translate_as(container, reuse::Variant::Vertex, false))))
+            run(ask, &|| super::vertex_form::with_cuts(options, || {
+                super::vertex_form::with_companion(companion, || lower::with_vertex_form(|| translate_as(container, reuse::Variant::Vertex, false)))
+            }))
         }
     }
 }
@@ -599,6 +601,13 @@ impl Shader {
                     Call::Drop
                 }
                 ("loadInput", Some((run_as, _))) => match constant(m, args[1]) {
+                    // (an indexed draw's index names both, `VertexOptions::indexed`)
+                    Some(VERTEX_INPUT) if super::vertex_form::indexed() => {
+                        let bits = m.i32(super::LANE_BITS);
+                        let above = m.bin(block, Bin::Shl, group, bits);
+                        Call::Value(m.bin(block, Bin::Or, above, run_as))
+                    }
+                    Some(GROUP_INPUT) if super::vertex_form::indexed() => Call::Value(m.i32(0)),
                     Some(VERTEX_INPUT) => Call::Value(run_as),
                     Some(GROUP_INPUT) => Call::Value(group),
                     _ => fail(ODD_STAGE),

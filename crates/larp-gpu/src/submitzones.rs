@@ -86,6 +86,19 @@ pub(crate) enum Place {
     JoinRanges,
     /// `execute_late`, counted apart: the wait for fewer lists.
     JoinMost,
+    /// Inside `copy_send`'s recording, counted apart: the `CopyBufferRegion`
+    /// calls.
+    CopyCalls,
+    /// Inside `copy_send`'s recording, counted apart: the lists' `Close`.
+    CopyClose,
+    /// Inside `copy_send`'s recording, counted apart: `ExecuteCommandLists`.
+    CopyExecute,
+    /// Inside `HeapSend`, counted apart: the fed heap's scatter whole
+    /// (`LARP_FEED_SCATTER`, `Host::heap_scatter`).
+    Scatter,
+    /// Inside the scatter, counted apart: its queue calls (the splice into
+    /// the copy queue's order).
+    ScatterSplice,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -172,11 +185,13 @@ pub(crate) fn line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let us: Vec<u64> = STAGE_US.iter().map(|c| c.swap(0, Relaxed)).collect();
     let n = SUBMISSIONS.swap(0, Relaxed) as f64 / frames;
-    const NAMES: [&str; 34] = [
+    const NAMES: [&str; 39] = [
         "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
         "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
         "most", "land", "release", "present", "signal", "wait", "frame_wait", "heap_send", "sparse_send", "(of them) copy_runs", "(of them) copy recording",
         "[join] submit", "[join] line lock", "[join] ranges", "[join] most",
+        "(of recording) copy calls", "(of recording) close", "(of recording) execute",
+        "(of heap_send) scatter", "(of scatter) splice",
     ];
     let mut parts: Vec<(f64, &str)> =
         us.iter().enumerate().filter(|(_, v)| **v > 0).map(|(i, v)| (*v as f64 / 1000.0 / frames, *NAMES.get(i).unwrap_or(&"?"))).collect();
@@ -253,6 +268,11 @@ fn of(place: Place) -> Zone {
         Place::JoinLock => at!("execute_late: line lock"),
         Place::JoinRanges => at!("execute_late: ranges"),
         Place::JoinMost => at!("execute_late: most"),
+        Place::CopyCalls => at!("copy_send: copy calls"),
+        Place::CopyClose => at!("copy_send: close"),
+        Place::CopyExecute => at!("copy_send: execute"),
+        Place::Scatter => at!("heap_scatter"),
+        Place::ScatterSplice => at!("heap_scatter: splice"),
     })
 }
 

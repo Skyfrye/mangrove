@@ -88,6 +88,22 @@ pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if real_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
 }
 
+/// `LARP_COMPUTE_QUEUE_PRIORITY=high` (off by default): the compute host queue is made with
+/// `D3D12_COMMAND_QUEUE_PRIORITY_HIGH`. Card times 12-21 (build 62 vs VODKA, same route): the
+/// graphics queue stood 0.5-1.1 ms a frame behind waits for the compute queue (the title's async
+/// compute, sent some 12 ms ahead), work that shares the card's units with the drawing at equal
+/// priority; at high priority it is done sooner and the drawing waits less.
+pub(crate) fn compute_priority() -> i32 {
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let high = std::env::var("LARP_COMPUTE_QUEUE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"));
+        if high {
+            tracing::info!("host queues: the compute queue at high priority (LARP_COMPUTE_QUEUE_PRIORITY=high)");
+        }
+        if high { windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { 0 }
+    })
+}
+
 /// `LARP_ASYNC_COMPUTE=1` (off by default; not with `LARP_ONE_QUEUE=1`):
 /// host queue [`COMPUTE`] is a compute queue, so that the card can run the
 /// title's async compute beside its graphics, as the console does. The

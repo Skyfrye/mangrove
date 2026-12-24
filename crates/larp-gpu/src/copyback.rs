@@ -232,6 +232,9 @@ pub(crate) fn behind(
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
+    if skip_for_timing() {
+        return None;
+    }
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let mut kept = buffers::written(runs);
@@ -279,6 +282,21 @@ pub(crate) fn behind(
         last.defer_texture_backs(kept);
     }
     Some(list)
+}
+
+/// `LARP_COPYBACK_SKIP=1` (measurement only, off by default): no copies
+/// back at all, so the CPU reads stale or empty buffers (the water query
+/// among them). For timing what the copy-back lists cost the graphics
+/// queue, never for play. Read once; said once.
+fn skip_for_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPYBACK_SKIP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("LARP_COPYBACK_SKIP=1: no copies back to the CPU (timing only; the CPU reads stale data)");
+        }
+        on
+    })
 }
 
 /// The copies into textures' readback buffers of a submission that has

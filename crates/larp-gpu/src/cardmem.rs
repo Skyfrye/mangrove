@@ -216,7 +216,7 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     if let Some(f) = l.figures {
-        SMALL.store(f.system < SMALL_CARD, Relaxed);
+        SMALL.store(small_next(small_hold_on().then(|| SMALL.load(Relaxed)), f.system), Relaxed);
     }
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -227,6 +227,8 @@ fn look() -> (Option<Figures>, u64) {
     if let Some(f) = l.figures {
         reset_watch(f);
         give_back(f);
+        // (`LARP_COMMIT_PRESSURE_HEAPS=1`: the commit level is looked at once a second; a change cuts the heaps kept.)
+        let _ = crate::commitpressure::heap_level();
         // (A frame reset's window holds the allocator's switch too, and lets it go when it
         // ends: the spill trim leaves it alone for as long, and takes it again after.)
         crate::spilltrim::look(f, GIVING_BACK.load(Relaxed) || reset_window());
@@ -361,6 +363,13 @@ fn reset_window() -> bool {
 /// When the title's last frame reset began ([`frame_reset`]), by
 /// [`now_ms`]; 0: none yet.
 static RESET_AT: AtomicU64 = AtomicU64::new(0);
+/// How long ago the title's last frame reset began, in ms ([`RESET_AT`];
+/// none noted with `LARP_RESET_ROOM=0`).
+pub fn reset_ago_ms() -> Option<u64> {
+    let at = RESET_AT.load(Relaxed);
+    (at != 0).then(|| now_ms().saturating_sub(at))
+}
+
 /// Frame resets whose window stayed open past [`RESET_GRACE`] (the use
 /// still past the target), since the start.
 static RESET_HELD_PAST: AtomicU64 = AtomicU64::new(0);
@@ -597,7 +606,7 @@ static GIVE_BACK: Mutex<GiveBack> = Mutex::new(GiveBack {
 fn give_back(f: Figures) {
     // A card that is not small has the mode as its idle step
     // (`LARP_PRESSURE_IDLE=1`, [`pressure_idle_on`]).
-    let small = f.system < SMALL_CARD;
+    let small = small_of(f);
     if !(if small { give_back_on() } else { pressure_idle_on() }) {
         return;
     }
@@ -630,6 +639,9 @@ fn give_back(f: Figures) {
         GIVING_BACK.store(true, Relaxed);
         URGENT.store(true, Relaxed);
         crate::texheap::give_back(true);
+        if crate::texheap::keep_empty_asked() {
+            crate::texheap::keep_empty(crate::texheap::keep_empty_ceiling(f.target().saturating_sub(f.used)));
+        }
         let spares = crate::heaps::let_go_card_spares();
         g.spares = spares;
         tracing::warn!(
@@ -887,7 +899,7 @@ fn pressure(f: Figures) {
     // 6.4-6.5 GB of a 6.6 GB budget for 18 minutes, then went over it in
     // one load and the card took 130 ms a frame within 5 s, before 4 s over
     // the budget had passed (12-10).
-    let small = f.system < SMALL_CARD;
+    let small = small_of(f);
     let (limit, after, over) =
         if small { (f.target(), PRESSURE_AFTER_SMALL, "target") } else { (f.budget, PRESSURE_AFTER, "budget") };
     let mut since = OVER_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -915,14 +927,21 @@ fn pressure(f: Figures) {
     // streamed textures' levels (STUTTER.md fix 2); on a large one it goes
     // once they are at their lowest. This off gives its resources back on
     // both (`crate::streamline` `keep_when_off`).
-    static FG_KEPT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_PRESSURE_FG").is_ok_and(|v| v.trim() == "0"));
+    //
+    // That was the rule to 12-18 (`LARP_PRESSURE_FG=1`). A 16 GB tester's
+    // frame generation went off twice in one session, the tester turning it
+    // back on between (build 59): the player's frame generation is theirs
+    // (owner 12-18). By default ([`FgStep::SmallTo2x`]) a card of
+    // [`SMALL_CARD`] or more keeps it as set; a smaller one goes down to one
+    // generated frame at most and is never switched off.
+    // `LARP_PRESSURE_FG=0`: never touched.
+    static FG_STEP: std::sync::LazyLock<FgStep> =
+        std::sync::LazyLock::new(|| fg_step_of(std::env::var("LARP_PRESSURE_FG").ok().as_deref()));
     // With `LARP_STREAM_PRESSURE=1` the card past its target thins by distance
     // ([`Pressure`]), to [`CARD_OVER_MOST`] at most: that is its lowest.
     let lowest = texture_drop() >= MOST_PRESSURE_DROP || (stream_pressure_on() && pressure_level() >= CARD_OVER_MOST);
     let generated = crate::dlssfg::generated_each();
-    if (small || lowest) && generated > 0 && !*FG_KEPT {
-        let to = if generated > 1 { 1 } else { 0 };
+    if let Some(to) = fg_step_to(*FG_STEP, small, lowest, generated) {
         if to == 0 {
             // This off gives frame generation's resources back on any card
             // (`crate::streamline` `keep_when_off`): nothing here asks for
@@ -981,6 +1000,39 @@ fn pressure(f: Figures) {
         },
         detail(&f)
     );
+}
+
+/// What [`pressure`] does to frame generation (`LARP_PRESSURE_FG`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgStep {
+    /// `0`: never touched.
+    Never,
+    /// Unset (the default from 12-18): a card under [`SMALL_CARD`] goes down
+    /// to one generated frame at most, never off; a larger one keeps it.
+    SmallTo2x,
+    /// `1`: the rule before 12-18: down to one generated frame, then off, on a
+    /// small card first and on a large one once the streamed textures are at
+    /// their lowest.
+    Old,
+}
+
+fn fg_step_of(v: Option<&str>) -> FgStep {
+    match v.map(str::trim) {
+        Some("0") => FgStep::Never,
+        Some("1") => FgStep::Old,
+        _ => FgStep::SmallTo2x,
+    }
+}
+
+/// The frames generated [`pressure`] asks for now (0: off), or `None` to
+/// leave frame generation as it is; `generated` is what it generates now.
+fn fg_step_to(step: FgStep, small: bool, lowest: bool, generated: u32) -> Option<u32> {
+    match step {
+        _ if generated == 0 => None,
+        FgStep::Never => None,
+        FgStep::SmallTo2x => (small && generated > 1).then_some(1),
+        FgStep::Old => (small || lowest).then_some(if generated > 1 { 1 } else { 0 }),
+    }
 }
 
 /// The return of the levels [`pressure`] took: `LARP_PRESSURE_BACK=1`, off
@@ -1603,8 +1655,99 @@ pub(crate) fn emulated_system(system: u64) -> u64 {
 pub(crate) fn small_system(system: u64) -> bool {
     emulated_system(system) < SMALL_CARD
 }
-/// Whether the system's budget at the last look was under [`SMALL_CARD`].
+/// Whether the system's budget at the last look was under [`SMALL_CARD`]
+/// (with [`small_hold_on`]: [`small_next`]'s answer).
 static SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_SMALL_HOLD=1` (off by default; read once, said once; the launcher
+/// sets it on a card of 10 to 12.5 GB with `LARP_AUTO_12GB=1`): the card is
+/// a large one, and takes the small card's steps ([`SMALL_CARD`]) only while
+/// the system's budget is under [`SMALL_BECOMES_UNDER`], back to the large
+/// card's at [`SMALL_CARD`] again.
+///
+/// The system's budget for the game moves with what other programs hold of
+/// the card, and a 12 GB card's sits just over the line: a tester's was
+/// 10,514 MB, so 0.3 GB held by a browser or a call makes it a small card for
+/// as long as they hold it: the small card's steps (levels at the target
+/// after 2 s, frame generation off first), and while frames are generated a
+/// texture level more ([`texture_drop_asked`]). On the owner's PC with the
+/// card emulated as 12 GB, budgets of 10,103-10,186 MB (12-18) took that
+/// level from the first minute of every run, and other programs' 0.8 GB for
+/// 8 minutes (cmb-c-base, budget 9,387 MB) lowered the target under the use:
+/// frame generation off and two levels within 70 s. With the switch such a
+/// dip leaves the large card's steps (the idle step and a level when the use
+/// stays over the budget, frame generation only at the lowest level).
+/// `crate::spilltrim`'s window (off by default) still reads the budget.
+fn small_hold_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_SMALL_HOLD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "card memory: a large card here: the small card's steps only while the system's budget is under {} MB, \
+                 the large card's again from {} MB (LARP_SMALL_HOLD=1)",
+                SMALL_BECOMES_UNDER >> 20,
+                SMALL_CARD >> 20
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// With [`small_hold_on`]: the budget under which a large card takes the
+/// small card's steps.
+const SMALL_BECOMES_UNDER: u64 = SMALL_CARD - (1 << 30);
+
+/// Whether the card is small at a look that read the budget `system`:
+/// `held` is `None` without [`small_hold_on`] (under [`SMALL_CARD`], as
+/// ever), else whether it was small at the last look (false before the
+/// first): a large card becomes small under [`SMALL_BECOMES_UNDER`], a small
+/// one large at [`SMALL_CARD`].
+fn small_next(held: Option<bool>, system: u64) -> bool {
+    match held {
+        Some(false) => system < SMALL_BECOMES_UNDER,
+        None | Some(true) => system < SMALL_CARD,
+    }
+}
+
+/// Whether the card is small for the steps at a look that gave `f`: with
+/// [`small_hold_on`] what the look set ([`SMALL`], from `f` already), else
+/// `f`'s budget under [`SMALL_CARD`].
+fn small_of(f: Figures) -> bool {
+    if small_hold_on() { SMALL.load(Relaxed) } else { f.system < SMALL_CARD }
+}
+
+#[cfg(test)]
+mod small_hold_tests {
+    use super::{SMALL_BECOMES_UNDER, SMALL_CARD, small_next};
+
+    const fn mb(m: u64) -> u64 {
+        m << 20
+    }
+
+    #[test]
+    fn without_the_hold_each_look_reads_the_line() {
+        assert!(small_next(None, mb(9387)));
+        assert!(!small_next(None, mb(10514)));
+        assert!(small_next(None, SMALL_CARD - 1));
+        assert!(!small_next(None, SMALL_CARD));
+    }
+
+    #[test]
+    fn a_held_card_takes_the_small_steps_under_9_gib_and_leaves_them_at_10() {
+        // A 12 GB card through a dip to 9,387 MB: still large.
+        assert!(!small_next(Some(false), mb(10514)));
+        assert!(!small_next(Some(false), mb(9387)));
+        assert!(!small_next(Some(false), SMALL_BECOMES_UNDER));
+        // Under 9 GiB it takes the small card's steps, and keeps them up to the line.
+        assert!(small_next(Some(false), SMALL_BECOMES_UNDER - 1));
+        assert!(small_next(Some(true), mb(9387)));
+        assert!(small_next(Some(true), SMALL_CARD - 1));
+        assert!(!small_next(Some(true), SMALL_CARD));
+        // An 8 GB card (a tester's laptop: a budget of 6.6 GB) is small from the first look.
+        assert!(small_next(Some(false), mb(6600)));
+    }
+}
 
 /// Whether the card was a small one ([`SMALL_CARD`], [`emulated`] counted)
 /// at the last look at the system (false before the first).
@@ -1902,7 +2045,36 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let placed = if grow_counts_copies() { PLACED_SINCE.load(Relaxed) } else { 0 };
+    fits_growth(f.target(), f.used, grown, placed, bytes)
+}
+
+/// Whether `bytes` more fit under `target` with the card's `used` bytes at the look, what the textures' heaps
+/// `grown` by and the copies `placed` since; no sum wraps.
+fn fits_growth(target: u64, used: u64, grown: u64, placed: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(grown) + u128::from(placed) + u128::from(bytes) <= u128::from(target)
+}
+
+/// `LARP_GROW_COUNTS_COPIES=1` (off by default): [`may_grow`] counts the copies of title memory [`may_place`] let
+/// onto the card since the look, as [`may_place`] counts them: both land on the card before the next look shows
+/// them in the use, so a load that admitted copies and grew the streamed textures' heaps between two looks could
+/// plan past the target. Port of clearfieldswimming_com/leonida/mandy bd52767f38 (GPL-3.0), without its counter.
+fn grow_counts_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GROW_COUNTS_COPIES").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+#[test]
+fn a_growth_counts_the_copies_placed_since_the_look() {
+    let (target, used, grown) = (6_000u64 << 20, 5_000u64 << 20, 200u64 << 20);
+    let room = target - used - grown;
+    assert!(fits_growth(target, used, grown, 0, room), "the line itself fits");
+    assert!(!fits_growth(target, used, grown, 0, room + 1));
+    assert!(!fits_growth(target, used, grown, 1, room), "a copy placed since takes its share");
+    assert!(fits_growth(target, used, grown, 300 << 20, room - (300 << 20)));
+    assert!(!fits_growth(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX), "no sum wraps");
+    assert!(fits_growth(u64::MAX, u64::MAX, 0, 0, 0));
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -1979,7 +2151,9 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER || crate::commitpressure::share_under_pressure())
+        }),
     })
 }
 
@@ -2201,6 +2375,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 /// Whether the shown window is the active one ([`front`]).
 static FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Milliseconds the shown window spent behind other windows in the stretches
+/// that ended ([`front`]); [`behind_ms`] adds the current one.
+static BEHIND_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds the shown window has spent behind other windows since the
+/// start, the current stretch included. Windows runs a process whose window is
+/// behind others slower (12-21: the same street stop took 17% more processor
+/// time a frame, 21.0 -> 25.7 ms, with a browser in front), so a timing taken
+/// then is not a player's; the bench says how much of a hold it was.
+pub fn behind_ms() -> u64 {
+    let ended = BEHIND_MS.load(Relaxed);
+    if FRONT.load(Relaxed) {
+        ended
+    } else {
+        ended + now_ms().saturating_sub(FRONT_AT.load(Relaxed))
+    }
+}
 /// A change the account's line follows at once ([`second`]).
 static LINE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2215,7 +2406,12 @@ pub(crate) fn front(active: bool) {
     if FRONT.swap(active, Relaxed) == active {
         return;
     }
-    FRONT_AT.store(now_ms().max(1), Relaxed);
+    let now = now_ms().max(1);
+    if active {
+        // A stretch behind others ends: added up for [`behind_ms`].
+        BEHIND_MS.fetch_add(now.saturating_sub(FRONT_AT.load(Relaxed)), Relaxed);
+    }
+    FRONT_AT.store(now, Relaxed);
     LINE_ASKED.store(true, Relaxed);
     let state = if active { "in front again" } else { "no longer in front" };
     tracing::info!("window: the game is {state}; the front is held by {}", foreground_owner());
@@ -2785,5 +2981,33 @@ mod placement_tests {
         assert_eq!(placement_limit(large, true), large / 10 * 8);
         assert_eq!(placement_limit(ROOM_UNDER, true), ROOM_UNDER / 10 * 8);
         assert_eq!(placement_limit(256 << 20, true), 0);
+    }
+}
+
+#[cfg(test)]
+mod fg_step_tests {
+    use super::{FgStep, fg_step_of, fg_step_to};
+
+    /// The player's frame generation is theirs (owner 12-18): by default a
+    /// large card's is never touched and a small card's is never switched
+    /// off; `LARP_PRESSURE_FG=1` is the rule before.
+    #[test]
+    fn memory_pressure_keeps_the_players_frame_generation() {
+        let d = fg_step_of(None);
+        assert_eq!(d, FgStep::SmallTo2x);
+        assert_eq!(fg_step_of(Some(" 1 ")), FgStep::Old);
+        assert_eq!(fg_step_of(Some("0")), FgStep::Never);
+        // A 16 GB card with the textures at their lowest, at 3x and at 2x.
+        assert_eq!(fg_step_to(d, false, true, 2), None);
+        assert_eq!(fg_step_to(d, false, true, 1), None);
+        // A small card: down to 2x, never off.
+        assert_eq!(fg_step_to(d, true, false, 3), Some(1));
+        assert_eq!(fg_step_to(d, true, true, 1), None);
+        assert_eq!(fg_step_to(d, true, true, 0), None);
+        // As before 12-18.
+        assert_eq!(fg_step_to(FgStep::Old, false, true, 2), Some(1));
+        assert_eq!(fg_step_to(FgStep::Old, false, true, 1), Some(0));
+        assert_eq!(fg_step_to(FgStep::Old, false, false, 2), None);
+        assert_eq!(fg_step_to(FgStep::Never, true, true, 3), None);
     }
 }

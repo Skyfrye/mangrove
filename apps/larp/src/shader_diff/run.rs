@@ -177,6 +177,7 @@ pub struct Opts {
     pub ulp: u64,
     pub run_identical: bool,
     pub timeout: u64,
+    pub card: bool,
 }
 
 fn decode_pack(dir: &Path, hash: &str) -> Result<HostShader, String> {
@@ -271,6 +272,24 @@ pub fn run_one(warp: &Warp, hash: &str, a_spec: &Spec, a_dir: &Path, b_spec: &Sp
             return blocked(format!("A {e}"));
         }
     };
+    // A's code from a folder of plain replacements for its interface (`LARP_SDIFF_A_REPLACE=DIR`): two
+    // replacements against each other, a bound form against its plain self, where the translation
+    // cannot run on WARP or runs other than the card would (a wave of 4 for one of 32)
+    let ha = match std::env::var_os("LARP_SDIFF_A_REPLACE") {
+        Some(dir) => match compile_replacement(Path::new(&dir), hash) {
+            Ok(d) => HostShader { dxil: d, ..ha },
+            Err(e) => return blocked(format!("A's replacement: {e}")),
+        },
+        None => ha,
+    };
+    // a bound form's layout beside the replacement: B runs bound as the layer binds it in game
+    let bound = match b_spec {
+        Spec::Replace(dir) => match world::BoundRun::read(dir, hash) {
+            Ok(b) => b,
+            Err(e) => return blocked(e),
+        },
+        _ => None,
+    };
     let (hb, replaced) = match b_spec {
         Spec::Replace(dir) => match compile_replacement(dir, hash) {
             Ok(d) => {
@@ -303,11 +322,22 @@ pub fn run_one(warp: &Warp, hash: &str, a_spec: &Spec, a_dir: &Path, b_spec: &Sp
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return blocked(format!("disassembly: {e}")),
     };
+    let mut bound = bound;
+    if let Some(b) = bound.as_mut() {
+        b.tables = lb.contains("ResBind { i32 252, i32 252, i32 1, i8 0 }");
+        b.shifts = lb.contains("ResBind { i32 253, i32 253, i32 1, i8 0 }");
+        b.strides = lb.contains("ResBind { i32 255, i32 255, i32 1, i8 0 }");
+    }
+    let bound = bound.as_ref();
+    let prep_b = |db: &[u8]| match bound {
+        Some(b) => world::prepare_bound(warp, &ha, b, db),
+        None => world::prepare(warp, &hb, db),
+    };
     let ud = up.map(&ha);
     let (aa, ab): (Analysis, Analysis) = (dxtext::analyze(&la, &ud), dxtext::analyze(&lb, &ud));
     let mut weak = false;
     let waves = aa.wave_size.max(ab.wave_size);
-    let (da, db) = if waves != 0 {
+    let (da, db) = if waves != 0 && !o.card {
         weak = true;
         match (dxtext::without_wave_size(&ha.dxil), dxtext::without_wave_size(&hb.dxil)) {
             (Some(a), Some(b)) => (a, b),
@@ -319,40 +349,60 @@ pub fn run_one(warp: &Warp, hash: &str, a_spec: &Spec, a_dir: &Path, b_spec: &Sp
     if aa.wave_size != ab.wave_size && aa.wave_size != 0 && ab.wave_size != 0 {
         return Outcome { verdict: Verdict::Differ, weak: false, detail: format!("wave size {} against {}", aa.wave_size, ab.wave_size) };
     }
-    let w = match world::build(hash, o.seed, &ha, &up, &[&aa, &ab]) {
+    let mut w = match world::build(hash, o.seed, &ha, &up, &[&aa, &ab]) {
         Ok(w) => w,
         Err(e) => return blocked(e),
     };
-    let (pa, pb) = (world::prepare(warp, &ha, &da), world::prepare(warp, &hb, &db));
-    let ra = pa.and_then(|p| world::execute(warp, &w, &ha, &p, o.timeout).and_then(|x| world::execute(warp, &w, &ha, &p, o.timeout).map(|y| (x, y))));
-    let rb = pb.and_then(|p| world::execute(warp, &w, &hb, &p, o.timeout).and_then(|x| world::execute(warp, &w, &hb, &p, o.timeout).map(|y| (x, y))));
-    let (xa, xb, mask) = match (ra, rb) {
-        (Ok((a, a2)), Ok((b, b2))) => {
-            // dwords that differ between two runs of one translation are the program's own noise
-            let mut m = super::compare::unstable(&a, &a2);
-            for (x, y) in m.iter_mut().zip(super::compare::unstable(&b, &b2)) {
-                for (p, q) in x.iter_mut().zip(y) {
-                    *p |= q;
-                }
+    if o.card {
+        // Real card: single thread-group, single dispatch each for A and B on identical inputs.
+        w.dispatch = [1, 1, 1];
+    }
+    let (pa, pb) = (world::prepare(warp, &ha, &da), prep_b(&db));
+    let (xa, xb, mut mask) = if o.card {
+        let ra = pa.and_then(|p| world::execute(warp, &w, &ha, &p, o.timeout, None));
+        let rb = pb.and_then(|p| world::execute(warp, &w, &hb, &p, o.timeout, bound));
+        match (ra, rb) {
+            (Ok(a), Ok(b)) => {
+                let m = a.parts.iter().map(|(_, bytes)| vec![false; bytes.len() / 4]).collect();
+                (a, b, m)
             }
-            (a, b, m)
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) if e.contains("0x887a0005") || e.contains("timed out") || e.contains("timeout") || ha.dxil == hb.dxil => {
+                return blocked(format!("one side could not run ({e}): the device, not the translation"));
+            }
+            (Err(e), Ok(_)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("A could not run ({e}) and B ran") },
+            (Ok(_), Err(e)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("B could not run ({e}) and A ran") },
+            (Err(e), Err(_)) => return blocked(format!("{e} {}", warp.messages())),
         }
-        (Err(e), Ok(_)) | (Ok(_), Err(e)) if e.contains("0x887a0005") || e.contains("timed out") || e.contains("timeout") || ha.dxil == hb.dxil => {
-            return blocked(format!("one side could not run ({e}): the device, not the translation"));
+    } else {
+        let ra = pa.and_then(|p| world::execute(warp, &w, &ha, &p, o.timeout, None).and_then(|x| world::execute(warp, &w, &ha, &p, o.timeout, None).map(|y| (x, y))));
+        let rb = pb.and_then(|p| world::execute(warp, &w, &hb, &p, o.timeout, bound).and_then(|x| world::execute(warp, &w, &hb, &p, o.timeout, bound).map(|y| (x, y))));
+        match (ra, rb) {
+            (Ok((a, a2)), Ok((b, b2))) => {
+                // dwords that differ between two runs of one translation are the program's own noise
+                let mut m = super::compare::unstable(&a, &a2);
+                for (x, y) in m.iter_mut().zip(super::compare::unstable(&b, &b2)) {
+                    for (p, q) in x.iter_mut().zip(y) {
+                        *p |= q;
+                    }
+                }
+                (a, b, m)
+            }
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) if e.contains("0x887a0005") || e.contains("timed out") || e.contains("timeout") || ha.dxil == hb.dxil => {
+                return blocked(format!("one side could not run ({e}): the device, not the translation"));
+            }
+            (Err(e), Ok(_)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("A could not run ({e}) and B ran") },
+            (Ok(_), Err(e)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("B could not run ({e}) and A ran") },
+            (Err(e), Err(_)) => return blocked(format!("{e} {}", warp.messages())),
         }
-        (Err(e), Ok(_)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("A could not run ({e}) and B ran") },
-        (Ok(_), Err(e)) => return Outcome { verdict: Verdict::Differ, weak, detail: format!("B could not run ({e}) and A ran") },
-        (Err(e), Err(_)) => return blocked(format!("{e} {}", warp.messages())),
     };
-    let mut mask = mask;
     let mut c: Cmp = super::compare::compare_masked(&xa, &xb, o.ulp, &mask);
-    if !c.exact() && !c.tolerated() && c.shape_mismatch.is_none() {
+    if !o.card && !c.exact() && !c.tolerated() && c.shape_mismatch.is_none() {
         // a difference gets two more runs of each side: what moves between runs is noise
         let more = (|| -> Result<(), String> {
-            let (pa2, pb2) = (world::prepare(warp, &ha, &da)?, world::prepare(warp, &hb, &db)?);
-            for (p, h) in [(&pa2, &ha), (&pb2, &hb)] {
-                let x = world::execute(warp, &w, h, p, o.timeout)?;
-                let y = world::execute(warp, &w, h, p, o.timeout)?;
+            let (pa2, pb2) = (world::prepare(warp, &ha, &da)?, prep_b(&db)?);
+            for (p, h, bd) in [(&pa2, &ha, None), (&pb2, &hb, bound)] {
+                let x = world::execute(warp, &w, h, p, o.timeout, bd)?;
+                let y = world::execute(warp, &w, h, p, o.timeout, bd)?;
                 for (m, u) in mask.iter_mut().zip(super::compare::unstable(&x, &y)) {
                     for (a, b) in m.iter_mut().zip(u) {
                         *a |= b;
@@ -377,7 +427,7 @@ pub fn run_one(warp: &Warp, hash: &str, a_spec: &Spec, a_dir: &Path, b_spec: &Sp
         return blocked(format!("the program is not deterministic on WARP ({} dwords move between runs of one translation)", c.differing));
     }
     let note = if w.notes.is_empty() { String::new() } else { format!(" [{}]", w.notes.join("; ")) };
-    let wave = (if waves != 0 { format!(" [wave size {waves} not available on WARP: ran in waves of 4]") } else { String::new() })
+    let wave = (if waves != 0 && !o.card { format!(" [wave size {waves} not available on WARP: ran in waves of 4]") } else if o.card { format!(" [card: {}, 1x1x1]", warp.caps.adapter) } else { String::new() })
         + &(if w.weak { " [descriptor kind guessed where reads disagree]".to_owned() } else { String::new() })
         + &unstable;
     if c.exact() {
@@ -413,6 +463,9 @@ pub struct WorkArgs {
     /// Seconds a program may take in all (compiling and running both translations).
     #[arg(long, default_value_t = 120)]
     pub timeout: u64,
+    /// Run on the real graphics card (single-dispatch, sequential, stop immediately on hang).
+    #[arg(long)]
+    pub card: bool,
 }
 
 /// Prints `START <hash>` and `RESULT <hash> <verdict> <weak> <detail>` lines.
@@ -420,22 +473,29 @@ pub fn work(args: WorkArgs) -> Result<()> {
     let a = Spec::parse(&args.a)?;
     let b = Spec::parse(&args.b)?;
     apply_settings();
-    let warp = Warp::new().map_err(anyhow::Error::msg)?;
-    let o = Opts { seed: args.seed, ulp: args.ulp, run_identical: args.run_identical, timeout: args.timeout.min(60) };
+    let warp = if args.card { Warp::new_card() } else { Warp::new() }.map_err(anyhow::Error::msg)?;
+    let o = Opts {
+        seed: args.seed,
+        ulp: args.ulp,
+        run_identical: args.run_identical,
+        timeout: if args.card { args.timeout.min(10) } else { args.timeout.min(60) },
+        card: args.card,
+    };
     let stdout = std::io::stdout();
     let current: std::sync::Arc<std::sync::Mutex<(String, Instant)>> = std::sync::Arc::new(std::sync::Mutex::new((String::new(), Instant::now())));
     // the watchdog: a program past its time ends the worker (WARP's compile cannot be cancelled)
     {
         let current = current.clone();
         let limit = Duration::from_secs(args.timeout);
+        let is_card = args.card;
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let (h, t) = current.lock().unwrap().clone();
                 if !h.is_empty() && t.elapsed() > limit {
-                    println!("RESULT\t{h}\tblocked\t0\ttimeout: over {} s (WARP compile or run)", limit.as_secs());
+                    println!("RESULT\t{h}\tblocked\t0\ttimeout: over {} s ({})", limit.as_secs(), if is_card { "card compile or run" } else { "WARP compile or run" });
                     let _ = std::io::stdout().flush();
-                    std::process::exit(3);
+                    std::process::exit(if is_card { 99 } else { 3 });
                 }
             }
         });
@@ -453,10 +513,10 @@ pub fn work(args: WorkArgs) -> Result<()> {
         let mut out = stdout.lock();
         writeln!(out, "RESULT\t{hash}\t{}\t{}\t{}", r.verdict.word(), u8::from(r.weak), r.detail.replace('\n', " "))?;
         out.flush()?;
-        // a removed device stays removed: a fresh worker takes the rest
-        if r.detail.contains("0x887a0005") || r.detail.contains("device removed") {
+        // a removed device stays removed: on the real card stop immediately without retrying; on WARP a fresh worker takes the rest
+        if r.detail.contains("0x887a0005") || r.detail.contains("device removed") || (args.card && (r.detail.contains("timed out") || r.detail.contains("timeout"))) {
             drop(out);
-            std::process::exit(4);
+            std::process::exit(if args.card { 99 } else { 4 });
         }
     }
     println!("DONE");
@@ -496,6 +556,9 @@ pub struct RunArgs {
     /// Print only the summary and the programs that differ.
     #[arg(long)]
     pub quiet: bool,
+    /// Run on the real graphics card (single-dispatch, jobs=1, stop immediately on any hang/timeout).
+    #[arg(long)]
+    pub card: bool,
 }
 
 pub fn sweep(args: RunArgs) -> Result<()> {
@@ -525,8 +588,8 @@ pub fn sweep(args: RunArgs) -> Result<()> {
     std::fs::write(&list_file, list.join("\n"))?;
     let a_dir = ensure_pack(&a, &list_file, &list_key)?;
     let b_dir = ensure_pack(&b, &list_file, &list_key)?;
-    // slices for the workers
-    let jobs = args.jobs.max(1).min(list.len().max(1));
+    // slices for the workers (always sequential on the real card)
+    let jobs = if args.card { 1 } else { args.jobs.max(1).min(list.len().max(1)) };
     let mut results: BTreeMap<String, (String, bool, String)> = BTreeMap::new();
     let mut queue: Vec<Vec<String>> = (0..jobs).map(|j| list.iter().skip(j).step_by(jobs).cloned().collect()).collect();
     let started = Instant::now();
@@ -548,6 +611,9 @@ pub fn sweep(args: RunArgs) -> Result<()> {
                 cmd.arg("--list").arg(&lf).arg("--seed").arg(args.seed.to_string()).arg("--ulp").arg(args.ulp.to_string()).arg("--timeout").arg(args.timeout.to_string());
                 if args.run_identical {
                     cmd.arg("--run-identical");
+                }
+                if args.card {
+                    cmd.arg("--card");
                 }
                 cmd.stdout(Stdio::piped()).stderr(Stdio::null());
                 let mut child = match cmd.spawn() {
@@ -592,10 +658,19 @@ pub fn sweep(args: RunArgs) -> Result<()> {
                 alive.store(false, std::sync::atomic::Ordering::Relaxed);
                 let status = child.wait();
                 let _ = std::fs::remove_file(&lf);
+                // On the real card, any hang/timeout/device-removed (exit 99 or watchdog kill) stops immediately without retrying.
+                if args.card && status.as_ref().ok().and_then(|s| s.code()) == Some(99) {
+                    eprintln!("CARD HANG OR DEVICE REMOVED: stopping immediately without retrying remaining programs");
+                    break;
+                }
                 // a worker that ended without a result for the program it was on: that program crashed it
                 if !last_started.is_empty() && !done.contains(&last_started) {
                     out.push((last_started.clone(), "blocked".into(), false, format!("timeout or crash: the worker died ({})", status.map(|s| s.to_string()).unwrap_or_default())));
                     done.push(last_started);
+                    if args.card {
+                        eprintln!("CARD WORKER DIED: stopping immediately without retrying remaining programs");
+                        break;
+                    }
                 }
                 let before = todo.len();
                 todo.retain(|h| !done.contains(h));

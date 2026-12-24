@@ -146,6 +146,9 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
+    /// Closes of write locks on it whose bytes are on their way to the next submission
+    /// ([`Object::settled`]).
+    settling: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
@@ -188,6 +191,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            settling: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
             borrowed,
@@ -207,6 +211,25 @@ impl Object {
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
+    }
+
+    /// A close of a write lock on it begins (`true`, before the lock is counted closed) or has
+    /// queued its bytes.
+    pub(crate) fn settling(&self, begins: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if begins {
+            self.settling.fetch_add(1, SeqCst);
+        } else {
+            self.settling.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Whether no write lock on it is open and every close has queued the bytes it left: they go
+    /// up ahead of the next submission, whichever that is.
+    pub(crate) fn settled(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (In this order: a lock seen closed here has its close counted before it.)
+        self.open.load(SeqCst) == 0 && self.settling.load(SeqCst) == 0
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -520,12 +543,45 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    use std::sync::atomic::Ordering::SeqCst;
+    let seen = object.open.fetch_update(SeqCst, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
     seen
+}
+
+/// `LARP_CLOSED_IS_SENT=1` (off by default): a list that used an object under an open write lock
+/// sends it up at its submission only if a lock on it is open still. Closed since, the close sent
+/// what the title left, ahead of this submission or an earlier one ([`Object::settled`]), and the
+/// same bytes were read and compared again: some 0.4 ms a frame of the submitting thread.
+/// (`flag=nocs`: a bench probe turns it off inside a start with the switch on.) Not in diagnostics
+/// builds, whose check takes the submission as an event.
+pub(crate) fn sent_since(object: &Object) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = !cfg!(feature = "diagnostics") && std::env::var("LARP_CLOSED_IS_SENT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_CLOSED_IS_SENT=1: an object whose write lock closed before the submission is not sent again");
+        }
+        on
+    });
+    if !on || crate::perfprobe::word("nocs") {
+        return false;
+    }
+    let sent = object.settled();
+    AT_SUBMISSIONS[sent as usize].fetch_add(1, Relaxed);
+    sent
+}
+
+/// Objects used under an open lock, at their list's submission: sent again, and left out as sent
+/// since ([`sent_since`]).
+static AT_SUBMISSIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`AT_SUBMISSIONS`] since the last call.
+pub(crate) fn at_submissions() -> [u64; 2] {
+    AT_SUBMISSIONS.each_ref().map(|c| c.swap(0, Relaxed))
 }
 
 /// Closes a write lock that was opened on `object` before it left the class: `true` if an

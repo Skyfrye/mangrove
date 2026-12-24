@@ -186,7 +186,10 @@ fn no_flush() -> bool {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark; so is the gpupool region, which the job writes back whole. Each
+/// copy is timed (`larp_gpu::heapfeed::writeback_copied`); with
+/// `LARP_WRITEBACK_OFFTHREAD=1` the job's ranges are copied by our copier
+/// instead (`larp_gpu::heapfeed::writeback_hand_over`). Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     if crate::drawbuild_count::in_build() {
         return crate::drawbuild_count::write_back(address, len, || written_back_plain(address, len));
@@ -210,15 +213,40 @@ fn written_back_plain(address: usize, len: usize) -> u64 {
         }
     };
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 && !build_batch::kept(address, len) {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
         let f = &t.frame_heaps;
+        // The frame heaps' write-back job's ranges: a heap's base (no
+        // other writer starts there) or the gpupool region's start.
+        let mut job = false;
         for (i, &heap) in f.written_back.iter().enumerate() {
             // SAFETY: the title's global, eight bytes per heap.
             let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
+                job = true;
+            }
+        }
+        // SAFETY: the title's global, the gpupool region's address.
+        let pool: usize = unsafe { global(image + f.gpupool) };
+        job |= pool != 0 && pool == address;
+        if len > 0 && !build_batch::kept(address, len) {
+            // `LARP_WRITEBACK_OFFTHREAD=1`: the job's ranges go to our
+            // copier and the job goes on; every submission and the next
+            // flip wait for them (`larp_gpu::heapfeed::offthread`).
+            if len == t.draw_record && !job && heapfeed::writeback_gather() {
+                // `LARP_GC_WRITEBACK_GATHER=1`: a draw record written outside
+                // a build (one an object, by the threads that sort the
+                // objects of a pass) is kept with the thread's others: the
+                // list that names it is submitted after it.
+                heapfeed::gather(&[(address, len, Event::WriteBack)]);
+            } else if !(job && heapfeed::writeback_hand_over(address, len)) {
+                // Timed (`LARP_WRITEBACK_TIMES=0`: not), said once a minute.
+                let from = heapfeed::writeback_clock();
+                // `LARP_POOL_SAME=1`: of the gpupool region, only the pages
+                // that changed.
+                if !(pool == address && heapfeed::written_pool(address, len)) {
+                    heapfeed::written(address, len, Event::WriteBack);
+                }
+                heapfeed::writeback_copied(from, len, job);
             }
         }
     }
@@ -242,8 +270,17 @@ extern "system" fn flipping() -> u64 {
     if !heapfeed::on() {
         return original();
     }
+    // `LARP_WRITEBACK_OFFTHREAD=1`: the write-back job's ranges handed to our
+    // copier are in the card buffer before anything of the flip, which
+    // moves the heaps on and announces their rest (one load when none is
+    // outstanding: the job ran a frame ago).
+    heapfeed::writeback_wait(heapfeed::WritebackWait::Flip);
+    // The write-back copies' timing, said once a minute.
+    heapfeed::writeback_minute();
     // `LARP_GC_WRITEBACK_DEFER=1`: what the ending frame's builds put off.
     heapfeed::drain_deferred();
+    // `LARP_GC_WRITEBACK_GATHER=1`: what they kept.
+    heapfeed::drain_gathered();
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
@@ -1347,6 +1384,8 @@ mod build_batch {
         }
         if heapfeed::writeback_defer() {
             heapfeed::put_off(&ranges[..all]);
+        } else if heapfeed::writeback_gather() {
+            heapfeed::gather(&ranges[..all]);
         } else {
             heapfeed::written_batch(&ranges[..all]);
         }

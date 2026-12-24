@@ -75,6 +75,110 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A save operation that took 8 ms or more, in the log with its steps: the title's update thread waits
+/// for a save's operations one after another (12-23: a frame of 536 ms), so their time is a frame's.
+struct Timed {
+    what: &'static str,
+    start: std::time::Instant,
+    steps: Vec<(&'static str, std::time::Duration)>,
+}
+impl Timed {
+    fn new(what: &'static str) -> Timed {
+        Timed { what, start: std::time::Instant::now(), steps: Vec::new() }
+    }
+    /// The time since the start or the last step, under `step`.
+    fn step(&mut self, step: &'static str) {
+        let before: std::time::Duration = self.steps.iter().map(|(_, t)| *t).sum();
+        self.steps.push((step, self.start.elapsed().saturating_sub(before)));
+    }
+}
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ms = self.start.elapsed().as_secs_f64() * 1e3;
+        if ms >= 8.0 {
+            let steps: Vec<String> = self.steps.iter().map(|(n, t)| format!("{n} {:.1}", t.as_secs_f64() * 1e3)).collect();
+            tracing::info!("game save: {} took {ms:.1} ms ({})", self.what, steps.join(", "));
+        }
+    }
+}
+
+/// `LARP_SAVE_LATE_DELETE=1`: the version an update replaced is deleted by a thread of its own, after the
+/// title has its answer. The new version is flushed and committed by then, so a crash in between leaves an
+/// old version more, which [`current`] deletes as it does any other.
+fn late_delete() -> Option<&'static std::sync::mpsc::Sender<PathBuf>> {
+    static LATE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<PathBuf>>> = std::sync::OnceLock::new();
+    LATE.get_or_init(|| {
+        if std::env::var("LARP_SAVE_LATE_DELETE").ok().as_deref().map(str::trim) != Some("1") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let thread = std::thread::Builder::new().name("larp-save-delete".into()).spawn(move || {
+            for dir in rx {
+                if !begin_leaving(&dir) {
+                    continue;
+                }
+                let _ = retry_transient_fs(|| std::fs::remove_dir_all(&dir));
+                leaving().remove(&dir);
+            }
+        });
+        tracing::info!("game save: replaced versions are deleted after the answer (LARP_SAVE_LATE_DELETE=1)");
+        thread.ok().map(|_| tx)
+    })
+    .as_ref()
+}
+/// The version folders on their way out ([`late_delete`]), and whether the thread is at one. Its lock is
+/// held for a look alone, never for a file operation: the title's save operations take it too. No folder
+/// of a save made again is deleted by the name of an old one: [`delete`] takes the container's folders
+/// out, and the thread passes over what is not here any more; the one it is at stays, and a new version
+/// takes a number above it ([`highest_leaving`]).
+static LEAVING: Mutex<std::collections::BTreeMap<PathBuf, bool>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn leaving() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, bool>> {
+    LEAVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The thread's turn at `dir`: whether it is still to be deleted.
+fn begin_leaving(dir: &Path) -> bool {
+    match leaving().get_mut(dir) {
+        Some(at_it) => {
+            *at_it = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The container in `dir` is deleted: none of its versions waits for the thread any more.
+fn forget_leaving(dir: &Path) {
+    leaving().retain(|old, at_it| *at_it || old.parent() != Some(dir));
+}
+
+/// The highest version of the container in `dir` on its way out, 0 for none.
+fn highest_leaving(dir: &Path) -> u64 {
+    let leaving = leaving();
+    let of_dir = leaving.keys().filter(|old| old.parent() == Some(dir));
+    of_dir.filter_map(|old| version_number(&old.file_name()?.to_string_lossy())).max().unwrap_or(0)
+}
+
+/// Deletes the folder of a version that a complete newer one replaced.
+fn discard(dir: PathBuf) {
+    let Some(late) = late_delete() else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let new = {
+        let mut leaving = leaving();
+        let new = !leaving.contains_key(&dir);
+        if new {
+            leaving.insert(dir.clone(), false);
+        }
+        new
+    };
+    if new && late.send(dir.clone()).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -146,6 +250,11 @@ struct Version {
 impl Version {
     fn blob(&self, i: usize) -> PathBuf {
         self.dir.join(i.to_string())
+    }
+
+    /// Whether no newer number is occupied.
+    fn is_highest(&self) -> bool {
+        self.dir.file_name().and_then(|n| version_number(&n.to_string_lossy())) == Some(self.highest)
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
@@ -265,7 +374,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         })?;
         if !complete { continue; }
         for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            discard(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
@@ -326,9 +435,86 @@ fn commit(
     Ok(())
 }
 
+/// What a container's current version holds, for the lists and the room left.
+#[derive(Clone)]
+struct Held {
+    name: String,
+    display: String,
+    sizes: Vec<(String, u64)>,
+    modified: i64,
+}
+impl Held {
+    fn of(v: &Version) -> Held {
+        let modified = std::fs::metadata(v.dir.join(MANIFEST))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        Held { name: v.name.clone(), display: v.display.clone(), sizes: v.sizes(), modified }
+    }
+    fn bytes(&self) -> u64 {
+        self.sizes.iter().map(|(_, size)| size).sum()
+    }
+}
+
+/// `LARP_SAVE_REMEMBER=1`: what each container held at the last look, with its folder's time then and
+/// its version folder's ([`Look`]). A version of ours is a folder that is never changed in place, so a
+/// container whose two folders have the same times holds the same; an update or a deletion of ours
+/// forgets the container as well ([`forget`]). Only the lists and the room left use it: a read, an
+/// update and a deletion look at the disk. Without it every list and every update read all containers
+/// again (8 to 31 ms each in a save, 12-23).
+fn remember() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SAVE_REMEMBER").ok().as_deref().map(str::trim) == Some("1"))
+}
+static HELD: Mutex<std::collections::BTreeMap<PathBuf, Look>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A look at a container: its folder's time, the version folder taken with its time, and what it holds.
+#[derive(Clone)]
+struct Look {
+    time: std::time::SystemTime,
+    version: (PathBuf, std::time::SystemTime),
+    held: Held,
+}
+
+/// When `dir` last got or lost an entry.
+fn changed(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
+fn forget(dir: &Path) {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(dir);
+}
+
+/// What the container in `dir` holds; none without a complete version.
+fn held(dir: &Path, remember: bool) -> Option<Held> {
+    if !remember {
+        return current(dir).ok().flatten().map(|v| Held::of(&v));
+    }
+    // Each time is read before what it stands for: a change during the look makes the next one look again.
+    let time = changed(dir)?;
+    let then = HELD.lock().unwrap_or_else(|e| e.into_inner()).get(dir).cloned();
+    if let Some(then) = then
+        && then.time == time
+        && changed(&then.version.0) == Some(then.version.1)
+    {
+        return Some(then.held);
+    }
+    let v = current(dir).ok().flatten()?;
+    let version_time = changed(&v.dir);
+    let held = Held::of(&v);
+    // A newer version that is not whole (another program is putting it in) may become so without a change
+    // of the container's folder: not remembered, so the next look finds it.
+    if let Some(version_time) = version_time.filter(|_| v.is_highest()) {
+        let look = Look { time, version: (v.dir, version_time), held: held.clone() };
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_owned(), look);
+    }
+    Some(held)
+}
+
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+fn containers(root: &Path, remember: bool) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -339,7 +525,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
+            if let Some(v) = held(&path, remember) {
                 out.push((v.name, path));
             }
         } else if let Some(name) = decode(&file)
@@ -403,11 +589,15 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
+/// What the containers under `root` hold. Each folder is read once ([`containers`] and then
+/// [`current_named`] read it twice, and every update asks); one still in the old layout, which only a
+/// failed move at the open leaves, is not counted.
+fn used_bytes(root: &Path, remember: bool) -> u64 {
+    let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
+    folders
+        .filter(|e| e.file_name().to_string_lossy().contains('~') && e.path().is_dir())
+        .filter_map(|e| held(&e.path(), remember))
+        .map(|held| held.bytes())
         .sum()
 }
 
@@ -453,11 +643,12 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        containers(&root, false); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
+        let _took = Timed::new("the room left");
         let _saves = saves_lock();
         remaining(&self.root)
     }
@@ -473,7 +664,7 @@ impl Provider {
 /// Quota left under a provider's root, or less if the host disk is fuller.
 fn remaining(root: &Path) -> u64 {
     QUOTA
-        .saturating_sub(used_bytes(root))
+        .saturating_sub(used_bytes(root, remember()))
         .min(storage::disk_free(root))
 }
 
@@ -502,9 +693,31 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// [`Update::apply`], with a log line when it is refused or takes over a second: the title only
+    /// shows its player that it could not save, and most refusals are not host errors ([`io_error`]).
     fn submit(&self) -> HRESULT {
+        let start = std::time::Instant::now();
+        let hr = self.apply();
+        let ms = start.elapsed().as_millis() as u64;
+        if hr != S_OK || ms >= 1000 {
+            let bytes: usize = self.changes.iter().filter_map(|(_, d)| d.as_ref()).map(Vec::len).sum();
+            tracing::warn!(
+                container = self.name,
+                result = format_args!("{hr:#010x}"),
+                blobs = self.changes.len(),
+                bytes,
+                ms,
+                "game save: refused, or slow"
+            );
+        }
+        hr
+    }
+
+    /// Applies the update as one new version of the container.
+    fn apply(&self) -> HRESULT {
+        let mut took = Timed::new("an update");
         let _saves = saves_lock();
+        took.step("lock");
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -514,6 +727,7 @@ impl Update {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
         }
+        took.step("current version read");
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
@@ -546,21 +760,41 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root, remember()), free) {
             return hr;
         }
+        took.step("room counted");
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        // (Past what is still on its way out too: the thread would delete a new folder of that name.)
+        let highest = current.as_ref().map_or(0, |v| v.highest).max(highest_leaving(&self.dir));
+        let Some(number) = highest.checked_add(1) else { return NO_ACCESS };
+        forget(&self.dir);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        took.step("written, flushed, renamed");
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+            discard(old.dir.clone());
+            took.step("old version deleted");
         }
         S_OK
     }
+}
+
+/// Deletes a test's folder. The deleting thread ([`late_delete`], on for the whole process once a test turned it
+/// on) may be at an old version inside it: what is gone by then or still held is tried again.
+#[cfg(test)]
+fn clear_away(root: &Path) {
+    for _ in 0..100 {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(_) if !root.exists() => return,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]
@@ -584,7 +818,74 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
-    std::fs::remove_dir_all(root).unwrap();
+    clear_away(&root);
+}
+
+/// With `LARP_SAVE_LATE_DELETE=1` thirty saves in a row leave the last one whole and readable, and only
+/// its folder once the deleting thread is through.
+#[cfg(test)]
+#[test]
+fn late_deletes_leave_the_last_save_alone() {
+    // SAFETY: read once, by the first deletion of this test's process (nextest) or never (cargo test, where
+    // another test may have come first: then the deletions are inline and the end is the same).
+    unsafe { std::env::set_var("LARP_SAVE_LATE_DELETE", "1") };
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-late-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let mut slowest = std::time::Duration::ZERO;
+    for i in 0..30u8 {
+        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+            changes: vec![("state".into(), Some(vec![i; 450 << 10])), ("small".into(), Some(vec![i; 64]))] };
+        let start = std::time::Instant::now();
+        assert_eq!(update.submit(), S_OK);
+        slowest = slowest.max(start.elapsed());
+        let blobs = read(&c, None).unwrap();
+        assert!(blobs.iter().all(|(_, d)| d.iter().all(|b| *b == i)) && blobs.len() == 2, "save {i} is whole");
+    }
+    for _ in 0..200 {
+        if std::fs::read_dir(&dir).unwrap().count() == 1 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    println!("the slowest of 30 saves {:.1} ms", slowest.as_secs_f64() * 1e3);
+    assert_eq!(left, ["v30"]);
+    clear_away(&root);
+}
+
+/// A slot deleted and saved again while the deleting thread is held up keeps its new save, whether the old
+/// version still waits for the thread or the thread is at it. (The thread's part by hand: nothing is sent.)
+#[cfg(test)]
+#[test]
+fn a_slot_made_again_is_not_deleted_for_its_old_version() {
+    let root = std::env::temp_dir().join(format!("larp-save-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = container_dir(&root, "slot");
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let save = |data: &[u8]| {
+        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+            changes: vec![("state".into(), Some(data.to_vec()))] };
+        assert_eq!(update.submit(), S_OK);
+    };
+    let other = root.join("another~slot").join("v7");
+    leaving().insert(other.clone(), false);
+    // It waits: taken out with the slot, and the thread passes it over.
+    save(b"old");
+    leaving().insert(dir.join("v1"), false);
+    assert_eq!(delete(&root, "slot"), S_OK);
+    save(b"new");
+    assert!(dir.join("v1").is_dir() && !begin_leaving(&dir.join("v1")));
+    assert_eq!(read(&c, None).unwrap()[0].1, b"new");
+    // The thread is at it, between two tries: the new save takes another name.
+    leaving().insert(dir.join("v1"), false);
+    assert!(begin_leaving(&dir.join("v1")));
+    assert_eq!(delete(&root, "slot"), S_OK);
+    save(b"newest");
+    assert!(!dir.join("v1").exists() && dir.join("v2").is_dir());
+    assert_eq!(read(&c, None).unwrap()[0].1, b"newest");
+    leaving().remove(&dir.join("v1"));
+    assert_eq!(leaving().remove(&other), Some(false), "another slot's stays");
+    clear_away(&root);
 }
 
 /// A blob of the old layout that cannot be read now (another program
@@ -608,7 +909,7 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
         assert!(migrate(&root, "slot", &old).is_none(), "not moved while a blob is held");
         assert!(old.join(file_name("b")).is_file(), "the old folder is kept");
     }
-    let found = containers(&root);
+    let found = containers(&root, false);
     let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
     let blobs = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
@@ -619,8 +920,66 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     assert_eq!(found.len(), 1, "{found:?}");
 }
 
+/// The remembered containers say what a fresh look says, after updates, a change from outside and a deletion.
+#[cfg(test)]
+#[test]
+fn remembered_containers_are_as_on_disk() {
+    let root = std::env::temp_dir().join(format!("larp-save-remember-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let update = |name: &str, data: &[u8]| Update {
+        name: name.into(),
+        dir: container_dir(&root, name),
+        display: Some(format!("about {name}")),
+        changes: vec![("data".into(), Some(data.to_vec()))],
+    };
+    let list = |remember| -> Vec<(String, String, u64)> {
+        let c = containers(&root, remember).into_iter();
+        c.filter_map(|(_, dir)| held(&dir, remember)).map(|h| (h.name.clone(), h.display.clone(), h.bytes())).collect()
+    };
+    let same = |bytes: u64| {
+        for _ in 0..2 {
+            assert_eq!(list(true), list(false));
+            assert_eq!((used_bytes(&root, true), used_bytes(&root, false)), (bytes, bytes));
+        }
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, size) in [("one", 10), ("two", 200), ("three", 3000)] {
+        assert_eq!(update(name, &vec![7; size]).apply(), S_OK);
+    }
+    same(3210);
+    // Many updates in the same tick of the clock.
+    for size in 1..40 {
+        assert_eq!(update("two", &vec![8; size]).apply(), S_OK);
+        assert_eq!(used_bytes(&root, true), 3010 + size as u64);
+    }
+    same(3049);
+    // Another program puts a newer version in.
+    let dir = container_dir(&root, "one");
+    let highest = current(&dir).unwrap().unwrap().highest;
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    commit(&dir, highest + 1, "one", "about one", &[("data", Source::Data(&[1; 500]))]).unwrap();
+    same(3539);
+    // Another program puts one in file by file, and the lists are asked for before it is whole.
+    let newer = dir.join(format!("v{}", highest + 2));
+    std::fs::create_dir(&newer).unwrap();
+    same(3539);
+    std::fs::write(newer.join("0"), [2; 600]).unwrap();
+    same(3539);
+    std::fs::write(newer.join(MANIFEST), manifest("one", "from outside", &["data"])).unwrap();
+    same(3639);
+    // It changes a file of the version the lists go by.
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    std::fs::remove_file(newer.join("0")).unwrap();
+    std::fs::write(newer.join("0"), [2; 100]).unwrap();
+    same(3139);
+    assert_eq!(delete(&root, "three"), S_OK);
+    same(139);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
+    let _took = Timed::new("a deletion");
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
@@ -628,17 +987,20 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
+    forget(&dir);
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     if let Err(e) = retry_transient_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
+    forget_leaving(&dir);
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let _took = Timed::new("a read");
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
@@ -709,22 +1071,14 @@ pub struct BlobInfo {
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
 fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+    let _took = Timed::new("a list of containers");
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        containers(root, remember())
             .into_iter()
             .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
-            })
+            .filter_map(|(name, dir)| held(&dir, remember()).filter(|h| h.name == name))
+            .map(|h| (cstring(&h.name), cstring(&h.display), h.sizes.len() as u32, h.bytes(), h.modified))
             .collect()
     };
     for (name, display, blob_count, total_size, last_modified) in &infos {
@@ -868,6 +1222,7 @@ extern "system" fn enumerate_blobs(
     context: *mut c_void,
     callback: Option<BlobCallback>,
 ) -> HRESULT {
+    let _took = Timed::new("a list of blobs");
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
@@ -1005,6 +1360,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(container = update.name, blob = name, size, "game save: a blob over the 16 MB an update may write");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -1030,6 +1386,9 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    if get(update).is_none() {
+        tracing::warn!("game save: an update without a handle");
+    }
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

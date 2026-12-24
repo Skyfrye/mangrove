@@ -45,3 +45,35 @@ fn screen_probe_traces_take_a_group_base_at_dword_8() {
         assert_eq!(base, vec![8], "{hash}: the group base's user-data dwords");
     }
 }
+
+/// The passes `LARP_SPLIT_MORE=1` executes in parts (`larp-gpu` `indirect.rs` `OVER_MORE`):
+/// their translations take a group base (at the dword the layer writes it, `larp-gpu` `draw.rs`
+/// `group_base`: 5 for the trail map, 6 for the two scattering passes).
+const SPLIT_MORE: &[&str] = &[
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze
+];
+
+#[test]
+fn split_more_passes_take_a_group_base() {
+    let Some(dir) = support::corpus_dir() else {
+        eprintln!("no corpus: skipped");
+        return;
+    };
+    for hash in SPLIT_MORE {
+        let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.cdxil"))) else {
+            eprintln!("{hash}: not in the corpus, skipped");
+            continue;
+        };
+        let host = emit::translate(&bytes).unwrap_or_else(|e| panic!("{hash}: {e:?}"));
+        let base: Vec<u32> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_GROUP_BASE))
+            .map(|u| u.index)
+            .collect();
+        eprintln!("{hash}: group base at user-data dwords {base:?}");
+        assert_eq!(base.len(), 1, "{hash}: the group base's user-data dwords {base:?}");
+    }
+}

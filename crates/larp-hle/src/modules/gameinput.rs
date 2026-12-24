@@ -47,6 +47,7 @@ pub(crate) fn script_playing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|p| !p.is_empty()))
 }
+mod awake;
 mod latch;
 pub(crate) mod script;
 mod vkeys;
@@ -759,7 +760,9 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = menu_input(merged(&pads), perf_key(keys));
+        let pad = merged(&pads);
+        awake::polled(&pad);
+        let (pad, keys) = menu_input(pad, perf_key(keys));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -1657,7 +1660,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

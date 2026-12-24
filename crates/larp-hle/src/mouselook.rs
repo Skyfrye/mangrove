@@ -507,7 +507,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
 /// `LARP_RAWINPUT_THREAD=1` the mouse's raw input goes to a thread of its own
 /// instead ([`start_raw_thread`]), and the window's `WM_INPUT` is left alone.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_INPUT, WM_MOUSEMOVE};
     if !installed() || hwnd.is_null() {
         return;
     }
@@ -527,6 +527,53 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) && !RAW_THREAD.load(Ordering::Acquire) {
         raw_input(lparam);
     }
+    if message == WM_MOUSEMOVE && foreground == hwnd && CAPTURED.load(Ordering::Relaxed) && !RAW_THREAD.load(Ordering::Acquire) {
+        take_raw_back(hwnd);
+    }
+}
+
+/// Raw mouse input taken by an overlay in this process and not given back (one window has it at a
+/// time) leaves the look dead for the rest of the run. Looked at once a second at most, and only
+/// where the mouse moves over the captured game window: an overlay that is open keeps those
+/// messages to itself, so nothing is taken from it. `LARP_RAW_MOUSE_BACK=0` leaves it out.
+/// (VODKA 0.9.0 #4069's fault, a form of our own.)
+fn take_raw_back(hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    static LOOKED_MS: AtomicU64 = AtomicU64::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| !std::env::var("LARP_RAW_MOUSE_BACK").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))) {
+        return;
+    }
+    // SAFETY: a plain query.
+    let now = unsafe { GetTickCount64() };
+    if now.saturating_sub(LOOKED_MS.load(Ordering::Relaxed)) < 1000 {
+        return;
+    }
+    LOOKED_MS.store(now, Ordering::Relaxed);
+    let empty = RAWINPUTDEVICE { usUsagePage: 0, usUsage: 0, dwFlags: 0, hwndTarget: std::ptr::null_mut() };
+    let mut devices = [empty; 16];
+    let mut n = devices.len() as u32;
+    // SAFETY: a buffer of `n` entries. (More of them than that: an error, nothing done.)
+    let got = unsafe { GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut n, size_of::<RAWINPUTDEVICE>() as u32) };
+    if got == u32::MAX {
+        return;
+    }
+    let ours = devices[..(got as usize).min(devices.len())]
+        .iter()
+        .map(|d| (d.usUsagePage, d.usUsage, d.hwndTarget as usize))
+        .collect::<Vec<_>>();
+    if raw_mouse_ours(&ours, hwnd as usize) {
+        return;
+    }
+    tracing::info!("mouse aiming: raw mouse input went to another window of this process (an overlay's); taken back");
+    register_raw(hwnd);
+}
+
+/// Whether the mouse's raw input (page 1, usage 2) comes to `hwnd`, by the process's registrations
+/// (page, usage, window; window 0: the one with the focus).
+fn raw_mouse_ours(devices: &[(u16, u16, usize)], hwnd: usize) -> bool {
+    devices.iter().any(|&(page, usage, to)| (page, usage) == (1, 2) && (to == hwnd || to == 0))
 }
 
 /// `LARP_RAWINPUT_THREAD`: the mouse's raw input on a thread of its own when
@@ -1617,7 +1664,15 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod swipe_tests {
     //! Adapted from DelusionalWizard/Delusion d81f6c1 (LarpCeption d2f1ae8).
-    use super::{BLEND_MAX_US, BLEND_US, STALE_US, Shared, same_tick};
+    use super::{BLEND_MAX_US, BLEND_US, STALE_US, Shared, raw_mouse_ours, same_tick};
+
+    #[test]
+    fn the_mouse_is_ours_on_the_game_window_or_the_focus_one() {
+        assert!(raw_mouse_ours(&[(1, 6, 9), (1, 2, 7)], 7));
+        assert!(raw_mouse_ours(&[(1, 2, 0)], 7));
+        assert!(!raw_mouse_ours(&[(1, 2, 9), (1, 6, 7)], 7));
+        assert!(!raw_mouse_ours(&[], 7));
+    }
 
     #[test]
     fn a_second_camera_in_the_same_frame_gets_the_same_counts_after_a_slow_frame() {
