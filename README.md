@@ -4,8 +4,9 @@ A fork of larp (CNF's modified [VIctory](https://github.com/Marvisak/VIctory)) t
 natively on Windows from files you supply.
 
 This repository contains no game files, code or assets. You need your own copy of the game (the folder that has
-`game_scarlett_master.exe`). Not affiliated with or endorsed by the game's developer or publisher. The replacement
-shaders larp keeps in `shaders/replace/` are left out; the layer builds and runs without them.
+`game_scarlett_master.exe`). Not affiliated with or endorsed by the game's developer or publisher. The sources of the
+replacement shaders (`shaders/replace/`) are left out. The release zips carry them compiled; a build from this source
+runs without them, so it lacks the speed gains and picture fixes they give.
 
 ## How to run
 
@@ -27,12 +28,17 @@ In game: **F10** settings, **F5** Protagonist Swap, **V** first person, **Home**
 
 ## Frame rate
 
-Frame time is the average per frame (lower is better). Generated frames are never counted.
+Frame time is the average per frame (lower is better). Only the column marked frame generation counts generated
+frames.
+
+**These tables are from builds 56 to 61 (17 to 19 December 2026), with depth of field off, the default then. They are
+not build 69 numbers;** the release notes say what later builds changed.
 
 ### Build 60, our PC
 
-RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Native 2560x1440, ray tracing on, no frame generation. Night, fixed camera;
-the same views as the build 57 table. Slowest 1% is the frame time that 1 frame in 100 exceeds.
+RTX 5080 16 GB, Ryzen 7 9800X3D, 32 GB. Native 2560x1440 (DLSS at full size, no Ray Reconstruction), ray tracing on,
+no frame generation. Night, fixed camera; the same views as measured for build 57. Slowest 1% is the frame time that
+1 frame in 100 exceeds.
 
 | View | Console | Build 57 | Build 60 | fps, build 60 | Slowest 1%, build 60 |
 |---|---|---|---|---|---|
@@ -46,7 +52,7 @@ and the drive were not measured again.
 ### VIrage benchmark, our PC
 
 [VIrage](https://github.com/VIrage-bench/VIrage) 0.7.0, every zone in one launch: its six reference zones, Emerald
-Spring and the 10-minute Atlantic day/night route. Build 61 candidate (not released yet; same frame rate as build 60).
+Spring and the 10-minute Atlantic day/night route. Build 61 candidate, measured before build 61 was released.
 Series X, native 2560x1440, DLSS Ray Reconstruction, sharpening 0.3, no frame generation, no frame cap. These are
 the game's own frames.
 
@@ -99,8 +105,9 @@ your card and processor and we add it.
 ## What is in it
 
 - **Launcher** (ported from Ignition): game folder, console, upscaler downloads, mods, saves, settings, key rebinding,
-  build chooser, shader compile, and a BENCHMARK row that runs VIrage.
-- **Picture**: DLSS, FSR, frame generation, DLSS Ray Reconstruction (Series S), Reflex, 21:9 and 32:9 (off by default).
+  build chooser, shader compile, and a BENCHMARK row that runs VIrage (version 0.3.0).
+- **Picture**: DLSS, FSR, frame generation, DLSS Ray Reconstruction (RTX cards, off by default), Reflex, 21:9 and
+  32:9 (off by default).
 - **Driving**: speedometer, the game's vehicle camera views on **V** (off by default), x3GPS routes.
 - **Controls**: separate keyboard and mouse bindings on foot, aiming, vehicles, aircraft and menus. Controllers work.
 - **First person** (**V**) and **Protagonist Swap** (**F5**).
@@ -108,9 +115,11 @@ your card and processor and we add it.
   on/off switch. They are other people's code and we have not reviewed them.
 - **Stability** fixes for stalls, memory growth, settings-change collapses and a start-up crash.
 
-Changes newer than the last release sit behind one **Test fixes** switch. Each release says what was and wasn't tested.
+Fixes still waiting for testers sit behind one **Test fixes** setting, which is on by default in these releases. Turn
+it off if something looks wrong. Each release says what was and wasn't tested.
 
-Tested on one NVIDIA card (RTX 5080). Radeon support is ported from vodka-rdna and larp-amd, untested here.
+We test on RTX 5080 cards only; testers report from other NVIDIA cards. Radeon support is ported from vodka-rdna and
+larp-amd, untested here.
 For Linux, see [vodka](https://github.com/skuza-oss/vodka).
 
 ## Credits
